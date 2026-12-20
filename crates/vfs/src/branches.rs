@@ -302,7 +302,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     /// The fork of the latest branch this device has left, made again from the
     /// versions in the storage. `ConfigDamaged` if that branch is there, but
-    /// not the version before it.
+    /// the fork cannot be made again: nothing must look decided then.
     fn left_fork(&self) -> Result<Option<Fork>, Error> {
         let available = configs(self.changes.store())?;
         let by_hash: BTreeMap<_, _> = available.iter().map(|c| (c.hash(), c)).collect();
@@ -313,8 +313,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         };
         let ancestor = first.prev_hash.and_then(|h| by_hash.get(&h));
         let ancestor = ancestor.ok_or(Error::ConfigDamaged)?;
-        let fork = fork_at(ancestor, &self.config, &available, &self.revoked());
-        Ok(fork.filter(|f| f.own.is_some()))
+        fork_at(ancestor, &self.config, &available).map_err(|_| Error::ConfigDamaged)
     }
 
     fn put_in_place(
@@ -763,16 +762,21 @@ mod tests {
         // Carol, revoked by now, signs a successor of a version from before.
         let (by_c, _) = rotate(&before, &c.me, &[]).unwrap();
         put_config(&world, &by_c);
-        // And one of the ancestor: what she does is no change to carry over.
+        // And one of the ancestor: shown, but disputed.
         let (at_base, _) = rotate(&base, &c.me, &[bob.id()]).unwrap();
         put_config(&world, &at_base);
         a.refresh().unwrap();
         assert!(a.fork().is_none());
         assert_eq!(a.config().hash(), by_a.hash());
-        assert_eq!(removals(&a), [dave.id()]);
+        let open = a.open_changes().unwrap();
+        let removal = |id| open.removals.iter().find(|c| c.member.id() == id).unwrap();
+        // Whom a version in the fork removed, their changes are in doubt too.
+        assert!(removal(dave.id()).disputed);
+        assert!(removal(bob.id()).disputed);
+        assert_eq!(open.removals.len(), 2);
         a.merge_fork(&[dave.id()], &[]).unwrap();
         assert!(a.config().members.iter().all(|m| m.id() != dave.id()));
-        assert!(removals(&a).is_empty());
+        assert_eq!(removals(&a), [bob.id()]);
     }
 
     #[test]
@@ -874,5 +878,55 @@ mod tests {
         assert_eq!(a.config().hash(), own);
         a.choose_branch(fork.own.unwrap()).unwrap();
         assert_eq!(a.config().hash(), own);
+    }
+
+    #[test]
+    fn own_branch_signed_by_a_member_revoked_later_keeps_the_open_changes() {
+        let (world, bob, carol, dave) = (World::new(), Person::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let b = bob.join(&world, &mut a);
+        let mut c = carol.join(&world, &mut a);
+        drop(dave.join(&world, &mut a));
+        c.refresh().unwrap();
+        let base = a.config().clone();
+        let (by_a, root) = rotate(&base, &a.me, &[]).unwrap();
+        let (by_b, _) = rotate(&base, &b.me, &[dave.id()]).unwrap();
+        put_config(&world, &by_a);
+        c.refresh().unwrap();
+        // Carol goes on in Alice's branch, then Alice revokes her.
+        let carol_there = SlotPayload {
+            root,
+            identity: Identity::from_seed(&c.me.identity.seed()),
+        };
+        let (by_c, _) = rotate(&by_a, &carol_there, &[]).unwrap();
+        put_config(&world, &by_c);
+        a.refresh().unwrap();
+        assert_eq!(a.config().hash(), by_c.hash());
+        a.revoke(&[carol.id()]).unwrap();
+        put_config(&world, &by_b);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &by_a)).unwrap();
+        assert_eq!(removals(&a), [dave.id()]);
+    }
+
+    #[test]
+    fn open_changes_stay_when_the_signer_of_the_chosen_branch_is_revoked() {
+        let (world, bob, carol, dave) = (World::new(), Person::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let b = bob.join(&world, &mut a);
+        let c = carol.join(&world, &mut a);
+        drop(dave.join(&world, &mut a));
+        let base = a.config().clone();
+        let (by_c, _) = rotate(&base, &c.me, &[]).unwrap();
+        let (by_b, _) = rotate(&base, &b.me, &[dave.id()]).unwrap();
+        put_config(&world, &by_c);
+        put_config(&world, &by_b);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &by_c)).unwrap();
+        assert_eq!(removals(&a), [dave.id()]);
+        a.revoke(&[carol.id()]).unwrap();
+        assert_eq!(removals(&a), [dave.id()]);
+        a.merge_fork(&[dave.id()], &[]).unwrap();
+        assert!(removals(&a).is_empty());
     }
 }
