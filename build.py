@@ -1,0 +1,198 @@
+import base64, random, os, json, html
+OUT = os.path.dirname(os.path.abspath(__file__))
+SITE = 'https://clatra.app'
+REPO = 'https://github.com/yujinio/clatra'
+rnd = random.Random(7)
+def cipher(n):
+    return base64.urlsafe_b64encode(bytes(rnd.randrange(256) for _ in range(n))).decode().rstrip('=')
+
+T = {
+ 'en': dict(
+  path='/', other='ru', other_path='/ru/', other_label='Русский', locale='en_US',
+  title='Clatra: encrypted storage for any synced folder',
+  desc='Clatra encrypts your files on your device before any cloud sync service stores them, and notices if they are changed, rolled back or swapped. Open source, in Rust.',
+  skip='Skip to content',
+  h1='Encrypt your files before any cloud sees them.',
+  lede='Clatra turns a folder synced by Dropbox, iCloud Drive, OneDrive, Google Drive, Nextcloud or Syncthing into encrypted storage. The service keeps the files but cannot read their contents or names, and Clatra notices if it changes, rolls back or swaps any of them.',
+  cta='View the source on GitHub', cta2=None,
+  status='Clatra is in early development. Nothing has been released yet, the storage format may still change, and it has not had a security audit.',
+  caption='One folder, two views', col1='On your device', col2='What the sync service stores',
+  rows=[('Taxes 2026.pdf',24),('Passport.jpg',18),('Notes',16),('Notes/Ideas.md',21),('Family photos',22)],
+  does='What Clatra is built to do',
+  features=[
+   ('Works with the folder you already sync','Any service that keeps a folder in sync will do, and so will a network share or a USB drive. Each of your files becomes one encrypted file, so the sync client uploads only what changed.'),
+   ('Hides names as well as contents','File and folder names are encrypted along with the data. With padding turned on, exact file sizes are hidden too.'),
+   ('Notices tampering and rollbacks','Every file is signed, and each device remembers which versions it has seen. If the service returns a version older than one this device has seen, swaps two files or changes a single byte, Clatra raises an alarm and refuses to open the file.'),
+   ('Shares without a server','Add people by their public keys. Key exchange combines ML-KEM-768 with X25519, so an attacker has to break both, and ML-KEM is designed to withstand quantum computers.'),
+   ('Closes new files to removed members','Removing a member starts a new key epoch. Whatever is written afterwards is closed to them, and anything they signed is checked again. Files written earlier stay readable to them until they are re-encrypted, which is being built now, and nothing takes back what they have already copied.'),
+   ('Survives a power cut','Changes go through a local journal. An interrupted write does not leave a file that looks valid but is not.'),
+   ('Sends nothing anywhere','Clatra has no servers of its own: no accounts, no telemetry, no update checks. Your sync client does the syncing.'),
+  ],
+  crypto='Cryptography',
+  crypto_rows=[('File contents','AES-256-GCM or XChaCha20-Poly1305'),('File names','AES-256-SIV'),('Passwords','Argon2id'),('Key derivation','HKDF-SHA-512'),('Key exchange','X-Wing: ML-KEM-768 with X25519'),('Signatures','ML-DSA-65 and Ed25519, both required')],
+  crypto_head=('Purpose','Algorithm'),
+  crypto_note='Clatra implements no cryptographic algorithms of its own. It builds on the <a href="https://github.com/RustCrypto">RustCrypto</a> libraries, and the format comes with test vectors so that anyone can check another implementation against it.',
+  limits='What it does not protect against',
+  limit_items=['Malware on a device while your files are unlocked.','Seeing how many files and folders there are: the shape of the tree stays visible.','Seeing file sizes (only approximate ones with padding on) and when files change.','A forgotten password with no recovery key. There is no reset, so create a recovery key at setup.'],
+  road='Where it stands',
+  road_items=[('Storage format and core libraries','being built now'),('Command line app','next'),('Desktop apps for Windows, macOS and Linux','planned'),('Apps for iOS and Android','planned')],
+  road_note='To hear about the first release, watch the repository on GitHub.',
+  footer_licence='Open source. The format and storage libraries are licensed under Apache-2.0, the apps under GPL-3.0.',
+  footer_name='<i lang="la">Clatra</i> is Latin for “lattice”: the post-quantum algorithms it uses for sharing are built on lattices.',
+  lang_label='Language',
+ ),
+ 'ru': dict(
+  path='/ru/', other='en', other_path='/', other_label='English', locale='ru_RU',
+  title='Clatra: шифрование файлов в любой синхронизируемой папке',
+  desc='Clatra шифрует файлы на вашем устройстве до того, как их получит сервис синхронизации, и замечает, если их изменили, откатили или подменили. Открытый код, Rust.',
+  skip='Перейти к содержанию',
+  h1='Шифруйте файлы до того, как их увидит облако.',
+  lede='Clatra превращает папку, которую синхронизирует Dropbox, iCloud Drive, OneDrive, Google Диск, Яндекс Диск, Nextcloud или Syncthing, в зашифрованное хранилище. Сервис хранит файлы, но не может прочитать ни содержимое, ни имена, а Clatra замечает, если он что-то изменит, откатит или подменит.',
+  cta='Открыть код на GitHub', cta2=None,
+  status='Clatra на ранней стадии разработки. Выпусков ещё не было, формат хранилища может измениться, аудита безопасности не было.',
+  caption='Одна папка с двух сторон', col1='На вашем устройстве', col2='Что хранит сервис синхронизации',
+  rows=[('Налоги 2026.pdf',24),('Паспорт.jpg',18),('Заметки',16),('Заметки/Идеи.md',21),('Семейные фото',22)],
+  does='Что будет уметь Clatra',
+  features=[
+   ('Работает с папкой, которую вы уже синхронизируете','Подойдёт любой сервис, который синхронизирует папку, а также сетевой диск или флешка. Каждый ваш файл становится одним зашифрованным файлом, поэтому клиент синхронизации отправляет только изменившиеся файлы.'),
+   ('Скрывает имена, а не только содержимое','Имена файлов и папок шифруются вместе с данными. Если включить дополнение файлов, скрыт и их точный размер.'),
+   ('Замечает подмену и откат','Каждый файл подписан, и каждое устройство запоминает, какие версии видело. Если сервис вернёт версию старее уже виденной, поменяет местами два файла или изменит хотя бы байт, Clatra сообщит об этом и не откроет файл.'),
+   ('Даёт общий доступ без сервера','Участников добавляют по открытым ключам. Обмен ключами сочетает ML-KEM-768 и X25519, поэтому взломать нужно оба алгоритма, а ML-KEM рассчитан на стойкость к квантовому компьютеру.'),
+   ('Закрывает новые файлы для удалённых участников','После удаления участника начинается новая эпоха ключей. Всё, что записано позже, ему недоступно, а всё, что он подписал, проверяется заново. Файлы, записанные раньше, остаются ему доступны, пока их не перешифруют (это сейчас в разработке), а уже скопированное вернуть нельзя.'),
+   ('Переживает отключение питания','Изменения проходят через локальный журнал. Прерванная запись не оставит файла, который выглядит целым, но повреждён.'),
+   ('Ничего никуда не отправляет','У Clatra нет своих серверов: ни учётных записей, ни телеметрии, ни проверки обновлений. Файлы по-прежнему синхронизирует ваш облачный клиент.'),
+  ],
+  crypto='Криптография',
+  crypto_rows=[('Содержимое файлов','AES-256-GCM или XChaCha20-Poly1305'),('Имена файлов','AES-256-SIV'),('Пароли','Argon2id'),('Выработка ключей','HKDF-SHA-512'),('Обмен ключами','X-Wing: ML-KEM-768 и X25519'),('Подписи','ML-DSA-65 и Ed25519, обе обязательны')],
+  crypto_head=('Назначение','Алгоритм'),
+  crypto_note='Clatra не реализует собственных криптографических алгоритмов. Она использует библиотеки <a href="https://github.com/RustCrypto">RustCrypto</a>, а к формату прилагаются тестовые векторы, чтобы любой мог проверить по ним другую реализацию.',
+  limits='От чего Clatra не защищает',
+  limit_items=['От вредоносных программ на устройстве, пока файлы открыты.','От подсчёта файлов и папок: структура дерева остаётся видимой.','От наблюдения за размерами файлов (с дополнением — приблизительными) и временем их изменения.','От забытого пароля без ключа восстановления. Сбросить пароль нельзя, поэтому создайте ключ восстановления вместе с хранилищем.'],
+  road='На каком этапе проект',
+  road_items=[('Формат хранилища и основные библиотеки','сейчас в работе'),('Утилита командной строки','на очереди'),('Приложения для Windows, macOS и Linux','в планах'),('Приложения для iOS и Android','в планах')],
+  road_note='Чтобы узнать о первом выпуске, следите за репозиторием на GitHub.',
+  footer_licence='Открытый код. Библиотеки формата и хранилища распространяются по лицензии Apache-2.0, приложения — по GPL-3.0.',
+  footer_name='<i lang="la">Clatra</i> с латыни значит «решётка»: постквантовые алгоритмы, которыми она пользуется для общего доступа, построены на решётках.',
+  lang_label='Язык',
+ ),
+}
+
+def page(lang):
+    t = T[lang]; e = html.escape
+    up = '' if lang == 'en' else '../'
+    url = SITE + t['path']
+    def lang_link(code):
+        if code == lang:
+            return f'<a href="./" aria-current="page" lang="{code}">{code.upper()}</a>'
+        href = '../' if lang != 'en' else f'{code}/'
+        return f'<a href="{href}" hreflang="{code}" lang="{code}">{code.upper()}</a>'
+    langs = f'{lang_link("en")} <span aria-hidden="true">/</span> {lang_link("ru")}'
+    rows = '\n'.join(
+        f'          <tr><td>{e(p)}</td><td><code data-plain="{e(p.split("/")[-1])}">{cipher(n)}</code></td></tr>'
+        for p, n in t['rows'])
+    feats = '\n'.join(f'        <div>\n          <dt>{e(a)}</dt>\n          <dd>{e(b)}</dd>\n        </div>' for a, b in t['features'])
+    crypto = '\n'.join(f'          <tr><th scope="row">{e(a)}</th><td>{e(b)}</td></tr>' for a, b in t['crypto_rows'])
+    limits = '\n'.join(f'        <li>{e(x)}</li>' for x in t['limit_items'])
+    now = ' class="now"'
+    road = '\n'.join(f'        <li{now if i == 0 else ""}><span>{e(a)}</span> <em>{e(b)}</em></li>' for i, (a, b) in enumerate(t['road_items']))
+    ld = {
+        "@context": "https://schema.org", "@type": "SoftwareApplication",
+        "name": "Clatra", "url": url, "description": t['desc'], "inLanguage": lang,
+        "applicationCategory": "SecurityApplication",
+        "codeRepository": REPO, "programmingLanguage": "Rust",
+    }
+    return f'''<!DOCTYPE html>
+<html lang="{lang}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{e(t['title'])}</title>
+  <meta name="description" content="{e(t['desc'])}">
+  <link rel="canonical" href="{url}">
+  <link rel="alternate" hreflang="en" href="{SITE}/">
+  <link rel="alternate" hreflang="ru" href="{SITE}/ru/">
+  <link rel="alternate" hreflang="x-default" href="{SITE}/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Clatra">
+  <meta property="og:title" content="{e(t['title'])}">
+  <meta property="og:description" content="{e(t['desc'])}">
+  <meta property="og:url" content="{url}">
+  <meta property="og:locale" content="{t['locale']}">
+  <meta property="og:image" content="{SITE}/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#eef2f4">
+  <link rel="icon" href="{up}favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="{up}style.css">
+  <script type="application/ld+json">{json.dumps(ld, ensure_ascii=False)}</script>
+  <script src="{up}cipher.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">{e(t['skip'])}</a>
+  <header class="bar">
+    <a class="mark" href="{up or './'}" aria-label="Clatra"><img src="{up}favicon.svg" alt="" width="28" height="28"><span>Clatra</span></a>
+    <div class="links">
+      <nav class="langs" aria-label="{e(t['lang_label'])}">{langs}</nav>
+      <a href="{REPO}">GitHub</a>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero">
+      <div class="pitch">
+        <h1>{e(t['h1'])}</h1>
+        <p class="lede">{e(t['lede'])}</p>
+        <p class="actions"><a class="button" href="{REPO}">{e(t['cta'])}</a></p>
+        <p class="status" role="note">{e(t['status'])}</p>
+      </div>
+      <figure class="views">
+        <table>
+          <caption>{e(t['caption'])}</caption>
+          <thead><tr><th scope="col">{e(t['col1'])}</th><th scope="col">{e(t['col2'])}</th></tr></thead>
+          <tbody>
+{rows}
+          </tbody>
+        </table>
+      </figure>
+    </section>
+    <section class="does" aria-labelledby="does">
+      <h2 id="does">{e(t['does'])}</h2>
+      <dl>
+{feats}
+      </dl>
+    </section>
+    <section class="crypto" aria-labelledby="crypto">
+      <h2 id="crypto">{e(t['crypto'])}</h2>
+      <table>
+        <thead><tr><th scope="col">{e(t['crypto_head'][0])}</th><th scope="col">{e(t['crypto_head'][1])}</th></tr></thead>
+        <tbody>
+{crypto}
+        </tbody>
+      </table>
+      <p>{t['crypto_note']}</p>
+    </section>
+    <section class="limits" aria-labelledby="limits">
+      <h2 id="limits">{e(t['limits'])}</h2>
+      <ul>
+{limits}
+      </ul>
+    </section>
+    <section class="road" aria-labelledby="road">
+      <h2 id="road">{e(t['road'])}</h2>
+      <ol>
+{road}
+      </ol>
+      <p><a href="{REPO}">{e(t['road_note'])}</a></p>
+    </section>
+  </main>
+  <footer>
+    <p>{e(t['footer_licence'])} <a href="{REPO}">github.com/yujinio/clatra</a></p>
+    <p>{t['footer_name']}</p>
+  </footer>
+</body>
+</html>
+'''
+
+os.makedirs(OUT + '/ru', exist_ok=True)
+open(OUT + '/index.html', 'w').write(page('en'))
+open(OUT + '/ru/index.html', 'w').write(page('ru'))
