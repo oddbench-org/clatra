@@ -13,7 +13,7 @@ use clatra_core::{
 };
 use clatra_storage::{MAX_CONFIG_LEN, Place, disk::Disk, layout::ConfigName};
 
-use crate::{Dir, Error, Problem, Storage, Why, read::Found};
+use crate::{Dir, Error, Notice, Problem, Storage, Why, read::Found};
 
 /// What [`Storage::sign_known_again`] has done.
 #[derive(Debug, Default)]
@@ -202,12 +202,21 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let hash = next.hash();
         let name = ConfigName::new(next.seq, &hash);
         self.changes.store().put_config(&name, &bytes)?;
-        self.state.add_published(hash);
+        let before = self.notices.len();
         self.refresh()?;
         if self.config.hash() != hash {
             return Err(Error::Unsettled);
         }
-        Ok(())
+        // The only step taken is this version: nobody else changed members.
+        let mut index = 0;
+        self.notices.retain(|notice| {
+            index += 1;
+            index <= before || !matches!(notice, Notice::Members { .. })
+        });
+        // Only if accepted at once: while it waited, a former member could
+        // have made entries that this device takes in.
+        self.state.add_published(hash);
+        Ok(self.state.save()?)
     }
 }
 
@@ -828,5 +837,32 @@ mod tests {
             }]
         ));
         a.create_file(&root, "junk").unwrap();
+    }
+
+    #[test]
+    fn entry_made_while_the_own_revocation_waits_is_not_known() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let b = bob.join(&world, &mut a);
+        // Bob's version arrives between `settle` and the end of `publish`.
+        let (other, _) = rotate(&b.config, &b.me, &[]).unwrap();
+        let name = ConfigName::new(other.seq, &other.hash());
+        a.changes
+            .store()
+            .put_config(&name, &other.encode())
+            .unwrap();
+        let (next, _) = rotate(&a.config, &a.me, &[bob.id()]).unwrap();
+        assert!(matches!(a.publish(&next), Err(Error::Unsettled)));
+        assert!(a.fork().is_some());
+        // He sees his revocation in the folder and makes this.
+        put_file(&b, &root, "forged", b"!", 0);
+        assert_eq!(a.list(&root).unwrap().items.len(), 1);
+        // His version is taken away again.
+        a.changes.store().remove_config(&name).unwrap();
+        a.refresh().unwrap();
+        assert_eq!((a.config().epoch, a.config().members.len()), (1, 1));
+        assert_eq!(is_known(&mut a, &root), [false]);
+        assert_eq!(a.sign_known_again().unwrap().count, 0);
     }
 }
