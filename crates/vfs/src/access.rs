@@ -57,7 +57,7 @@ pub enum Notice {
     /// can also be an old entry put back, and this is the only trace of it.
     Reused { dir: Dir, name: String },
     /// Interrupted changes could not be finished now; they are not lost.
-    NotRecovered(clatra_storage::Error),
+    NotRecovered(Error),
 }
 
 /// Why a newer configuration cannot be used.
@@ -275,8 +275,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     /// Remembers what was finished, so that the entry before it cannot come
-    /// back unnoticed. The state is saved together with the next change. If
-    /// anything is wrong with the entry, reading it will tell.
+    /// back unnoticed. If anything is wrong with the
+    /// entry, reading it will tell.
     fn observe_applied(&mut self, dir_id: &[u8; 16], name: &str) {
         let Ok(bytes) = self.changes.store().read_entry(dir_id, name) else {
             return;
@@ -288,7 +288,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     /// Finishes interrupted changes, if there can be any.
-    pub(crate) fn finish_changes(&mut self) -> Result<(), clatra_storage::Error> {
+    pub(crate) fn finish_changes(&mut self) -> Result<(), Error> {
         if self.is_unfinished {
             let outcomes = self.changes.recover()?;
             for (_, outcome) in &outcomes {
@@ -300,6 +300,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             let notice = |(file_id, outcome)| Notice::Recovered { file_id, outcome };
             self.notices.extend(outcomes.map(notice));
             self.is_unfinished = false;
+            self.state.save()?;
         }
         Ok(())
     }

@@ -22,6 +22,9 @@ pub enum Fault {
     /// [`Disk::sync`] loses the data written before it, as on Linux: flushing
     /// again reports success although the data never reaches the disk.
     Once,
+    /// As [`Fault::Once`], but every later change fails too until
+    /// [`TestDisk::resume`]. Reading works.
+    ReadOnly,
 }
 
 /// A disk in memory. After a power loss only flushed data is sure to be there;
@@ -176,7 +179,7 @@ impl TestDisk {
             state.fault = Some((left - 1, fault));
             return Ok((state, false));
         }
-        state.fault = None;
+        state.fault = (fault == Fault::ReadOnly).then_some((0, fault));
         state.is_off = fault == Fault::PowerLoss;
         Ok((state, true))
     }

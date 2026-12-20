@@ -115,7 +115,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// `max_bytes` is how much may be stored: the free space, both here and
     /// where the local data lies. A file can grow a lot without being written.
     ///
-    /// After an error the changes are still in `edit`. But after `Pending` they
+    /// After an error the changes are still in `edit` and can be committed
+    /// again. But after `Pending` they
     /// are also in the journal: they come into force with the next change or
     /// opening, so do not commit them again. After `Changed` nothing can be
     /// committed with this `edit`, and [`Storage::kept`] may have the data.
@@ -127,8 +128,14 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     ) -> Result<Item, Error> {
         self.finish_changes()?;
         let file_id = edit.content.blocks.file_id;
-        if let Some(hash) = edit.current.filter(|_| edit.content.file.version() > 0) {
-            self.check_current(&file_id, &hash)?;
+        if edit.content.file.version() == 0 {
+            // A trace that was there may be an alarm now, or a human has put
+            // it in force again.
+            if self.spot(&edit.dir, &edit.name)?.item.is_some() {
+                return Err(clatra_storage::Error::Changed.into());
+            }
+        } else if let Some(hash) = &edit.current {
+            self.check_current(&file_id, hash)?;
         }
         let target = Target {
             cfg: &self.config,
@@ -171,16 +178,24 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.state.reserve(prepared.entry())?;
         let bytes = prepared.entry().encode();
         let new_len = prepared.entry().header.plain_len;
+        let hash = Sha256::digest(&bytes).into();
+        let mut unflushed = None;
         match update.finish(&bytes, stored_len(blocks, new_len)) {
             Err(e @ clatra_storage::Error::Unclear(_)) => {
-                let store = self.changes.store();
-                let (dir_id, name) = (edit.dir.id(), &edit.disk_name);
-                let stored = store.read_entry(dir_id, name);
-                if !stored.is_ok_and(|stored| stored == bytes) {
-                    return Err(e.into());
+                let stored = Place {
+                    dir_id: *edit.dir.id(),
+                    name: &edit.disk_name,
+                    current: Some(hash),
+                    file_id,
+                };
+                // If our header is there, it only may not be flushed.
+                match self.changes.put(&stored, &bytes) {
+                    Ok(()) => {}
+                    Err(clatra_storage::Error::Io(_)) if self.changes.has(&stored) => {
+                        unflushed = Some(e);
+                    }
+                    Err(_) => return Err(e.into()),
                 }
-                // It is there, but perhaps not flushed.
-                store.put_entry(dir_id, name, &bytes).map_err(|_| e)?;
             }
             Err(e) => {
                 self.is_unfinished |= matches!(e, clatra_storage::Error::Pending(_));
@@ -191,11 +206,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let entry = prepared.confirm();
         *plain_len = new_len;
         let size = file.size();
-        let hash = Sha256::digest(&bytes).into();
         edit.current = Some(hash);
         edit.version = entry.header.version;
         let meta = EntryMeta::File { size, mtime_ms };
         self.remember(&entry, &meta)?;
+        if let Some(e) = unflushed {
+            return Err(e.into());
+        }
         Ok(Item {
             name: edit.name.clone(),
             meta,
@@ -263,13 +280,15 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if let Some(moved) = spot.item.take_if(|i| i.entry.header.file_id == file_id) {
             // It was moved there already, by an earlier attempt or by another
             // device. Only the old header is left, the blocks are in use.
+            // The new one may not be flushed yet, so it is stored again first.
+            let place = place_of(to, &moved);
+            self.changes.put(&place, &moved.entry.encode())?;
             self.changes.delete(&place_of(from, item), None)?;
             self.state.save()?;
             return Ok(moved);
         }
         self.check_current(&file_id, &item.hash)?;
         if let EntryMeta::Directory { dir_id, .. } = &item.meta {
-            check_directory(dir_id, &to.ids)?;
             check_directory(dir_id, &self.ancestors(to))?;
         }
         let is_dir = |item: &Item| item.meta.kind() == EntryKind::Directory;
@@ -1615,5 +1634,135 @@ mod tests {
             let bytes = new.entry.encode();
             store.put_entry(root.id(), new.disk_name(), &bytes).unwrap();
         }
+    }
+
+    /// The new header has to be on the disk before the old one goes, also if
+    /// they are in different folders.
+    #[test]
+    fn repeated_move_survives_a_power_loss() {
+        for count in 0..LIMIT {
+            let mut is_done = false;
+            for seed in 0..12 {
+                let world = World::new();
+                let mut s = world.create();
+                let root = s.root();
+                let d = mkdir(&mut s, &root, "d");
+                let item = save(&mut s, &root, "a", b"precious").unwrap();
+                world.disk.settle();
+                world.local.settle();
+                world.disk.fail_after(count, Fault::Once);
+                let result = s.rename(&root, &item, &d, "b", 1);
+                is_done = world.disk.resume();
+                if result.is_err() {
+                    let _ = s.rename(&root, &item, &d, "b", 1);
+                }
+                drop(s);
+                world.disk.restart(seed);
+                world.local.restart(seed + 1);
+                let mut s = world.open();
+                let found = [load(&mut s, &d, "b"), load(&mut s, &root, "a")];
+                let is_kept = found.iter().any(|c| matches!(c, Ok(c) if c == b"precious"));
+                assert!(is_kept, "step {count}, seed {seed}: {result:?}, {found:?}");
+            }
+            if is_done {
+                return;
+            }
+        }
+        panic!("the action never succeeds");
+    }
+
+    #[test]
+    fn finished_change_is_remembered_even_if_the_next_one_fails() {
+        for count in 0..LIMIT {
+            let world = World::new();
+            let mut s = world.create();
+            let root = s.root();
+            let old = save(&mut s, &root, "a", b"old").unwrap();
+            world.disk.fail_after(count, Fault::Once);
+            let result = save(&mut s, &root, "a", b"new");
+            assert!(!world.disk.resume(), "never pending");
+            if !matches!(
+                result,
+                Err(Error::Storage(clatra_storage::Error::Pending(_)))
+            ) {
+                continue;
+            }
+            assert!(s.remove(&root, &old).is_err());
+            drop(s);
+            let bytes = old.entry.encode();
+            let store = clatra_storage::Store::new(&world.disk);
+            store.put_entry(root.id(), old.disk_name(), &bytes).unwrap();
+            let result = world.open().get(&root, "a");
+            assert!(matches!(result, Err(Error::Alarm(Alarm::Rollback))));
+            return;
+        }
+    }
+
+    #[test]
+    fn trace_that_became_an_alarm_is_not_overwritten() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let item = save(&mut s, &root, "a", b"a").unwrap();
+        let moved = s.rename(&root, &item, &root, "b", 1).unwrap();
+        let store = s.changes.store();
+        let bytes = item.entry.encode();
+        store
+            .put_entry(root.id(), item.disk_name(), &bytes)
+            .unwrap();
+        let mut edit = s.create_file(&root, "a").unwrap();
+        let store = s.changes.store();
+        store.remove_entry(root.id(), moved.disk_name()).unwrap();
+        let result = s.commit(&mut edit, 1, MAX);
+        assert!(matches!(result, Err(Error::Alarm(Alarm::Leftover))));
+        let listing = s.list(&root).unwrap();
+        s.accept(&root, &listing.problems[0]).unwrap();
+        let result = s.commit(&mut edit, 1, MAX);
+        assert!(matches!(
+            result,
+            Err(Error::Storage(clatra_storage::Error::Changed))
+        ));
+        assert_eq!(load(&mut s, &root, "a").unwrap(), b"a");
+    }
+
+    #[test]
+    fn directory_moves_into_one_that_was_in_it_before() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let a = mkdir(&mut s, &root, "a");
+        let b = mkdir(&mut s, &a, "b");
+        let item = s.get(&a, "b").unwrap();
+        s.rename(&a, &item, &root, "b", 1).unwrap();
+        let item = s.get(&root, "a").unwrap();
+        s.rename(&root, &item, &b, "a", 1).unwrap();
+        assert_eq!(s.find_dir("b/a").unwrap().id(), a.id());
+    }
+
+    /// Our header is there, but storing it again fails too.
+    #[test]
+    fn edit_stays_usable_if_flushing_fails_twice() {
+        let mut was_stored = false;
+        for count in 0..LIMIT {
+            let world = World::new();
+            let mut s = world.create();
+            let root = s.root();
+            let mut edit = s.create_file(&root, "a").unwrap();
+            s.write(&mut edit, 0, b"1").unwrap();
+            world.disk.fail_after(count, Fault::ReadOnly);
+            let result = s.commit(&mut edit, 1, MAX);
+            world.disk.resume();
+            if result.is_ok() {
+                break;
+            }
+            if store_names(&s, &root).is_empty() {
+                continue;
+            }
+            was_stored = true;
+            s.write(&mut edit, 1, b"2").unwrap();
+            assert_eq!(s.commit(&mut edit, 1, MAX).unwrap().version(), 2);
+            assert_eq!(load(&mut s, &root, "a").unwrap(), b"12");
+        }
+        assert!(was_stored);
     }
 }
