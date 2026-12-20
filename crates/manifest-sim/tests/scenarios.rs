@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use clatra_manifest_sim::{Alarm, Device, Folder, SyncClient};
 use proptest::prelude::*;
@@ -173,6 +173,28 @@ fn forged_conflict_copy_is_not_adopted() {
     assert_eq!(b.check(), [Alarm::Unlisted { path }]);
 }
 
+/// The provider replays the old file and the old manifest as a conflict copy.
+#[test]
+fn replayed_manifest_does_not_undo_deletion() {
+    for swap in [false, true] {
+        let (mut a, mut b, mut remote) = pair();
+        let old = remote.clone();
+        a.delete_file(DIR, "x");
+        settle(&mut [&mut a, &mut b], &mut remote);
+        let (stale, current) = ("d/.manifest", "d/.manifest (conflict 1)");
+        if swap {
+            let now = remote.clone();
+            remote.copy_from(&now, stale, current);
+            remote.copy_from(&old, stale, stale);
+        } else {
+            remote.copy_from(&old, stale, current);
+        }
+        remote.copy_from(&old, "d/x", "d/x");
+        sync(&mut b, &mut remote);
+        assert_eq!(b.check(), [Alarm::Unlisted { path: "d/x".into() }]);
+    }
+}
+
 /// Sync clients transfer files one by one, so a file can arrive before the
 /// manifest. The alarm is then premature and clears once syncing ends.
 #[test]
@@ -205,9 +227,11 @@ proptest! {
         let mut stamp = 0u32;
         for (ops, first) in rounds {
             let mut last: BTreeMap<(usize, usize), Option<Vec<u8>>> = BTreeMap::new();
+            let mut wrote = BTreeSet::new();
             for (device, file, write) in ops {
                 let name = ["x", "y", "z"][file];
                 if write {
+                    wrote.insert(file);
                     stamp += 1;
                     let data = stamp.to_be_bytes().to_vec();
                     devices[device].write_file(DIR, name, &data);
@@ -224,6 +248,13 @@ proptest! {
             for d in &devices {
                 prop_assert_eq!(d.check(), []);
                 let stored = contents(d);
+                for file in 0..3 {
+                    let ops: Vec<_> = last.iter().filter(|((_, f), _)| *f == file).collect();
+                    if !ops.is_empty() && !wrote.contains(&file) {
+                        let name = ["x", "y", "z"][file];
+                        prop_assert!(d.files(DIR).iter().all(|(n, _)| n != name), "{} is back", name);
+                    }
+                }
                 for data in last.values().flatten() {
                     prop_assert!(stored.contains(data), "lost write {:?}", data);
                 }

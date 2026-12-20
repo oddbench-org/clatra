@@ -22,12 +22,19 @@ struct Entry {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Manifest {
     version: u64,
+    /// Device → number of its changes included here (a version vector). Tells
+    /// a concurrent manifest from an outdated one replayed by the provider.
+    clock: BTreeMap<u8, u64>,
     entries: BTreeMap<String, Entry>,
 }
 
 impl Manifest {
     fn encode(&self) -> Vec<u8> {
-        let mut out = format!("{}\n", self.version);
+        let mut out = format!("{}", self.version);
+        for (device, changes) in &self.clock {
+            out += &format!(" {device}:{changes}");
+        }
+        out.push('\n');
         for (name, e) in &self.entries {
             let (version, author) = e.stamp;
             out += &format!("{version} {author} {} {name}\n", u8::from(e.deleted));
@@ -37,7 +44,12 @@ impl Manifest {
 
     fn decode(bytes: &[u8]) -> Option<Manifest> {
         let mut lines = std::str::from_utf8(bytes).ok()?.lines();
-        let version = lines.next()?.parse().ok()?;
+        let mut head = lines.next()?.split(' ');
+        let version = head.next()?.parse().ok()?;
+        let clock = head.map(|item| {
+            let (device, changes) = item.split_once(':')?;
+            Some((device.parse().ok()?, changes.parse().ok()?))
+        });
         let entries = lines.map(|line| {
             let mut parts = line.splitn(4, ' ');
             let stamp = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
@@ -46,8 +58,15 @@ impl Manifest {
         });
         Some(Manifest {
             version,
+            clock: clock.collect::<Option<_>>()?,
             entries: entries.collect::<Option<_>>()?,
         })
+    }
+
+    /// `newer` includes every change of this manifest and at least one more.
+    fn is_superseded_by(&self, newer: &Manifest) -> bool {
+        let included = |(device, n): (&u8, &u64)| newer.clock.get(device) >= Some(n);
+        self.clock != newer.clock && self.clock.iter().all(included)
     }
 }
 
@@ -153,6 +172,16 @@ impl Device {
         if manifests.len() < 2 {
             return;
         }
+        let superseded = |m: &Manifest| manifests.iter().any(|n| m.is_superseded_by(n));
+        let manifests: Vec<&Manifest> = manifests.iter().filter(|m| !superseded(m)).collect();
+        if let [current] = manifests[..] {
+            let bytes = current.encode();
+            for path in paths {
+                self.local.remove(&path);
+            }
+            self.local.put(&join(dir, MANIFEST), bytes);
+            return;
+        }
         let listed = |name: &str, deleted: bool| {
             let entries = manifests.iter().filter_map(|m| m.entries.get(name));
             let stamps = entries.filter(|e| e.deleted == deleted).map(|e| e.stamp);
@@ -191,8 +220,13 @@ impl Device {
 
         let mut merged = Manifest {
             version: manifests.iter().map(|m| m.version).max().unwrap_or(0) + 1,
+            clock: BTreeMap::new(),
             entries: BTreeMap::new(),
         };
+        for (device, changes) in manifests.iter().flat_map(|m| &m.clock) {
+            let known = merged.clock.entry(*device).or_default();
+            *known = (*known).max(*changes);
+        }
         for name in names {
             let (live, dead) = (listed(&name, false), listed(&name, true));
             let present = self.stamp(&join(dir, &name));
@@ -237,6 +271,7 @@ impl Device {
         let last = listed.max(self.stamp(&join(dir, name)));
         let stamp = (last.map_or(0, |s| s.0) + 1, self.id);
         m.version += 1;
+        *m.clock.entry(self.id).or_default() += 1;
         m.entries.insert(name.into(), Entry { stamp, deleted });
         self.seen.insert(dir.into(), m.version);
         self.local.put(&path, m.encode());
