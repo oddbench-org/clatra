@@ -131,9 +131,12 @@ impl Config {
         cbor::encode(fields)
     }
 
-    /// SHA-256 of the complete encoding.
+    /// SHA-256 of the signed fields and the signature. The MAC is left out: it
+    /// cannot be checked without the root, so a device must not remember it.
     pub fn hash(&self) -> [u8; 32] {
-        Sha256::digest(self.encode()).into()
+        let mut fields = self.signed_fields();
+        fields.push(cbor::bytes(&self.signature));
+        Sha256::digest(cbor::encode(fields)).into()
     }
 
     /// Authenticates a configuration with an opened slot.
@@ -354,6 +357,16 @@ pub fn verify_successor(prev: &Config, next: &Config) -> Result<(), FormatError>
     }
     next.verify_signature(&prev.member(&next.signer)?.verifying_key)?;
     next.member(&next.signer)?;
+
+    // New roots are sealed to this key, so replacing it would hand the storage
+    // to someone else. A new key means a new member.
+    let kem_keys_kept = prev.members.iter().all(|old| {
+        next.member(&old.id())
+            .map_or(true, |new| new.kem_public == old.kem_public)
+    });
+    if !kem_keys_kept {
+        return Err(FormatError::InvalidSuccessor);
+    }
 
     let epoch_valid = if next.epoch == prev.epoch {
         // Removing a member is only meaningful together with a new root.
@@ -727,6 +740,46 @@ mod tests {
             verify_successor(&cfg, &next),
             Err(FormatError::InvalidSuccessor)
         );
+    }
+
+    /// Otherwise a member could redirect someone else's slot to their own key
+    /// and keep receiving new roots after being revoked.
+    #[test]
+    fn kem_key_of_a_member_cannot_be_replaced() {
+        let (_, other, cfg) = shared();
+        let mut next = cfg.clone();
+        next.members[0].kem_public = other.identity.kem.public_key();
+        let next = seal_successor(&cfg, next, &other);
+        assert_eq!(
+            verify_successor(&cfg, &next),
+            Err(FormatError::InvalidSuccessor)
+        );
+
+        let (mut next, root) = rotate(&cfg, &other, &[]).unwrap();
+        next.members[0].kem_public = other.identity.kem.public_key();
+        let next = next.seal(&other.identity, &root);
+        assert_eq!(
+            verify_successor(&cfg, &next),
+            Err(FormatError::InvalidSuccessor)
+        );
+    }
+
+    /// The MAC cannot be checked without the root, so it must not influence
+    /// the identity of the configuration the device remembers.
+    #[test]
+    fn mac_does_not_change_the_chain() {
+        let (owner, cfg) = vault();
+        let (next, root) = rotate(&cfg, &owner, &[]).unwrap();
+        let mut tampered = next.clone();
+        tampered.mac[0] ^= 1;
+        let state = advance(&DeviceState::of(&cfg), &cfg, &tampered).unwrap();
+        assert_eq!(state, DeviceState::of(&next));
+        let owner = SlotPayload {
+            root,
+            identity: owner.identity,
+        };
+        assert_eq!(tampered.open(&owner), Err(FormatError::AuthFailed));
+        assert_eq!(next.open(&owner), Ok(Trust::SignedBySelf));
     }
 
     #[test]
