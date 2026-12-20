@@ -300,3 +300,62 @@ proptest! {
         }
     }
 }
+
+// Known limits of this merge rule. Each test passes once the attack raises an
+// alarm; a production manifest must pass them all.
+#[test]
+#[ignore = "known limit of the prototype"]
+fn limit_overwritten_version_as_copy() {
+    let (mut a, mut b, mut remote) = pair();
+    let old = remote.clone();
+    let mut c = Device::new(3);
+    sync(&mut c, &mut old.clone());
+    a.write_file(DIR, "x", b"new").unwrap();
+    settle(&mut [&mut a, &mut b], &mut remote);
+    c.write_file(DIR, "z", b"z").unwrap();
+    remote.copy_from(&c.local, "d/.manifest", "d/.manifest (conflict 1)");
+    remote.copy_from(&c.local, "d/z", "d/z");
+    remote.copy_from(&old, "d/x", "d/x (conflict 1)");
+    sync(&mut b, &mut remote);
+    assert_ne!(b.check(), []);
+}
+
+#[test]
+#[ignore = "known limit of the prototype"]
+fn limit_withheld_concurrent_write() {
+    let (mut a, mut b, mut remote) = pair();
+    a.write_file(DIR, "x", b"keep me").unwrap();
+    b.write_file(DIR, "x", b"1").unwrap();
+    b.write_file(DIR, "x", b"2").unwrap();
+    b.delete_file(DIR, "x").unwrap();
+    sync(&mut b, &mut remote);
+    remote.copy_from(&a.local, "d/.manifest", "d/.manifest (conflict 1)");
+    remote.remove("d/x");
+    sync(&mut b, &mut remote);
+    assert_ne!(b.check(), []);
+}
+
+#[test]
+#[ignore = "known limit of the prototype"]
+fn limit_withheld_conflict_copy() {
+    let (mut a, mut b, mut remote) = pair();
+    a.write_file(DIR, "x", b"from a").unwrap();
+    b.write_file(DIR, "x", b"from b").unwrap();
+    sync(&mut b, &mut remote);
+    remote.copy_from(&a.local, "d/.manifest", "d/.manifest (conflict 1)");
+    sync(&mut b, &mut remote);
+    assert_ne!(b.check(), []);
+}
+
+#[test]
+#[ignore = "known limit of the prototype"]
+fn limit_write_hides_single_file_rollback() {
+    let (mut a, mut b, mut remote) = pair();
+    let old = remote.clone();
+    a.write_file(DIR, "x", b"new").unwrap();
+    settle(&mut [&mut a, &mut b], &mut remote);
+    remote.copy_from(&old, "d/x", "d/x");
+    sync(&mut b, &mut remote);
+    assert_ne!(b.check(), []);
+    assert!(b.write_file(DIR, "x", b"edit of the old text").is_err());
+}
