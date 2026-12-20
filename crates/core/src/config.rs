@@ -1,6 +1,9 @@
 //! Storage configuration: members, epochs and the signed version chain.
 
-use std::{collections::BTreeSet, ops::RangeInclusive};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::RangeInclusive,
+};
 
 use ciborium::Value;
 use hkdf::hmac::{Hmac, KeyInit, Mac};
@@ -433,10 +436,12 @@ pub struct DeviceState {
     pub epoch: u32,
     pub seq: u64,
     pub config_hash: [u8; 32],
-    /// First versions of the branches this device has decided against, see
-    /// [`crate::history`].
-    pub rejected: BTreeSet<[u8; 32]>,
+    pub rejected: Rejected,
 }
+
+/// Branches a device has decided against, see [`crate::history`]: the hash of
+/// the first version and the members whose removal was known at that time.
+pub type Rejected = BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>;
 
 impl DeviceState {
     pub fn of(cfg: &Config) -> DeviceState {
@@ -445,7 +450,7 @@ impl DeviceState {
             epoch: cfg.epoch,
             seq: cfg.seq,
             config_hash: cfg.hash(),
-            rejected: BTreeSet::new(),
+            rejected: Rejected::new(),
         }
     }
 
@@ -456,7 +461,15 @@ impl DeviceState {
             self.epoch.into(),
             self.seq.into(),
             cbor::bytes(&self.config_hash),
-            Value::Array(self.rejected.iter().map(|h| cbor::bytes(h)).collect()),
+            Value::Array(
+                self.rejected
+                    .iter()
+                    .map(|(first, removed)| {
+                        let removed = removed.iter().map(|id| cbor::bytes(id)).collect();
+                        Value::Array(vec![cbor::bytes(first), Value::Array(removed)])
+                    })
+                    .collect(),
+            ),
         ])
     }
 
@@ -470,13 +483,19 @@ impl DeviceState {
             epoch: f.int()?,
             seq: f.int()?,
             config_hash: f.array()?,
-            rejected: BTreeSet::new(),
+            rejected: Rejected::new(),
         };
-        for hash in decode_list(f.nested()?, Fields::array)? {
-            if state.rejected.last().is_some_and(|last| *last >= hash) {
+        let mut list = f.nested()?;
+        while !list.is_empty() {
+            let mut item = list.nested()?;
+            let first = item.array()?;
+            let ids: Vec<[u8; 32]> = decode_list(item.nested()?, Fields::array)?;
+            item.finish()?;
+            let last = state.rejected.last_key_value();
+            if last.is_some_and(|(last, _)| *last >= first) || !ids.is_sorted_by(|a, b| a < b) {
                 return Err(FormatError::Malformed);
             }
-            state.rejected.insert(hash);
+            state.rejected.insert(first, ids.into_iter().collect());
         }
         f.finish()?;
         Ok(state)
@@ -1344,13 +1363,21 @@ mod tests {
     fn device_state_roundtrip() {
         let (_, cfg) = vault();
         let mut state = DeviceState::of(&cfg);
-        state.rejected.insert([3; 32]);
-        state.rejected.insert([4; 32]);
+        let ids = |list: &[u8]| list.iter().map(|b| [*b; 32]).collect();
+        state.rejected.insert([3; 32], ids(&[7, 8]));
+        state.rejected.insert([4; 32], ids(&[]));
         let bytes = state.encode();
         assert_eq!(DeviceState::decode(&bytes), Ok(state));
         assert!(DeviceState::decode(b"").is_err());
-        let (head, rejected) = bytes.split_at(bytes.len() - 68);
-        let swapped = [head, &rejected[34..], &rejected[..34]].concat();
-        assert_eq!(DeviceState::decode(&swapped), Err(FormatError::Malformed));
+        let replace = |from: u8, to: u8| {
+            let mut bytes = bytes.clone();
+            let at = bytes.windows(32).position(|w| w == [from; 32]).unwrap();
+            bytes[at..at + 32].fill(to);
+            DeviceState::decode(&bytes)
+        };
+        assert!(replace(3, 2).is_ok());
+        assert_eq!(replace(3, 5), Err(FormatError::Malformed));
+        assert_eq!(replace(7, 9), Err(FormatError::Malformed));
+        assert_eq!(replace(7, 8), Err(FormatError::Malformed));
     }
 }

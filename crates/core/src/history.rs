@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    config::{Config, DeviceState, Member, add_member, rotate, verify_successor},
+    config::{Config, DeviceState, Member, Rejected, add_member, rotate, verify_successor},
     slots::{Identity, SlotPayload, seal_root},
     types::{FormatError, Secret, Suite},
 };
@@ -19,6 +19,7 @@ type Hash = [u8; 32];
 pub enum Update {
     UpToDate,
     /// Verified versions to accept one by one with [`crate::config::advance`].
+    /// Make sure that [`Config::open`] succeeds before storing the new state.
     Advance(Vec<Config>),
     Fork(Box<Fork>),
 }
@@ -108,13 +109,14 @@ pub fn choose_branch(
         if i == chosen {
             next.rejected.remove(&hash);
         } else {
-            next.rejected.insert(hash);
+            next.rejected
+                .insert(hash, branch.removed.iter().copied().collect());
         }
     }
     Ok((next, target))
 }
 
-/// Continues `tip`, the end of the chosen branch, with what happened in the
+/// Continues `tip`, the end of the branch `chosen`, with what happened in the
 /// branches `lost`: whoever was removed there loses access, whoever was added
 /// and not removed gets it. Starts a new epoch; returns the new versions in
 /// order and the new root.
@@ -124,12 +126,15 @@ pub fn choose_branch(
 /// considers hostile.
 pub fn merge_fork(
     fork: &Fork,
+    chosen: usize,
     lost: &[usize],
     tip: &Config,
     me: &SlotPayload,
 ) -> Result<(Vec<Config>, Secret<32>), FormatError> {
     let suite = Suite::from_id(tip.suite_id)?;
-    let revoked = removed_between(&fork.ancestor, tip);
+    let chosen = fork.branches.get(chosen).ok_or(FormatError::Fork)?;
+    let mut revoked: BTreeSet<_> = chosen.removed.iter().copied().collect();
+    revoked.extend(removed_between(&fork.ancestor, tip));
     let mut removed = BTreeSet::new();
     let mut seen = BTreeMap::new();
     for index in lost {
@@ -160,7 +165,7 @@ pub fn merge_fork(
     };
     let mut versions = vec![next];
     for (id, member) in seen {
-        if removed.contains(&id) || present.contains(&id) {
+        if removed.contains(&id) || revoked.contains(&id) || present.contains(&id) {
             continue;
         }
         let mut member = member.clone();
@@ -191,7 +196,7 @@ impl Fork {
 struct Files<'a> {
     by_hash: BTreeMap<Hash, &'a Config>,
     by_parent: BTreeMap<Hash, Vec<&'a Config>>,
-    rejected: &'a BTreeSet<Hash>,
+    rejected: &'a Rejected,
 }
 
 impl<'a> Files<'a> {
@@ -223,7 +228,7 @@ impl<'a> Files<'a> {
     /// Valid successors that nobody has decided against.
     fn successors(&self, parent: &Config) -> Vec<&'a Config> {
         self.children(parent)
-            .filter(|c| !self.rejected.contains(&c.hash()))
+            .filter(|c| !self.rejected.contains_key(&c.hash()))
             .filter(|c| verify_successor(parent, c).is_ok())
             .collect()
     }
@@ -238,8 +243,9 @@ impl<'a> Files<'a> {
             let own_hash = child.hash();
             let others: Vec<_> = self
                 .children(parent)
-                .filter(|c| c.hash() != own_hash && !self.rejected.contains(&c.hash()))
+                .filter(|c| c.hash() != own_hash)
                 .filter_map(|c| self.branch(parent, c, &revoked))
+                .filter(|b| !self.is_settled(b))
                 .collect();
             if !others.is_empty() {
                 found = Some((*parent, child, others));
@@ -250,6 +256,14 @@ impl<'a> Files<'a> {
         let mut branches = vec![self.branch(parent, child, &BTreeSet::new())?];
         branches.extend(others);
         Some(Fork::new(parent, branches, Some(0)))
+    }
+
+    /// Whether the decision against the branch covers what is in it now. It
+    /// does not cover a removal that came later: somebody may be using the
+    /// storage whom a member has revoked.
+    fn is_settled(&self, branch: &Branch) -> bool {
+        let known = self.rejected.get(&branch.configs[0].hash());
+        known.is_some_and(|known| branch.removed.iter().all(|id| known.contains(id)))
     }
 
     /// `first` and everything valid after it, leaving out what was signed by
@@ -530,7 +544,7 @@ mod tests {
             root,
             identity: Identity::from_seed(&owner.0.identity.seed()),
         };
-        let (merged, root) = merge_fork(&f, &[1 - chosen], &main, &me).unwrap();
+        let (merged, root) = merge_fork(&f, chosen, &[1 - chosen], &main, &me).unwrap();
 
         let mut previous = &main;
         for next in &merged {
@@ -565,11 +579,11 @@ mod tests {
             .iter()
             .position(|b| b.configs[0] == main)
             .unwrap();
-        let (merged, _) = merge_fork(&f, &[1 - chosen], &main, &owner.0).unwrap();
+        let (merged, _) = merge_fork(&f, chosen, &[1 - chosen], &main, &owner.0).unwrap();
         assert_eq!(merged.len(), 1);
         assert!(merged[0].members.iter().all(|m| m.id() != mallory.id()));
         // Whoever was revoked there cannot do the merge.
-        let result = merge_fork(&f, &[1 - chosen], &main, &mallory.0);
+        let result = merge_fork(&f, chosen, &[1 - chosen], &main, &mallory.0);
         assert_eq!(result.err(), Some(FormatError::InvalidSuccessor));
     }
 
@@ -625,15 +639,62 @@ mod tests {
         let (worse, _) = rotate(&rogue, &sock.0, &[bob.id()]).unwrap();
         let all = with(&files, &[&main, &honest, &rogue, &worse]);
         let f = fork(look(&files[2], &all));
-        let chosen = f.branches.iter().position(|b| b.configs[0] == main);
+        let chosen = f
+            .branches
+            .iter()
+            .position(|b| b.configs[0] == main)
+            .unwrap();
         let me = SlotPayload {
             root,
             identity: Identity::from_seed(&owner.0.identity.seed()),
         };
-        let (merged, _) = merge_fork(&f, &[1 - chosen.unwrap()], &main, &me).unwrap();
+        let (merged, _) = merge_fork(&f, chosen, &[1 - chosen], &main, &me).unwrap();
         let members = &merged.last().unwrap().members;
         let has = |p: &Person| members.iter().any(|m| m.id() == p.id());
         assert!(has(&owner) && has(&bob) && has(&carol));
         assert!(!has(&mallory) && !has(&sock));
+    }
+
+    #[test]
+    fn merge_does_not_return_whom_the_chosen_branch_removed() {
+        let (owner, bob, _, files) = shared();
+        let dave = Person::new(&owner.0.root);
+        let m1 = add_member(&files[2], &owner.0, dave.member()).unwrap();
+        let (m2, root) = rotate(&m1, &owner.0, &[dave.id()]).unwrap();
+        let other = add_member(&files[2], &bob.0, dave.member()).unwrap();
+        let f = fork(look(&files[2], &with(&files, &[&m1, &m2, &other])));
+        let chosen = f.branches.iter().position(|b| b.configs[0] == m1).unwrap();
+        let me = SlotPayload {
+            root,
+            identity: Identity::from_seed(&owner.0.identity.seed()),
+        };
+        let (merged, _) = merge_fork(&f, chosen, &[1 - chosen], &m2, &me).unwrap();
+        let members = &merged.last().unwrap().members;
+        assert!(members.iter().all(|m| m.id() != dave.id()));
+    }
+
+    #[test]
+    fn later_removal_in_a_rejected_branch_is_reported() {
+        let (owner, bob, mallory, files) = shared();
+        let (a, b) = (touch(&files[2], &owner), touch(&files[2], &bob));
+        let mut all = with(&files, &[&a, &b]);
+        let f = fork(look(&files[2], &all));
+        let mine = f.branches.iter().position(|x| x.configs[0] == a).unwrap();
+        let state = DeviceState::of(&files[2]);
+        let (state, current) = choose_branch(&state, &files[2], &f, mine).unwrap();
+
+        // More of the same is covered by the decision, a removal is not.
+        let b2 = touch(&b, &bob);
+        all.push(b2.clone());
+        let look_again = |state: &DeviceState, all: &[Config]| find_update(state, &current, all);
+        assert_eq!(look_again(&state, &all), Ok(Update::UpToDate));
+        all.push(rotate(&b2, &bob.0, &[mallory.id()]).unwrap().0);
+        let f = fork(look_again(&state, &all).unwrap());
+        assert_eq!((f.own, f.automatic), (Some(0), None));
+        assert_eq!(f.branches[1].removed, [mallory.id()]);
+
+        // Rejected again, knowing about the removal.
+        let (state, _) = choose_branch(&state, &current, &f, 0).unwrap();
+        assert_eq!(look_again(&state, &all), Ok(Update::UpToDate));
     }
 }
