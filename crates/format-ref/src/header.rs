@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
+    aead::sealed_len,
     blocks::BLOCK_SIZE,
     cbor,
     entry::EntryKind,
@@ -214,7 +215,13 @@ impl FileHeader {
         };
         f.finish()?;
         let is_empty = header.plain_len == 0 && header.merkle_root == merkle_root(&[]);
-        if header.kind != EntryKind::File && !is_empty {
+        let meta_len = header.kind.meta_len();
+        let meta_len =
+            sealed_len(header.suite, *meta_len.start())..=sealed_len(header.suite, *meta_len.end());
+        if (header.kind != EntryKind::File && !is_empty)
+            || !meta_len.contains(&header.meta_enc.len())
+            || header.wrapped_file_key.len() != sealed_len(header.suite, 32)
+        {
             return Err(FormatError::Malformed);
         }
         Ok(header)
@@ -305,7 +312,7 @@ mod tests {
             version: 1,
             plain_len: 0,
             key_writes: 0,
-            meta_enc: vec![4; 8],
+            meta_enc: vec![4; 44],
             wrapped_file_key: vec![5; 60],
             merkle_root: merkle_root(&[]),
             signer: [6; 32],

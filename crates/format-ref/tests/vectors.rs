@@ -4,7 +4,7 @@ use clatra_format_ref::{
     Secret, Suite,
     blocks::open_block,
     config::{Config, Trust, verify_successor},
-    entry::EntryFile,
+    entry::{EntryFile, open_entry},
     names::decrypt_name,
     slots::{Identity, SlotPayload},
 };
@@ -133,6 +133,14 @@ fn invalid_vectors_are_rejected() {
         let result = match i["operation"].as_str().unwrap() {
             "decode_config" => decode("config").map(drop),
             "decode_entry" => EntryFile::decode(&hex(&i["file"])).map(drop),
+            "open_entry" => open_entry(
+                &decode("config").unwrap(),
+                &Secret::from_bytes(array(&i["root"])),
+                &array(&i["dir_id"]),
+                i["disk_name"].as_str().unwrap(),
+                &hex(&i["file"]),
+            )
+            .map(drop),
             "verify_successor" => {
                 verify_successor(&decode("previous").unwrap(), &decode("next").unwrap())
             }

@@ -2,13 +2,17 @@
 //!
 //! Every entry has a header file. Only files also have a file with blocks.
 
+use std::ops::RangeInclusive;
+
 use ciborium::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
     aead, cbor,
-    header::{FileHeader, SIGNATURE_LEN, check_length, merkle_root},
-    names::shorten,
+    config::{Config, verify_file},
+    header::{FileHeader, SIGNATURE_LEN, check_length, merkle_root, unwrap_file_key},
+    keys::derive_epoch_keys,
+    names::{decrypt_name, shorten},
     types::{Entropy, FormatError, Secret, Suite, fill_random},
 };
 
@@ -32,6 +36,15 @@ impl EntryKind {
             2 => Ok(EntryKind::Directory),
             3 => Ok(EntryKind::Symlink),
             _ => Err(FormatError::Malformed),
+        }
+    }
+
+    /// Possible lengths of the metadata before encryption.
+    pub(crate) fn meta_len(self) -> RangeInclusive<usize> {
+        match self {
+            EntryKind::File => 16..=16,
+            EntryKind::Directory => 24..=24,
+            EntryKind::Symlink => 9..=8 + MAX_TARGET_LEN,
         }
     }
 }
@@ -114,7 +127,7 @@ fn validate_target(target: &str) -> Result<(), FormatError> {
     Ok(())
 }
 
-fn meta_aad(file_id: &[u8; 16], kind: EntryKind) -> Vec<u8> {
+pub(crate) fn meta_aad(file_id: &[u8; 16], kind: EntryKind) -> Vec<u8> {
     [LABEL_FILE_META.as_bytes(), file_id, &[kind as u8]].concat()
 }
 
@@ -231,6 +244,36 @@ impl EntryFile {
     }
 }
 
+/// Reads the header file found in the directory `dir_id` under `disk_name`.
+/// Returns it with the decrypted name and metadata.
+///
+/// The caller still has to compare the entry with what the device remembers,
+/// check that a directory is not its own ancestor, and check every block.
+pub fn open_entry(
+    cfg: &Config,
+    root: &Secret<32>,
+    dir_id: &[u8; 16],
+    disk_name: &str,
+    bytes: &[u8],
+) -> Result<(EntryFile, String, EntryMeta), FormatError> {
+    let entry = EntryFile::decode(bytes)?;
+    let h = &entry.header;
+    verify_file(cfg, h, &entry.signature)?;
+    let enc = entry.check_place(dir_id, disk_name, cfg.shorten_threshold)?;
+    let name = decrypt_name(&cfg.name_key(root)?, dir_id, enc)?;
+    let keys = derive_epoch_keys(&cfg.epoch_root(root, h.epoch)?, &cfg.vault_id, h.epoch);
+    let file_key = unwrap_file_key(&keys, h.suite, &h.file_id, &h.wrapped_file_key)?;
+    let meta = open_meta(h.suite, &file_key, &h.file_id, h.kind, &h.meta_enc)?;
+    match &meta {
+        EntryMeta::File { size, .. } => check_size(*size, h.plain_len, cfg.padding)?,
+        EntryMeta::Directory { dir_id, .. } if *dir_id == cfg.vault_id => {
+            return Err(FormatError::Malformed);
+        }
+        _ => {}
+    }
+    Ok((entry, name, meta))
+}
+
 /// Padmé: hides the exact size at a cost of at most 12 %. `None` on overflow.
 pub fn padded_len(len: u64) -> Option<u64> {
     if len < 2 {
@@ -261,8 +304,10 @@ mod tests {
     use super::*;
     use crate::{
         blocks::seal_block,
-        header::{SIGNATURE_LEN, leaf_hash, merkle_root},
+        config::{Member, create_vault},
+        header::{leaf_hash, sign_header, wrap_file_key},
         names::encrypt_name,
+        slots::{Identity, SlotPayload, seal_recipient_slot},
     };
 
     const SUITE: Suite = Suite::Aes256Gcm;
@@ -305,8 +350,8 @@ mod tests {
                 version: 1,
                 plain_len: blocks * 65_536,
                 key_writes: 0,
-                meta_enc: vec![],
-                wrapped_file_key: vec![],
+                meta_enc: vec![0; 44],
+                wrapped_file_key: vec![0; 60],
                 merkle_root: merkle_root(&leaves),
                 signer: [0; 32],
             },
@@ -389,6 +434,7 @@ mod tests {
         for kind in [EntryKind::Directory, EntryKind::Symlink] {
             let mut h = entry(&name(5), 0).header;
             h.kind = kind;
+            h.meta_enc = vec![0; 52];
             assert_eq!(FileHeader::decode(&h.encode()), Ok(h.clone()));
             let mut bad = h.clone();
             bad.plain_len = 1;
@@ -472,5 +518,78 @@ mod tests {
         h.plain_len = 65_536;
         assert_eq!(h.block_len(0), Some(65_536));
         assert_eq!(h.block_len(1), None);
+    }
+
+    #[test]
+    fn header_checks_lengths_of_sealed_fields() {
+        let malformed = |kind, meta_len: usize, key_len: usize| {
+            let mut h = entry(&name(5), 0).header;
+            h.kind = kind;
+            h.meta_enc = vec![0; 28 + meta_len];
+            h.wrapped_file_key = vec![0; 28 + key_len];
+            FileHeader::decode(&h.encode()) == Err(FormatError::Malformed)
+        };
+        for (kind, min, max) in [
+            (EntryKind::File, 16, 16),
+            (EntryKind::Directory, 24, 24),
+            (EntryKind::Symlink, 9, 8 + 4095),
+        ] {
+            assert!(!malformed(kind, min, 32) && !malformed(kind, max, 32));
+            assert!(malformed(kind, min - 1, 32) && malformed(kind, max + 1, 32));
+            assert!(malformed(kind, min, 31) && malformed(kind, min, 33));
+        }
+    }
+
+    /// A storage with one member, and an entry in its root directory.
+    fn stored(meta: &EntryMeta, plain_len: u64) -> (Config, SlotPayload, String, EntryFile) {
+        let identity = Identity::generate();
+        let root = Secret::random();
+        let kem = identity.kem.public_key();
+        let slot = seal_recipient_slot(SUITE, &kem, &root);
+        let member = Member {
+            verifying_key: identity.signing.verifying_key(),
+            kem_public: kem,
+            slots: vec![slot],
+        };
+        let owner = SlotPayload { root, identity };
+        let cfg = create_vault(SUITE, member, &owner);
+        let name_key = cfg.name_key(&owner.root).unwrap();
+        let enc = encrypt_name(&name_key, &cfg.vault_id, "name").unwrap();
+        let keys = derive_epoch_keys(&owner.root, &cfg.vault_id, 0);
+        let mut e = entry(&enc, 0);
+        let h = &mut e.header;
+        h.kind = meta.kind();
+        h.parent_dir_id = cfg.vault_id;
+        h.plain_len = plain_len;
+        e.leaves = vec![[0; 32]; plain_len.div_ceil(65_536) as usize];
+        h.merkle_root = merkle_root(&e.leaves);
+        h.meta_enc = seal_meta(SUITE, &key(), &h.file_id, meta).unwrap();
+        h.wrapped_file_key = wrap_file_key(&keys, SUITE, &h.file_id, &key());
+        h.signer = owner.identity.id();
+        e.signature = sign_header(h, &cfg.vault_id, &owner.identity.signing);
+        (cfg, owner, enc, e)
+    }
+
+    #[test]
+    fn stored_entry_opens() {
+        for meta in metas() {
+            let plain_len = if meta.kind() == EntryKind::File {
+                10
+            } else {
+                0
+            };
+            let (cfg, me, enc, e) = stored(&meta, plain_len);
+            let opened = open_entry(&cfg, &me.root, &cfg.vault_id, &enc, &e.encode()).unwrap();
+            assert_eq!(opened, (e, "name".into(), meta));
+        }
+    }
+
+    #[test]
+    fn stored_entry_with_wrong_size_is_rejected() {
+        let (cfg, me, enc, e) = stored(&metas()[0], 11);
+        assert_eq!(
+            open_entry(&cfg, &me.root, &cfg.vault_id, &enc, &e.encode()),
+            Err(FormatError::Malformed)
+        );
     }
 }
