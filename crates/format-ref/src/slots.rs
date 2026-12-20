@@ -14,6 +14,7 @@ use x_wing::{Decapsulate, Decapsulator, KeyExport};
 use zeroize::Zeroizing;
 
 use crate::{
+    aead::sealed_len,
     header::{SigningKey, VerifyingKey},
     keys::{hkdf_sha512, unwrap_secret, wrap_key_with},
     types::{Entropy, FormatError, Secret, Suite, fill_random},
@@ -154,6 +155,18 @@ pub enum Slot {
 }
 
 impl Slot {
+    pub(crate) fn has_valid_shape(&self, suite: Suite) -> bool {
+        let (identity, root) = match self {
+            Slot::Password { wrapped, root, .. }
+            | Slot::Recovery { wrapped, root }
+            | Slot::Keyfile { wrapped, root } => (Some(wrapped), root),
+            Slot::Recipient { root } => (None, root),
+        };
+        identity.is_none_or(|w| w.len() == sealed_len(suite, 96))
+            && root.kem_ct.len() == x_wing::CIPHERTEXT_SIZE
+            && root.wrapped.len() == sealed_len(suite, 32)
+    }
+
     pub(crate) fn set_root(&mut self, new: SealedRoot) {
         match self {
             Slot::Password { root, .. }

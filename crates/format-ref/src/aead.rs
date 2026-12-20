@@ -10,6 +10,10 @@ use crate::types::{Entropy, FormatError, Secret, Suite};
 
 pub(crate) const TAG_LEN: usize = 16;
 
+pub(crate) fn sealed_len(suite: Suite, plain_len: usize) -> usize {
+    suite.nonce_len() + plain_len + TAG_LEN
+}
+
 pub(crate) fn seal(
     suite: Suite,
     key: &Secret<32>,

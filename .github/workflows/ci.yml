@@ -16,6 +16,12 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.87 --profile minimal
+      - run: cargo +1.87 check --workspace --all-targets --locked
   deny:
     runs-on: ubuntu-latest
     steps:
