@@ -1,0 +1,503 @@
+//! Reading and changing the files of a storage.
+
+use std::io::{self, ErrorKind};
+
+use data_encoding::HEXLOWER;
+
+use crate::{
+    disk::{Disk, NodeKind},
+    layout::{self, BLOCKS, CONFIGS, ConfigName, DIRECTORIES},
+};
+
+/// Configurations are read before anything is verified, so a limit keeps a
+/// planted file from filling the memory.
+pub const MAX_CONFIG_LEN: u64 = 16 << 20;
+
+/// Header of the largest file: 34 bytes for each block of 1 TiB, and the rest.
+pub const MAX_ENTRY_LEN: u64 = (34 << 24) + (64 << 10);
+
+/// Content of a directory on the disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listing<T> {
+    pub items: Vec<T>,
+    /// Paths that do not belong to the format, such as copies made by sync
+    /// clients and temporary files left by a crash. They are not an attack and
+    /// are never used, only reported.
+    pub other: Vec<String>,
+}
+
+/// Blocks of one file. All but the last take `sealed_len` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockFile {
+    pub file_id: [u8; 16],
+    pub sealed_len: u32,
+}
+
+impl BlockFile {
+    fn path(&self) -> String {
+        layout::blocks_path(&self.file_id)
+    }
+
+    fn offset(&self, index: u64) -> io::Result<u64> {
+        let offset = index.checked_mul(self.sealed_len.into());
+        offset.ok_or_else(|| ErrorKind::InvalidInput.into())
+    }
+}
+
+/// A storage in the layout of format version 1.
+#[derive(Clone, Debug)]
+pub struct Store<D> {
+    disk: D,
+}
+
+impl<D: Disk> Store<D> {
+    pub fn new(disk: D) -> Store<D> {
+        Store { disk }
+    }
+
+    pub fn disk(&self) -> &D {
+        &self.disk
+    }
+
+    // Configurations.
+
+    pub fn configs(&self) -> io::Result<Listing<ConfigName>> {
+        self.listing(CONFIGS, NodeKind::File, ConfigName::parse)
+    }
+
+    pub fn read_config(&self, name: &ConfigName) -> io::Result<Vec<u8>> {
+        self.disk.read(&name.path(), MAX_CONFIG_LEN)
+    }
+
+    /// Stores a configuration. Versions are never changed, but a damaged or
+    /// half-synced file under the same name is replaced.
+    pub fn put_config(&self, name: &ConfigName, bytes: &[u8]) -> io::Result<()> {
+        self.make_dirs(CONFIGS)?;
+        self.replace(CONFIGS, &name.path(), bytes)
+    }
+
+    pub fn remove_config(&self, name: &ConfigName) -> io::Result<()> {
+        self.remove(&name.path())
+    }
+
+    // Directories and entries.
+
+    /// Makes the folder for the entries of a directory. Do this before its
+    /// header is stored.
+    pub fn create_directory(&self, dir_id: &[u8; 16]) -> io::Result<()> {
+        self.make_dirs(&layout::directory_path(dir_id))
+    }
+
+    /// Removes the folder of a directory whose header is gone. Fails if there
+    /// is anything left in it.
+    pub fn remove_directory(&self, dir_id: &[u8; 16]) -> io::Result<()> {
+        let path = layout::directory_path(dir_id);
+        ignore_missing(self.disk.remove_dir(&path))?;
+        self.sync_parent(&path)
+    }
+
+    /// All folders of directories, also those without a header.
+    pub fn directories(&self) -> io::Result<Listing<[u8; 16]>> {
+        self.ids(DIRECTORIES, NodeKind::Directory, layout::parse_id)
+    }
+
+    /// Names of the entries in a directory, as they are on the disk.
+    pub fn entries(&self, dir_id: &[u8; 16]) -> io::Result<Listing<String>> {
+        let path = layout::directory_path(dir_id);
+        self.listing(&path, NodeKind::File, |file| {
+            layout::parse_entry(file).map(str::to_string)
+        })
+    }
+
+    pub fn read_entry(&self, dir_id: &[u8; 16], name: &str) -> io::Result<Vec<u8>> {
+        self.disk.read(&entry_path(dir_id, name)?, MAX_ENTRY_LEN)
+    }
+
+    /// Stores a header file: afterwards the disk holds either the old or the
+    /// new one, whole. The directory has to exist.
+    pub fn put_entry(&self, dir_id: &[u8; 16], name: &str, bytes: &[u8]) -> io::Result<()> {
+        let path = entry_path(dir_id, name)?;
+        self.replace(&layout::directory_path(dir_id), &path, bytes)
+    }
+
+    pub fn remove_entry(&self, dir_id: &[u8; 16], name: &str) -> io::Result<()> {
+        self.remove(&entry_path(dir_id, name)?)
+    }
+
+    // Blocks.
+
+    /// Files with blocks, also those without a header.
+    pub fn block_files(&self) -> io::Result<Listing<[u8; 16]>> {
+        self.ids(BLOCKS, NodeKind::File, layout::parse_blocks)
+    }
+
+    /// Makes an empty file for blocks unless there is one.
+    pub fn create_blocks(&self, file: &BlockFile) -> io::Result<()> {
+        let path = file.path();
+        self.make_dirs(parent(&path))?;
+        ignore(self.disk.create(&path, b""), ErrorKind::AlreadyExists)?;
+        self.sync_parent(&path)
+    }
+
+    /// Length of the stored blocks in bytes.
+    pub fn blocks_len(&self, file: &BlockFile) -> io::Result<u64> {
+        self.disk.len(&file.path())
+    }
+
+    /// `len` is the length of this sealed block: the last one can be shorter.
+    pub fn read_block(&self, file: &BlockFile, index: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.disk.read_at(&file.path(), file.offset(index)?, len)
+    }
+
+    /// Call [`Store::sync_blocks`] after the last one.
+    pub fn write_block(&self, file: &BlockFile, index: u64, sealed: &[u8]) -> io::Result<()> {
+        if sealed.len() > file.sealed_len as usize {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.disk
+            .write_at(&file.path(), file.offset(index)?, sealed)
+    }
+
+    pub fn sync_blocks(&self, file: &BlockFile) -> io::Result<()> {
+        self.disk.sync(&file.path())
+    }
+
+    /// Cuts everything after the first `len` bytes; never makes a file longer.
+    pub fn cut_blocks(&self, file: &BlockFile, len: u64) -> io::Result<()> {
+        let path = file.path();
+        if self.disk.len(&path)? > len {
+            self.disk.set_len(&path, len)?;
+            self.disk.sync(&path)?;
+        }
+        Ok(())
+    }
+
+    /// Do this only after the header is gone.
+    pub fn remove_blocks(&self, file: &BlockFile) -> io::Result<()> {
+        self.remove(&file.path())
+    }
+
+    // Helpers.
+
+    /// Atomic replacement: write aside, flush, rename, flush the name.
+    fn replace(&self, dir: &str, path: &str, bytes: &[u8]) -> io::Result<()> {
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).map_err(io::Error::other)?;
+        // Short, because the name of an entry can be as long as is allowed.
+        let aside = format!("{dir}/{}.tmp", HEXLOWER.encode(&random));
+        let written = self
+            .disk
+            .create(&aside, bytes)
+            .and_then(|()| self.disk.sync(&aside))
+            .and_then(|()| self.disk.rename(&aside, path));
+        if let Err(e) = written {
+            // Only tidying: the first error matters.
+            let _ = self.disk.remove_file(&aside);
+            return Err(e);
+        }
+        self.disk.sync_dir(dir)
+    }
+
+    /// Succeeds if the file is already gone, so that an interrupted deletion
+    /// can be repeated.
+    fn remove(&self, path: &str) -> io::Result<()> {
+        ignore_missing(self.disk.remove_file(path))?;
+        self.sync_parent(path)
+    }
+
+    fn sync_parent(&self, path: &str) -> io::Result<()> {
+        ignore_missing(self.disk.sync_dir(parent(path)))
+    }
+
+    /// Flushes also the directories that exist: whoever made them may have
+    /// been interrupted before that.
+    fn make_dirs(&self, path: &str) -> io::Result<()> {
+        let ends = path.match_indices('/').map(|(i, _)| i);
+        for end in ends.chain([path.len()]) {
+            let dir = &path[..end];
+            ignore(self.disk.create_dir(dir), ErrorKind::AlreadyExists)?;
+            self.disk.sync_dir(parent(dir))?;
+        }
+        Ok(())
+    }
+
+    fn listing<T: Ord>(
+        &self,
+        dir: &str,
+        wanted: NodeKind,
+        parse: impl Fn(&str) -> Option<T>,
+    ) -> io::Result<Listing<T>> {
+        let (mut items, mut other) = (Vec::new(), Vec::new());
+        for (name, kind) in self.disk.list(dir)? {
+            match parse(&name).filter(|_| kind == wanted) {
+                Some(item) => items.push(item),
+                None => other.push(format!("{dir}/{name}")),
+            }
+        }
+        items.sort();
+        other.sort();
+        Ok(Listing { items, other })
+    }
+
+    /// Ids split into two levels of directories.
+    fn ids(
+        &self,
+        base: &str,
+        wanted: NodeKind,
+        parse: impl Fn(&str, &str) -> Option<[u8; 16]>,
+    ) -> io::Result<Listing<[u8; 16]>> {
+        let is_first = |name: &str| {
+            let is_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+            (name.len() == 2 && name.bytes().all(is_hex)).then(|| name.to_string())
+        };
+        let first = match self.listing(base, NodeKind::Directory, is_first) {
+            // Nothing has been stored yet.
+            Err(e) if e.kind() == ErrorKind::NotFound => Listing {
+                items: Vec::new(),
+                other: Vec::new(),
+            },
+            result => result?,
+        };
+        let (mut items, mut other) = (Vec::new(), first.other);
+        for first in first.items {
+            let found = self.listing(&format!("{base}/{first}"), wanted, |n| parse(&first, n))?;
+            items.extend(found.items);
+            other.extend(found.other);
+        }
+        Ok(Listing { items, other })
+    }
+}
+
+fn entry_path(dir_id: &[u8; 16], name: &str) -> io::Result<String> {
+    if !layout::is_name(name) {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "invalid name"));
+    }
+    Ok(layout::entry_path(dir_id, name))
+}
+
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+fn ignore(result: io::Result<()>, kind: ErrorKind) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == kind => Ok(()),
+        result => result,
+    }
+}
+
+fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
+    ignore(result, ErrorKind::NotFound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        disk::RealDisk,
+        testing::{Fault, TempDir, TestDisk},
+    };
+    use data_encoding::BASE64URL_NOPAD;
+
+    const DIR: [u8; 16] = [1; 16];
+    const FILE: BlockFile = BlockFile {
+        file_id: [2; 16],
+        sealed_len: 10,
+    };
+
+    fn name() -> String {
+        BASE64URL_NOPAD.encode(&[7; 20])
+    }
+
+    /// Runs `act` with a power loss at each of its operations in turn, several
+    /// times each, and passes what is left on the disk to `check` together with
+    /// whether `act` had succeeded.
+    fn crash_everywhere(
+        prepare: impl Fn(&Store<TestDisk>),
+        act: impl Fn(&Store<TestDisk>) -> io::Result<()>,
+        check: impl Fn(&Store<TestDisk>, bool),
+    ) {
+        for step in 0.. {
+            let mut done = false;
+            for seed in 0..40 {
+                let store = Store::new(TestDisk::new());
+                prepare(&store);
+                store.disk.settle();
+                store.disk.fail_after(step, Fault::PowerLoss);
+                done = act(&store).is_ok();
+                store.disk.restart(seed);
+                check(&store, done);
+            }
+            if done {
+                assert!(step > 0);
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn crash_leaves_the_old_or_the_new_header() {
+        let prepare = |s: &Store<TestDisk>| {
+            s.create_directory(&DIR).unwrap();
+            s.put_entry(&DIR, &name(), b"old header").unwrap();
+        };
+        let act = |s: &Store<TestDisk>| s.put_entry(&DIR, &name(), b"new");
+        crash_everywhere(prepare, act, |s, done| {
+            let read = s.read_entry(&DIR, &name()).unwrap();
+            assert!(read == b"new" || (!done && read == b"old header"));
+            assert_eq!(s.entries(&DIR).unwrap().items, [name()]);
+        });
+    }
+
+    #[test]
+    fn stored_things_survive_a_power_loss() {
+        let config = ConfigName::new(3, &[3; 32]);
+        let act = |s: &Store<TestDisk>| {
+            s.put_config(&config, b"config")?;
+            s.create_directory(&DIR)?;
+            s.put_entry(&DIR, &name(), b"header")?;
+            s.create_blocks(&FILE)?;
+            s.write_block(&FILE, 0, b"0123456789")?;
+            s.write_block(&FILE, 1, b"abc")?;
+            s.sync_blocks(&FILE)
+        };
+        crash_everywhere(
+            |_| {},
+            act,
+            |s, done| {
+                if !done {
+                    // Repeating an interrupted action completes it.
+                    act(s).unwrap();
+                    s.disk.restart(1);
+                }
+                assert_eq!(s.read_config(&config).unwrap(), b"config");
+                assert_eq!(s.read_entry(&DIR, &name()).unwrap(), b"header");
+                assert_eq!(s.read_block(&FILE, 0, 10).unwrap(), b"0123456789");
+                assert_eq!(s.read_block(&FILE, 1, 3).unwrap(), b"abc");
+                assert_eq!(s.configs().unwrap().items, [config]);
+                assert_eq!(s.directories().unwrap().items, [DIR]);
+                assert_eq!(s.block_files().unwrap().items, [FILE.file_id]);
+            },
+        );
+    }
+
+    #[test]
+    fn removed_things_do_not_come_back() {
+        let config = ConfigName::new(3, &[3; 32]);
+        let prepare = |s: &Store<TestDisk>| {
+            s.put_config(&config, b"config").unwrap();
+            s.create_directory(&DIR).unwrap();
+            s.put_entry(&DIR, &name(), b"header").unwrap();
+            s.create_blocks(&FILE).unwrap();
+        };
+        let act = |s: &Store<TestDisk>| {
+            s.remove_config(&config)?;
+            s.remove_entry(&DIR, &name())?;
+            s.remove_directory(&DIR)?;
+            s.remove_blocks(&FILE)
+        };
+        crash_everywhere(prepare, act, |s, done| {
+            if !done {
+                act(s).unwrap();
+                s.disk.restart(1);
+            }
+            assert_eq!(s.configs().unwrap().items, []);
+            assert_eq!(s.directories().unwrap().items, [[0; 16]; 0]);
+            assert_eq!(s.block_files().unwrap().items, [[0; 16]; 0]);
+        });
+    }
+
+    #[test]
+    fn cut_survives_and_never_extends() {
+        let prepare = |s: &Store<TestDisk>| {
+            s.create_blocks(&FILE).unwrap();
+            s.write_block(&FILE, 0, b"0123456789").unwrap();
+            s.write_block(&FILE, 1, b"abc").unwrap();
+        };
+        let act = |s: &Store<TestDisk>| s.cut_blocks(&FILE, 10);
+        crash_everywhere(prepare, act, |s, done| {
+            assert_eq!(s.read_block(&FILE, 0, 10).unwrap(), b"0123456789");
+            let len = s.blocks_len(&FILE).unwrap();
+            assert!(len == 10 || (!done && len == 13));
+        });
+        let store = Store::new(TestDisk::new());
+        prepare(&store);
+        store.cut_blocks(&FILE, 100).unwrap();
+        assert_eq!(store.blocks_len(&FILE).unwrap(), 13);
+    }
+
+    #[test]
+    fn full_disk_keeps_the_old_header_and_leaves_no_garbage() {
+        for step in 0.. {
+            let store = Store::new(TestDisk::new());
+            store.create_directory(&DIR).unwrap();
+            store.put_entry(&DIR, &name(), b"old").unwrap();
+            store.disk.fail_after(step, Fault::Once);
+            let result = store.put_entry(&DIR, &name(), b"new");
+            let read = store.read_entry(&DIR, &name()).unwrap();
+            assert_eq!(store.entries(&DIR).unwrap().other, [""; 0]);
+            if result.is_ok() {
+                assert_eq!((read, step), (b"new".to_vec(), 4));
+                return;
+            }
+            // Only the last flush fails after the new one is in place.
+            assert_eq!(read == b"new", step == 3);
+        }
+    }
+
+    #[test]
+    fn foreign_files_are_listed_apart() {
+        let store = Store::new(TestDisk::new());
+        store.create_directory(&DIR).unwrap();
+        store.put_entry(&DIR, &name(), b"1").unwrap();
+        store.create_blocks(&FILE).unwrap();
+        let dir = layout::directory_path(&DIR);
+        let copy = format!("{dir}/{} (1).clh", name());
+        // A directory under the name of an entry.
+        let fake = format!("{dir}/{}.clh", BASE64URL_NOPAD.encode(&[8; 20]));
+        store.disk.create(&copy, b"").unwrap();
+        store.disk.create_dir(&fake).unwrap();
+        store.disk.create("b/notes.txt", b"").unwrap();
+        store.disk.create_dir("b/XY").unwrap();
+        let found = store.entries(&DIR).unwrap();
+        assert_eq!(found.items, [name()]);
+        let mut other = [copy, fake];
+        other.sort();
+        assert_eq!(found.other, other);
+        let blocks = store.block_files().unwrap();
+        assert_eq!(blocks.items, [FILE.file_id]);
+        assert_eq!(blocks.other, ["b/XY", "b/notes.txt"]);
+    }
+
+    #[test]
+    fn invalid_arguments_are_refused() {
+        let store = Store::new(TestDisk::new());
+        store.create_directory(&DIR).unwrap();
+        store.create_blocks(&FILE).unwrap();
+        let invalid = |r: io::Result<()>| r.unwrap_err().kind() == ErrorKind::InvalidInput;
+        assert!(invalid(store.put_entry(&DIR, "../../x", b"")));
+        assert!(invalid(store.put_entry(&DIR, "notes", b"")));
+        assert!(invalid(store.remove_entry(&DIR, "../../x")));
+        assert!(invalid(store.read_entry(&DIR, "../../x").map(|_| ())));
+        assert!(invalid(store.write_block(&FILE, 0, &[0; 11])));
+        assert!(invalid(store.write_block(&FILE, u64::MAX, b"")));
+    }
+
+    #[test]
+    fn longest_name_fits_on_the_real_disk() {
+        let dir = TempDir::new();
+        let store = Store::new(RealDisk::new(dir.path()));
+        let name = BASE64URL_NOPAD.encode(&[7; 187]);
+        assert_eq!(name.len(), 250);
+        store.create_directory(&DIR).unwrap();
+        for content in [b"1", b"2"] {
+            store.put_entry(&DIR, &name, content).unwrap();
+            assert_eq!(store.read_entry(&DIR, &name).unwrap(), content);
+        }
+        let expected = Listing {
+            items: vec![name],
+            other: vec![],
+        };
+        assert_eq!(store.entries(&DIR).unwrap(), expected);
+    }
+}

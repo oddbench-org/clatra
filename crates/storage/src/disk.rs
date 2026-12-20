@@ -1,0 +1,273 @@
+//! The few file operations the storage needs.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
+    path::PathBuf,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    File,
+    Directory,
+    /// Symbolic links and everything else the storage never uses.
+    Other,
+}
+
+/// A directory tree. Paths are relative to its root and separated by `/`; the
+/// empty path is the root.
+///
+/// Nothing is sure to survive a power loss before [`Disk::sync`] for the
+/// content of a file and [`Disk::sync_dir`] for the names in a directory.
+pub trait Disk {
+    /// Whole file; `FileTooLarge` if it is longer than `limit`.
+    fn read(&self, path: &str, limit: u64) -> io::Result<Vec<u8>>;
+    /// Exactly `len` bytes, otherwise `UnexpectedEof`.
+    fn read_at(&self, path: &str, offset: u64, len: usize) -> io::Result<Vec<u8>>;
+    fn len(&self, path: &str) -> io::Result<u64>;
+    /// Names in a directory. One that is not Unicode is given approximately
+    /// and as [`NodeKind::Other`].
+    fn list(&self, dir: &str) -> io::Result<Vec<(String, NodeKind)>>;
+
+    /// `AlreadyExists` if there is anything under this name.
+    fn create_dir(&self, path: &str) -> io::Result<()>;
+    /// Makes a file; `AlreadyExists` if there is anything under this name.
+    fn create(&self, path: &str, content: &[u8]) -> io::Result<()>;
+    /// Writes into an existing file.
+    fn write_at(&self, path: &str, offset: u64, bytes: &[u8]) -> io::Result<()>;
+    fn set_len(&self, path: &str, len: u64) -> io::Result<()>;
+    /// Replaces the target atomically.
+    fn rename(&self, from: &str, to: &str) -> io::Result<()>;
+    fn remove_file(&self, path: &str) -> io::Result<()>;
+    /// Only an empty directory.
+    fn remove_dir(&self, path: &str) -> io::Result<()>;
+    fn sync(&self, path: &str) -> io::Result<()>;
+    fn sync_dir(&self, path: &str) -> io::Result<()>;
+}
+
+/// Splits a path, refusing one that could leave the tree.
+pub(crate) fn components(path: &str) -> io::Result<Vec<&str>> {
+    if path.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parts: Vec<_> = path.split('/').collect();
+    let is_bad = |p: &&str| matches!(*p, "" | "." | "..") || p.contains(['\\', ':', '\0']);
+    if parts.iter().any(is_bad) {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "invalid path"));
+    }
+    Ok(parts)
+}
+
+pub(crate) fn too_large() -> io::Error {
+    io::Error::new(ErrorKind::FileTooLarge, "file is larger than allowed")
+}
+
+/// A directory of the operating system.
+///
+/// Whoever can write to the synced folder may put a symbolic link there, so
+/// links below the root are not followed. This does not protect against a
+/// program on this device that swaps them at the same moment.
+#[derive(Clone, Debug)]
+pub struct RealDisk {
+    root: PathBuf,
+}
+
+impl RealDisk {
+    pub fn new(root: impl Into<PathBuf>) -> RealDisk {
+        RealDisk { root: root.into() }
+    }
+
+    fn resolve(&self, path: &str) -> io::Result<PathBuf> {
+        let mut full = self.root.clone();
+        for part in components(path)? {
+            full.push(part);
+            match fs::symlink_metadata(&full) {
+                Ok(meta) if meta.is_symlink() => {
+                    let text = "symbolic link inside the storage";
+                    return Err(io::Error::new(ErrorKind::InvalidInput, text));
+                }
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(full)
+    }
+
+    /// Opens an existing regular file: opening a pipe could block for ever.
+    fn open(&self, path: &str, options: &OpenOptions) -> io::Result<File> {
+        let full = self.resolve(path)?;
+        if !fs::symlink_metadata(&full)?.is_file() {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "not a file"));
+        }
+        options.open(full)
+    }
+
+    fn reader(&self, path: &str) -> io::Result<File> {
+        self.open(path, OpenOptions::new().read(true))
+    }
+
+    fn writer(&self, path: &str) -> io::Result<File> {
+        self.open(path, OpenOptions::new().write(true))
+    }
+}
+
+impl Disk for RealDisk {
+    fn read(&self, path: &str, limit: u64) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let file = self.reader(path)?;
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(too_large());
+        }
+        Ok(bytes)
+    }
+
+    fn read_at(&self, path: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut file = self.reader(path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = vec![0; len];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn len(&self, path: &str) -> io::Result<u64> {
+        Ok(self.reader(path)?.metadata()?.len())
+    }
+
+    fn list(&self, dir: &str) -> io::Result<Vec<(String, NodeKind)>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(self.resolve(dir)?)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            found.push(match entry.file_name().into_string() {
+                Ok(name) if kind.is_file() => (name, NodeKind::File),
+                Ok(name) if kind.is_dir() => (name, NodeKind::Directory),
+                Ok(name) => (name, NodeKind::Other),
+                Err(name) => (name.to_string_lossy().into_owned(), NodeKind::Other),
+            });
+        }
+        Ok(found)
+    }
+
+    fn create_dir(&self, path: &str) -> io::Result<()> {
+        fs::create_dir(self.resolve(path)?)
+    }
+
+    fn create(&self, path: &str, content: &[u8]) -> io::Result<()> {
+        let full = self.resolve(path)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).open(full)?;
+        file.write_all(content)
+    }
+
+    fn write_at(&self, path: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let mut file = self.writer(path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(bytes)
+    }
+
+    fn set_len(&self, path: &str, len: u64) -> io::Result<()> {
+        self.writer(path)?.set_len(len)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        fs::rename(self.resolve(from)?, self.resolve(to)?)
+    }
+
+    fn remove_file(&self, path: &str) -> io::Result<()> {
+        fs::remove_file(self.resolve(path)?)
+    }
+
+    fn remove_dir(&self, path: &str) -> io::Result<()> {
+        fs::remove_dir(self.resolve(path)?)
+    }
+
+    fn sync(&self, path: &str) -> io::Result<()> {
+        // Windows flushes only a file opened for writing.
+        self.writer(path)?.sync_all()
+    }
+
+    fn sync_dir(&self, path: &str) -> io::Result<()> {
+        let full = self.resolve(path)?;
+        // Windows cannot flush a directory; its file system keeps a journal.
+        if cfg!(unix) {
+            File::open(full)?.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{TempDir, TestDisk};
+
+    fn kind<T: std::fmt::Debug>(result: io::Result<T>) -> ErrorKind {
+        result.unwrap_err().kind()
+    }
+
+    /// The same expectations for the real disk and for the one in tests.
+    fn check(disk: &dyn Disk) {
+        disk.create_dir("a").unwrap();
+        assert_eq!(kind(disk.create_dir("a")), ErrorKind::AlreadyExists);
+        assert_eq!(kind(disk.create_dir("x/y")), ErrorKind::NotFound);
+        assert_eq!(kind(disk.read("a", 9)), ErrorKind::InvalidInput);
+        disk.create("a/f", b"12345").unwrap();
+        assert_eq!(kind(disk.create("a/f", b"")), ErrorKind::AlreadyExists);
+        assert_eq!(kind(disk.create("x/f", b"")), ErrorKind::NotFound);
+        assert_eq!(disk.read("a/f", 5).unwrap(), b"12345");
+        assert_eq!(kind(disk.read("a/f", 4)), ErrorKind::FileTooLarge);
+        assert_eq!(kind(disk.read("a/g", 4)), ErrorKind::NotFound);
+        assert_eq!(disk.read_at("a/f", 3, 2).unwrap(), b"45");
+        assert_eq!(kind(disk.read_at("a/f", 3, 3)), ErrorKind::UnexpectedEof);
+        disk.write_at("a/f", 4, b"67").unwrap();
+        assert_eq!(kind(disk.write_at("a/g", 0, b"1")), ErrorKind::NotFound);
+        disk.set_len("a/f", 5).unwrap();
+        assert_eq!(disk.read("a/f", 9).unwrap(), b"12346");
+        assert_eq!(disk.len("a/f").unwrap(), 5);
+        disk.create("g", b"old").unwrap();
+        disk.sync("a/f").unwrap();
+        disk.rename("a/f", "g").unwrap();
+        disk.sync_dir("").unwrap();
+        assert_eq!(disk.read("g", 9).unwrap(), b"12346");
+        let mut root = disk.list("").unwrap();
+        root.sort_by(|a, b| a.0.cmp(&b.0));
+        let expected = [("a", NodeKind::Directory), ("g", NodeKind::File)];
+        assert_eq!(root, expected.map(|(n, k)| (n.to_string(), k)));
+        assert_eq!(kind(disk.list("x")), ErrorKind::NotFound);
+        disk.create("a/h", b"").unwrap();
+        assert_eq!(kind(disk.remove_dir("a")), ErrorKind::DirectoryNotEmpty);
+        disk.remove_file("a/h").unwrap();
+        disk.remove_dir("a").unwrap();
+        for path in ["..", "../g", "/g", "./g", "a//g", "c:g", "..\\g"] {
+            assert_eq!(kind(disk.read(path, 9)), ErrorKind::InvalidInput, "{path}");
+        }
+    }
+
+    #[test]
+    fn real_and_test_disks_behave_alike() {
+        let dir = TempDir::new();
+        check(&RealDisk::new(dir.path()));
+        check(&TestDisk::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_not_followed() {
+        use std::os::unix::fs::symlink;
+        let (outside, dir) = (TempDir::new(), TempDir::new());
+        fs::write(outside.path().join("f"), b"secret").unwrap();
+        symlink(outside.path(), dir.path().join("d")).unwrap();
+        symlink(outside.path().join("f"), dir.path().join("f")).unwrap();
+        let disk = RealDisk::new(dir.path());
+        for path in ["d/f", "f"] {
+            assert_eq!(kind(disk.read(path, 9)), ErrorKind::InvalidInput);
+            assert_eq!(kind(disk.write_at(path, 0, b"x")), ErrorKind::InvalidInput);
+            assert_eq!(kind(disk.remove_file(path)), ErrorKind::InvalidInput);
+        }
+        assert_eq!(kind(disk.create("d/new", b"")), ErrorKind::InvalidInput);
+        assert_eq!(kind(disk.list("d")), ErrorKind::InvalidInput);
+        assert_eq!(fs::read(outside.path().join("f")).unwrap(), b"secret");
+        let kinds = disk.list("").unwrap();
+        assert!(kinds.iter().all(|(_, k)| *k == NodeKind::Other));
+    }
+}
