@@ -42,8 +42,9 @@ pub struct Branch {
     pub configs: Vec<Config>,
     /// Members removed anywhere in the branch.
     pub removed: Vec<[u8; 32]>,
-    /// Hashes of the versions that removed them.
-    pub removing: Vec<[u8; 32]>,
+    /// Hashes of the versions a human has to judge: they removed somebody,
+    /// started an epoch, or changed how another member opens the storage.
+    pub sensitive: Vec<[u8; 32]>,
 }
 
 /// Looks for versions after `current`, which the device has accepted, among
@@ -87,7 +88,11 @@ pub fn find_update(
 }
 
 /// Takes one branch of a fork and remembers to ignore the others. Returns the
-/// configuration the device is on now.
+/// configuration the device is on now. The fork has to be the latest result of
+/// [`find_update`] for `current`.
+///
+/// If the epoch changes to another root, files written in the branch left have
+/// to be encrypted again by somebody with access to both.
 pub fn choose_branch(
     state: &DeviceState,
     current: &Config,
@@ -96,6 +101,17 @@ pub fn choose_branch(
 ) -> Result<(DeviceState, Config), FormatError> {
     if current.hash() != state.config_hash {
         return Err(FormatError::InvalidSuccessor);
+    }
+    let hash = current.hash();
+    let is_current = match fork.own {
+        Some(own) => {
+            let own = fork.branches.get(own).ok_or(FormatError::Fork)?;
+            own.configs.iter().any(|c| c.hash() == hash)
+        }
+        None => fork.ancestor.hash() == hash,
+    };
+    if !is_current {
+        return Err(FormatError::Fork);
     }
     let first = |b: &Branch| b.configs.first().cloned().ok_or(FormatError::Fork);
     let target = first(fork.branches.get(chosen).ok_or(FormatError::Fork)?)?;
@@ -112,7 +128,7 @@ pub fn choose_branch(
             next.rejected.remove(&hash);
         } else {
             next.rejected
-                .insert(hash, branch.removing.iter().copied().collect());
+                .insert(hash, branch.sensitive.iter().copied().collect());
         }
     }
     Ok((next, target))
@@ -250,7 +266,7 @@ pub fn merge_fork(
 
 impl Fork {
     fn new(ancestor: &Config, branches: Vec<Branch>, own: Option<usize>) -> Fork {
-        let harmless = branches.iter().all(|b| b.removed.is_empty());
+        let harmless = branches.iter().all(|b| b.sensitive.is_empty());
         let winner = (0..branches.len()).min_by_key(|i| branches[*i].configs[0].hash());
         let automatic = winner.filter(|w| harmless && own.is_none_or(|own| own == *w));
         Fork {
@@ -328,11 +344,11 @@ impl<'a> Files<'a> {
     }
 
     /// Whether the decision against the branch covers what is in it now. It
-    /// does not cover a removal that came later: somebody may be using the
+    /// does not cover a later sensitive version: somebody may be using the
     /// storage whom a member has revoked.
     fn is_settled(&self, branch: &Branch) -> bool {
         let known = self.rejected.get(&branch.configs[0].hash());
-        known.is_some_and(|known| branch.removing.iter().all(|v| known.contains(v)))
+        known.is_some_and(|known| branch.sensitive.iter().all(|v| known.contains(v)))
     }
 
     /// `first` and everything valid after it, leaving out what was signed by
@@ -346,16 +362,15 @@ impl<'a> Files<'a> {
     ) -> Option<Branch> {
         let mut configs = Vec::new();
         let mut removed = BTreeSet::new();
-        let mut removing = Vec::new();
+        let mut sensitive = Vec::new();
         let mut queue = vec![(ancestor, first)];
         while let Some((parent, config)) = queue.pop() {
             if revoked.contains(&config.signer) || verify_successor(parent, config).is_err() {
                 continue;
             }
-            let members = removed_between(parent, config);
-            if !members.is_empty() {
-                removing.push(config.hash());
-                removed.extend(members);
+            removed.extend(removed_between(parent, config));
+            if is_sensitive(parent, config) {
+                sensitive.push(config.hash());
             }
             configs.push(config.clone());
             queue.extend(self.children(config).map(|c| (config, c)));
@@ -363,7 +378,7 @@ impl<'a> Files<'a> {
         (!configs.is_empty()).then(|| Branch {
             configs,
             removed: removed.into_iter().collect(),
-            removing,
+            sensitive,
         })
     }
 
@@ -376,6 +391,17 @@ impl<'a> Files<'a> {
                 && current.is_signer_of(c)
         })
     }
+}
+
+/// Two rotations make epochs with the same number and different roots, so even
+/// without a removal files of one branch are unreadable in the other.
+fn is_sensitive(parent: &Config, child: &Config) -> bool {
+    let others_slots = |c: &Config| -> Vec<_> {
+        let others = c.members.iter().filter(|m| m.id() != child.signer);
+        others.map(|m| (m.id(), m.slots.clone())).collect()
+    };
+    let after = others_slots(child);
+    child.epoch != parent.epoch || others_slots(parent).iter().any(|old| !after.contains(old))
 }
 
 fn removed_between(parent: &Config, child: &Config) -> Vec<[u8; 32]> {
@@ -422,7 +448,7 @@ mod tests {
     fn shared() -> (Person, Person, Person, Vec<Config>) {
         let owner = Person::new(&Secret::random());
         let (bob, mallory) = (Person::new(&owner.0.root), Person::new(&owner.0.root));
-        let first = create_vault(SUITE, owner.member(), &owner.0);
+        let first = create_vault(SUITE, false, owner.member(), &owner.0);
         let second = add_member(&first, &owner.0, bob.member()).unwrap();
         let third = add_member(&second, &owner.0, mallory.member()).unwrap();
         (owner, bob, mallory, vec![first, second, third])
@@ -616,7 +642,7 @@ mod tests {
         let forged = add_member(&files[2], &stranger.0, stranger.member()).unwrap();
         assert_eq!(look(&files[0], &[forged]), Update::UpToDate);
         // The same person has another storage, and its file got here.
-        let first = create_vault(SUITE, owner.member(), &owner.0);
+        let first = create_vault(SUITE, false, owner.member(), &owner.0);
         let second = touch(&touch(&first, &owner), &owner);
         assert_eq!(look(&files[0], &[second]), Update::UpToDate);
     }
@@ -823,5 +849,46 @@ mod tests {
         assert_eq!((open.additions.len(), open.removals.len()), (3, 1));
         let mut changes = open.additions.iter().chain(&open.removals);
         assert!(changes.all(|c| c.disputed));
+    }
+
+    #[test]
+    fn rotations_and_changed_slots_of_others_need_a_human() {
+        let (owner, bob, _, files) = shared();
+        let (one, _) = rotate(&files[2], &owner.0, &[]).unwrap();
+        let (two, _) = rotate(&files[2], &bob.0, &[]).unwrap();
+        let f = fork(look(&files[2], &with(&files, &[&one, &two])));
+        assert_eq!(f.automatic, None);
+
+        // Bob breaks the slots of the owner.
+        let mut broken = files[2].clone();
+        let of_bob = bob.member().slots;
+        let owners = broken.members.iter_mut().find(|m| m.id() == owner.id());
+        owners.unwrap().slots = of_bob.clone();
+        broken.seq += 1;
+        broken.prev_hash = Some(files[2].hash());
+        let broken = broken.seal(&bob.0.identity, &bob.0.root);
+        let honest = touch(&files[2], &owner);
+        let f = fork(look(&files[2], &with(&files, &[&broken, &honest])));
+        assert_eq!(f.automatic, None);
+    }
+
+    #[test]
+    fn outdated_fork_cannot_be_chosen_from() {
+        let (owner, bob, _, files) = shared();
+        let (a, b) = (touch(&files[2], &owner), touch(&files[2], &bob));
+        let f = fork(look(&files[2], &with(&files, &[&a, &b])));
+        for current in [&a, &files[1], &touch(&a, &owner)] {
+            let result = choose_branch(&DeviceState::of(current), current, &f, 0);
+            assert_eq!(result.err(), Some(FormatError::Fork));
+        }
+    }
+
+    #[test]
+    fn rotations_by_two_devices_of_one_person_need_a_human() {
+        let owner = Person::new(&Secret::random());
+        let first = create_vault(SUITE, false, owner.member(), &owner.0);
+        let one = rotate(&first, &owner.0, &[]).unwrap().0;
+        let two = rotate(&first, &owner.0, &[]).unwrap().0;
+        assert_eq!(fork(look(&first, &[one, two])).automatic, None);
     }
 }

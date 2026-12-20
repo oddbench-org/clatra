@@ -173,9 +173,7 @@ impl Config {
         }
         let signer = self.member(&self.signer)?;
         self.verify_signature(&signer.verifying_key)?;
-        self.keyed_mac(&me.root)
-            .verify_slice(&self.mac)
-            .map_err(|_| FormatError::AuthFailed)?;
+        self.check_root(&me.root)?;
         if signer.matches(&me.identity) {
             return Ok(Trust::SignedBySelf);
         }
@@ -243,6 +241,12 @@ impl Config {
         ]
     }
 
+    /// Whether `root` is the root of the current epoch.
+    pub(crate) fn check_root(&self, root: &Secret<32>) -> Result<(), FormatError> {
+        let mac = self.keyed_mac(root).verify_slice(&self.mac);
+        mac.map_err(|_| FormatError::AuthFailed)
+    }
+
     /// Whether a member of this configuration signed `other`.
     pub(crate) fn is_signer_of(&self, other: &Config) -> bool {
         self.member(&other.signer)
@@ -272,7 +276,9 @@ impl Config {
     }
 }
 
-pub fn create_vault(suite: Suite, first: Member, payload: &SlotPayload) -> Config {
+/// `padding` hides exact file sizes at a cost of up to 12 % more space. It
+/// cannot be changed later.
+pub fn create_vault(suite: Suite, padding: bool, first: Member, payload: &SlotPayload) -> Config {
     let mut vault_id = [0; 16];
     fill_random(&mut vault_id);
     let mut name_key = zeroize::Zeroizing::new([0; 64]);
@@ -287,7 +293,7 @@ pub fn create_vault(suite: Suite, first: Member, payload: &SlotPayload) -> Confi
         seq: 0,
         prev_hash: None,
         shorten_threshold: SHORTEN_THRESHOLD,
-        padding: false,
+        padding,
         members: vec![first],
         wrapped_prev_roots: Vec::new(),
         wrapped_name_key: wrap_key(&keys.epoch_chain, suite, &aad, &*name_key),
@@ -440,7 +446,7 @@ pub struct DeviceState {
 }
 
 /// Branches a device has decided against, see [`crate::history`]: the hash of
-/// the first version, and of the versions known then that removed somebody.
+/// the first version, and of the versions known then that a human has to judge.
 pub type Rejected = BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>;
 
 impl DeviceState {
@@ -694,7 +700,12 @@ mod tests {
 
     fn vault() -> (SlotPayload, Config) {
         let owner = payload(&Secret::random());
-        let cfg = create_vault(SUITE, recipient(&owner.identity, &owner.root), &owner);
+        let cfg = create_vault(
+            SUITE,
+            false,
+            recipient(&owner.identity, &owner.root),
+            &owner,
+        );
         (owner, cfg)
     }
 

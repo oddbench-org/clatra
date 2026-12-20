@@ -551,7 +551,7 @@ mod tests {
             slots: vec![slot],
         };
         let owner = SlotPayload { root, identity };
-        let cfg = create_vault(SUITE, member, &owner);
+        let cfg = create_vault(SUITE, false, member, &owner);
         let name_key = cfg.name_key(&owner.root).unwrap();
         let enc = encrypt_name(&name_key, &cfg.vault_id, "name").unwrap();
         let keys = derive_epoch_keys(&owner.root, &cfg.vault_id, 0);

@@ -50,6 +50,9 @@ pub struct EntryMemory {
     records: BTreeMap<[u8; 16], Record>,
     /// Current entry of each place, derived from `records`.
     places: BTreeMap<Place, [u8; 16]>,
+    /// Highest version ever seen at each place, also of entries that were
+    /// deleted or moved away.
+    versions: BTreeMap<Place, u64>,
     /// Current entry of each directory, derived from `records`.
     directories: BTreeMap<[u8; 16], [u8; 16]>,
 }
@@ -76,12 +79,36 @@ impl EntryMemory {
                 return Err(Alarm::Conflict);
             }
         }
+        // Otherwise somebody could put back a file from before the current one
+        // was saved under this name, if this device has never seen it.
+        let moved_here = self
+            .records
+            .get(&id)
+            .is_none_or(|k| k.place != record.place);
+        if moved_here && record.version <= self.version_at(&record.place.0, &record.place.1) {
+            return Err(Alarm::Conflict);
+        }
         let owner = record.dir_id.and_then(|dir| self.directories.get(&dir));
         if owner.is_some_and(|owner| *owner != id) {
             return Err(Alarm::Conflict);
         }
         self.remember(id, record);
         Ok(())
+    }
+
+    /// Latest version seen at a place, 0 if none. A new entry there needs a
+    /// higher one, whatever file was there before.
+    pub fn version_at(&self, dir_id: &[u8; 16], enc_name_hash: &[u8; 32]) -> u64 {
+        let version = self.versions.get(&(*dir_id, *enc_name_hash));
+        version.copied().unwrap_or(0)
+    }
+
+    /// Where the current entry of a file was seen: directory id and hash of
+    /// the encrypted name. After [`Alarm::Leftover`] look there; if it is gone,
+    /// warn about a rollback.
+    pub fn place_of(&self, file_id: &[u8; 16]) -> Option<([u8; 16], [u8; 32])> {
+        let record = self.records.get(file_id).filter(|r| !r.superseded);
+        record.map(|r| r.place)
     }
 
     /// Remembers an entry that [`EntryMemory::observe`] refused, after a human
@@ -115,6 +142,8 @@ impl EntryMemory {
             self.removed(&occupant);
         }
         self.places.insert(record.place, id);
+        let version = self.versions.entry(record.place).or_default();
+        *version = record.version.max(*version);
         if let Some(dir_id) = record.dir_id {
             self.directories.insert(dir_id, id);
         }
@@ -142,7 +171,18 @@ impl EntryMemory {
                 r.superseded.into(),
             ])
         });
-        cbor::encode(vec![MEMORY_VERSION.into(), Value::Array(records.collect())])
+        let versions = self.versions.iter().map(|((dir_id, name), version)| {
+            Value::Array(vec![
+                cbor::bytes(dir_id),
+                cbor::bytes(name),
+                (*version).into(),
+            ])
+        });
+        cbor::encode(vec![
+            MEMORY_VERSION.into(),
+            Value::Array(records.collect()),
+            Value::Array(versions.collect()),
+        ])
     }
 
     pub fn decode(bytes: &[u8]) -> Result<EntryMemory, FormatError> {
@@ -151,8 +191,19 @@ impl EntryMemory {
             return Err(FormatError::Malformed);
         }
         let mut list = f.nested()?;
+        let mut versions = f.nested()?;
         f.finish()?;
         let mut memory = EntryMemory::default();
+        while !versions.is_empty() {
+            let mut f = versions.nested()?;
+            let (place, version) = ((f.array()?, f.array()?), f.int()?);
+            f.finish()?;
+            let last = memory.versions.last_key_value();
+            if last.is_some_and(|(last, _)| *last >= place) {
+                return Err(FormatError::Malformed);
+            }
+            memory.versions.insert(place, version);
+        }
         while !list.is_empty() {
             let mut f = list.nested()?;
             let id = f.array()?;
@@ -170,7 +221,8 @@ impl EntryMemory {
                     || record
                         .dir_id
                         .is_some_and(|d| memory.directories.insert(d, id).is_some()));
-            if !in_order || taken {
+            let known = memory.versions.get(&record.place);
+            if !in_order || taken || known.is_none_or(|v| *v < record.version) {
                 return Err(FormatError::Malformed);
             }
             memory.records.insert(id, record);
@@ -271,7 +323,7 @@ mod tests {
 
     #[test]
     fn previous_occupant_of_a_place_cannot_return() {
-        let (a, b) = (entry(1, 3, 1), entry(2, 1, 1));
+        let (a, b) = (entry(1, 3, 1), entry(2, 4, 1));
         let returned = [a.clone(), b.clone(), a.clone()];
         assert_eq!(observe(&returned), Err(Alarm::Rollback));
         // Rewritten by a member, it may.
@@ -284,7 +336,7 @@ mod tests {
         let seen = [
             entry(1, 1, 1),
             entry(1, 2, 2),
-            entry(2, 1, 1),
+            entry(2, 2, 1),
             entry(1, 2, 2),
         ];
         assert_eq!(observe(&seen), Ok(()));
@@ -316,12 +368,12 @@ mod tests {
         let mut memory = EntryMemory::default();
         assert_eq!(memory.observe(&entry(1, 1, 1), &dir), Ok(()));
         assert_eq!(memory.observe(&entry(1, 2, 2), &dir), Ok(()));
-        assert_eq!(memory.observe(&entry(2, 1, 1), &dir), Err(Alarm::Conflict));
+        assert_eq!(memory.observe(&entry(2, 2, 1), &dir), Err(Alarm::Conflict));
         let other = EntryMeta::Directory {
             dir_id: [8; 16],
             mtime_ms: 0,
         };
-        assert_eq!(memory.observe(&entry(2, 1, 1), &other), Ok(()));
+        assert_eq!(memory.observe(&entry(2, 2, 1), &other), Ok(()));
     }
 
     #[test]
@@ -341,7 +393,7 @@ mod tests {
         };
         let mut memory = EntryMemory::default();
         memory.observe(&entry(1, 3, 1), &FILE).unwrap();
-        memory.observe(&entry(2, 1, 1), &FILE).unwrap();
+        memory.observe(&entry(2, 4, 1), &FILE).unwrap();
         memory.observe(&entry(3, 1, 3), &dir).unwrap();
         let mut decoded = EntryMemory::decode(&memory.encode()).unwrap();
         assert!(decoded == memory);
@@ -370,6 +422,8 @@ mod tests {
         };
         assert!(!changed(&|_| {}));
         assert!(changed(&|r| r.place = place));
+        // Newer than anything seen at its place.
+        assert!(changed(&|r| r.version = 2));
         assert!(changed(&|r| r.dir_id = Some([7; 16])));
         assert!(!changed(&|r| {
             r.place = place;
@@ -379,13 +433,49 @@ mod tests {
         let one = |e: &EntryFile| {
             let mut memory = EntryMemory::default();
             memory.observe(e, &FILE).unwrap();
-            memory.encode().split_off(3)
+            let bytes = memory.encode();
+            // The last 53 bytes are the only item of the second list.
+            let (record, version) = bytes[3..].split_at(bytes.len() - 3 - 53);
+            (record[..record.len() - 1].to_vec(), version.to_vec())
         };
-        let (first, second) = (one(&entry(1, 1, 1)), one(&entry(2, 1, 2)));
-        let head = [0x82, MEMORY_VERSION, 0x82];
-        let in_order = [&head[..], &first, &second].concat();
-        let swapped = [&head[..], &second, &first].concat();
-        assert!(EntryMemory::decode(&in_order).is_ok());
-        assert!(EntryMemory::decode(&swapped).is_err());
+        let ((r1, v1), (r2, v2)) = (one(&entry(1, 1, 1)), one(&entry(2, 1, 2)));
+        let join = |records: [&[u8]; 2], versions: [&[u8]; 2]| {
+            let head = [0x83, MEMORY_VERSION, 0x82];
+            let bytes = [&head[..], &records.concat(), &[0x82], &versions.concat()].concat();
+            EntryMemory::decode(&bytes).is_ok()
+        };
+        assert!(join([&r1, &r2], [&v1, &v2]));
+        assert!(!join([&r2, &r1], [&v1, &v2]));
+        assert!(!join([&r1, &r2], [&v2, &v1]));
+    }
+
+    #[test]
+    fn unseen_older_file_cannot_take_a_place() {
+        // Every save by an editor may make a new file under the same name.
+        let saves = [entry(1, 1, 1), entry(2, 2, 1), entry(3, 3, 1)];
+        let mut memory = EntryMemory::default();
+        memory.observe(&saves[2], &FILE).unwrap();
+        for old in &saves[..2] {
+            assert_eq!(memory.observe(old, &FILE), Err(Alarm::Conflict));
+        }
+        assert_eq!(memory.observe(&saves[2], &FILE), Ok(()));
+        // Also after this device has deleted the file.
+        memory.removed(&[3; 16]);
+        assert_eq!(memory.observe(&saves[0], &FILE), Err(Alarm::Conflict));
+        assert_eq!(memory.version_at(&[1; 16], &[1; 32]), 3);
+        assert_eq!(memory.observe(&entry(4, 4, 1), &FILE), Ok(()));
+        let decoded = EntryMemory::decode(&memory.encode()).unwrap();
+        assert_eq!(decoded.version_at(&[1; 16], &[1; 32]), 4);
+    }
+
+    #[test]
+    fn current_place_is_known() {
+        let mut memory = EntryMemory::default();
+        memory.observe(&entry(1, 2, 2), &FILE).unwrap();
+        let leftover = memory.observe(&entry(1, 1, 1), &FILE);
+        assert_eq!(leftover, Err(Alarm::Leftover));
+        assert_eq!(memory.place_of(&[1; 16]), Some(([1; 16], [2; 32])));
+        memory.removed(&[1; 16]);
+        assert_eq!(memory.place_of(&[1; 16]), None);
     }
 }

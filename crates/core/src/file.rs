@@ -6,6 +6,7 @@
 use std::{collections::BTreeMap, ops::Range};
 
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::{
     aead::sealed_len,
@@ -20,8 +21,9 @@ use crate::{
     types::{FormatError, Secret, Suite, fill_random},
 };
 
-/// Longest file, as in common operating systems.
-pub const MAX_FILE_SIZE: u64 = i64::MAX as u64;
+/// Longest file. The header holds 32 bytes for every block, which makes half a
+/// gigabyte at this size.
+pub const MAX_FILE_SIZE: u64 = 1 << 40;
 
 const BLOCK: u64 = BLOCK_SIZE as u64;
 
@@ -32,7 +34,13 @@ pub struct File {
     padding: bool,
     key: Secret<32>,
     epoch: u32,
+    /// Key that wraps the file key, `None` before the first commit. Branches
+    /// of a fork can have epochs with the same number but different keys.
+    epoch_key: Option<Secret<32>>,
     version: u64,
+    /// Highest version ever given out. A prepared version that was not stored
+    /// may still have reached another device, so its number is not used again.
+    used_version: u64,
     writes: WriteCounter,
     signed: Signed,
     size: u64,
@@ -40,7 +48,7 @@ pub struct File {
     /// file grew again, reads as zeros.
     kept: u64,
     /// Changed blocks, each of full size.
-    dirty: BTreeMap<u64, Vec<u8>>,
+    dirty: BTreeMap<u64, Zeroizing<Vec<u8>>>,
 }
 
 /// The version the last signature covers.
@@ -50,16 +58,20 @@ struct Signed {
     plain_len: u64,
 }
 
-/// How [`File::commit`] will change the stored blocks.
+/// How a commit changes the stored blocks, and in which order to store things
+/// so that a crash loses nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteMode {
-    /// No block covered by the last signature changes; blocks may be added or
-    /// cut off at the end.
+    /// Blocks are only added at the end, or only metadata changes. Store the
+    /// blocks, then the header.
     Append,
-    /// Some signed blocks change. A crash in between would lose data, so the
-    /// new blocks have to go through a journal.
+    /// Blocks are only cut off at the end. Store the header, then cut.
+    Cut,
+    /// Blocks covered by the last signature change. The new blocks and the
+    /// header have to go through a journal.
     Overwrite,
-    /// The file gets a new key and every block is written again.
+    /// The file gets a new key and every block is written again. Also through
+    /// a journal.
     Replace,
 }
 
@@ -72,6 +84,44 @@ pub struct Target<'a> {
     /// Full encrypted name.
     pub enc_name: &'a str,
     pub mtime_ms: i64,
+    /// Latest version seen at this place, see
+    /// [`crate::memory::EntryMemory::version_at`]. The new one will be higher.
+    pub version_at_place: u64,
+}
+
+/// A signed new version that is not in force yet. After storing the header
+/// file call [`Prepared::confirm`]. Dropping it instead leaves the changes in
+/// the file, to be committed again.
+#[must_use]
+pub struct Prepared<'a> {
+    file: &'a mut File,
+    entry: EntryFile,
+    new_key: Option<Secret<32>>,
+    epoch_key: Secret<32>,
+    writes: WriteCounter,
+    signed: Signed,
+}
+
+impl Prepared<'_> {
+    pub fn entry(&self) -> &EntryFile {
+        &self.entry
+    }
+
+    /// The header file is stored: the new version is in force.
+    pub fn confirm(self) -> EntryFile {
+        let file = self.file;
+        if let Some(key) = self.new_key {
+            file.key = key;
+        }
+        file.writes = self.writes;
+        file.epoch = self.entry.header.epoch;
+        file.epoch_key = Some(self.epoch_key);
+        file.version = self.entry.header.version;
+        file.kept = self.signed.size;
+        file.signed = self.signed;
+        file.dirty.clear();
+        self.entry
+    }
 }
 
 impl File {
@@ -85,7 +135,9 @@ impl File {
             padding: cfg.padding,
             key: Secret::random(),
             epoch: cfg.epoch,
+            epoch_key: None,
             version: 0,
+            used_version: 0,
             writes: WriteCounter::default(),
             signed: Signed {
                 tree: Tree::new(Vec::new()),
@@ -126,7 +178,9 @@ impl File {
             padding: cfg.padding,
             key,
             epoch: h.epoch,
+            epoch_key: Some(keys.file_wrap),
             version: h.version,
+            used_version: h.version,
             writes: WriteCounter::new(h.key_writes),
             signed: Signed {
                 tree,
@@ -204,7 +258,8 @@ impl File {
         for (index, range) in block_ranges(offset, end) {
             let (part, after) = rest.split_at(range.len());
             let block = self.dirty.entry(index);
-            block.or_insert_with(|| vec![0; BLOCK_SIZE])[range].copy_from_slice(part);
+            block.or_insert_with(|| Zeroizing::new(vec![0; BLOCK_SIZE]))[range]
+                .copy_from_slice(part);
             rest = after;
         }
         self.size = self.size.max(end);
@@ -228,46 +283,76 @@ impl File {
     }
 
     /// What the next commit will do to the stored blocks.
-    pub fn write_mode(&self, cfg: &Config) -> WriteMode {
-        let Some(plain_len) = self.next_plain_len() else {
-            return WriteMode::Replace;
-        };
-        let blocks = plain_len.div_ceil(BLOCK);
-        let signed_blocks = self.signed.tree.leaves().len() as u64;
-        let changed = (0..blocks.min(signed_blocks))
-            .filter(|i| self.is_changed(*i, plain_len))
-            .count() as u64;
-        let added = blocks.saturating_sub(signed_blocks);
+    pub fn write_mode(&self, target: &Target<'_>) -> WriteMode {
+        let keys = derive_epoch_keys(&target.me.root, &target.cfg.vault_id, target.cfg.epoch);
+        self.mode_under(target.cfg, &keys.file_wrap)
+    }
+
+    fn mode_under(&self, cfg: &Config, epoch_key: &Secret<32>) -> WriteMode {
+        let (changed, added) = self.blocks_to_write();
         // One more for the metadata.
         let needed = changed.saturating_add(added).saturating_add(1);
-        // A revoked member may know the key of a past epoch.
-        if cfg.epoch != self.epoch || !self.writes.allows(self.suite, needed) {
+        let current = self.epoch_key.as_ref();
+        let other_key = current.is_some_and(|key| !is_equal(key, epoch_key));
+        let plain_len = self.next_plain_len().unwrap_or(0);
+        // A revoked member may know the key of another epoch.
+        if cfg.epoch != self.epoch || other_key || !self.writes.allows(self.suite, needed) {
             WriteMode::Replace
         } else if changed > 0 {
             WriteMode::Overwrite
+        } else if plain_len < self.signed.plain_len {
+            WriteMode::Cut
         } else {
             WriteMode::Append
         }
     }
 
+    /// Bytes the next commit has to store, unless the file gets a new key.
+    /// A file can grow a lot without writing, so check this against the free
+    /// space and a sensible limit first.
+    pub fn pending_bytes(&self) -> u64 {
+        let (changed, added) = self.blocks_to_write();
+        changed.saturating_add(added).saturating_mul(BLOCK)
+    }
+
+    /// Numbers of signed blocks to change and of new blocks.
+    fn blocks_to_write(&self) -> (u64, u64) {
+        let plain_len = self.next_plain_len().unwrap_or(0);
+        let blocks = plain_len.div_ceil(BLOCK);
+        let signed_blocks = self.signed.tree.leaves().len() as u64;
+        let changed = (0..blocks.min(signed_blocks))
+            .filter(|i| self.is_changed(*i, plain_len))
+            .count() as u64;
+        (changed, blocks.saturating_sub(signed_blocks))
+    }
+
     /// Signs the current content. `sink` receives every block to be stored, in
-    /// order; stored blocks after the last one are to be cut off.
+    /// order.
     ///
-    /// Until the returned entry is stored, the previous version is in force.
-    /// After an error the changes are still here and the commit can be repeated.
+    /// `mode` is what [`File::write_mode`] returned and the caller prepared
+    /// for; if it is no longer right, the result is `WriteModeChanged` and
+    /// nothing was sent to `sink`. After any error the changes are still here
+    /// and can be committed again.
     pub fn commit<E: From<FormatError>>(
         &mut self,
         target: &Target<'_>,
+        mode: WriteMode,
         mut fetch: impl FnMut(u64) -> Result<Vec<u8>, E>,
         mut sink: impl FnMut(u64, &[u8]) -> Result<(), E>,
-    ) -> Result<EntryFile, E> {
+    ) -> Result<Prepared<'_>, E> {
         let Target { cfg, me, .. } = target;
         if cfg.epoch < self.epoch {
             return Err(FormatError::EpochRollback.into());
         }
+        cfg.check_root(&me.root)?;
+        let keys = derive_epoch_keys(&me.root, &cfg.vault_id, cfg.epoch);
+        if self.mode_under(cfg, &keys.file_wrap) != mode {
+            return Err(FormatError::WriteModeChanged.into());
+        }
         let plain_len = self.next_plain_len().ok_or(FormatError::TooLarge)?;
-        let version = self.version.checked_add(1).ok_or(FormatError::Malformed)?;
-        let new_key = (self.write_mode(cfg) == WriteMode::Replace).then(Secret::random);
+        let version = self.used_version.max(target.version_at_place);
+        let version = version.checked_add(1).ok_or(FormatError::Malformed)?;
+        let new_key = (mode == WriteMode::Replace).then(Secret::random);
         let mut writes = match new_key {
             Some(_) => WriteCounter::default(),
             None => self.writes,
@@ -306,7 +391,6 @@ impl File {
             size: self.size,
             mtime_ms: target.mtime_ms,
         };
-        let keys = derive_epoch_keys(&me.root, &cfg.vault_id, cfg.epoch);
         let header = FileHeader {
             suite: self.suite,
             kind: EntryKind::File,
@@ -329,21 +413,20 @@ impl File {
             long_name: is_long.then(|| target.enc_name.into()),
             leaves: tree.leaves().to_vec(),
         };
-
-        if let Some(key) = new_key {
-            self.key = key;
-        }
-        self.writes = writes;
-        self.epoch = cfg.epoch;
-        self.version = version;
-        self.signed = Signed {
+        self.used_version = version;
+        let signed = Signed {
             tree,
             size: self.size,
             plain_len,
         };
-        self.kept = self.size;
-        self.dirty.clear();
-        Ok(entry)
+        Ok(Prepared {
+            file: self,
+            entry,
+            new_key,
+            epoch_key: keys.file_wrap,
+            writes,
+            signed,
+        })
     }
 
     fn next_plain_len(&self) -> Option<u64> {
@@ -371,10 +454,10 @@ impl File {
         &self,
         index: u64,
         fetch: &mut impl FnMut(u64) -> Result<Vec<u8>, E>,
-    ) -> Result<Vec<u8>, E> {
+    ) -> Result<Zeroizing<Vec<u8>>, E> {
         let start = index * BLOCK;
         if start >= self.kept {
-            return Ok(vec![0; BLOCK_SIZE]);
+            return Ok(Zeroizing::new(vec![0; BLOCK_SIZE]));
         }
         let sealed = fetch(index)?;
         let leaf = self.signed.tree.leaves()[index as usize];
@@ -382,11 +465,23 @@ impl File {
         if sealed.len() != sealed_len(self.suite, len) || leaf_hash(&sealed) != leaf {
             return Err(FormatError::AuthFailed.into());
         }
-        let mut block = open_block(self.suite, &self.key, &self.file_id, index, &sealed)?;
+        let mut block = Zeroizing::new(open_block(
+            self.suite,
+            &self.key,
+            &self.file_id,
+            index,
+            &sealed,
+        )?);
         block.truncate((self.kept - start).min(BLOCK) as usize);
         block.resize(BLOCK_SIZE, 0);
         Ok(block)
     }
+}
+
+fn is_equal(a: &Secret<32>, b: &Secret<32>) -> bool {
+    use hkdf::hmac::digest::CtOutput;
+    let hash = |key: &Secret<32>| CtOutput::<Sha256>::new(Sha256::digest(key.expose()));
+    hash(a) == hash(b)
 }
 
 /// Blocks covering `start..end`, each with the covered part of it.
@@ -439,8 +534,7 @@ mod tests {
                 slots: vec![seal_recipient_slot(suite, &kem, &me.root)],
                 kem_public: kem,
             };
-            let mut cfg = create_vault(suite, member, &me);
-            cfg.padding = padding;
+            let cfg = create_vault(suite, padding, member, &me);
             Disk {
                 cfg,
                 me,
@@ -462,23 +556,47 @@ mod tests {
             encrypt_name(&key, &self.cfg.vault_id, "name").unwrap()
         }
 
-        fn commit(&mut self, file: &mut File) -> Vec<u64> {
-            let enc = self.enc();
-            let target = Target {
+        fn mode(&self, file: &File) -> WriteMode {
+            file.write_mode(&self.target(&self.enc()))
+        }
+
+        fn target<'a>(&'a self, enc_name: &'a str) -> Target<'a> {
+            Target {
                 cfg: &self.cfg,
                 me: &self.me,
                 dir_id: self.cfg.vault_id,
-                enc_name: &enc,
+                enc_name,
                 mtime_ms: 5,
-            };
+                version_at_place: 0,
+            }
+        }
+
+        fn commit(&mut self, file: &mut File) -> Vec<u64> {
+            self.commit_or_lose(file, false)
+        }
+
+        /// With `lose`, new blocks were stored but the header was not.
+        fn commit_or_lose(&mut self, file: &mut File, lose: bool) -> Vec<u64> {
+            let enc = self.enc();
+            let mode = self.mode(file);
             let mut written = Vec::new();
-            let entry = file
-                .commit(&target, self.fetch(), |i, sealed| {
+            let target = self.target(&enc);
+            let prepared = file
+                .commit(&target, mode, self.fetch(), |i, sealed| {
                     written.push((i, sealed.to_vec()));
                     Ok::<_, FormatError>(())
                 })
                 .unwrap();
             let indexes = written.iter().map(|(i, _)| *i).collect();
+            if lose {
+                drop(prepared);
+                // A journal would not have been applied.
+                if mode == WriteMode::Append {
+                    self.blocks.extend(written);
+                }
+                return indexes;
+            }
+            let entry = prepared.confirm();
             self.blocks.extend(written);
             self.blocks.retain(|i, _| *i < entry.leaves.len() as u64);
             self.entry = Some(entry);
@@ -520,6 +638,7 @@ mod tests {
         Write(u64, usize, u8),
         Resize(u64),
         Commit,
+        LoseHeader,
         Reopen,
     }
 
@@ -532,12 +651,13 @@ mod tests {
             3 => (near.clone(), 0usize..2 * BLOCK_SIZE, 1u8..).prop_map(|(o, l, b)| Step::Write(o, l, b)),
             2 => near.prop_map(Step::Resize),
             1 => Just(Step::Commit),
+            1 => Just(Step::LoseHeader),
             1 => Just(Step::Reopen),
         ]
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(48))]
+        #![proptest_config(ProptestConfig::with_cases(128))]
         #[test]
         fn behaves_like_a_byte_vector(
             chacha in any::<bool>(),
@@ -563,14 +683,15 @@ mod tests {
                         model.resize(size as usize, 0);
                     }
                     Step::Commit => {
-                        let mode = file.write_mode(&disk.cfg);
+                        let mode = disk.mode(&file);
                         let signed = disk.entry.as_ref().map_or(0, |e| e.leaves.len() as u64);
                         let written = disk.commit(&mut file);
-                        prop_assert_eq!(
-                            mode == WriteMode::Append,
-                            written.iter().all(|i| *i >= signed)
-                        );
+                        let only_new = written.iter().all(|i| *i >= signed);
+                        let keeps = matches!(mode, WriteMode::Append | WriteMode::Cut);
+                        prop_assert_eq!(keeps, only_new);
+                        prop_assert!(mode != WriteMode::Cut || written.is_empty());
                     }
+                    Step::LoseHeader => drop(disk.commit_or_lose(&mut file, true)),
                     Step::Reopen => {
                         disk.commit(&mut file);
                         file = disk.open();
@@ -611,10 +732,11 @@ mod tests {
         let (disk, mut file) = disk_with(b"x", false);
         file.resize(1 << 40).unwrap();
         assert_eq!(file.dirty_bytes(), 0);
+        assert_eq!(file.pending_bytes(), 1 << 40);
         file.write(1 << 39, b"y", disk.fetch()).unwrap();
         assert_eq!(file.dirty_bytes(), BLOCK_SIZE);
         assert_eq!(file.read((1 << 39) - 1, 3, disk.fetch()).unwrap(), b"\0y\0");
-        let limit = file.resize(u64::MAX);
+        let limit = file.resize((1 << 40) + 1);
         assert_eq!(limit, Err(FormatError::TooLarge));
         let far = file.write(u64::MAX, b"z", disk.fetch());
         assert_eq!(far, Err(FormatError::TooLarge));
@@ -679,27 +801,27 @@ mod tests {
     #[test]
     fn write_modes() {
         let (disk, mut file) = disk_with(&vec![1; BLOCK_SIZE], false);
-        assert_eq!(file.write_mode(&disk.cfg), WriteMode::Append);
+        assert_eq!(disk.mode(&file), WriteMode::Append);
         file.write(BLOCK, b"more", disk.fetch()).unwrap();
-        assert_eq!(file.write_mode(&disk.cfg), WriteMode::Append);
+        assert_eq!(disk.mode(&file), WriteMode::Append);
         file.write(0, b"x", disk.fetch()).unwrap();
-        assert_eq!(file.write_mode(&disk.cfg), WriteMode::Overwrite);
+        assert_eq!(disk.mode(&file), WriteMode::Overwrite);
 
         // Appending to a partial block, and shrinking inside a block.
         let (disk, mut file) = disk_with(b"partial", false);
         file.write(7, b"!", disk.fetch()).unwrap();
-        assert_eq!(file.write_mode(&disk.cfg), WriteMode::Overwrite);
+        assert_eq!(disk.mode(&file), WriteMode::Overwrite);
         let (disk, mut file) = disk_with(b"partial", false);
         file.resize(3).unwrap();
-        assert_eq!(file.write_mode(&disk.cfg), WriteMode::Overwrite);
+        assert_eq!(disk.mode(&file), WriteMode::Overwrite);
         // Growth without writing also changes the last block.
         let (disk, mut file) = disk_with(b"partial", false);
         file.resize(8).unwrap();
-        assert_eq!(file.write_mode(&disk.cfg), WriteMode::Overwrite);
+        assert_eq!(disk.mode(&file), WriteMode::Overwrite);
         // Cutting at a block boundary changes none.
         let (disk, mut file) = disk_with(&vec![1; 2 * BLOCK_SIZE], false);
         file.resize(BLOCK).unwrap();
-        assert_eq!(file.write_mode(&disk.cfg), WriteMode::Append);
+        assert_eq!(disk.mode(&file), WriteMode::Cut);
     }
 
     #[test]
@@ -708,7 +830,7 @@ mod tests {
         let old = *file.key.expose();
         file.writes = WriteCounter::new((1 << 32) - 1);
         file.write(0, b"x", disk.fetch()).unwrap();
-        assert_eq!(file.write_mode(&disk.cfg), WriteMode::Replace);
+        assert_eq!(disk.mode(&file), WriteMode::Replace);
         assert_eq!(disk.commit(&mut file), [0, 1, 2]);
         assert_ne!(file.key.expose(), &old);
         assert_eq!(disk.entry.as_ref().unwrap().header.key_writes, 4);
@@ -723,7 +845,7 @@ mod tests {
         let (id, old) = (file.file_id, *file.key.expose());
         let (cfg, root) = rotate(&disk.cfg, &disk.me, &[]).unwrap();
         (disk.cfg, disk.me.root) = (cfg, root);
-        assert_eq!(file.write_mode(&disk.cfg), WriteMode::Replace);
+        assert_eq!(disk.mode(&file), WriteMode::Replace);
         assert_eq!(disk.commit(&mut file), [0, 1]);
         assert_ne!(file.key.expose(), &old);
         assert_eq!(file.file_id, id);
@@ -737,21 +859,19 @@ mod tests {
             .unwrap();
         let writes = file.writes.get();
         let enc = disk.enc();
-        let target = Target {
-            cfg: &disk.cfg,
-            me: &disk.me,
-            dir_id: disk.cfg.vault_id,
-            enc_name: &enc,
-            mtime_ms: 5,
-        };
-        let failed = file.commit(&target, disk.fetch(), |i, _| {
-            if i == 1 {
-                Err(FormatError::Truncated)
-            } else {
-                Ok(())
-            }
-        });
-        assert_eq!(failed, Err(FormatError::Truncated));
+        let failed = file.commit(
+            &disk.target(&enc),
+            WriteMode::Overwrite,
+            disk.fetch(),
+            |i, _| {
+                if i == 1 {
+                    Err(FormatError::Truncated)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(failed.map(Prepared::confirm), Err(FormatError::Truncated));
         // The key was used, so the count must not go back.
         assert_eq!(file.writes.get(), writes + 2);
         assert_eq!(disk.commit(&mut file), [0, 1]);
@@ -768,12 +888,10 @@ mod tests {
         disk.commit(&mut file);
         let target = Target {
             cfg: &old,
-            me: &disk.me,
-            dir_id: old.vault_id,
-            enc_name: "name",
-            mtime_ms: 5,
+            ..disk.target("name")
         };
-        let result = file.commit(&target, disk.fetch(), |_, _| Ok(()));
+        let result = file.commit(&target, WriteMode::Append, disk.fetch(), |_, _| Ok(()));
+        let result = result.map(Prepared::confirm);
         assert_eq!(result, Err(FormatError::EpochRollback));
     }
 
@@ -784,5 +902,83 @@ mod tests {
         entry.signature[0] ^= 1;
         let opened = File::open(&disk.cfg, &disk.me.root, &entry);
         assert_eq!(opened.err(), Some(FormatError::BadSignature));
+    }
+
+    #[test]
+    fn version_that_was_not_stored_is_not_in_force() {
+        let (mut disk, mut file) = disk_with(&vec![1; BLOCK_SIZE + 1], false);
+        file.write(100_663, &vec![2; 96_000], disk.fetch()).unwrap();
+        disk.commit_or_lose(&mut file, true);
+        assert_eq!(file.version(), 1);
+        file.write(0, b"x", disk.fetch()).unwrap();
+        disk.commit(&mut file);
+        // Another device may have seen version 2.
+        assert_eq!(file.version(), 3);
+        let content = disk.read_all(&disk.open());
+        assert_eq!((content[0], content[1], content[100_663]), (b'x', 1, 2));
+    }
+
+    #[test]
+    fn lost_new_key_is_not_used() {
+        let (mut disk, mut file) = disk_with(b"data", false);
+        let (cfg, root) = rotate(&disk.cfg, &disk.me, &[]).unwrap();
+        (disk.cfg, disk.me.root) = (cfg, root);
+        disk.commit_or_lose(&mut file, true);
+        assert_eq!(disk.read_all(&file), b"data");
+        disk.commit(&mut file);
+        assert_eq!(disk.read_all(&disk.open()), b"data");
+    }
+
+    #[test]
+    fn unexpected_write_mode_stops_before_the_first_block() {
+        let (mut disk, mut file) = disk_with(&vec![1; BLOCK_SIZE], false);
+        file.write(BLOCK, b"new", disk.fetch()).unwrap();
+        let mode = disk.mode(&file);
+        assert_eq!(mode, WriteMode::Append);
+        let (cfg, root) = rotate(&disk.cfg, &disk.me, &[]).unwrap();
+        (disk.cfg, disk.me.root) = (cfg, root);
+        let enc = disk.enc();
+        let result = file.commit(&disk.target(&enc), mode, disk.fetch(), |_, _| {
+            panic!("nothing may be stored")
+        });
+        let result = result.map(Prepared::confirm);
+        assert_eq!(result, Err(FormatError::WriteModeChanged));
+    }
+
+    #[test]
+    fn same_epoch_number_in_another_branch_replaces_the_key() {
+        let (mut disk, mut file) = disk_with(b"data", false);
+        let (one, root_one) = rotate(&disk.cfg, &disk.me, &[]).unwrap();
+        let (two, root_two) = rotate(&disk.cfg, &disk.me, &[]).unwrap();
+        (disk.cfg, disk.me.root) = (one, root_one);
+        disk.commit(&mut file);
+        assert_eq!(disk.mode(&file), WriteMode::Append);
+        (disk.cfg, disk.me.root) = (two, root_two);
+        assert_eq!(disk.mode(&file), WriteMode::Replace);
+        disk.commit(&mut file);
+        assert_eq!(disk.read_all(&disk.open()), b"data");
+    }
+
+    #[test]
+    fn root_must_belong_to_the_configuration() {
+        let (mut disk, mut file) = disk_with(b"data", false);
+        disk.cfg = rotate(&disk.cfg, &disk.me, &[]).unwrap().0;
+        let target = disk.target("name");
+        let mode = file.write_mode(&target);
+        let result = file.commit(&target, mode, disk.fetch(), |_, _| Ok(()));
+        assert_eq!(result.map(Prepared::confirm), Err(FormatError::AuthFailed));
+    }
+
+    #[test]
+    fn version_exceeds_the_one_at_the_place() {
+        let (disk, mut file) = disk_with(b"data", false);
+        let target = Target {
+            version_at_place: 7,
+            ..disk.target("name")
+        };
+        let prepared = file.commit(&target, WriteMode::Append, disk.fetch(), |_, _| {
+            Ok::<_, FormatError>(())
+        });
+        assert_eq!(prepared.unwrap().entry().header.version, 8);
     }
 }

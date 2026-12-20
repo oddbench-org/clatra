@@ -5,7 +5,7 @@ use clatra_format_ref as reference;
 
 /// Writes a storage with one entry using one crate and returns plain bytes.
 macro_rules! write_storage {
-    ($lib:ident, $suite:ident) => {{
+    ($lib:ident, $suite:ident $(, $padding:expr)?) => {{
         use $lib::{
             Secret, Suite,
             config::{Member, create_vault, rotate},
@@ -26,7 +26,7 @@ macro_rules! write_storage {
             kem_public: me.identity.kem.public_key(),
             slots: vec![seal_recovery_slot(suite, &recovery, &me)],
         };
-        let created = create_vault(suite, first, &me);
+        let created = create_vault(suite, $($padding,)? first, &me);
         let (rotated, root) = rotate(&created, &me, &[]).unwrap();
 
         let dir = rotated.vault_id;
@@ -130,8 +130,8 @@ struct Storage {
 
 #[test]
 fn reference_reads_core() {
-    read_storage!(reference, write_storage!(core, Aes256Gcm));
-    read_storage!(reference, write_storage!(core, XChaCha20Poly1305));
+    read_storage!(reference, write_storage!(core, Aes256Gcm, false));
+    read_storage!(reference, write_storage!(core, XChaCha20Poly1305, false));
 }
 
 #[test]

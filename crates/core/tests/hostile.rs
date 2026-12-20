@@ -48,7 +48,8 @@ static VALID: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
     memory
         .observe(&EntryFile::decode(&entries[0]).unwrap(), &meta)
         .unwrap();
-    let state = DeviceState::of(&Config::decode(&configs[0]).unwrap());
+    let mut state = DeviceState::of(&Config::decode(&configs[0]).unwrap());
+    state.rejected.insert([1; 32], [[2; 32], [3; 32]].into());
     [configs, entries, vec![memory.encode(), state.encode()]].concat()
 });
 
