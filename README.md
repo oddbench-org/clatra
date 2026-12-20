@@ -62,4 +62,8 @@ Please report vulnerabilities privately through [GitHub security advisories](htt
 
 ## Licence
 
-[GPL-3.0-only](LICENSE).
+The libraries that implement the format and the storage (`clatra-core`, `clatra-format-ref`, `clatra-storage` and `clatra-vfs`) are licensed under the [Apache License 2.0](LICENSE-APACHE), so that any program can read and write Clatra storages.
+
+Everything else, including the applications, is licensed under the [GNU General Public License v3.0 only](LICENSE-GPL).
+
+Unless you state otherwise, any contribution you submit for inclusion is licensed under the licence of the part it changes, without any additional terms or conditions.
