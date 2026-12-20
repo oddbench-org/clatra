@@ -29,7 +29,7 @@ fn settle(devices: &mut [&mut Device], remote: &mut Folder) {
 /// Two devices that both know file `x`.
 fn pair() -> (Device, Device, Folder) {
     let (mut a, mut b, mut remote) = (Device::new(1), Device::new(2), Folder::default());
-    a.write_file(DIR, "x", b"base");
+    a.write_file(DIR, "x", b"base").unwrap();
     settle(&mut [&mut a, &mut b], &mut remote);
     (a, b, remote)
 }
@@ -41,8 +41,8 @@ fn contents(d: &Device) -> Vec<Vec<u8>> {
 #[test]
 fn disjoint_writes() {
     let (mut a, mut b, mut remote) = pair();
-    a.write_file(DIR, "a", b"from a");
-    b.write_file(DIR, "b", b"from b");
+    a.write_file(DIR, "a", b"from a").unwrap();
+    b.write_file(DIR, "b", b"from b").unwrap();
     settle(&mut [&mut a, &mut b], &mut remote);
     for d in [&a, &b] {
         assert_eq!(d.check(), []);
@@ -57,10 +57,10 @@ fn same_file_writes() {
     for (extra_a, a_first) in [(false, true), (false, false), (true, true), (true, false)] {
         let (mut a, mut b, mut remote) = pair();
         if extra_a {
-            a.write_file(DIR, "x", b"draft");
+            a.write_file(DIR, "x", b"draft").unwrap();
         }
-        a.write_file(DIR, "x", b"from a");
-        b.write_file(DIR, "x", b"from b");
+        a.write_file(DIR, "x", b"from a").unwrap();
+        b.write_file(DIR, "x", b"from b").unwrap();
         if a_first {
             settle(&mut [&mut a, &mut b], &mut remote);
         } else {
@@ -79,12 +79,12 @@ fn same_file_writes() {
 fn write_vs_delete() {
     for (extra_versions, a_first) in [(false, true), (false, false), (true, true), (true, false)] {
         let (mut a, mut b, mut remote) = pair();
-        a.write_file(DIR, "x", b"keep me");
+        a.write_file(DIR, "x", b"keep me").unwrap();
         if extra_versions {
-            b.write_file(DIR, "x", b"draft");
-            b.write_file(DIR, "x", b"draft 2");
+            b.write_file(DIR, "x", b"draft").unwrap();
+            b.write_file(DIR, "x", b"draft 2").unwrap();
         }
-        b.delete_file(DIR, "x");
+        b.delete_file(DIR, "x").unwrap();
         if a_first {
             settle(&mut [&mut a, &mut b], &mut remote);
         } else {
@@ -100,8 +100,8 @@ fn write_vs_delete() {
 #[test]
 fn plain_delete() {
     let (mut a, mut b, mut remote) = pair();
-    a.delete_file(DIR, "x");
-    b.write_file(DIR, "y", b"other");
+    a.delete_file(DIR, "x").unwrap();
+    b.write_file(DIR, "y", b"other").unwrap();
     settle(&mut [&mut a, &mut b], &mut remote);
     for d in [&a, &b] {
         assert_eq!(d.check(), []);
@@ -113,9 +113,9 @@ fn plain_delete() {
 fn three_rounds() {
     let (mut a, mut b, mut remote) = pair();
     for round in 0..3u8 {
-        a.write_file(DIR, "x", &[b'a', round]);
-        b.write_file(DIR, "x", &[b'b', round]);
-        b.write_file(DIR, "y", &[b'y', round]);
+        a.write_file(DIR, "x", &[b'a', round]).unwrap();
+        b.write_file(DIR, "x", &[b'b', round]).unwrap();
+        b.write_file(DIR, "y", &[b'y', round]).unwrap();
         settle(&mut [&mut a, &mut b], &mut remote);
         for d in [&a, &b] {
             assert_eq!(d.check(), []);
@@ -130,7 +130,7 @@ fn three_rounds() {
 fn real_rollback() {
     let (mut a, mut b, mut remote) = pair();
     let old = remote.clone();
-    a.write_file(DIR, "x", b"new");
+    a.write_file(DIR, "x", b"new").unwrap();
     settle(&mut [&mut a, &mut b], &mut remote);
     remote.copy_from(&old, "d/x", "d/x");
     sync(&mut b, &mut remote);
@@ -141,7 +141,7 @@ fn real_rollback() {
 fn full_rollback_detected_by_known_device_only() {
     let (mut a, mut b, mut remote) = pair();
     let mut old = remote.clone();
-    a.write_file(DIR, "x", b"new");
+    a.write_file(DIR, "x", b"new").unwrap();
     settle(&mut [&mut a, &mut b], &mut remote);
     sync(&mut b, &mut old);
     let path = "d/.manifest".to_string();
@@ -165,7 +165,7 @@ fn real_removal() {
 fn forged_conflict_copy_is_not_adopted() {
     let (mut a, mut b, mut remote) = pair();
     let old = remote.clone();
-    a.write_file(DIR, "x", b"new");
+    a.write_file(DIR, "x", b"new").unwrap();
     settle(&mut [&mut a, &mut b], &mut remote);
     remote.copy_from(&old, "d/x", "d/x (conflict 1)");
     sync(&mut b, &mut remote);
@@ -179,7 +179,7 @@ fn replayed_manifest_does_not_undo_deletion() {
     for swap in [false, true] {
         let (mut a, mut b, mut remote) = pair();
         let old = remote.clone();
-        a.delete_file(DIR, "x");
+        a.delete_file(DIR, "x").unwrap();
         settle(&mut [&mut a, &mut b], &mut remote);
         let (stale, current) = ("d/.manifest", "d/.manifest (conflict 1)");
         if swap {
@@ -195,13 +195,51 @@ fn replayed_manifest_does_not_undo_deletion() {
     }
 }
 
+/// The same replay hidden behind a genuine concurrent change of another file.
+#[test]
+fn deletion_survives_replay_during_a_real_conflict() {
+    let (mut a, mut b, mut remote) = pair();
+    let old = remote.clone();
+    a.delete_file(DIR, "x").unwrap();
+    settle(&mut [&mut a, &mut b], &mut remote);
+    let mut offline = Device::new(4);
+    sync(&mut offline, &mut old.clone());
+    offline.write_file(DIR, "z", b"offline").unwrap();
+    // The provider delivers the honest concurrent manifest with the old file.
+    remote.copy_from(&offline.local, "d/.manifest", "d/.manifest (conflict 1)");
+    remote.copy_from(&offline.local, "d/z", "d/z");
+    remote.copy_from(&old, "d/x", "d/x");
+    sync(&mut b, &mut remote);
+    assert_eq!(b.check(), [Alarm::Unlisted { path: "d/x".into() }]);
+}
+
+/// Writing into a rolled back directory must not hide the rollback.
+#[test]
+fn write_after_rollback_keeps_the_alarm() {
+    let (mut a, mut b, mut remote) = pair();
+    let mut old = remote.clone();
+    for data in [b"new 1", b"new 2"] {
+        b.write_file(DIR, "x", data).unwrap();
+    }
+    settle(&mut [&mut a, &mut b], &mut remote);
+    sync(&mut b, &mut old);
+    let path = "d/.manifest".to_string();
+    let alarm = Alarm::Rollback { path };
+    assert_eq!(b.check(), std::slice::from_ref(&alarm));
+    for _ in 0..2 {
+        assert_eq!(b.write_file(DIR, "y", b"more"), Err(alarm.clone()));
+        assert_eq!(b.delete_file(DIR, "x"), Err(alarm.clone()));
+        assert_eq!(b.check(), std::slice::from_ref(&alarm));
+    }
+}
+
 /// Sync clients transfer files one by one, so a file can arrive before the
 /// manifest. The alarm is then premature and clears once syncing ends.
 #[test]
 fn partial_sync_raises_transient_alarm() {
     let (mut a, mut b, mut remote) = pair();
     let mut partial = remote.clone();
-    a.write_file(DIR, "y", b"new");
+    a.write_file(DIR, "y", b"new").unwrap();
     sync(&mut a, &mut remote);
     partial.copy_from(&remote, "d/y", "d/y");
     sync(&mut b, &mut partial);
@@ -234,10 +272,10 @@ proptest! {
                     wrote.insert(file);
                     stamp += 1;
                     let data = stamp.to_be_bytes().to_vec();
-                    devices[device].write_file(DIR, name, &data);
+                    devices[device].write_file(DIR, name, &data).unwrap();
                     last.insert((device, file), Some(data));
                 } else {
-                    devices[device].delete_file(DIR, name);
+                    devices[device].delete_file(DIR, name).unwrap();
                     last.insert((device, file), None);
                 }
             }

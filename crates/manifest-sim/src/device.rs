@@ -12,52 +12,64 @@ const MANIFEST: &str = ".manifest";
 /// File version and the device that wrote it. Ordered by version first.
 type Stamp = (u64, u8);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Device → number of its changes (a version vector).
+type Clock = BTreeMap<u8, u64>;
+
+fn includes(newer: &Clock, older: &Clock) -> bool {
+    older.iter().all(|(device, n)| newer.get(device) >= Some(n))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Entry {
     stamp: Stamp,
+    /// Number of this change in the clock of the device that made it.
+    change: u64,
     /// Tombstone: without it a merge would bring the deleted entry back.
     deleted: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Manifest {
-    version: u64,
-    /// Device → number of its changes included here (a version vector). Tells
-    /// a concurrent manifest from an outdated one replayed by the provider.
-    clock: BTreeMap<u8, u64>,
+    /// Changes included here. Tells a concurrent manifest from an outdated one
+    /// replayed by the provider.
+    clock: Clock,
     entries: BTreeMap<String, Entry>,
 }
 
 impl Manifest {
     fn encode(&self) -> Vec<u8> {
-        let mut out = format!("{}", self.version);
-        for (device, changes) in &self.clock {
-            out += &format!(" {device}:{changes}");
-        }
-        out.push('\n');
+        let clock = self.clock.iter().map(|(d, n)| format!("{d}:{n}"));
+        let mut out = clock.collect::<Vec<_>>().join(" ") + "\n";
         for (name, e) in &self.entries {
             let (version, author) = e.stamp;
-            out += &format!("{version} {author} {} {name}\n", u8::from(e.deleted));
+            out += &format!(
+                "{version} {author} {} {} {name}\n",
+                e.change,
+                u8::from(e.deleted)
+            );
         }
         out.into_bytes()
     }
 
     fn decode(bytes: &[u8]) -> Option<Manifest> {
         let mut lines = std::str::from_utf8(bytes).ok()?.lines();
-        let mut head = lines.next()?.split(' ');
-        let version = head.next()?.parse().ok()?;
-        let clock = head.map(|item| {
+        let clock = lines.next()?.split_terminator(' ').map(|item| {
             let (device, changes) = item.split_once(':')?;
             Some((device.parse().ok()?, changes.parse().ok()?))
         });
         let entries = lines.map(|line| {
-            let mut parts = line.splitn(4, ' ');
+            let mut parts = line.splitn(5, ' ');
             let stamp = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+            let change = parts.next()?.parse().ok()?;
             let deleted = parts.next()? == "1";
-            Some((parts.next()?.to_string(), Entry { stamp, deleted }))
+            let entry = Entry {
+                stamp,
+                change,
+                deleted,
+            };
+            Some((parts.next()?.to_string(), entry))
         });
         Some(Manifest {
-            version,
             clock: clock.collect::<Option<_>>()?,
             entries: entries.collect::<Option<_>>()?,
         })
@@ -65,8 +77,7 @@ impl Manifest {
 
     /// `newer` includes every change of this manifest and at least one more.
     fn is_superseded_by(&self, newer: &Manifest) -> bool {
-        let included = |(device, n): (&u8, &u64)| newer.clock.get(device) >= Some(n);
-        self.clock != newer.clock && self.clock.iter().all(included)
+        self.clock != newer.clock && includes(&newer.clock, &self.clock)
     }
 }
 
@@ -83,8 +94,8 @@ pub enum Alarm {
 pub struct Device {
     id: u8,
     pub local: Folder,
-    /// Directory → highest manifest version seen.
-    pub seen: BTreeMap<String, u64>,
+    /// Directory → every change seen so far. Never shrinks.
+    pub seen: BTreeMap<String, Clock>,
 }
 
 impl Device {
@@ -96,17 +107,21 @@ impl Device {
         }
     }
 
-    pub fn write_file(&mut self, dir: &str, name: &str, data: &[u8]) {
-        let stamp = self.record(dir, name, false);
+    /// Refuses to write into a rolled back directory: a new manifest made from
+    /// the old one would hide the rollback.
+    pub fn write_file(&mut self, dir: &str, name: &str, data: &[u8]) -> Result<(), Alarm> {
+        let stamp = self.record(dir, name, false)?;
         let bytes = [&stamp.0.to_be_bytes()[..], &[stamp.1], data].concat();
         self.local.put(&join(dir, name), bytes);
+        Ok(())
     }
 
-    pub fn delete_file(&mut self, dir: &str, name: &str) {
+    pub fn delete_file(&mut self, dir: &str, name: &str) -> Result<(), Alarm> {
         if self.local.get(&join(dir, name)).is_some() {
-            self.record(dir, name, true);
+            self.record(dir, name, true)?;
             self.local.remove(&join(dir, name));
         }
+        Ok(())
     }
 
     /// Names and contents of a directory, without the manifest.
@@ -124,19 +139,8 @@ impl Device {
     pub fn check(&self) -> Vec<Alarm> {
         let mut alarms = Vec::new();
         for dir in self.dirs() {
-            let manifest_path = join(&dir, MANIFEST);
-            let manifest = self.manifest(&manifest_path);
-            match (&manifest, self.seen.get(&dir)) {
-                (None, Some(_)) => alarms.push(Alarm::Missing {
-                    path: manifest_path,
-                }),
-                (Some(m), Some(seen)) if m.version < *seen => {
-                    alarms.push(Alarm::Rollback {
-                        path: manifest_path,
-                    });
-                }
-                _ => {}
-            }
+            let manifest = self.manifest(&join(&dir, MANIFEST));
+            alarms.extend(self.manifest_alarm(&dir));
             let entries = manifest.unwrap_or_default().entries;
             let names: BTreeSet<String> = entries.keys().cloned().chain(self.names(&dir)).collect();
             for name in names {
@@ -154,6 +158,17 @@ impl Device {
         alarms
     }
 
+    /// Compares the manifest with what this device has already seen.
+    fn manifest_alarm(&self, dir: &str) -> Option<Alarm> {
+        let path = join(dir, MANIFEST);
+        let seen = self.seen.get(dir)?;
+        match self.manifest(&path) {
+            None => Some(Alarm::Missing { path }),
+            Some(m) if !includes(&m.clock, seen) => Some(Alarm::Rollback { path }),
+            Some(_) => None,
+        }
+    }
+
     /// Merges manifest copies left by the sync client. The result depends only
     /// on the folder contents, so devices merging the same state agree.
     pub fn merge_conflicts(&mut self) {
@@ -161,7 +176,7 @@ impl Device {
             self.merge_dir(&dir);
             if let Some(m) = self.manifest(&join(&dir, MANIFEST)) {
                 let seen = self.seen.entry(dir).or_default();
-                *seen = m.version.max(*seen);
+                absorb(seen, &m.clock);
             }
         }
     }
@@ -184,8 +199,19 @@ impl Device {
         }
         let listed = |name: &str, deleted: bool| {
             let entries = manifests.iter().filter_map(|m| m.entries.get(name));
-            let stamps = entries.filter(|e| e.deleted == deleted).map(|e| e.stamp);
-            stamps.collect::<BTreeSet<Stamp>>()
+            let entries = entries.filter(|e| e.deleted == deleted).copied();
+            entries.collect::<BTreeSet<Entry>>()
+        };
+        let find = |name: &str, stamp: Stamp| {
+            let mut entries = listed(name, false).into_iter();
+            entries.find(|e| e.stamp == stamp)
+        };
+        // Whoever deleted the entry had already seen this version of it.
+        let deleted_knowingly = |name: &str, e: &Entry| {
+            manifests.iter().any(|m| {
+                m.entries.get(name).is_some_and(|d| d.deleted)
+                    && m.clock.get(&e.stamp.1) >= Some(&e.change)
+            })
         };
         let mut names: BTreeSet<String> = manifests
             .iter()
@@ -195,13 +221,16 @@ impl Device {
         // A conflict copy belongs to the directory only if some manifest lists
         // that very version under the original name.
         let mut copies: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut adopted: BTreeMap<Stamp, Entry> = BTreeMap::new();
         for name in self.names(dir) {
             let stamp = self.stamp(&join(dir, &name)).expect("listed");
-            if listed(&name, false).contains(&stamp) {
+            if find(&name, stamp).is_some() {
                 continue;
             }
             if let Some(original) = original_name(&name) {
-                if listed(original, false).contains(&stamp) {
+                if let Some(entry) = find(original, stamp) {
+                    adopted.insert(stamp, entry);
+                    adopted.extend(listed(original, false).iter().map(|e| (e.stamp, *e)));
                     copies.entry(original.into()).or_default().push(name);
                 }
             }
@@ -218,42 +247,28 @@ impl Device {
             names.extend(copies.iter().cloned());
         }
 
-        let mut merged = Manifest {
-            version: manifests.iter().map(|m| m.version).max().unwrap_or(0) + 1,
-            clock: BTreeMap::new(),
-            entries: BTreeMap::new(),
-        };
-        for (device, changes) in manifests.iter().flat_map(|m| &m.clock) {
-            let known = merged.clock.entry(*device).or_default();
-            *known = (*known).max(*changes);
+        let mut merged = Manifest::default();
+        for m in &manifests {
+            absorb(&mut merged.clock, &m.clock);
         }
         for name in names {
-            let (live, dead) = (listed(&name, false), listed(&name, true));
             let present = self.stamp(&join(dir, &name));
             let is_copy = copies.values().flatten().any(|c| *c == name);
-            let entry = match (present, live.last(), dead.last()) {
-                (Some(stamp), _, _) if is_copy => Entry {
-                    stamp,
-                    deleted: false,
-                },
+            if let (true, Some(stamp)) = (is_copy, present) {
+                if let Some(entry) = adopted.get(&stamp) {
+                    merged.entries.insert(name, *entry);
+                }
+                continue;
+            }
+            let mut live = listed(&name, false);
+            live.retain(|e| !deleted_knowingly(&name, e));
+            let dead = listed(&name, true);
+            let entry = match (live.last(), dead.last()) {
                 // A write concurrent with a deletion wins: data is kept.
-                (Some(_), Some(&stamp), _) => Entry {
-                    stamp,
-                    deleted: false,
-                },
-                (None, Some(&l), Some(&d)) => Entry {
-                    stamp: l.max(d),
-                    deleted: d > l,
-                },
-                (_, Some(&stamp), None) => Entry {
-                    stamp,
-                    deleted: false,
-                },
-                (_, None, Some(&stamp)) => Entry {
-                    stamp,
-                    deleted: true,
-                },
-                (_, None, None) => continue,
+                (Some(l), _) if present.is_some() => *l,
+                (Some(l), Some(d)) => *l.max(d),
+                (Some(e), None) | (None, Some(e)) => *e,
+                (None, None) => continue,
             };
             merged.entries.insert(name, entry);
         }
@@ -264,18 +279,27 @@ impl Device {
     }
 
     /// Updates the manifest for one change and returns the new stamp.
-    fn record(&mut self, dir: &str, name: &str, deleted: bool) -> Stamp {
+    fn record(&mut self, dir: &str, name: &str, deleted: bool) -> Result<Stamp, Alarm> {
+        if let Some(alarm) = self.manifest_alarm(dir) {
+            return Err(alarm);
+        }
         let path = join(dir, MANIFEST);
         let mut m = self.manifest(&path).unwrap_or_default();
         let listed = m.entries.get(name).map(|e| e.stamp);
         let last = listed.max(self.stamp(&join(dir, name)));
         let stamp = (last.map_or(0, |s| s.0) + 1, self.id);
-        m.version += 1;
-        *m.clock.entry(self.id).or_default() += 1;
-        m.entries.insert(name.into(), Entry { stamp, deleted });
-        self.seen.insert(dir.into(), m.version);
+        let counter = m.clock.entry(self.id).or_default();
+        *counter += 1;
+        let change = *counter;
+        let entry = Entry {
+            stamp,
+            change,
+            deleted,
+        };
+        m.entries.insert(name.into(), entry);
+        self.seen.insert(dir.into(), m.clock.clone());
         self.local.put(&path, m.encode());
-        stamp
+        Ok(stamp)
     }
 
     fn swap(&mut self, a: &str, b: &str) {
@@ -318,6 +342,13 @@ impl Device {
             .filter(|n| !n.starts_with(MANIFEST))
             .map(String::from)
             .collect()
+    }
+}
+
+fn absorb(clock: &mut Clock, other: &Clock) {
+    for (device, changes) in other {
+        let known = clock.entry(*device).or_default();
+        *known = (*known).max(*changes);
     }
 }
 
