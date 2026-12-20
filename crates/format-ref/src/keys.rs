@@ -2,10 +2,11 @@
 
 use hkdf::Hkdf;
 use sha2::Sha512;
+use zeroize::Zeroizing;
 
 use crate::{
     aead,
-    types::{FormatError, Secret, Suite},
+    types::{Entropy, FormatError, Secret, Suite, fill_random},
 };
 
 const LABEL_FILE_WRAP: &str = "clatra/v1/file-wrap";
@@ -32,7 +33,7 @@ pub fn derive_epoch_keys(root: &Secret<32>, vault_id: &[u8; 16], epoch: u32) -> 
 
 /// HKDF-SHA-512 with `info = label || context`.
 pub(crate) fn hkdf_sha512(salt: &[u8], ikm: &[u8], label: &str, context: &[u8]) -> Secret<32> {
-    let mut okm = zeroize::Zeroizing::new([0; 32]);
+    let mut okm = Zeroizing::new([0; 32]);
     Hkdf::<Sha512>::new(Some(salt), ikm)
         .expand_multi_info(&[label.as_bytes(), context], &mut *okm)
         .expect("32 bytes is a valid HKDF-SHA-512 output length");
@@ -41,7 +42,30 @@ pub(crate) fn hkdf_sha512(salt: &[u8], ikm: &[u8], label: &str, context: &[u8]) 
 
 /// Returns `nonce || ciphertext || tag`.
 pub fn wrap_key(kek: &Secret<32>, suite: Suite, aad: &[u8], key: &[u8]) -> Vec<u8> {
-    aead::seal(suite, kek, aad, key)
+    wrap_key_with(kek, suite, aad, key, &mut fill_random)
+}
+
+pub(crate) fn wrap_key_with(
+    kek: &Secret<32>,
+    suite: Suite,
+    aad: &[u8],
+    key: &[u8],
+    rng: Entropy<'_>,
+) -> Vec<u8> {
+    aead::seal(suite, kek, aad, key, rng)
+}
+
+/// Unwraps a key of known length into a container that wipes itself.
+pub(crate) fn unwrap_secret<const N: usize>(
+    kek: &Secret<32>,
+    suite: Suite,
+    aad: &[u8],
+    wrapped: &[u8],
+) -> Result<Secret<N>, FormatError> {
+    let plain = Zeroizing::new(unwrap_key(kek, suite, aad, wrapped)?);
+    let bytes =
+        Zeroizing::new(<[u8; N]>::try_from(&plain[..]).map_err(|_| FormatError::Malformed)?);
+    Ok(Secret::from_bytes(*bytes))
 }
 
 /// The caller owns the returned key bytes and must wipe them.

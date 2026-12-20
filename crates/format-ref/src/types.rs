@@ -53,6 +53,10 @@ impl<const N: usize> Secret<N> {
     }
 }
 
+/// Source of random bytes. Production code always passes [`fill_random`]; the
+/// test vector generator substitutes recorded bytes.
+pub(crate) type Entropy<'a> = &'a mut dyn FnMut(&mut [u8]);
+
 /// Fills `buf` from the operating system generator.
 ///
 /// # Panics
@@ -74,6 +78,15 @@ pub enum FormatError {
     EpochRollback,
     Fork,
     KeyLimitReached,
+    /// Not a canonical encoding of the expected structure.
+    Malformed,
+    UnknownVersion(u16),
+    /// KDF parameters would exhaust the memory or time of the device.
+    ExcessiveKdfParams,
+    /// The configuration changes something a successor must preserve.
+    InvalidSuccessor,
+    /// Intermediate configurations are needed to verify this one.
+    MissingHistory,
 }
 
 impl fmt::Display for FormatError {
@@ -89,6 +102,13 @@ impl fmt::Display for FormatError {
             FormatError::EpochRollback => f.write_str("configuration is older than the last seen"),
             FormatError::Fork => f.write_str("configuration history has forked"),
             FormatError::KeyLimitReached => f.write_str("file key usage limit reached"),
+            FormatError::Malformed => f.write_str("malformed data"),
+            FormatError::UnknownVersion(v) => write!(f, "unknown format version {v}"),
+            FormatError::ExcessiveKdfParams => {
+                f.write_str("password KDF parameters above the maximum")
+            }
+            FormatError::InvalidSuccessor => f.write_str("invalid configuration change"),
+            FormatError::MissingHistory => f.write_str("intermediate configurations are missing"),
         }
     }
 }

@@ -2,7 +2,7 @@
 
 use crate::{
     aead,
-    types::{FormatError, Secret, Suite},
+    types::{Entropy, FormatError, Secret, Suite, fill_random},
 };
 
 /// Plaintext bytes in every block but the last.
@@ -19,7 +19,18 @@ pub fn seal_block(
     index: u64,
     plaintext: &[u8],
 ) -> Vec<u8> {
-    aead::seal(suite, file_key, &block_aad(file_id, index), plaintext)
+    seal_block_with(suite, file_key, file_id, index, plaintext, &mut fill_random)
+}
+
+pub(crate) fn seal_block_with(
+    suite: Suite,
+    file_key: &Secret<32>,
+    file_id: &[u8; 16],
+    index: u64,
+    plaintext: &[u8],
+    rng: Entropy<'_>,
+) -> Vec<u8> {
+    aead::seal(suite, file_key, &block_aad(file_id, index), plaintext, rng)
 }
 
 pub fn open_block(
