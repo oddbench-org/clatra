@@ -264,6 +264,15 @@ pub fn open_entry(
     Ok((entry, name, meta))
 }
 
+/// Refuses a directory that would contain itself. `ancestors` are the ids from
+/// the root to the directory where the entry was found.
+pub fn check_directory(dir_id: &[u8; 16], ancestors: &[[u8; 16]]) -> Result<(), FormatError> {
+    if ancestors.contains(dir_id) {
+        return Err(FormatError::Malformed);
+    }
+    Ok(())
+}
+
 /// Padmé: hides the exact size at a cost of at most 12 %. `None` on overflow.
 pub fn padded_len(len: u64) -> Option<u64> {
     if len < 2 {
@@ -581,5 +590,17 @@ mod tests {
             open_entry(&cfg, &me.root, &cfg.vault_id, &enc, &e.encode()),
             Err(FormatError::Malformed)
         );
+    }
+
+    #[test]
+    fn directory_cannot_contain_itself() {
+        let ancestors = [[1; 16], [2; 16]];
+        assert_eq!(check_directory(&[3; 16], &ancestors), Ok(()));
+        for id in ancestors {
+            assert_eq!(
+                check_directory(&id, &ancestors),
+                Err(FormatError::Malformed)
+            );
+        }
     }
 }

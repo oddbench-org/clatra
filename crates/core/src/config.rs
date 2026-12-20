@@ -1,6 +1,6 @@
 //! Storage configuration: members, epochs and the signed version chain.
 
-use std::ops::RangeInclusive;
+use std::{collections::BTreeSet, ops::RangeInclusive};
 
 use ciborium::Value;
 use hkdf::hmac::{Hmac, KeyInit, Mac};
@@ -20,6 +20,8 @@ use crate::{
 };
 
 pub const FORMAT_VERSION: u16 = 1;
+
+const STATE_VERSION: u8 = 1;
 
 /// Between the length of a shortened name and what common file systems allow
 /// for a name with an extension.
@@ -238,6 +240,12 @@ impl Config {
         ]
     }
 
+    /// Whether a member of this configuration signed `other`.
+    pub(crate) fn is_signer_of(&self, other: &Config) -> bool {
+        self.member(&other.signer)
+            .is_ok_and(|m| other.verify_signature(&m.verifying_key).is_ok())
+    }
+
     fn verify_signature(&self, key: &VerifyingKey) -> Result<(), FormatError> {
         let message = cbor::encode(self.signed_fields());
         key.verify(LABEL_SIGN_CONFIG, &message, &self.signature)
@@ -293,6 +301,33 @@ pub fn add_member(cur: &Config, signer: &SlotPayload, new: Member) -> Result<Con
     }
     let mut next = cur.clone();
     next.members.push(new);
+    Ok(seal_successor(cur, next, signer))
+}
+
+/// Replaces all ways in which the signer can open the storage, for example to
+/// change a password. The other members are not affected.
+///
+/// Old versions of the configuration still open with the old password. If it
+/// may be known to somebody, the member needs a new identity and the old one
+/// has to be removed with [`rotate`].
+pub fn replace_slots(
+    cur: &Config,
+    signer: &SlotPayload,
+    slots: Vec<Slot>,
+) -> Result<Config, FormatError> {
+    let id = signer.identity.id();
+    cur.member(&id)?;
+    if slots.is_empty() {
+        return Err(FormatError::InvalidSuccessor);
+    }
+    let suite = Suite::from_id(cur.suite_id)?;
+    if !slots.iter().all(|s| s.has_valid_shape(suite)) {
+        return Err(FormatError::Malformed);
+    }
+    let mut next = cur.clone();
+    for member in next.members.iter_mut().filter(|m| m.id() == id) {
+        member.slots.clone_from(&slots);
+    }
     Ok(seal_successor(cur, next, signer))
 }
 
@@ -398,6 +433,9 @@ pub struct DeviceState {
     pub epoch: u32,
     pub seq: u64,
     pub config_hash: [u8; 32],
+    /// First versions of the branches this device has decided against, see
+    /// [`crate::history`].
+    pub rejected: BTreeSet<[u8; 32]>,
 }
 
 impl DeviceState {
@@ -407,7 +445,41 @@ impl DeviceState {
             epoch: cfg.epoch,
             seq: cfg.seq,
             config_hash: cfg.hash(),
+            rejected: BTreeSet::new(),
         }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        cbor::encode(vec![
+            STATE_VERSION.into(),
+            cbor::bytes(&self.vault_id),
+            self.epoch.into(),
+            self.seq.into(),
+            cbor::bytes(&self.config_hash),
+            Value::Array(self.rejected.iter().map(|h| cbor::bytes(h)).collect()),
+        ])
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<DeviceState, FormatError> {
+        let mut f = cbor::decode(bytes)?;
+        if f.int::<u8>()? != STATE_VERSION {
+            return Err(FormatError::Malformed);
+        }
+        let mut state = DeviceState {
+            vault_id: f.array()?,
+            epoch: f.int()?,
+            seq: f.int()?,
+            config_hash: f.array()?,
+            rejected: BTreeSet::new(),
+        };
+        for hash in decode_list(f.nested()?, Fields::array)? {
+            if state.rejected.last().is_some_and(|last| *last >= hash) {
+                return Err(FormatError::Malformed);
+            }
+            state.rejected.insert(hash);
+        }
+        f.finish()?;
+        Ok(state)
     }
 }
 
@@ -436,7 +508,10 @@ fn accept(state: &DeviceState, next: &Config) -> Result<DeviceState, FormatError
     if next.prev_hash != Some(state.config_hash) {
         return Err(FormatError::Fork);
     }
-    Ok(DeviceState::of(next))
+    Ok(DeviceState {
+        rejected: state.rejected.clone(),
+        ..DeviceState::of(next)
+    })
 }
 
 /// Moves the device from the accepted configuration `current` to `next`.
@@ -1216,5 +1291,66 @@ mod tests {
                 Some(FormatError::Malformed)
             );
         }
+    }
+
+    #[test]
+    fn password_can_be_changed() {
+        use crate::slots::{open_password_slot, open_recovery_slot, seal_recovery_slot};
+        let params = || Argon2Params {
+            m_kib: Argon2Params::MIN_M_KIB,
+            t: Argon2Params::MIN_T,
+            p: 1,
+            salt: [1; 16],
+        };
+        let password = |text: &str, me: &SlotPayload| {
+            seal_password_slot(SUITE, text, None, params(), me).unwrap()
+        };
+        let (owner, other, cfg) = shared();
+        let recovery = Secret::random();
+        let kept = seal_recovery_slot(SUITE, &recovery, &owner);
+        let old = replace_slots(&cfg, &owner, vec![password("old", &owner), kept.clone()]).unwrap();
+        let new = replace_slots(&old, &owner, vec![password("new", &owner), kept]).unwrap();
+        assert_eq!(verify_successor(&cfg, &old), Ok(()));
+        assert_eq!(verify_successor(&old, &new), Ok(()));
+
+        let slots = &new.member(&id(&owner)).unwrap().slots;
+        assert!(open_password_slot(SUITE, "old", None, &slots[0]).is_err());
+        assert!(open_password_slot(SUITE, "new", None, &slots[0]).is_ok());
+        assert!(open_recovery_slot(SUITE, &recovery, &slots[1]).is_ok());
+        let theirs = |c: &Config| c.member(&id(&other)).unwrap().slots.clone();
+        assert_eq!(theirs(&new), theirs(&cfg));
+    }
+
+    #[test]
+    fn slot_replacement_is_validated() {
+        let (owner, cfg) = vault();
+        let replace = |slots| replace_slots(&cfg, &owner, slots).err();
+        assert_eq!(replace(vec![]), Some(FormatError::InvalidSuccessor));
+        let mut bad = cfg.members[0].slots[0].clone();
+        let Slot::Recipient { root } = &mut bad else {
+            unreachable!()
+        };
+        root.wrapped.pop();
+        assert_eq!(replace(vec![bad]), Some(FormatError::Malformed));
+        let stranger = payload(&owner.root);
+        let slots = cfg.members[0].slots.clone();
+        assert_eq!(
+            replace_slots(&cfg, &stranger, slots).err(),
+            Some(FormatError::NotAMember)
+        );
+    }
+
+    #[test]
+    fn device_state_roundtrip() {
+        let (_, cfg) = vault();
+        let mut state = DeviceState::of(&cfg);
+        state.rejected.insert([3; 32]);
+        state.rejected.insert([4; 32]);
+        let bytes = state.encode();
+        assert_eq!(DeviceState::decode(&bytes), Ok(state));
+        assert!(DeviceState::decode(b"").is_err());
+        let (head, rejected) = bytes.split_at(bytes.len() - 68);
+        let swapped = [head, &rejected[34..], &rejected[..34]].concat();
+        assert_eq!(DeviceState::decode(&swapped), Err(FormatError::Malformed));
     }
 }
