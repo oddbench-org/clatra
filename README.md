@@ -1,0 +1,69 @@
+# Clatra
+
+Clatra encrypts your files on your own device before any cloud or sync service sees them. It works with any folder that a sync client keeps up to date: Dropbox, Google Drive, OneDrive, iCloud Drive, Nextcloud, Syncthing, a network share or a USB drive. The service only stores files it cannot read, and it cannot change them, roll them back or swap them unnoticed.
+
+The name comes from the Latin *clatra*, "lattice": the post-quantum algorithms Clatra uses for sharing are built on lattices.
+
+> **Status: early development.** Nothing has been released. The storage format may still change, and the code has not been audited. Do not use it for data you cannot afford to lose.
+
+## Features
+
+- **One encrypted file per file.** A storage is an ordinary folder that any sync client can handle file by file. File names and timestamps are hidden; with padding on, exact sizes are hidden too.
+- **Integrity across the whole storage.** Every entry is signed, and each device remembers what it has seen. A rolled-back, replaced or reused file raises an alarm instead of being shown as valid.
+- **Sharing without a server.** Members are added by their public keys. Key exchange is hybrid post-quantum (X-Wing: ML-KEM-768 + X25519); signatures combine ML-DSA-65 and Ed25519.
+- **Revocation.** Removing a member starts a new key epoch. Files written afterwards are closed to the former member, and anything the former member signed is checked again before it is trusted.
+- **Several ways to unlock.** Passwords (Argon2id, optionally with a key file), recovery keys and device keys.
+- **Crash safety.** Changes go through a local journal, so a power loss or a half-synced folder never leaves a file that looks valid but is not.
+- **No network code.** The libraries make no network requests and collect no telemetry.
+
+## Cryptography
+
+| Purpose | Algorithm |
+| --- | --- |
+| File content | AES-256-GCM or XChaCha20-Poly1305 (one suite per storage) |
+| File names | AES-256-SIV |
+| Key derivation | HKDF-SHA-512 |
+| Passwords | Argon2id |
+| Key exchange | X-Wing (ML-KEM-768 + X25519) |
+| Signatures | ML-DSA-65 and Ed25519, both required |
+
+Clatra implements no cryptographic primitives of its own: it uses the [RustCrypto](https://github.com/RustCrypto) crates.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `crates/core` | The storage format: keys, configuration, entries, blocks, history. No I/O. |
+| `crates/format-ref` | A second, independent implementation of the format, used to check the first. |
+| `crates/storage` | The layout of a storage on disk and crash-safe writing. No keys. |
+| `crates/vfs` | Files and directories of an open storage: reading, writing, access management. |
+| `crates/manifest-sim` | A prototype used to evaluate design options; not part of the product. |
+| `crates/xtask` | Development tasks. |
+| `vectors/v1` | Test vectors for the format. |
+
+Command line and desktop clients are planned.
+
+## Building
+
+Clatra needs Rust 1.100 or newer.
+
+```sh
+cargo build --workspace
+cargo test --workspace
+```
+
+The CI also runs `cargo clippy`, a build with the minimum Rust version, and [`cargo deny`](https://github.com/EmbarkStudios/cargo-deny). `cargo deny` checks licences and advisories, and makes sure that no network crates are pulled in.
+
+## Security
+
+Clatra protects your files from the storage provider and from anybody with access to the synced folder, including former members. It does not protect against malware on a device while a storage is open, and it does not hide how many files and directories there are.
+
+Please report vulnerabilities privately through [GitHub security advisories](https://github.com/yujinio/clatra/security/advisories/new), not in public issues.
+
+## Licence
+
+The libraries that implement the format and the storage (`clatra-core`, `clatra-format-ref`, `clatra-storage` and `clatra-vfs`) are licensed under the [Apache License 2.0](LICENSE-APACHE), so that any program can read and write Clatra storages.
+
+Everything else, including the applications, is licensed under the [GNU General Public License v3.0 only](LICENSE-GPL).
+
+Unless you state otherwise, any contribution you submit for inclusion is licensed under the licence of the part it changes, without any additional terms or conditions.
