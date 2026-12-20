@@ -190,6 +190,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "clatra-core"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "aes-siv",
+ "argon2",
+ "chacha20poly1305",
+ "ciborium",
+ "clatra-format-ref",
+ "data-encoding",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "hkdf",
+ "ml-dsa",
+ "proptest",
+ "serde_json",
+ "sha2",
+ "unicode-normalization",
+ "x-wing",
+ "zeroize",
+]
+
+[[package]]
 name = "clatra-format-ref"
 version = "0.1.0"
 dependencies = [
