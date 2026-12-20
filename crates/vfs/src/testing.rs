@@ -151,3 +151,41 @@ fn put(s: &Test<'_>, dir: &Dir, name: &str, file_id: [u8; 16], dir_id: [u8; 16],
         .put_entry(dir.id(), &disk_name, &entry.encode())
         .unwrap();
 }
+
+/// Another person with a device of their own.
+pub struct Person {
+    pub identity: Identity,
+    pub local: TestDisk,
+}
+
+impl Person {
+    pub fn new() -> Person {
+        Person {
+            identity: Identity::generate(),
+            local: TestDisk::new(),
+        }
+    }
+
+    pub fn id(&self) -> [u8; 32] {
+        self.identity.id()
+    }
+
+    pub fn join<'a>(&'a self, world: &'a World, by: &mut Test<'_>) -> Test<'a> {
+        self.add(by).unwrap();
+        let key = Key::Identity(&self.identity);
+        let mut offers = Storage::<_, &TestDisk>::offers(&world.disk, &key).unwrap();
+        Storage::accept_offer(&world.disk, &self.local, offers.remove(0)).unwrap()
+    }
+
+    pub fn add(&self, by: &mut Test<'_>) -> Result<(), Error> {
+        let key = self.identity.signing.verifying_key();
+        by.add_member(key, self.identity.kem.public_key())
+    }
+}
+
+/// Stores a version of the configuration as another device would.
+pub fn put_config(world: &World, config: &clatra_core::config::Config) {
+    let name = clatra_storage::layout::ConfigName::new(config.seq, &config.hash());
+    let store = clatra_storage::Store::new(&world.disk);
+    store.put_config(&name, &config.encode()).unwrap();
+}

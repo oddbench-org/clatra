@@ -87,6 +87,35 @@ pub fn find_update(
     Ok(Update::UpToDate)
 }
 
+/// The fork at `ancestor` as the files show it now, for what is left to decide
+/// after a branch was chosen: see [`open_changes`] and [`merge_fork`].
+/// `current` is the version the device is on, in one branch. Unlike a fork
+/// shown to choose, nothing valid is left out: what members revoked in the
+/// meantime did is shown and marked disputed. `None` if nothing else follows
+/// the ancestor; `Fork` if `current` does not.
+pub fn fork_at(
+    ancestor: &Config,
+    current: &Config,
+    available: &[Config],
+) -> Result<Option<Fork>, FormatError> {
+    let state = DeviceState::of(ancestor);
+    let files = Files::new(&state, current, available);
+    let none = BTreeSet::new();
+    let branches: Vec<_> = files
+        .children(ancestor)
+        .filter_map(|c| files.branch(ancestor, c, &none))
+        .collect();
+    let hash = current.hash();
+    let own = branches
+        .iter()
+        .position(|b| b.configs.iter().any(|c| c.hash() == hash));
+    let own = own.ok_or(FormatError::Fork)?;
+    if branches.len() < 2 {
+        return Ok(None);
+    }
+    Ok(Some(Fork::new(ancestor, branches, Some(own))))
+}
+
 /// Takes one branch of a fork and remembers to ignore the others. Returns the
 /// configuration the device is on now. The fork has to be the latest result of
 /// [`find_update`] for `current`.

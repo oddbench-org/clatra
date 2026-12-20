@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod access;
+mod branches;
 mod error;
 mod members;
 mod read;
@@ -11,6 +12,7 @@ mod testing;
 mod write;
 
 pub use access::{Key, Notice, Offer, Storage, USUAL_ATTEMPTS};
+pub use branches::OldEntries;
 pub use error::Error;
 pub use members::SignedAgain;
 pub use read::{Content, Dir, Item, Listing, Problem, Why};

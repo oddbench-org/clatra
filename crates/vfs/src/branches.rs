@@ -1,0 +1,980 @@
+//! Forks of the configuration, and entries that are not encrypted for the
+//! current epoch: of a past epoch, or of a branch that was left.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use clatra_core::{
+    change::reseal,
+    config::{Config, Rejected, verify_successor},
+    entry::{EntryKind, EntryMeta},
+    file::File,
+    history::{Fork, OpenChanges, choose_branch, fork_at, merge_fork, open_changes},
+    memory::Alarm,
+    slots::{Identity, SlotPayload},
+};
+use clatra_storage::{BlockFile, Place, disk::Disk, layout::ConfigName};
+
+use crate::{
+    Content, Dir, Edit, Error, Item, Notice, Problem, Storage, Why,
+    access::{configs, payload},
+    write::{check_parent, new_item},
+};
+
+/// What is not encrypted for the current epoch, see [`Storage::old_entries`].
+#[derive(Debug, Default)]
+pub struct OldEntries {
+    /// Readable, but under keys that a former member can know. See
+    /// [`Storage::reencrypt`].
+    pub past: Vec<(Dir, Item)>,
+    /// See [`Why::OtherBranch`] and [`Storage::adopt`].
+    pub other_branch: Vec<(Dir, Problem)>,
+    /// Written in a branch that was left by somebody who is not a member here.
+    /// Admit them with [`Storage::merge_fork`] and take it over, or discard it.
+    pub outsiders: Vec<(Dir, Problem)>,
+    /// Directories that could not be entered and entries waiting for a
+    /// decision or not readable now: what is in them is not known.
+    pub unread: usize,
+    /// Content of the files in `past`, to estimate the time.
+    pub bytes: u64,
+}
+
+impl<D: Disk, L: Disk> Storage<D, L> {
+    /// Takes branch `index` of [`Storage::fork`] and leaves the others. Only a
+    /// human may decide that. If this device is on another branch, it goes
+    /// back to the version before the fork and follows the chosen one: the
+    /// call is the human's consent to that too.
+    ///
+    /// `SignedByRevoked` if anything in that branch is signed by somebody whose
+    /// revocation this device has accepted, even if it is not shown: they can
+    /// still sign successors of old versions. Afterwards see [`Storage::open_changes`] and [`Storage::old_entries`].
+    pub fn choose_branch(&mut self, index: usize) -> Result<(), Error> {
+        self.finish_changes()?;
+        let fork = self.fork.clone().ok_or(Error::NotFound)?;
+        let branch = fork.branches.get(index).ok_or(Error::NotFound)?;
+        if fork.own != Some(index) {
+            let available = configs(self.changes.store())?;
+            let first = BTreeSet::from([branch.configs[0].hash()]);
+            let revoked = self.revoked();
+            let signers = subtree(&first, &available).into_iter().map(|c| c.signer);
+            if signers.into_iter().any(|s| revoked.contains(&s)) {
+                return Err(Error::SignedByRevoked);
+            }
+        }
+        let (device, config) = choose_branch(self.state.device(), &self.config, &fork, index)?;
+        if !self.move_to(config, device)? {
+            return Err(Error::ConfigDamaged);
+        }
+        self.refresh()
+    }
+
+    /// Changes of access made in a branch this device has left that the
+    /// configuration now does not have: who was added or removed there, and by
+    /// whom. Show them to a human, who decides with [`Storage::merge_fork`].
+    /// Nothing once the versions of that branch are removed.
+    pub fn open_changes(&self) -> Result<OpenChanges, Error> {
+        match self.left_fork()? {
+            Some(fork) => Ok(open_changes(&fork, &self.config)?),
+            None => Ok(OpenChanges {
+                additions: Vec::new(),
+                removals: Vec::new(),
+            }),
+        }
+    }
+
+    /// Starts a new epoch without the members in `remove`, then adds those in
+    /// `admit`, both out of [`Storage::open_changes`]. Do it after a branch
+    /// with another root was left, even with nothing to carry over: what was
+    /// written there is then taken over into an epoch that branch never knew.
+    ///
+    /// `MembersChanged` as for [`Storage::revoke`]. If this fails half way,
+    /// call [`Storage::open_changes`] again and go on with what is left.
+    pub fn merge_fork(&mut self, remove: &[[u8; 32]], admit: &[[u8; 32]]) -> Result<(), Error> {
+        self.settle_with_same_members()?;
+        let fork = self.left_fork()?.ok_or(Error::NotFound)?;
+        let (versions, _) = merge_fork(&fork, &self.config, &self.me, remove, admit)?;
+        for next in &versions {
+            self.publish(next)?;
+        }
+        Ok(())
+    }
+
+    /// Walks the whole tree for entries that are not encrypted for the
+    /// current epoch, and counts what it cannot look into. It reads every
+    /// directory, so it takes a while. Of the
+    /// entries of one file in a branch left only the newest is listed: the
+    /// others are traces of a move and hide once it is taken over.
+    pub fn old_entries(&mut self) -> Result<OldEntries, Error> {
+        let mut found = OldEntries::default();
+        let mut dirs = vec![self.root()];
+        let mut seen = BTreeSet::new();
+        let mut other = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            if !seen.insert(*dir.id()) {
+                continue;
+            }
+            let listing = self.list(&dir)?;
+            for item in listing.items {
+                if item.meta.kind() == EntryKind::Directory {
+                    match self.enter(&dir, &item) {
+                        Ok(inner) => dirs.push(inner),
+                        Err(_) => found.unread += 1,
+                    }
+                }
+                if item.entry.header.epoch < self.config.epoch {
+                    if item.meta.kind() == EntryKind::File {
+                        found.bytes += item.entry.header.plain_len;
+                    }
+                    found.past.push((dir.clone(), item));
+                }
+            }
+            for problem in listing.problems {
+                match problem.why {
+                    Why::OtherBranch => {
+                        let key = self.version_of(&dir, &problem);
+                        other.push((key, dir.clone(), problem));
+                    }
+                    Why::Alarm(_)
+                    | Why::FormerMember { .. }
+                    | Why::NewerConfig
+                    | Why::Io(_)
+                    | Why::NotHere => found.unread += 1,
+                    Why::Invalid(_) if self.is_in_branch(&dir, &problem) => {
+                        found.outsiders.push((dir.clone(), problem));
+                    }
+                    Why::Invalid(_) | Why::Foreign => {}
+                }
+            }
+        }
+        // The newest first, then one per file.
+        other.sort_by_key(|(key, ..)| key.map(|(id, version)| (id, std::cmp::Reverse(version))));
+        let mut files = BTreeSet::new();
+        for (key, dir, problem) in other {
+            if key.is_none_or(|(id, _)| files.insert(id)) {
+                found.other_branch.push((dir, problem));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Encrypts an entry of a past epoch again under a new key of the current
+    /// one. A file is written anew, see [`Storage::commit`] for `max_bytes`;
+    /// it keeps its time.
+    pub fn reencrypt(&mut self, dir: &Dir, item: &Item, max_bytes: u64) -> Result<Item, Error> {
+        if item.entry.header.epoch == self.config.epoch {
+            return Ok(item.clone());
+        }
+        if let EntryMeta::File { mtime_ms, .. } = item.meta {
+            let mut edit = self.edit_file(dir, item)?;
+            return self.commit(&mut edit, mtime_ms, max_bytes);
+        }
+        check_parent(dir, item)?;
+        self.finish_changes()?;
+        let file_id = item.entry.header.file_id;
+        self.check_current(&file_id, &item.hash)?;
+        let (enc_name, _) = self.disk_name(dir, &item.name)?;
+        let target = self.target_at(&file_id, dir, &enc_name, 0);
+        let entry = reseal(&target, &item.entry, &item.meta)?;
+        let meta = item.meta.clone();
+        self.put_in_place(dir, &item.disk_name, &item.name, item.hash, entry, meta)
+    }
+
+    /// Takes over an entry written in a branch that was left, see
+    /// [`Why::OtherBranch`]: encrypts it for the current epoch. A file is
+    /// written anew, see [`Storage::commit`] for `max_bytes`. The content of a
+    /// directory shows up as further such entries.
+    ///
+    /// `Changed` if the entry is not the one shown any more, `Alarm` if this
+    /// device knows a newer state of it, and `Unsettled` if its epoch is newer
+    /// than the current one: start a new epoch with [`Storage::merge_fork`].
+    pub fn adopt(&mut self, dir: &Dir, problem: &Problem, max_bytes: u64) -> Result<Item, Error> {
+        self.finish_changes()?;
+        let bytes = self
+            .changes
+            .store()
+            .read_entry(dir.id(), &problem.disk_name)?;
+        let ((entry, name, meta, hash), index) =
+            self.open_other(dir, &problem.disk_name, &bytes)?;
+        if problem.hash != Some(hash) {
+            return Err(clatra_storage::Error::Changed.into());
+        }
+        if entry.header.epoch > self.config.epoch {
+            return Err(Error::Unsettled);
+        }
+        // As for any entry: a name used before is shown, nothing more.
+        match self.state.memory().check(&entry, &meta) {
+            Ok(()) => {}
+            Err(Alarm::Reused) => self.notices.push(Notice::Reused {
+                dir: dir.clone(),
+                name: name.clone(),
+            }),
+            Err(alarm) => return Err(Error::Alarm(alarm)),
+        }
+        let file_id = entry.header.file_id;
+        let (enc_name, _) = self.disk_name(dir, &name)?;
+        let EntryMeta::File { mtime_ms, .. } = meta else {
+            let target = self.target_at(&file_id, dir, &enc_name, 0);
+            let new = reseal(&target, &entry, &meta)?;
+            return self.put_in_place(dir, &problem.disk_name, &name, hash, new, meta);
+        };
+        let (config, me) = &self.branches[index];
+        let file = File::open(config, &me.root, &entry)?;
+        let content = Content {
+            file,
+            blocks: BlockFile {
+                file_id,
+                sealed_len: self.sealed_len()?,
+            },
+            plain_len: entry.header.plain_len,
+        };
+        let mut edit = Edit {
+            content,
+            dir: dir.clone(),
+            name,
+            enc_name,
+            disk_name: problem.disk_name.clone(),
+            current: Some(hash),
+            version: entry.header.version,
+        };
+        // So that the commit finds it in effect, as it is.
+        self.state.accept(&entry, &meta);
+        self.commit(&mut edit, mtime_ms, max_bytes)
+    }
+
+    /// Deletes the versions of the branches this device has left, the last
+    /// ones first, so that what is left never looks like a gap. Only when no
+    /// fork waits and nothing written there is left to take over, see
+    /// [`Storage::old_entries`]: `NotEmpty` otherwise, also while anything
+    /// there could not be looked into. A device still on such
+    /// a branch can no longer open the storage, so ask first whether all of
+    /// them have moved. Returns how many versions were deleted.
+    pub fn remove_left_branches(&mut self) -> Result<usize, Error> {
+        self.settle()?;
+        let old = self.old_entries()?;
+        if !old.other_branch.is_empty() || !old.outsiders.is_empty() || old.unread > 0 {
+            return Err(Error::NotEmpty);
+        }
+        let available = configs(self.changes.store())?;
+        let mut left = left_versions(&self.state.device().rejected, &available);
+        left.sort_by_key(|c| std::cmp::Reverse(c.seq));
+        let store = self.changes.store();
+        for config in &left {
+            store.remove_config(&ConfigName::new(config.seq, &config.hash()))?;
+        }
+        self.refresh()?;
+        Ok(left.len())
+    }
+
+    /// The file and version of an entry of a branch left.
+    fn version_of(&self, dir: &Dir, problem: &Problem) -> Option<([u8; 16], u64)> {
+        let store = self.changes.store();
+        let bytes = store.read_entry(dir.id(), &problem.disk_name).ok()?;
+        let ((entry, ..), _) = self.open_other(dir, &problem.disk_name, &bytes).ok()?;
+        Some((entry.header.file_id, entry.header.version))
+    }
+
+    /// Whether an entry opens with a version of a branch left.
+    fn is_in_branch(&self, dir: &Dir, problem: &Problem) -> bool {
+        let store = self.changes.store();
+        let Ok(bytes) = store.read_entry(dir.id(), &problem.disk_name) else {
+            return false;
+        };
+        self.open_in_branch(dir, &problem.disk_name, &bytes).is_ok()
+    }
+
+    /// Members this device has accepted the revocation of.
+    fn revoked(&self) -> BTreeSet<[u8; 32]> {
+        let members: BTreeSet<_> = self.config.members.iter().map(|m| m.id()).collect();
+        let former = self.former.keys().copied();
+        former.filter(|id| !members.contains(id)).collect()
+    }
+
+    /// The versions of the branches left that this person can open.
+    pub(crate) fn open_branches(&self, available: &[Config]) -> Vec<(Config, SlotPayload)> {
+        let left = left_versions(&self.state.device().rejected, available);
+        let open = |config: &Config| {
+            let identity = Identity::from_seed(&self.me.identity.seed());
+            let me = payload(config, identity).ok()?;
+            config.open(&me).ok()?;
+            Some((config.clone(), me))
+        };
+        left.into_iter().filter_map(open).collect()
+    }
+
+    /// The fork of the latest branch this device has left, made again from the
+    /// versions in the storage. `ConfigDamaged` if that branch is there, but
+    /// the fork cannot be made again: nothing must look decided then.
+    fn left_fork(&self) -> Result<Option<Fork>, Error> {
+        let available = configs(self.changes.store())?;
+        let by_hash: BTreeMap<_, _> = available.iter().map(|c| (c.hash(), c)).collect();
+        let rejected = &self.state.device().rejected;
+        // Only a branch off the way to the current version: one rejected
+        // inside a branch that was left later is no longer a choice here.
+        let mut path = BTreeSet::new();
+        let mut config = Some(&self.config);
+        while let Some(c) = config {
+            path.insert(c.hash());
+            config = c.prev_hash.and_then(|h| by_hash.get(&h).copied());
+        }
+        let left = rejected.keys().filter_map(|hash| by_hash.get(hash));
+        let left = left.filter(|c| c.prev_hash.is_some_and(|h| path.contains(&h)));
+        let Some(first) = left.max_by_key(|c| c.seq) else {
+            return Ok(None);
+        };
+        let ancestor = first.prev_hash.and_then(|h| by_hash.get(&h));
+        let ancestor = ancestor.ok_or(Error::ConfigDamaged)?;
+        fork_at(ancestor, &self.config, &available).map_err(|_| Error::ConfigDamaged)
+    }
+
+    fn put_in_place(
+        &mut self,
+        dir: &Dir,
+        disk_name: &str,
+        name: &str,
+        hash: [u8; 32],
+        entry: clatra_core::entry::EntryFile,
+        meta: EntryMeta,
+    ) -> Result<Item, Error> {
+        self.state.reserve(&entry)?;
+        let place = Place {
+            dir_id: *dir.id(),
+            name: disk_name,
+            current: Some(hash),
+            file_id: entry.header.file_id,
+        };
+        let bytes = entry.encode();
+        self.changes.put(&place, &bytes)?;
+        self.remember(&entry, &meta)?;
+        Ok(new_item(name, disk_name.into(), entry, meta, &bytes))
+    }
+}
+
+/// The versions that follow a branch this device has left, each a valid
+/// successor of the one before it.
+fn left_versions<'a>(rejected: &Rejected, available: &'a [Config]) -> Vec<&'a Config> {
+    subtree(&rejected.keys().copied().collect(), available)
+}
+
+/// The versions with these hashes and what follows them, each a valid
+/// successor of the one before it, in order.
+fn subtree<'a>(first: &BTreeSet<[u8; 32]>, available: &'a [Config]) -> Vec<&'a Config> {
+    let by_hash: BTreeMap<_, _> = available.iter().map(|c| (c.hash(), c)).collect();
+    let mut sorted: Vec<_> = by_hash.values().copied().collect();
+    sorted.sort_by_key(|c| c.seq);
+    let mut left = BTreeSet::new();
+    let mut found = Vec::new();
+    for config in sorted {
+        let Some(prev) = config.prev_hash else {
+            continue;
+        };
+        let hash = config.hash();
+        let is_left = first.contains(&hash) || left.contains(&prev);
+        let parent = by_hash.get(&prev);
+        if is_left && parent.is_some_and(|p| verify_successor(p, config).is_ok()) {
+            left.insert(hash);
+            found.push(config);
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use clatra_core::{config::rotate, types::FormatError};
+
+    use super::*;
+    use crate::testing::{Person, Test, World, put_config};
+
+    fn write(s: &mut Test<'_>, dir: &Dir, name: &str, content: &[u8]) {
+        let mut edit = match s.get(dir, name) {
+            Ok(item) => s.edit_file(dir, &item).unwrap(),
+            Err(_) => s.create_file(dir, name).unwrap(),
+        };
+        s.write(&mut edit, 0, content).unwrap();
+        s.commit(&mut edit, 7, u64::MAX).unwrap();
+    }
+
+    fn read(s: &mut Test<'_>, dir: &Dir, name: &str) -> Vec<u8> {
+        let item = s.get(dir, name).unwrap();
+        let content = s.open_file(&item).unwrap();
+        s.read(&content, 0, 100).unwrap()
+    }
+
+    fn branch_of(s: &Test<'_>, config: &Config) -> usize {
+        let fork = s.fork().expect("a fork");
+        let hash = config.hash();
+        let first = |b: &clatra_core::history::Branch| b.configs[0].hash();
+        fork.branches.iter().position(|b| first(b) == hash).unwrap()
+    }
+
+    fn whys(s: &mut Test<'_>, dir: &Dir) -> Vec<String> {
+        let problems = s.list(dir).unwrap().problems;
+        problems.iter().map(|p| format!("{:?}", p.why)).collect()
+    }
+
+    #[test]
+    fn left_branch_is_merged_and_its_entries_taken_over() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        drop(carol.join(&world, &mut a));
+        b.refresh().unwrap();
+
+        // At the same moment Alice removes Carol and Bob starts a new epoch.
+        let base = a.config().clone();
+        let (by_a, _) = rotate(&base, &a.me, &[carol.id()]).unwrap();
+        let (by_b, _) = rotate(&base, &b.me, &[]).unwrap();
+        put_config(&world, &by_b);
+        b.refresh().unwrap();
+        assert_eq!(b.config().hash(), by_b.hash());
+        write(&mut b, &root, "by bob", b"1");
+        let dir = b.create_dir(&root, "dir", 5).unwrap();
+        let dir = b.enter(&root, &dir).unwrap();
+        write(&mut b, &dir, "inner", b"2");
+        put_config(&world, &by_a);
+
+        a.refresh().unwrap();
+        assert!(a.fork().unwrap().automatic.is_none());
+        a.choose_branch(branch_of(&a, &by_a)).unwrap();
+        assert!(a.fork().is_none());
+        assert_eq!(a.config().hash(), by_a.hash());
+        assert_eq!(whys(&mut a, &root), ["OtherBranch", "OtherBranch"]);
+        assert!(matches!(a.get(&root, "by bob"), Err(Error::OtherBranch)));
+
+        // Bob goes back to the version before the fork.
+        b.refresh().unwrap();
+        let own = b.fork().unwrap().own;
+        assert_eq!(own, Some(branch_of(&b, &by_b)));
+        b.choose_branch(branch_of(&b, &by_a)).unwrap();
+        assert_eq!(b.config().hash(), by_a.hash());
+
+        // Carol's removal is in the chosen branch already.
+        let open = a.open_changes().unwrap();
+        assert!(open.additions.is_empty() && open.removals.is_empty());
+        assert!(matches!(a.remove_left_branches(), Err(Error::NotEmpty)));
+        a.merge_fork(&[], &[]).unwrap();
+        assert_eq!(a.config().epoch, 2);
+
+        let old = a.old_entries().unwrap();
+        assert_eq!(old.other_branch.len(), 2);
+        for (dir, problem) in &old.other_branch {
+            a.adopt(dir, problem, u64::MAX).unwrap();
+        }
+        let old = a.old_entries().unwrap();
+        assert_eq!(old.other_branch.len(), 1);
+        let (inner_dir, problem) = &old.other_branch[0];
+        a.adopt(inner_dir, problem, u64::MAX).unwrap();
+        assert_eq!(read(&mut a, &root, "by bob"), b"1");
+        assert_eq!(read(&mut a, &dir, "inner"), b"2");
+        let item = a.get(&root, "by bob").unwrap();
+        assert_eq!(item.entry.header.epoch, 2);
+        assert!(matches!(item.meta, EntryMeta::File { mtime_ms: 7, .. }));
+        let old = a.old_entries().unwrap();
+        assert!(old.other_branch.is_empty() && old.past.is_empty());
+
+        assert_eq!(a.remove_left_branches().unwrap(), 1);
+        assert_eq!(a.remove_left_branches().unwrap(), 0);
+        b.refresh().unwrap();
+        assert_eq!(read(&mut b, &dir, "inner"), b"2");
+        assert!(b.list(&root).unwrap().problems.is_empty());
+    }
+
+    #[test]
+    fn branch_signed_by_a_revoked_member_is_not_offered() {
+        let (world, carol) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut c = carol.join(&world, &mut a);
+        let base = a.config().clone();
+        let (by_c, _) = rotate(&base, &c.me, &[]).unwrap();
+        a.revoke(&[carol.id()]).unwrap();
+        put_config(&world, &by_c);
+        c.refresh().unwrap();
+        write(&mut c, &root, "by carol", b"!");
+        a.refresh().unwrap();
+        assert!(a.fork().is_none());
+        assert_eq!(a.config().members.len(), 1);
+        assert!(a.branches.is_empty());
+        assert!(a.old_entries().unwrap().other_branch.is_empty());
+        assert!(a.open_changes().unwrap().removals.is_empty());
+    }
+
+    #[test]
+    fn entries_of_a_past_epoch_are_encrypted_again() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        write(&mut a, &root, "file", b"content");
+        let dir = a.create_dir(&root, "dir", 3).unwrap();
+        a.create_link(&root, "link", "file", 4).unwrap();
+        let inner = a.enter(&root, &dir).unwrap();
+        write(&mut a, &inner, "inner", b"x");
+        drop(bob.join(&world, &mut a));
+        a.revoke(&[bob.id()]).unwrap();
+
+        let old = a.old_entries().unwrap();
+        assert_eq!(old.past.len(), 4);
+        assert_eq!(old.bytes, 8);
+        for (dir, item) in &old.past {
+            let new = a.reencrypt(dir, item, u64::MAX).unwrap();
+            assert_eq!(new.entry.header.epoch, 1);
+            assert_eq!(new.entry.header.file_id, item.entry.header.file_id);
+            assert_eq!(new.meta, item.meta);
+            // Nothing to do any more.
+            assert_eq!(a.reencrypt(dir, &new, 0).unwrap().hash, new.hash);
+        }
+        assert!(a.old_entries().unwrap().past.is_empty());
+        assert_eq!(read(&mut a, &root, "file"), b"content");
+        assert_eq!(read(&mut a, &inner, "inner"), b"x");
+        // What was shown before is no longer in effect.
+        for (dir, item) in &old.past {
+            let result = a.reencrypt(dir, item, u64::MAX);
+            let is_changed = matches!(result, Err(Error::Storage(clatra_storage::Error::Changed)));
+            assert!(is_changed, "{:?}: {result:?}", item.meta);
+            // Also if the old header is put back: this device knows better.
+            let store = clatra_storage::Store::new(&world.disk);
+            let bytes = item.entry.encode();
+            store.put_entry(dir.id(), &item.disk_name, &bytes).unwrap();
+            let result = a.reencrypt(dir, item, u64::MAX);
+            let is_changed = matches!(result, Err(Error::Storage(clatra_storage::Error::Changed)));
+            assert!(is_changed, "{:?}: {result:?}", item.meta);
+        }
+    }
+
+    #[test]
+    fn entry_changed_since_it_was_shown_is_not_taken_over() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        let base = a.config().clone();
+        let (by_a, _) = rotate(&base, &a.me, &[]).unwrap();
+        let (by_b, _) = rotate(&base, &b.me, &[]).unwrap();
+        put_config(&world, &by_b);
+        b.refresh().unwrap();
+        write(&mut b, &root, "x", b"1");
+        put_config(&world, &by_a);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &by_a)).unwrap();
+        let old = a.old_entries().unwrap();
+        write(&mut b, &root, "x", b"2");
+        let (dir, problem) = &old.other_branch[0];
+        let result = a.adopt(dir, problem, u64::MAX);
+        assert!(matches!(
+            result,
+            Err(Error::Storage(clatra_storage::Error::Changed))
+        ));
+        let result = a.adopt(dir, problem, 0);
+        assert!(result.is_err());
+        let (dir, problem) = &a.old_entries().unwrap().other_branch[0];
+        assert!(matches!(
+            a.adopt(dir, problem, 0),
+            Err(Error::TooLarge { .. })
+        ));
+        a.adopt(dir, problem, u64::MAX).unwrap();
+        assert_eq!(read(&mut a, &root, "x"), b"2");
+    }
+
+    #[test]
+    fn member_added_in_the_left_branch_is_carried_over_by_a_human() {
+        let (world, bob, dave) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        let base = a.config().clone();
+        let (by_a, _) = rotate(&base, &a.me, &[]).unwrap();
+        let (by_b, _) = rotate(&base, &b.me, &[]).unwrap();
+        put_config(&world, &by_b);
+        b.refresh().unwrap();
+        let mut d = dave.join(&world, &mut b);
+        let last_of_b = b.config().clone();
+        write(&mut d, &root, "by dave", b"d");
+        write(&mut b, &root, "by bob", b"b");
+        put_config(&world, &by_a);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &by_a)).unwrap();
+
+        // Dave is no member here, so his entry is not taken over.
+        let mut whys = whys(&mut a, &root);
+        whys.sort();
+        assert_eq!(whys, ["Invalid(NotAMember)", "OtherBranch"]);
+        assert_eq!(a.old_entries().unwrap().other_branch.len(), 1);
+        let problems = a.list(&root).unwrap().problems;
+        let by_dave = problems.iter().find(|p| matches!(p.why, Why::Invalid(_)));
+        let result = a.adopt(&root, by_dave.unwrap(), u64::MAX);
+        assert!(
+            matches!(result, Err(Error::Format(FormatError::NotAMember))),
+            "{result:?}"
+        );
+        let open = a.open_changes().unwrap();
+        assert!(open.removals.is_empty());
+        let added: Vec<_> = open.additions.iter().map(|c| c.member.id()).collect();
+        assert_eq!(added, [dave.id()]);
+        assert_eq!(open.additions[0].signers, [bob.id()]);
+        assert!(!open.additions[0].disputed);
+
+        a.merge_fork(&[], &[dave.id()]).unwrap();
+        assert!(a.config().members.iter().any(|m| m.id() == dave.id()));
+        assert!(a.open_changes().unwrap().additions.is_empty());
+        let old = a.old_entries().unwrap();
+        assert_eq!(old.other_branch.len(), 2);
+        for (dir, problem) in &old.other_branch {
+            a.adopt(dir, problem, u64::MAX).unwrap();
+        }
+        assert_eq!(read(&mut a, &root, "by dave"), b"d");
+        assert_eq!(read(&mut a, &root, "by bob"), b"b");
+
+        // The last version goes first, so that an interruption leaves no gap.
+        let store = clatra_storage::Store::new(&world.disk);
+        let has = |c: &Config| {
+            let names = store.configs().unwrap().items;
+            names.contains(&ConfigName::new(c.seq, &c.hash()))
+        };
+        for step in 0.. {
+            world
+                .disk
+                .fail_after(step, clatra_storage::testing::Fault::Once);
+            let result = a.remove_left_branches();
+            assert!(has(&by_b) || !has(&last_of_b), "step {step}");
+            if let Ok(count) = result {
+                assert!(count > 0 && !has(&by_b) && !has(&last_of_b));
+                break;
+            }
+        }
+        world.disk.resume();
+    }
+
+    #[test]
+    fn newer_epoch_of_the_left_branch_waits_for_one_here() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        let base = a.config().clone();
+        let (by_a, _) = rotate(&base, &a.me, &[]).unwrap();
+        let (by_b, _) = rotate(&base, &b.me, &[]).unwrap();
+        put_config(&world, &by_b);
+        b.refresh().unwrap();
+        let (again, _) = rotate(b.config(), &b.me, &[]).unwrap();
+        put_config(&world, &again);
+        b.refresh().unwrap();
+        assert_eq!(b.config().epoch, 2);
+        write(&mut b, &root, "x", b"2");
+        put_config(&world, &by_a);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &by_a)).unwrap();
+        assert_eq!(a.config().epoch, 1);
+
+        let old = a.old_entries().unwrap();
+        let (dir, problem) = &old.other_branch[0];
+        assert!(matches!(
+            a.adopt(dir, problem, u64::MAX),
+            Err(Error::Unsettled)
+        ));
+        a.merge_fork(&[], &[]).unwrap();
+        a.adopt(dir, problem, u64::MAX).unwrap();
+        assert_eq!(read(&mut a, &root, "x"), b"2");
+    }
+
+    #[test]
+    fn old_entry_of_the_left_branch_is_an_alarm_or_a_trace() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        let base = a.config().clone();
+        let (by_a, _) = rotate(&base, &a.me, &[]).unwrap();
+        let (by_b, _) = rotate(&base, &b.me, &[]).unwrap();
+        put_config(&world, &by_b);
+        b.refresh().unwrap();
+        write(&mut b, &root, "x", b"1");
+        let first = b.get(&root, "x").unwrap();
+        let moved = b.rename(&root, &first, &root, "y", 1).unwrap();
+        // An interrupted move left the old header behind.
+        let store = clatra_storage::Store::new(&world.disk);
+        let put_back = |item: &Item| {
+            let bytes = item.entry.encode();
+            store.put_entry(root.id(), &item.disk_name, &bytes).unwrap();
+        };
+        put_back(&first);
+        write(&mut b, &root, "y", b"2");
+        put_config(&world, &by_a);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &by_a)).unwrap();
+
+        // Only the newest entry of the file is offered, the trace then hides.
+        let found = a.old_entries().unwrap().other_branch;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.name.as_deref(), Some("y"));
+        a.adopt(&found[0].0, &found[0].1, u64::MAX).unwrap();
+        assert!(a.list(&root).unwrap().problems.is_empty());
+        assert_eq!(read(&mut a, &root, "y"), b"2");
+
+        // An older one put back is a rollback, and is not taken over.
+        put_back(&moved);
+        // The trace of the move is no longer hidden either: its newer entry is
+        // not what it was.
+        let mut whys = whys(&mut a, &root);
+        whys.sort();
+        assert_eq!(whys, ["Alarm(Leftover)", "Alarm(Rollback)"]);
+        let problems = a.list(&root).unwrap().problems;
+        let rollback = problems.iter().find(|p| p.name.as_deref() == Some("y"));
+        let result = a.adopt(&root, rollback.unwrap(), u64::MAX);
+        assert!(matches!(result, Err(Error::Alarm(_))), "{result:?}");
+        assert!(a.old_entries().unwrap().other_branch.is_empty());
+    }
+
+    #[test]
+    fn versions_after_a_left_branch_have_to_be_valid_successors() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let b = bob.join(&world, &mut a);
+        let base = a.config().clone();
+        let (by_b, root) = rotate(&base, &b.me, &[]).unwrap();
+        let me = SlotPayload {
+            root,
+            identity: Identity::from_seed(&b.me.identity.seed()),
+        };
+        let (mut garbage, _) = rotate(&by_b, &me, &[]).unwrap();
+        garbage.signer = [9; 32];
+        let (fine, _) = rotate(&by_b, &me, &[]).unwrap();
+        let rejected = Rejected::from([(by_b.hash(), BTreeSet::new())]);
+        let available = [base.clone(), by_b.clone(), garbage, fine.clone()];
+        let left = left_versions(&rejected, &available);
+        let hashes: Vec<_> = left.iter().map(|c| c.hash()).collect();
+        assert_eq!(hashes, [by_b.hash(), fine.hash()]);
+    }
+
+    fn removals(s: &Test<'_>) -> Vec<[u8; 32]> {
+        let open = s.open_changes().unwrap();
+        open.removals.iter().map(|c| c.member.id()).collect()
+    }
+
+    #[test]
+    fn open_changes_stay_when_a_revoked_member_signs_an_older_version() {
+        let (world, bob, carol, dave) = (World::new(), Person::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let mut b = bob.join(&world, &mut a);
+        let c = carol.join(&world, &mut a);
+        let before = a.config().clone();
+        drop(dave.join(&world, &mut a));
+        b.refresh().unwrap();
+        let base = a.config().clone();
+        let (by_a, _) = rotate(&base, &a.me, &[carol.id()]).unwrap();
+        let (by_b, _) = rotate(&base, &b.me, &[dave.id()]).unwrap();
+        put_config(&world, &by_b);
+        put_config(&world, &by_a);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &by_a)).unwrap();
+        assert_eq!(removals(&a), [dave.id()]);
+
+        // Carol, revoked by now, signs a successor of a version from before.
+        let (by_c, _) = rotate(&before, &c.me, &[]).unwrap();
+        put_config(&world, &by_c);
+        // And one of the ancestor: shown, but disputed.
+        let (at_base, _) = rotate(&base, &c.me, &[bob.id()]).unwrap();
+        put_config(&world, &at_base);
+        a.refresh().unwrap();
+        assert!(a.fork().is_none());
+        assert_eq!(a.config().hash(), by_a.hash());
+        let open = a.open_changes().unwrap();
+        let removal = |id| open.removals.iter().find(|c| c.member.id() == id).unwrap();
+        // Whom a version in the fork removed, their changes are in doubt too.
+        assert!(removal(dave.id()).disputed);
+        assert!(removal(bob.id()).disputed);
+        assert_eq!(open.removals.len(), 2);
+        a.merge_fork(&[dave.id()], &[]).unwrap();
+        assert!(a.config().members.iter().all(|m| m.id() != dave.id()));
+        assert_eq!(removals(&a), [bob.id()]);
+    }
+
+    #[test]
+    fn entry_at_a_name_used_before_is_taken_over() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        write(&mut a, &root, "x", b"old");
+        write(&mut a, &root, "x", b"old2");
+        let item = a.get(&root, "x").unwrap();
+        a.remove(&root, &item).unwrap();
+        let base = a.config().clone();
+        let (by_a, _) = rotate(&base, &a.me, &[]).unwrap();
+        let (by_b, _) = rotate(&base, &b.me, &[]).unwrap();
+        put_config(&world, &by_b);
+        b.refresh().unwrap();
+        write(&mut b, &root, "x", b"new");
+        put_config(&world, &by_a);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &by_a)).unwrap();
+        a.merge_fork(&[], &[]).unwrap();
+        let old = a.old_entries().unwrap();
+        assert_eq!(old.other_branch.len(), 1);
+        let (dir, problem) = &old.other_branch[0];
+        a.adopt(dir, problem, u64::MAX).unwrap();
+        let notices = a.take_notices();
+        assert!(
+            notices.iter().any(|n| matches!(n, Notice::Reused { .. })),
+            "{notices:?}"
+        );
+        assert_eq!(read(&mut a, &root, "x"), b"new");
+        assert!(a.remove_left_branches().unwrap() > 0);
+    }
+
+    #[test]
+    fn left_branch_stays_while_anything_there_is_not_taken_over() {
+        let (world, bob, dave) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        let base = a.config().clone();
+        let (by_a, _) = rotate(&base, &a.me, &[]).unwrap();
+        let (by_b, _) = rotate(&base, &b.me, &[]).unwrap();
+        put_config(&world, &by_b);
+        b.refresh().unwrap();
+        let mut d = dave.join(&world, &mut b);
+        let dir = d.create_dir(&root, "dir", 5).unwrap();
+        let dir = d.enter(&root, &dir).unwrap();
+        b.list(&root).unwrap();
+        write(&mut b, &dir, "by bob", b"2");
+        put_config(&world, &by_a);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &by_a)).unwrap();
+
+        // Bob's file is in a directory made by Dave, who is no member here.
+        let old = a.old_entries().unwrap();
+        assert!(old.other_branch.is_empty());
+        assert_eq!(old.outsiders.len(), 1);
+        assert!(matches!(a.remove_left_branches(), Err(Error::NotEmpty)));
+        a.merge_fork(&[], &[dave.id()]).unwrap();
+        let old = a.old_entries().unwrap();
+        let (dir, problem) = &old.other_branch[0];
+        let taken = a.adopt(dir, problem, u64::MAX).unwrap();
+        let inner = a.enter(&root, &taken).unwrap();
+        let old = a.old_entries().unwrap();
+        let (dir, problem) = &old.other_branch[0];
+        a.adopt(dir, problem, u64::MAX).unwrap();
+        assert_eq!(read(&mut a, &inner, "by bob"), b"2");
+        assert!(a.remove_left_branches().unwrap() > 0);
+    }
+
+    #[test]
+    fn branch_with_a_hidden_version_by_a_revoked_member_is_refused() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let b = bob.join(&world, &mut a);
+        let c = carol.join(&world, &mut a);
+        let base = a.config().clone();
+        let (by_b, root) = rotate(&base, &b.me, &[]).unwrap();
+        a.revoke(&[carol.id()]).unwrap();
+        put_config(&world, &by_b);
+        let carol_there = SlotPayload {
+            root,
+            identity: Identity::from_seed(&c.me.identity.seed()),
+        };
+        let (by_c, _) = rotate(&by_b, &carol_there, &[a.me.identity.id()]).unwrap();
+        put_config(&world, &by_c);
+        a.refresh().unwrap();
+        let fork = a.fork().unwrap().clone();
+        let index = branch_of(&a, &by_b);
+        // Shown: one version by Bob that removes nobody.
+        assert_eq!(fork.branches[index].configs.len(), 1);
+        let own = a.config().hash();
+        assert!(matches!(
+            a.choose_branch(index),
+            Err(Error::SignedByRevoked)
+        ));
+        assert_eq!(a.config().hash(), own);
+        a.choose_branch(fork.own.unwrap()).unwrap();
+        assert_eq!(a.config().hash(), own);
+    }
+
+    #[test]
+    fn own_branch_signed_by_a_member_revoked_later_keeps_the_open_changes() {
+        let (world, bob, carol, dave) = (World::new(), Person::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let b = bob.join(&world, &mut a);
+        let mut c = carol.join(&world, &mut a);
+        drop(dave.join(&world, &mut a));
+        c.refresh().unwrap();
+        let base = a.config().clone();
+        let (by_a, root) = rotate(&base, &a.me, &[]).unwrap();
+        let (by_b, _) = rotate(&base, &b.me, &[dave.id()]).unwrap();
+        put_config(&world, &by_a);
+        c.refresh().unwrap();
+        // Carol goes on in Alice's branch, then Alice revokes her.
+        let carol_there = SlotPayload {
+            root,
+            identity: Identity::from_seed(&c.me.identity.seed()),
+        };
+        let (by_c, _) = rotate(&by_a, &carol_there, &[]).unwrap();
+        put_config(&world, &by_c);
+        a.refresh().unwrap();
+        assert_eq!(a.config().hash(), by_c.hash());
+        a.revoke(&[carol.id()]).unwrap();
+        put_config(&world, &by_b);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &by_a)).unwrap();
+        assert_eq!(removals(&a), [dave.id()]);
+    }
+
+    #[test]
+    fn open_changes_stay_when_the_signer_of_the_chosen_branch_is_revoked() {
+        let (world, bob, carol, dave) = (World::new(), Person::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let b = bob.join(&world, &mut a);
+        let c = carol.join(&world, &mut a);
+        drop(dave.join(&world, &mut a));
+        let base = a.config().clone();
+        let (by_c, _) = rotate(&base, &c.me, &[]).unwrap();
+        let (by_b, _) = rotate(&base, &b.me, &[dave.id()]).unwrap();
+        put_config(&world, &by_c);
+        put_config(&world, &by_b);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &by_c)).unwrap();
+        assert_eq!(removals(&a), [dave.id()]);
+        a.revoke(&[carol.id()]).unwrap();
+        assert_eq!(removals(&a), [dave.id()]);
+        a.merge_fork(&[dave.id()], &[]).unwrap();
+        assert!(removals(&a).is_empty());
+    }
+
+    #[test]
+    fn open_changes_after_going_back_over_a_second_fork() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let mut b = bob.join(&world, &mut a);
+        let c = carol.join(&world, &mut a);
+        let base = a.config().clone();
+        let (a0, root) = rotate(&base, &a.me, &[]).unwrap();
+        let (b0, _) = rotate(&base, &b.me, &[]).unwrap();
+        put_config(&world, &a0);
+        put_config(&world, &b0);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &a0)).unwrap();
+
+        // A second fork, in the branch chosen.
+        let carol_there = SlotPayload {
+            root,
+            identity: Identity::from_seed(&c.me.identity.seed()),
+        };
+        let (a1, _) = rotate(&a0, &a.me, &[]).unwrap();
+        let (c1, _) = rotate(&a0, &carol_there, &[]).unwrap();
+        put_config(&world, &a1);
+        put_config(&world, &c1);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &a1)).unwrap();
+
+        // Bob's branch gets a new epoch, so the first fork is shown again, and
+        // this time the human takes Bob's branch.
+        b.refresh().unwrap();
+        b.choose_branch(branch_of(&b, &b0)).unwrap();
+        let (b1, _) = rotate(b.config(), &b.me, &[]).unwrap();
+        put_config(&world, &b1);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &b0)).unwrap();
+        assert_eq!(a.config().hash(), b1.hash());
+        a.open_changes().unwrap();
+        a.merge_fork(&[], &[]).unwrap();
+    }
+}
