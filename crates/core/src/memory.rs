@@ -17,6 +17,10 @@ use crate::{
 
 const MEMORY_VERSION: u8 = 1;
 
+/// Largest plausible growth of a version between two sightings. Without a limit
+/// a member could use up all versions of a file with a single entry.
+const MAX_STEP: u64 = 1 << 32;
+
 /// Why an entry found in the storage must not be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alarm {
@@ -27,6 +31,12 @@ pub enum Alarm {
     /// Older entry of a file whose newer entry is at another place, as after
     /// an interrupted move. Hide it; warn only if the newer one is gone.
     Leftover,
+    /// The name is free now, but a newer entry was seen there before. Usually
+    /// another device made the file without having seen the earlier one, as
+    /// with lock files; it can also be an old file put back. There is nothing
+    /// to choose from: use the entry after [`EntryMemory::accept`] and leave
+    /// the user a notice.
+    Reused,
 }
 
 /// Directory id and hash of the encrypted name.
@@ -79,18 +89,24 @@ impl EntryMemory {
                 return Err(Alarm::Conflict);
             }
         }
-        // Otherwise somebody could put back a file from before the current one
-        // was saved under this name, if this device has never seen it.
-        let moved_here = self
-            .records
-            .get(&id)
-            .is_none_or(|k| k.place != record.place);
-        if moved_here && record.version <= self.version_at(&record.place.0, &record.place.1) {
+        let known = self.records.get(&id);
+        let at_place = self.version_at(&record.place.0, &record.place.1);
+        let latest = known.map_or(at_place, |k| k.version.max(at_place));
+        if record.version.saturating_sub(latest) > MAX_STEP {
             return Err(Alarm::Conflict);
         }
         let owner = record.dir_id.and_then(|dir| self.directories.get(&dir));
         if owner.is_some_and(|owner| *owner != id) {
             return Err(Alarm::Conflict);
+        }
+        // Otherwise somebody could put back a file from before the current one
+        // was saved under this name, if this device has never seen it.
+        let occupant = self.places.get(&record.place);
+        if occupant != Some(&id) && record.version <= at_place {
+            return Err(match occupant {
+                Some(_) => Alarm::Conflict,
+                None => Alarm::Reused,
+            });
         }
         self.remember(id, record);
         Ok(())
@@ -461,7 +477,7 @@ mod tests {
         assert_eq!(memory.observe(&saves[2], &FILE), Ok(()));
         // Also after this device has deleted the file.
         memory.removed(&[3; 16]);
-        assert_eq!(memory.observe(&saves[0], &FILE), Err(Alarm::Conflict));
+        assert_eq!(memory.observe(&saves[0], &FILE), Err(Alarm::Reused));
         assert_eq!(memory.version_at(&[1; 16], &[1; 32]), 3);
         assert_eq!(memory.observe(&entry(4, 4, 1), &FILE), Ok(()));
         let decoded = EntryMemory::decode(&memory.encode()).unwrap();
@@ -477,5 +493,65 @@ mod tests {
         assert_eq!(memory.place_of(&[1; 16]), Some(([1; 16], [2; 32])));
         memory.removed(&[1; 16]);
         assert_eq!(memory.place_of(&[1; 16]), None);
+    }
+
+    #[test]
+    fn displaced_file_needs_a_version_above_the_current_one() {
+        let seen = |last| observe(&[entry(1, 3, 1), entry(2, 5, 1), last]);
+        assert_eq!(seen(entry(1, 4, 1)), Err(Alarm::Conflict));
+        assert_eq!(seen(entry(1, 5, 1)), Err(Alarm::Conflict));
+        assert_eq!(seen(entry(1, 6, 1)), Ok(()));
+    }
+
+    #[test]
+    fn implausible_version_is_refused() {
+        // Otherwise one entry could use up the versions of a file or a name.
+        let step = 1 << 32;
+        assert_eq!(observe(&[entry(1, step, 1)]), Ok(()));
+        assert_eq!(observe(&[entry(1, step + 1, 1)]), Err(Alarm::Conflict));
+        let after = |last| observe(&[entry(1, 10, 1), last]);
+        assert_eq!(after(entry(1, 10 + step, 1)), Ok(()));
+        assert_eq!(after(entry(1, 11 + step, 1)), Err(Alarm::Conflict));
+        assert_eq!(after(entry(1, 10 + step, 2)), Ok(()));
+        assert_eq!(after(entry(2, u64::MAX, 1)), Err(Alarm::Conflict));
+    }
+
+    #[test]
+    fn free_name_is_told_apart_from_a_conflict() {
+        // A lock file of a device that has not seen the earlier ones.
+        let mut memory = EntryMemory::default();
+        memory.observe(&entry(1, 3, 1), &FILE).unwrap();
+        memory.removed(&[1; 16]);
+        let lock = entry(2, 1, 1);
+        assert_eq!(memory.observe(&lock, &FILE), Err(Alarm::Reused));
+        memory.accept(&lock, &FILE);
+        assert_eq!(memory.observe(&lock, &FILE), Ok(()));
+        assert_eq!(memory.observe(&entry(2, 2, 1), &FILE), Ok(()));
+        assert_eq!(memory.version_at(&[1; 16], &[1; 32]), 3);
+
+        // A known file moved onto a name that another file has left.
+        let mut memory = EntryMemory::default();
+        memory.observe(&entry(1, 5, 1), &FILE).unwrap();
+        memory.observe(&entry(1, 6, 2), &FILE).unwrap();
+        memory.observe(&entry(2, 1, 3), &FILE).unwrap();
+        assert_eq!(memory.observe(&entry(2, 2, 1), &FILE), Err(Alarm::Reused));
+        // The deleted file itself is still a rollback.
+        memory.removed(&[1; 16]);
+        let back = memory.observe(&entry(1, 6, 2), &FILE);
+        assert_eq!(back, Err(Alarm::Rollback));
+    }
+
+    #[test]
+    fn free_name_does_not_hide_a_conflict() {
+        let dir = |n| EntryMeta::Directory {
+            dir_id: [n; 16],
+            mtime_ms: 0,
+        };
+        let mut memory = EntryMemory::default();
+        memory.observe(&entry(1, 3, 1), &FILE).unwrap();
+        memory.removed(&[1; 16]);
+        memory.observe(&entry(2, 1, 2), &dir(7)).unwrap();
+        let copy = memory.observe(&entry(3, 1, 1), &dir(7));
+        assert_eq!(copy, Err(Alarm::Conflict));
     }
 }
