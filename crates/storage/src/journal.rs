@@ -23,6 +23,8 @@ const END: u8 = 2;
 const DRAFT_EXT: &str = ".new";
 const SEALED_EXT: &str = ".clj";
 const LOST_EXT: &str = ".lost";
+/// Blocks of the largest file, 1 TiB.
+const MAX_BLOCKS: u64 = 1 << 24;
 /// Portion for computing the checksum.
 const CHUNK: u64 = 1 << 20;
 
@@ -42,6 +44,8 @@ pub enum Error {
     /// The new header may or may not be in the storage. Read it before going
     /// on; if it is there, store it again.
     Unclear(io::Error),
+    /// The file is being changed by another [`crate::Update`] right now.
+    Busy,
     /// An earlier change of this file waits for [`crate::Changes::recover`].
     Unfinished,
     /// The journal of a change is damaged.
@@ -63,6 +67,7 @@ impl fmt::Display for Error {
             Error::Changed => f.write_str("the entry was changed by another device"),
             Error::Pending(e) => write!(f, "the change is only in the journal: {e}"),
             Error::Unclear(e) => write!(f, "the header may not be stored: {e}"),
+            Error::Busy => f.write_str("the file is being changed"),
             Error::Unfinished => f.write_str("an earlier change is not finished"),
             Error::Partial(e) => write!(f, "the change was made only in part: {e}"),
             Error::Damaged => f.write_str("the journal is damaged"),
@@ -242,6 +247,14 @@ impl<L: Disk> Journal<L> {
         Ok(paths)
     }
 
+    pub fn remove_kept(&self, path: &str) -> io::Result<()> {
+        if !self.kept()?.iter().any(|kept| kept == path) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.disk.remove_file(path)?;
+        self.flush_names()
+    }
+
     pub fn load(&self, path: &str) -> Result<Loaded, Error> {
         let len = self.disk.len(path)?;
         let hashed = len.checked_sub(32).ok_or(Error::Damaged)?;
@@ -340,7 +353,8 @@ fn check_blocks(record: &Record, blocks: &[BlockRef]) -> Result<(), Error> {
             .and_then(|s| s.checked_add(b.len as u64));
         b.len as u64 <= sealed_len && end.is_some_and(|end| end <= record.blocks_len)
     };
-    if !is_ascending || !blocks.iter().all(fits) || !is_name(&record.name) {
+    let is_too_long = record.blocks_len.div_ceil(sealed_len.max(1)) > MAX_BLOCKS;
+    if is_too_long || !is_ascending || !blocks.iter().all(fits) || !is_name(&record.name) {
         return Err(Error::Damaged);
     }
     Ok(())

@@ -10,6 +10,9 @@ use std::{
 
 use crate::disk::{Disk, NodeKind, components, too_large};
 
+/// A fault in the program must not fill the memory.
+const MAX_LEN: usize = 64 << 20;
+
 /// What happens at the chosen operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -193,6 +196,13 @@ impl TestDisk {
     fn change_file(&self, path: &str, change: Change) -> io::Result<()> {
         let (mut state, is_broken) = self.changing()?;
         let index = state.file(path)?;
+        let len = match &change {
+            Change::Write(at, bytes) => at.saturating_add(bytes.len()),
+            Change::SetLen(len) => *len,
+        };
+        if len > MAX_LEN {
+            return Err(too_large());
+        }
         let change = match change {
             Change::Write(at, bytes) if is_broken => {
                 Change::Write(at, bytes[..bytes.len() / 2].to_vec())

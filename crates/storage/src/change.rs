@@ -1,6 +1,10 @@
 //! Changes of entries in the order that survives a crash.
 
-use std::io::{self, ErrorKind};
+use std::{
+    collections::BTreeSet,
+    io::{self, ErrorKind},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use sha2::{Digest, Sha256};
 
@@ -35,10 +39,10 @@ pub struct Signed {
 /// How blocks reach the storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Via {
-    /// At once. Allowed if signed blocks stay as they are: new ones are added
-    /// after a full block, or the last ones are cut off.
+    /// At once. Allowed if signed blocks stay as they are and new ones are
+    /// added after a full block.
     Storage,
-    /// Through the journal: signed blocks change.
+    /// Through the journal: signed blocks change or are cut off.
     Journal,
 }
 
@@ -58,11 +62,14 @@ pub enum Outcome {
     Damaged { path: String },
 }
 
-/// Changes a storage. Only one may exist for a storage on a device.
+/// Changes a storage. There may be only one for a storage on a device, with
+/// its clones.
 #[derive(Clone, Debug)]
 pub struct Changes<D, L> {
     store: Store<D>,
     journal: Journal<L>,
+    /// Files with an [`Update`] in progress.
+    busy: Arc<Mutex<BTreeSet<[u8; 16]>>>,
 }
 
 impl<D: Disk, L: Disk> Changes<D, L> {
@@ -72,6 +79,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         Changes {
             store,
             journal: Journal::new(local, dir.into()),
+            busy: Arc::default(),
         }
     }
 
@@ -114,6 +122,12 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         Ok(kept)
     }
 
+    /// Deletes a journal returned by [`Changes::kept`], after a human has
+    /// decided.
+    pub fn remove_kept(&self, path: &str) -> Result<(), Error> {
+        Ok(self.journal.remove_kept(path)?)
+    }
+
     /// Starts a new version of a file: pass the blocks, then the header.
     pub fn update<'a>(
         &'a self,
@@ -131,14 +145,18 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         if stored < signed.len {
             return Err(Error::BlocksMissing);
         }
-        // Nobody else knows the id of a new file, so its blocks are our own.
-        if stored > signed.len && place.current.is_some() {
-            return Err(Error::ExtraBlocks);
+        if stored > signed.len {
+            if place.current.is_some() {
+                return Err(Error::ExtraBlocks);
+            }
+            // Nobody else knows the id of a new file: these are our own.
+            self.store.cut_blocks(&blocks, 0)?;
         }
         let draft = match via {
             Via::Journal => Some(self.journal.begin()?),
             Via::Storage => None,
         };
+        self.busy().insert(place.file_id);
         Ok(Update {
             changes: self,
             place,
@@ -146,9 +164,15 @@ impl<D: Disk, L: Disk> Changes<D, L> {
             signed_len: signed.len,
             draft,
             next: 0,
-            end: 0,
+            end: signed.len,
+            written: signed.len,
             has_added: false,
         })
+    }
+
+    fn busy(&self) -> MutexGuard<'_, BTreeSet<[u8; 16]>> {
+        // A set stays usable whatever happened to another thread.
+        self.busy.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn stored_len(&self, blocks: &BlockFile) -> io::Result<u64> {
@@ -161,6 +185,10 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     /// Stores a header without blocks: for directories, links and signatures.
     pub fn put(&self, place: &Place<'_>, entry: &[u8]) -> Result<(), Error> {
         self.check_finished(&place.file_id)?;
+        self.replace(place, entry)
+    }
+
+    fn replace(&self, place: &Place<'_>, entry: &[u8]) -> Result<(), Error> {
         self.check(place)?;
         let Place { dir_id, name, .. } = place;
         let Err(e) = self.store.put_entry(dir_id, name, entry) else {
@@ -224,6 +252,9 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     }
 
     fn check_finished(&self, file_id: &[u8; 16]) -> Result<(), Error> {
+        if self.busy().contains(file_id) {
+            return Err(Error::Busy);
+        }
         if self.journal.has_sealed(file_id)? {
             return Err(Error::Unfinished);
         }
@@ -312,8 +343,10 @@ pub struct Update<'a, D: Disk, L: Disk> {
     draft: Option<Draft>,
     /// Lowest index the next block may have.
     next: u64,
-    /// Where the last block ends.
+    /// Where the blocks end, the signed ones and those passed here.
     end: u64,
+    /// The same without a block that was not written completely.
+    written: u64,
     /// Blocks were added to the storage and are not signed yet.
     has_added: bool,
 }
@@ -321,7 +354,7 @@ pub struct Update<'a, D: Disk, L: Disk> {
 impl<D: Disk, L: Disk> Update<'_, D, L> {
     /// Takes the changed and the new blocks in ascending order.
     pub fn write_block(&mut self, index: u64, sealed: &[u8]) -> Result<(), Error> {
-        let Changes { store, journal } = self.changes;
+        let Changes { store, journal, .. } = self.changes;
         let invalid = || Error::Io(ErrorKind::InvalidInput.into());
         let start = index.checked_mul(self.blocks.sealed_len.into());
         let start = start.ok_or_else(invalid)?;
@@ -331,20 +364,22 @@ impl<D: Disk, L: Disk> Update<'_, D, L> {
         }
         if let Some(draft) = &mut self.draft {
             journal.add_block(draft, index, sealed)?;
+            self.end = end;
         } else {
-            let is_full = self
-                .signed_len
-                .is_multiple_of(self.blocks.sealed_len.into());
-            if start < self.signed_len || !is_full {
+            // Right after the signed or the previous block, without a hole.
+            if start != self.end {
                 return Err(invalid());
             }
             if !self.has_added {
                 store.create_blocks(&self.blocks)?;
             }
             self.has_added = true;
+            // A failed write can leave a part of the block.
+            self.end = end;
             store.write_block(&self.blocks, index, sealed)?;
+            self.written = end;
         }
-        (self.next, self.end) = (index + 1, end);
+        self.next = index + 1;
         Ok(())
     }
 
@@ -354,21 +389,21 @@ impl<D: Disk, L: Disk> Update<'_, D, L> {
     /// After [`Error::Changed`] data from the journal is kept, see
     /// [`Changes::kept`].
     pub fn finish(mut self, entry: &[u8], blocks_len: u64) -> Result<(), Error> {
-        let Changes { store, journal } = self.changes;
-        if self.end > blocks_len {
+        let Changes { store, journal, .. } = self.changes;
+        let is_valid = match self.draft {
+            Some(_) => self.next == 0 || self.end <= blocks_len,
+            // Cutting after the header could be interrupted.
+            None => self.end == blocks_len,
+        };
+        if !is_valid {
             return Err(Error::Io(ErrorKind::InvalidInput.into()));
         }
         let Some(draft) = self.draft.take() else {
             if self.has_added {
                 store.sync_blocks(&self.blocks)?;
             }
-            let result = self.changes.put(&self.place, entry);
-            // Otherwise the added blocks may belong to a header in the storage.
-            self.has_added = matches!(result, Err(Error::Io(_)));
-            result?;
-            // The new version is in force, so a tail that could not be cut off
-            // does no harm.
-            let _ = store.cut_blocks(&self.blocks, blocks_len);
+            self.changes.replace(&self.place, entry)?;
+            self.has_added = false;
             return Ok(());
         };
         let record = Record {
@@ -381,15 +416,7 @@ impl<D: Disk, L: Disk> Update<'_, D, L> {
             replaces: self.place.current,
             entry: entry.to_vec(),
         };
-        // Another update of the same file may have been sealed meanwhile.
-        let sealed = match self.changes.check_finished(&record.file_id) {
-            Ok(()) => journal.seal(draft, &record),
-            Err(e) => {
-                journal.discard(&draft);
-                Err(e)
-            }
-        };
-        sealed?;
+        journal.seal(draft, &record)?;
         match self.changes.finish(&record.file_id) {
             Ok(Outcome::Applied { .. }) => Ok(()),
             Ok(Outcome::Lost { .. }) => Err(Error::Changed),
@@ -400,6 +427,22 @@ impl<D: Disk, L: Disk> Update<'_, D, L> {
     }
 }
 
+impl<D: Disk, L: Disk> Update<'_, D, L> {
+    /// Removes the blocks added in vain, if it is sure that they are ours: the
+    /// header and the length are as we left them. Otherwise a new version from
+    /// another device may have arrived.
+    fn take_back(&self) -> Result<(), Error> {
+        self.changes.check(&self.place)?;
+        let len = self.changes.stored_len(&self.blocks)?;
+        if (self.written..=self.end).contains(&len) {
+            self.changes
+                .store
+                .cut_blocks(&self.blocks, self.signed_len)?;
+        }
+        Ok(())
+    }
+}
+
 /// Tidying only: what is left after a crash is dealt with elsewhere.
 impl<D: Disk, L: Disk> Drop for Update<'_, D, L> {
     fn drop(&mut self) {
@@ -407,8 +450,9 @@ impl<D: Disk, L: Disk> Drop for Update<'_, D, L> {
             self.changes.journal.discard(draft);
         }
         if self.has_added {
-            let _ = self.changes.store.cut_blocks(&self.blocks, self.signed_len);
+            let _ = self.take_back();
         }
+        self.changes.busy().remove(&self.blocks.file_id);
     }
 }
 
@@ -498,7 +542,7 @@ mod tests {
     /// The same storage with the file cut to `aaaabbbb` under the header `CUT`.
     fn prepared_full() -> TestDisk {
         let disk = prepared();
-        write(&changes(&disk), (Some(OLD), CUT), Via::Storage, &[], 0, 8).unwrap();
+        write(&changes(&disk), (Some(OLD), CUT), Via::Journal, &[], 0, 8).unwrap();
         disk.settle();
         disk
     }
@@ -595,10 +639,7 @@ mod tests {
     #[test]
     fn adding_and_cutting_keep_signed_blocks() {
         // The last block is cut off, then two are added after the second.
-        let cut = |c: &Test<'_>| {
-            let via = Via::Storage;
-            write(c, (Some(OLD), NEW), via, &[], 0, 8)
-        };
+        let cut = |c: &Test<'_>| write(c, (Some(OLD), NEW), Via::Journal, &[], 0, 8);
         break_everywhere(cut, |c, done| {
             let is_new = entry(c, 1).unwrap() == NEW;
             assert!(is_new || (!done && entry(c, 1).unwrap() == OLD));
@@ -655,6 +696,10 @@ mod tests {
             let second = update.write_block(blocks[1], b"xxxx");
             assert!(is_invalid(second.and_then(|()| update.finish(NEW, len))));
         }
+        // A hole between the blocks.
+        let result = write(&changes(&full), (Some(CUT), NEW), via, &[b"xxxx"], 3, 16);
+        assert!(is_invalid(result));
+        assert_eq!(content(&changes(&full)), b"aaaabbbb");
         // An abandoned draft leaves nothing.
         assert_eq!(disk.list(JOURNAL).unwrap(), []);
     }
@@ -1116,17 +1161,96 @@ mod tests {
     }
 
     #[test]
-    fn two_updates_of_one_file_do_not_mix() {
-        let disk = prepared();
+    fn file_is_changed_by_one_update_at_a_time() {
+        let disk = prepared_full();
         let c = changes(&disk);
         let name = name(1);
-        let start = || c.update(at(&name, Some(OLD)), signed_up_to(10), Via::Journal);
-        let (mut first, mut second) = (start().unwrap(), start().unwrap());
-        second.write_block(0, b"2222").unwrap();
-        first.write_block(0, b"1111").unwrap();
-        drop(second);
-        first.finish(NEW, 10).unwrap();
-        assert_eq!(content(&c), b"1111bbbbcc");
+        let place = at(&name, Some(CUT));
+        for via in [Via::Storage, Via::Journal] {
+            let mut first = c.update(place, signed_up_to(8), via).unwrap();
+            first.write_block(2, b"1111").unwrap();
+            for other in [Via::Storage, Via::Journal] {
+                // Also through a copy.
+                let result = c.clone().update(place, signed_up_to(8), other).map(drop);
+                assert!(matches!(result, Err(Error::Busy)));
+            }
+            assert!(matches!(c.put(&place, NEW), Err(Error::Busy)));
+            assert!(matches!(c.delete(&place, Some(&FILE)), Err(Error::Busy)));
+            drop(first);
+        }
+        // A refused update does not free the file, a finished one does.
+        let mut update = c.update(place, signed_up_to(8), Via::Storage).unwrap();
+        update.write_block(2, b"1111").unwrap();
+        update.finish(NEW, 12).unwrap();
+        assert_eq!(content(&c), b"aaaabbbb1111");
+        c.put(&at(&name, Some(NEW)), OLD).unwrap();
+    }
+
+    #[test]
+    fn abandoned_addition_does_not_cut_a_foreign_version() {
+        let name = name(1);
+        fn start<'a, 'd>(c: &'a Test<'d>, name: &'a str) -> Update<'a, &'d TestDisk, &'d TestDisk> {
+            let place = at(name, Some(CUT));
+            let mut update = c.update(place, signed_up_to(8), Via::Storage).unwrap();
+            update.write_block(2, b"mine").unwrap();
+            for (i, block) in [b"1111", b"2222", b"3333"].iter().enumerate() {
+                c.store().write_block(&FILE, 2 + i as u64, *block).unwrap();
+            }
+            update
+        }
+        let check = |c: &Test<'_>| assert_eq!(content(c), b"aaaabbbb111122223333");
+
+        // Its header has arrived.
+        let disk = prepared_full();
+        let c = changes(&disk);
+        let update = start(&c, &name);
+        c.store().put_entry(&DIR, &name, FOREIGN).unwrap();
+        drop(update);
+        check(&c);
+
+        // The header has not arrived, but there are more blocks than ours.
+        let disk = prepared_full();
+        let c = changes(&disk);
+        drop(start(&c, &name));
+        check(&c);
+
+        // The header cannot be read when it is checked.
+        for step in 0..9 {
+            let disk = prepared_full();
+            let c = changes(&disk);
+            let update = start(&c, &name);
+            c.store().put_entry(&DIR, &name, FOREIGN).unwrap();
+            disk.fail_read_after(step);
+            assert!(update.finish(NEW, 12).is_err());
+            disk.resume();
+            check(&c);
+        }
+    }
+
+    #[test]
+    fn shortening_needs_the_journal() {
+        let disk = prepared();
+        let c = changes(&disk);
+        let result = write(&c, (Some(OLD), NEW), Via::Storage, &[], 0, 8);
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == ErrorKind::InvalidInput));
+        assert_eq!(entry(&c, 1).unwrap(), OLD);
+    }
+
+    #[test]
+    fn kept_data_is_removed_only_by_its_path() {
+        let disk = sealed();
+        let c = changes(&disk);
+        c.store().put_entry(&DIR, &name(1), FOREIGN).unwrap();
+        c.recover().unwrap();
+        let kept = c.kept().unwrap();
+        let [Outcome::Lost { path, .. }] = &kept[..] else {
+            panic!("{kept:?}")
+        };
+        let config = ConfigName::new(0, &[0; 32]);
+        assert!(c.remove_kept(&config.path()).is_err());
+        assert!(c.store().read_config(&config).is_ok());
+        c.remove_kept(path).unwrap();
+        assert_eq!(c.kept().unwrap(), []);
     }
 
     #[test]
@@ -1193,6 +1317,7 @@ mod tests {
         check(&blocks, |r| r.name = "../x".to_string());
         check(&blocks, |r| r.sealed_len = 3);
         check(&blocks, |r| r.blocks_len = 7);
+        check(&[(1 << 40, b"AAAA")], |r| r.blocks_len = 1 << 50);
         check(&[(u64::MAX, b"AAAA")], |_| {});
         check(&[(1 << 40, b"AAAA")], |_| {});
         check(&[(1, b"BBBB"), (0, b"AAAA")], |_| {});
