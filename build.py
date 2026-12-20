@@ -39,6 +39,7 @@ T = {
   road_note='To hear about the first release, watch the repository on GitHub.',
   footer_licence='Open source. The format and storage libraries are licensed under Apache-2.0, the apps under GPL-3.0.',
   footer_name='<i lang="la">Clatra</i> is Latin for “lattice”: the post-quantum algorithms it uses for sharing are built on lattices.',
+  trademarks='Dropbox, iCloud Drive, OneDrive, Google Drive, Nextcloud and Syncthing are trademarks of their owners. Clatra is not affiliated with them.',
   lang_label='Language',
  ),
  'ru': dict(
@@ -73,6 +74,7 @@ T = {
   road_note='Чтобы узнать о первом выпуске, следите за репозиторием на GitHub.',
   footer_licence='Открытый код. Библиотеки формата и хранилища распространяются по лицензии Apache-2.0, приложения — по GPL-3.0.',
   footer_name='<i lang="la">Clatra</i> с латыни значит «решётка»: постквантовые алгоритмы, которыми она пользуется для общего доступа, построены на решётках.',
+  trademarks='Dropbox, iCloud Drive, OneDrive, Google Диск, Яндекс Диск, Nextcloud и Syncthing — товарные знаки их владельцев. Clatra с ними не связана.',
   lang_label='Язык',
  ),
 }
@@ -188,6 +190,7 @@ def page(lang):
   <footer>
     <p>{e(t['footer_licence'])} <a href="{REPO}">github.com/yujinio/clatra</a></p>
     <p>{t['footer_name']}</p>
+    <p>{e(t['trademarks'])}</p>
   </footer>
 </body>
 </html>
