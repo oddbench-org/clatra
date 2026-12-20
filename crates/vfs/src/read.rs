@@ -13,7 +13,7 @@ use clatra_core::{
 use clatra_storage::{BlockFile, disk::Disk};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Storage};
+use crate::{Error, Notice, Storage};
 
 /// A directory and the way to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,7 +34,8 @@ pub struct Item {
     pub name: String,
     pub meta: EntryMeta,
     /// The name was seen with a newer entry that is gone now. Usually another
-    /// device did not know about it; it can also be an old file put back.
+    /// device did not know about it; it can also be an old file put back. Set
+    /// only the first time, see [`Notice::Reused`].
     pub is_reused: bool,
     pub(crate) disk_name: String,
     pub(crate) entry: EntryFile,
@@ -70,6 +71,8 @@ pub enum Why {
     Alarm(Alarm),
     /// Damaged, forged, or signed by somebody who is not a member.
     Invalid(FormatError),
+    /// Written with a newer configuration, which has not arrived yet.
+    NewerConfig,
     Io(std::io::Error),
     /// Not a file of the format, for example a copy made by a sync client.
     Foreign,
@@ -136,7 +139,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 Ok(Some(found)) => {
                     let name = found.1.clone();
                     hash = Some(found.3);
-                    match self.admit(&disk_name, found) {
+                    match self.admit(dir, &disk_name, found) {
                         Ok(item) => {
                             listing.items.push(item);
                             continue;
@@ -154,6 +157,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 }
                 // Deleted meanwhile.
                 Ok(None) => continue,
+                Err(Error::Format(FormatError::EpochRollback)) => (None, Why::NewerConfig),
                 Err(Error::Format(e)) => (None, Why::Invalid(e)),
                 Err(Error::Io(e)) => (None, Why::Io(e)),
                 Err(e) => return Err(e),
@@ -180,7 +184,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     pub fn get(&mut self, dir: &Dir, name: &str) -> Result<Item, Error> {
         let (_, disk_name) = self.disk_name(dir, name)?;
         let found = self.find(dir, &disk_name)?.ok_or(Error::NotFound)?;
-        let item = match self.admit(&disk_name, found) {
+        let item = match self.admit(dir, &disk_name, found) {
             // The file is now somewhere else.
             Err(Error::Alarm(Alarm::Leftover)) => {
                 Err(match self.judge_leftover(dir, &disk_name)? {
@@ -305,11 +309,15 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     /// Compares an entry with the memory.
-    fn admit(&mut self, disk_name: &str, found: Found) -> Result<Item, Error> {
+    fn admit(&mut self, dir: &Dir, disk_name: &str, found: Found) -> Result<Item, Error> {
         let (entry, name, meta, _) = found;
         let is_reused = match self.state.observe(&entry, &meta) {
             Err(Alarm::Reused) => {
                 self.state.accept(&entry, &meta);
+                self.notices.push(Notice::Reused {
+                    dir: dir.clone(),
+                    name: name.clone(),
+                });
                 true
             }
             result => {
@@ -337,7 +345,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         };
         let store = self.changes.store();
         let names = match store.entries(&dir_id) {
-            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+            // Or somebody has put a file there.
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                Vec::new()
+            }
             names => names?.items,
         };
         for name in names {
@@ -358,6 +369,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
 #[cfg(test)]
 mod tests {
+    use clatra_core::config::rotate;
+
     use super::*;
     use crate::testing::{World, put_dir, put_dir_at, put_dir_with_id, put_file};
 
@@ -478,6 +491,20 @@ mod tests {
     }
 
     #[test]
+    fn entry_of_an_epoch_to_come_is_not_called_damaged() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let (next, me) = rotate(&s.config, &s.me, &[]).unwrap();
+        let before = std::mem::replace(&mut s.config, next);
+        let root_before = std::mem::replace(&mut s.me.root, me);
+        put_file(&s, &root, "a", b"", 0);
+        (s.config, s.me.root) = (before, root_before);
+        let listing = s.list(&root).unwrap();
+        assert!(matches!(listing.problems[0].why, Why::NewerConfig));
+    }
+
+    #[test]
     fn rollback_is_noticed_after_a_restart() {
         let world = World::new();
         let mut s = world.create();
@@ -545,6 +572,14 @@ mod tests {
         s.changes.store().remove_entry(docs.id(), &name).unwrap();
         let listing = s.list(&root).unwrap();
         assert_eq!(alarms(&listing), [Alarm::Leftover]);
+        let folder = clatra_storage::layout::directory_path(docs.id());
+        let empty = s.list(&docs).unwrap();
+        assert!(empty.items.is_empty() && empty.problems.is_empty());
+        world.disk.remove_dir(&folder).unwrap();
+        world.disk.create(&folder, b"").unwrap();
+        assert_eq!(alarms(&s.list(&root).unwrap()), [Alarm::Leftover]);
+        world.disk.remove_file(&folder).unwrap();
+        world.disk.create_dir(&folder).unwrap();
         // Another file there, or one that is not newer, is not the one.
         put_dir_at(&s, &docs, "new", [4; 16], 3);
         assert_eq!(alarms(&s.list(&root).unwrap()), [Alarm::Leftover]);
@@ -580,5 +615,16 @@ mod tests {
         put_file(&s, &root, "lock", b"2", 0);
         assert!(s.list(&root).unwrap().items[0].is_reused);
         assert!(!s.list(&root).unwrap().items[0].is_reused);
+        // Also if nobody looks at the item itself.
+        s.take_notices();
+        s.state
+            .removed(&s.find_item(&root, "lock").entry.header.file_id.clone());
+        let old = put_dir(&s, &root, "lock", 1);
+        assert_eq!(s.find_dir("lock").unwrap(), old);
+        let notices = s.take_notices();
+        assert!(
+            matches!(&notices[..], [Notice::Reused { dir, name }] if *dir == root && name == "lock"),
+            "{notices:?}"
+        );
     }
 }

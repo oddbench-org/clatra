@@ -18,10 +18,17 @@ pub enum Error {
     StorageExists,
     /// The password, key or identity opens nothing.
     WrongKey,
-    /// The password needs more memory than allowed.
+    /// Nothing fits, but a password slot that needs this much memory was not
+    /// tried. On a new device it can also be somebody else's attempt to make
+    /// the limit higher.
     TooMuchMemory {
         needed_kib: u32,
     },
+    /// There are too many password slots to try them all. Somebody may have
+    /// added them to keep a new device busy.
+    TooManySlots,
+    /// The configuration this device has accepted is damaged.
+    ConfigDamaged,
     /// The configuration this device has accepted is not here: not synced yet,
     /// or removed.
     ConfigMissing,
@@ -47,11 +54,14 @@ impl fmt::Display for Error {
             Error::Storage(e) => return e.fmt(f),
             Error::Format(e) => return e.fmt(f),
             Error::TooMuchMemory { needed_kib } => {
-                return write!(f, "the password needs {} MiB of memory", needed_kib / 1024);
+                let mib = needed_kib / 1024;
+                return write!(f, "wrong password, or it needs {mib} MiB of memory");
             }
             Error::NoStorage => "there is no storage here",
             Error::StorageExists => "there is a storage here already",
             Error::WrongKey => "wrong password or key",
+            Error::TooManySlots => "too many password slots",
+            Error::ConfigDamaged => "the configuration is damaged",
             Error::ConfigMissing => "the configuration is not here yet",
             Error::Revoked => "your access to the storage was revoked",
             Error::NotFound => "not found",

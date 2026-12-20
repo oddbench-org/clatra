@@ -6,14 +6,18 @@ use clatra_core::{
     config::{Config, DeviceState, Member, Trust, advance, create_vault},
     history::{Fork, Update, choose_branch, find_update},
     slots::{
-        Identity, Slot, SlotPayload, open_keyfile_slot, open_password_slot, open_recipient_slot,
-        open_recovery_slot,
+        Argon2Params, Identity, Slot, SlotPayload, keyfile_slot_identity, password_slot_identity,
+        recovery_slot_identity, with_root,
     },
     types::{FormatError, Secret, Suite},
 };
 use clatra_storage::{Changes, Outcome, Store, disk::Disk, layout::ConfigName};
 
-use crate::{Error, state::State};
+use crate::{Dir, Error, state::State};
+
+/// How many times the most expensive password allowed may be computed. Slots
+/// are tried before the configuration is verified, so anybody can add some.
+const MAX_ATTEMPTS: u64 = 64;
 
 /// What a person has to open a storage.
 pub enum Key<'a> {
@@ -42,6 +46,10 @@ pub enum Notice {
     Recovered { file_id: [u8; 16], outcome: Outcome },
     /// Data of an interrupted change that waits for a decision.
     Kept(Outcome),
+    /// The entry `name` in `dir` is older than one seen under this name before,
+    /// which is gone. Usually another device did not know about that one; it
+    /// can also be an old entry put back, and this is the only trace of it.
+    Reused { dir: Dir, name: String },
     /// Interrupted changes could not be finished now; they are not lost.
     NotRecovered(clatra_storage::Error),
 }
@@ -72,7 +80,8 @@ pub struct Storage<D, L> {
     pub(crate) me: SlotPayload,
     pub(crate) name_key: Secret<64>,
     fork: Option<Box<Fork>>,
-    notices: Vec<Notice>,
+    is_behind: bool,
+    pub(crate) notices: Vec<Notice>,
     /// Dropped last: it holds the lock.
     pub(crate) state: State<L>,
 }
@@ -120,14 +129,24 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         let store = Store::new(disk);
         let state = State::open(local.clone(), id)?;
         let is_current = |c: &Config| c.hash() == state.device().config_hash;
-        let current = configs(&store)?.into_iter().find(is_current);
+        let available = configs(&store)?;
+        let current = available.iter().find(|c| is_current(c)).cloned();
         let config = current.ok_or(Error::ConfigMissing)?;
-        let identity = unlock([&config], key)?;
-        let root = root_of(&config, &identity)?;
-        let me = SlotPayload { root, identity };
+        let identity = match unlock([&config], key) {
+            // The password was changed on another device.
+            Err(Error::WrongKey) => {
+                let newer = successors(state.device(), &config, &available);
+                unlock(&newer, key)?
+            }
+            identity => identity?,
+        };
+        let me = payload(&config, identity).map_err(|e| match e {
+            FormatError::NotAMember => Error::WrongKey,
+            _ => Error::ConfigDamaged,
+        })?;
         // The state vouches for the signer, but the MAC is not a part of the
         // hash it remembers.
-        config.open(&me)?;
+        config.open(&me).map_err(|_| Error::ConfigDamaged)?;
         Storage::start(store, local, state, config, me)
     }
 
@@ -141,12 +160,8 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         let identity = unlock(&found, key)?;
         let mut usable = Vec::new();
         for config in found {
-            let Ok(root) = root_of(&config, &identity) else {
+            let Ok(me) = payload(&config, Identity::from_seed(&identity.seed())) else {
                 continue;
-            };
-            let me = SlotPayload {
-                root,
-                identity: Identity::from_seed(&identity.seed()),
             };
             if let Ok(trust) = config.open(&me) {
                 usable.push(Offer { config, me, trust });
@@ -193,6 +208,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             config,
             me,
             fork: None,
+            is_behind: false,
             notices: Vec::new(),
             state,
         };
@@ -222,6 +238,19 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.fork.as_deref()
     }
 
+    /// A newer configuration exists that cannot be used yet, see
+    /// [`Notice::MissingHistory`] and [`Notice::BadConfig`].
+    pub fn is_behind(&self) -> bool {
+        self.is_behind
+    }
+
+    fn fall_behind(&mut self, was_behind: bool, notice: Notice) {
+        self.is_behind = true;
+        if !was_behind {
+            self.notices.push(notice);
+        }
+    }
+
     fn recover(&mut self) -> Result<(), Error> {
         // Earlier ones first: what is set aside now is in both lists.
         let kept = self.changes.kept()?;
@@ -237,15 +266,17 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(())
     }
 
-    /// Accepts newer versions of the configuration that have arrived.
+    /// Accepts newer versions of the configuration that have arrived. Call it
+    /// when syncing has brought something.
     pub fn refresh(&mut self) -> Result<(), Error> {
         let available = configs(self.changes.store())?;
         self.fork = None;
+        let was_behind = std::mem::take(&mut self.is_behind);
         loop {
             let update = find_update(self.state.device(), &self.config, &available);
             let update = match update {
                 Err(FormatError::MissingHistory) => {
-                    self.notices.push(Notice::MissingHistory);
+                    self.fall_behind(was_behind, Notice::MissingHistory);
                     break;
                 }
                 update => update?,
@@ -255,7 +286,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 Update::Advance(versions) => {
                     for next in versions {
                         let device = advance(self.state.device(), &self.config, &next)?;
+                        let seq = next.seq;
                         if !self.move_to(next, device)? {
+                            self.fall_behind(was_behind, Notice::BadConfig { seq });
                             self.state.save()?;
                             return Ok(());
                         }
@@ -268,7 +301,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     };
                     let device = self.state.device();
                     let (device, config) = choose_branch(device, &self.config, &fork, chosen)?;
+                    let seq = config.seq;
                     if !self.move_to(config, device)? {
+                        self.fall_behind(was_behind, Notice::BadConfig { seq });
                         break;
                     }
                 }
@@ -279,24 +314,19 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     /// Returns `false` if the configuration cannot be used.
     fn move_to(&mut self, config: Config, device: DeviceState) -> Result<bool, Error> {
-        let root = match root_of(&config, &self.me.identity) {
+        let identity = Identity::from_seed(&self.me.identity.seed());
+        let opened = payload(&config, identity).and_then(|me| {
+            config.open(&me)?;
+            Ok((config.name_key(&me.root)?, me))
+        });
+        let (name_key, me) = match opened {
             Err(FormatError::NotAMember) => {
                 // What was accepted before stays.
                 self.state.save()?;
                 return Err(Error::Revoked);
             }
-            root => root,
-        };
-        let opened = root.and_then(|root| {
-            let identity = Identity::from_seed(&self.me.identity.seed());
-            let me = SlotPayload { root, identity };
-            config.open(&me)?;
-            Ok((config.name_key(&me.root)?, me))
-        });
-        let Ok((name_key, me)) = opened else {
-            let seq = config.seq;
-            self.notices.push(Notice::BadConfig { seq });
-            return Ok(false);
+            Err(_) => return Ok(false),
+            Ok(opened) => opened,
         };
         self.state.set_device(device);
         (self.config, self.me, self.name_key) = (config, me, name_key);
@@ -329,77 +359,102 @@ fn configs<D: Disk>(store: &Store<D>) -> Result<Vec<Config>, Error> {
     Ok(configs)
 }
 
+/// Verified versions after `current`, in all branches.
+fn successors(device: &DeviceState, current: &Config, available: &[Config]) -> Vec<Config> {
+    match find_update(device, current, available) {
+        Ok(Update::Advance(versions)) => versions,
+        Ok(Update::Fork(fork)) => {
+            let branches = fork.branches.into_iter();
+            branches.flat_map(|branch| branch.configs).collect()
+        }
+        Ok(Update::UpToDate) | Err(_) => Vec::new(),
+    }
+}
+
+/// Everything that decides whether a key opens the identity in a slot. The root
+/// does not belong here: it changes with every epoch.
+#[derive(PartialEq)]
+struct Attempt<'a> {
+    suite: u16,
+    params: Option<&'a Argon2Params>,
+    wrapped: &'a [u8],
+}
+
 /// Finds whose key it is. Versions share slots, so each is tried only once: a
 /// password takes about a second.
 fn unlock<'a>(configs: impl IntoIterator<Item = &'a Config>, key: &Key) -> Result<Identity, Error> {
     if let Key::Identity(identity) = key {
         return Ok(Identity::from_seed(&identity.seed()));
     }
-    let mut tried: Vec<&[u8]> = Vec::new();
-    let mut needed_kib = None;
+    let mut tried: Vec<Attempt> = Vec::new();
+    let (mut needed_kib, mut spent) = (None, 0);
     for config in configs {
         let suite = Suite::from_id(config.suite_id)?;
         for slot in config.members.iter().flat_map(|m| &m.slots) {
-            let secret = match slot {
-                Slot::Password { wrapped, .. }
-                | Slot::Recovery { wrapped, .. }
-                | Slot::Keyfile { wrapped, .. } => wrapped,
-                Slot::Recipient { .. } => continue,
-            };
-            if tried.contains(&&secret[..]) {
-                continue;
-            }
-            let opened = match (key, slot) {
+            let (params, wrapped) = match (key, slot) {
                 (
-                    Key::Password {
-                        password,
-                        keyfile,
-                        max_memory_kib,
+                    Key::Password { .. },
+                    Slot::Password {
+                        params, wrapped, ..
                     },
-                    Slot::Password { params, .. },
-                ) => {
-                    if params.m_kib > *max_memory_kib {
-                        needed_kib = needed_kib.max(Some(params.m_kib));
-                        continue;
-                    }
-                    open_password_slot(suite, password, *keyfile, slot)
-                }
-                (Key::Recovery(key), Slot::Recovery { .. }) => open_recovery_slot(suite, key, slot),
-                (Key::Keyfile(file), Slot::Keyfile { .. }) => open_keyfile_slot(suite, file, slot),
+                ) => (Some(params), wrapped),
+                (Key::Recovery(_), Slot::Recovery { wrapped, .. })
+                | (Key::Keyfile(_), Slot::Keyfile { wrapped, .. }) => (None, wrapped),
                 _ => continue,
             };
-            tried.push(secret);
-            if let Ok(payload) = opened {
-                return Ok(payload.identity);
+            let attempt = Attempt {
+                suite: config.suite_id,
+                params,
+                wrapped,
+            };
+            if tried.contains(&attempt) {
+                continue;
+            }
+            if let (Some(params), Key::Password { max_memory_kib, .. }) = (params, key) {
+                if params.m_kib > *max_memory_kib {
+                    needed_kib = needed_kib.max(Some(params.m_kib));
+                    continue;
+                }
+                spent += u64::from(params.m_kib) * u64::from(params.t);
+                let passes = u64::from(Argon2Params::MIN_T);
+                if spent > MAX_ATTEMPTS * passes * u64::from(*max_memory_kib) {
+                    return Err(Error::TooManySlots);
+                }
+            }
+            tried.push(attempt);
+            let identity = match key {
+                Key::Password {
+                    password, keyfile, ..
+                } => password_slot_identity(suite, password, *keyfile, slot),
+                Key::Recovery(key) => recovery_slot_identity(suite, key, slot),
+                Key::Keyfile(file) => keyfile_slot_identity(suite, file, slot),
+                Key::Identity(_) => unreachable!("returned above"),
+            };
+            if let Ok(identity) = identity {
+                return Ok(identity);
             }
         }
     }
-    Err(
-        needed_kib.map_or(Error::WrongKey, |needed_kib| Error::TooMuchMemory {
-            needed_kib,
-        }),
-    )
+    Err(match needed_kib {
+        Some(needed_kib) => Error::TooMuchMemory { needed_kib },
+        None => Error::WrongKey,
+    })
 }
 
 /// The root in any slot of a member is sealed to their identity.
-fn root_of(config: &Config, identity: &Identity) -> Result<Secret<32>, FormatError> {
+fn payload(config: &Config, identity: Identity) -> Result<SlotPayload, FormatError> {
     let id = identity.id();
     let member = config.members.iter().find(|m| m.id() == id);
     let slots = &member.ok_or(FormatError::NotAMember)?.slots;
-    let (Slot::Password { root, .. }
-    | Slot::Recovery { root, .. }
-    | Slot::Keyfile { root, .. }
-    | Slot::Recipient { root }) = slots.first().ok_or(FormatError::Malformed)?;
-    let slot = Slot::Recipient { root: root.clone() };
-    let suite = Suite::from_id(config.suite_id)?;
-    Ok(open_recipient_slot(suite, identity, &slot)?.root)
+    let slot = slots.first().ok_or(FormatError::Malformed)?;
+    with_root(Suite::from_id(config.suite_id)?, identity, slot)
 }
 
 #[cfg(test)]
 mod tests {
     use clatra_core::{
-        config::{add_member, rotate},
-        slots::{Argon2Params, fingerprint, seal_password_slot, seal_recipient_slot},
+        config::{add_member, replace_slots, rotate},
+        slots::{fingerprint, seal_password_slot, seal_recipient_slot},
     };
     use clatra_storage::testing::{Fault, TestDisk};
 
@@ -498,10 +553,10 @@ mod tests {
         forged.mac[0] ^= 1;
         publish(&world.disk, &forged);
         let result = world.try_open().err();
-        assert!(matches!(
-            result,
-            Some(Error::Format(FormatError::AuthFailed))
-        ));
+        assert!(matches!(result, Some(Error::ConfigDamaged)));
+        publish(&world.disk, &config);
+        let other = Storage::open(&world.disk, &world.local, &world.id(), &Key::Identity(&key));
+        assert!(matches!(other.err(), Some(Error::WrongKey)));
         let unknown = Storage::open(
             &world.disk,
             &TestDisk::new(),
@@ -600,9 +655,13 @@ mod tests {
             "{notices:?}"
         );
         assert_eq!(s.config.seq, 0);
+        // Reported once, but remembered.
+        s.refresh().unwrap();
+        assert!(s.take_notices().is_empty() && s.is_behind());
         publish(&world.disk, &next);
         s.refresh().unwrap();
         assert_eq!(s.config.seq, 1);
+        assert!(!s.is_behind());
 
         // Two steps ahead, with a hole.
         let third = add_member(&next, &s.me, member(&Identity::generate(), &s.me.root)).unwrap();
@@ -738,5 +797,98 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn params(salt: u8) -> Argon2Params {
+        Argon2Params {
+            m_kib: Argon2Params::MIN_M_KIB,
+            t: Argon2Params::MIN_T,
+            p: 4,
+            salt: [salt; 16],
+        }
+    }
+
+    fn password(password: &str) -> Key<'_> {
+        Key::Password {
+            password,
+            keyfile: None,
+            max_memory_kib: Argon2Params::MIN_M_KIB,
+        }
+    }
+
+    fn with_password<'a>(disk: &'a TestDisk, local: &'a TestDisk) -> Test<'a> {
+        let slots = |me: &SlotPayload| {
+            seal_password_slot(SUITE, "secret", None, params(1), me).map(|slot| vec![slot])
+        };
+        Storage::create(disk, local, SUITE, false, slots).unwrap()
+    }
+
+    #[test]
+    fn copied_slots_do_not_hide_the_real_one() {
+        let (disk, local) = (TestDisk::new(), TestDisk::new());
+        let s = with_password(&disk, &local);
+        let mallory = World::new();
+        let fake = mallory.create();
+        let real = s.config.members[0].slots[0].clone();
+        let mut other_salt = real.clone();
+        let mut other_root = real.clone();
+        if let Slot::Password { params, .. } = &mut other_salt {
+            params.salt[0] ^= 1;
+        }
+        if let (Slot::Password { root, .. }, Slot::Recipient { root: fake }) =
+            (&mut other_root, &fake.config.members[0].slots[0])
+        {
+            *root = fake.clone();
+        }
+        let next = replace_slots(&fake.config, &fake.me, vec![other_salt, other_root]).unwrap();
+        publish(&disk, &next);
+        let offers = Storage::<_, &TestDisk>::offers(&disk, &password("secret")).unwrap();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(*offers[0].storage_id(), s.config.vault_id);
+    }
+
+    #[test]
+    fn work_before_anything_is_verified_is_limited() {
+        let (disk, local) = (TestDisk::new(), TestDisk::new());
+        let s = with_password(&disk, &local);
+        let Slot::Password { wrapped, root, .. } = s.config.members[0].slots[0].clone() else {
+            panic!("a password slot was asked for")
+        };
+        // Each takes as much as twenty usual ones.
+        let slow = |salt| Slot::Password {
+            params: Argon2Params {
+                t: Argon2Params::MAX_T,
+                ..params(salt)
+            },
+            wrapped: wrapped.clone(),
+            root: root.clone(),
+        };
+        let slots = (2..9).map(slow).collect();
+        publish(&disk, &replace_slots(&s.config, &s.me, slots).unwrap());
+        let offers = Storage::<_, &TestDisk>::offers(&disk, &password("secret"));
+        assert!(matches!(offers.err(), Some(Error::TooManySlots)));
+    }
+
+    #[test]
+    fn new_password_opens_a_device_that_is_behind() {
+        let (disk, local, second) = (TestDisk::new(), TestDisk::new(), TestDisk::new());
+        let mut s = with_password(&disk, &local);
+        let id = s.config.vault_id;
+        let offer = Storage::<_, &TestDisk>::offers(&disk, &password("secret"))
+            .unwrap()
+            .remove(0);
+        drop(Storage::accept_offer(&disk, &second, offer).unwrap());
+        let slot = seal_password_slot(SUITE, "changed", None, params(2), &s.me).unwrap();
+        publish(&disk, &replace_slots(&s.config, &s.me, vec![slot]).unwrap());
+        s.refresh().unwrap();
+
+        let wrong = Storage::open(&disk, &second, &id, &password("other"));
+        assert!(matches!(wrong.err(), Some(Error::WrongKey)));
+        let opened = Storage::open(&disk, &second, &id, &password("changed")).unwrap();
+        assert_eq!(opened.config.seq, 1);
+        // Once it has caught up, the old one is of no use.
+        drop(opened);
+        let old = Storage::open(&disk, &second, &id, &password("secret"));
+        assert!(matches!(old.err(), Some(Error::WrongKey)));
     }
 }

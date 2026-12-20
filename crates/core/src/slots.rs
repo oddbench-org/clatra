@@ -198,16 +198,29 @@ pub fn open_password_slot(
     keyfile: Option<&[u8]>,
     slot: &Slot,
 ) -> Result<SlotPayload, FormatError> {
+    with_root(
+        suite,
+        password_slot_identity(suite, password, keyfile, slot)?,
+        slot,
+    )
+}
+
+/// Whose slot it is. Unlike opening it, this does not depend on the epoch and
+/// so works for all versions of a configuration with the same slot.
+pub fn password_slot_identity(
+    suite: Suite,
+    password: &str,
+    keyfile: Option<&[u8]>,
+    slot: &Slot,
+) -> Result<Identity, FormatError> {
     let Slot::Password {
-        params,
-        wrapped,
-        root,
+        params, wrapped, ..
     } = slot
     else {
         return Err(FormatError::Malformed);
     };
     let kek = password_kek(password, keyfile, params)?;
-    open_with_kek(suite, &kek, LABEL_PASSWORD, wrapped, root)
+    open_identity(suite, &kek, LABEL_PASSWORD, wrapped)
 }
 
 /// `key` is a random 256-bit recovery key shown to the user once.
@@ -224,11 +237,20 @@ pub fn open_recovery_slot(
     key: &Secret<32>,
     slot: &Slot,
 ) -> Result<SlotPayload, FormatError> {
-    let Slot::Recovery { wrapped, root } = slot else {
+    with_root(suite, recovery_slot_identity(suite, key, slot)?, slot)
+}
+
+/// See [`password_slot_identity`].
+pub fn recovery_slot_identity(
+    suite: Suite,
+    key: &Secret<32>,
+    slot: &Slot,
+) -> Result<Identity, FormatError> {
+    let Slot::Recovery { wrapped, .. } = slot else {
         return Err(FormatError::Malformed);
     };
     let kek = hkdf_sha512(&[], key.expose(), LABEL_RECOVERY, &[]);
-    open_with_kek(suite, &kek, LABEL_RECOVERY, wrapped, root)
+    open_identity(suite, &kek, LABEL_RECOVERY, wrapped)
 }
 
 /// The key file alone opens the slot and is not stretched, so it must contain
@@ -246,11 +268,20 @@ pub fn open_keyfile_slot(
     keyfile: &[u8],
     slot: &Slot,
 ) -> Result<SlotPayload, FormatError> {
-    let Slot::Keyfile { wrapped, root } = slot else {
+    with_root(suite, keyfile_slot_identity(suite, keyfile, slot)?, slot)
+}
+
+/// See [`password_slot_identity`].
+pub fn keyfile_slot_identity(
+    suite: Suite,
+    keyfile: &[u8],
+    slot: &Slot,
+) -> Result<Identity, FormatError> {
+    let Slot::Keyfile { wrapped, .. } = slot else {
         return Err(FormatError::Malformed);
     };
     let kek = hkdf_sha512(&[], &keyfile_hash(keyfile)[..], LABEL_KEYFILE, &[]);
-    open_with_kek(suite, &kek, LABEL_KEYFILE, wrapped, root)
+    open_identity(suite, &kek, LABEL_KEYFILE, wrapped)
 }
 
 /// Needs only the recipient's public key: nobody else learns their secrets.
@@ -265,12 +296,25 @@ pub fn open_recipient_slot(
     identity: &Identity,
     slot: &Slot,
 ) -> Result<SlotPayload, FormatError> {
-    let Slot::Recipient { root } = slot else {
+    if !matches!(slot, Slot::Recipient { .. }) {
         return Err(FormatError::Malformed);
-    };
+    }
+    with_root(suite, Identity::from_seed(&identity.seed()), slot)
+}
+
+/// Opens the epoch root in a slot of any kind that belongs to `identity`.
+pub fn with_root(
+    suite: Suite,
+    identity: Identity,
+    slot: &Slot,
+) -> Result<SlotPayload, FormatError> {
+    let (Slot::Password { root, .. }
+    | Slot::Recovery { root, .. }
+    | Slot::Keyfile { root, .. }
+    | Slot::Recipient { root }) = slot;
     Ok(SlotPayload {
         root: open_root(suite, &identity.kem, root)?,
-        identity: Identity::from_seed(&identity.seed()),
+        identity,
     })
 }
 
@@ -337,18 +381,14 @@ fn seal_identity(suite: Suite, kek: &Secret<32>, label: &str, payload: &SlotPayl
     )
 }
 
-fn open_with_kek(
+fn open_identity(
     suite: Suite,
     kek: &Secret<32>,
     label: &str,
     wrapped: &[u8],
-    root: &SealedRoot,
-) -> Result<SlotPayload, FormatError> {
-    let identity = Identity::from_seed(&unwrap_secret(kek, suite, label.as_bytes(), wrapped)?);
-    Ok(SlotPayload {
-        root: open_root(suite, &identity.kem, root)?,
-        identity,
-    })
+) -> Result<Identity, FormatError> {
+    let seed = unwrap_secret(kek, suite, label.as_bytes(), wrapped)?;
+    Ok(Identity::from_seed(&seed))
 }
 
 fn keyfile_hash(keyfile: &[u8]) -> Zeroizing<[u8; 32]> {
