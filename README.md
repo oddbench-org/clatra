@@ -8,7 +8,7 @@ The name comes from the Latin *clatra*, "lattice": the post-quantum algorithms C
 
 ## Features
 
-- **One encrypted file per file.** A storage is an ordinary folder that any sync client can handle file by file. File names, sizes (padding is optional) and timestamps are hidden.
+- **One encrypted file per file.** A storage is an ordinary folder that any sync client can handle file by file. File names and timestamps are hidden; with padding on, exact sizes are hidden too.
 - **Integrity across the whole storage.** Every entry is signed, and each device remembers what it has seen. A rolled-back, replaced or reused file raises an alarm instead of being shown as valid.
 - **Sharing without a server.** Members are added by their public keys. Key exchange is hybrid post-quantum (X-Wing: ML-KEM-768 + X25519); signatures combine ML-DSA-65 and Ed25519.
 - **Revocation.** Removing a member starts a new key epoch. Files written afterwards are closed to the former member, and anything the former member signed is checked again before it is trusted.
@@ -27,7 +27,7 @@ The name comes from the Latin *clatra*, "lattice": the post-quantum algorithms C
 | Key exchange | X-Wing (ML-KEM-768 + X25519) |
 | Signatures | ML-DSA-65 and Ed25519, both required |
 
-Clatra implements no cryptographic primitives of its own: it uses the audited [RustCrypto](https://github.com/RustCrypto) crates.
+Clatra implements no cryptographic primitives of its own: it uses the [RustCrypto](https://github.com/RustCrypto) crates.
 
 ## Repository layout
 
