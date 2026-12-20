@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, io::ErrorKind};
 
 use clatra_core::{
     config::{Config, DeviceState, Member, Trust, advance, create_vault},
+    entry::open_entry,
     history::{Fork, Update, choose_branch, find_update},
     slots::{
         Argon2Params, Identity, Slot, SlotPayload, keyfile_slot_identity, password_slot_identity,
@@ -273,10 +274,29 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(())
     }
 
+    /// Remembers what was finished, so that the entry before it cannot come
+    /// back unnoticed. The state is saved together with the next change. If
+    /// anything is wrong with the entry, reading it will tell.
+    fn observe_applied(&mut self, dir_id: &[u8; 16], name: &str) {
+        let Ok(bytes) = self.changes.store().read_entry(dir_id, name) else {
+            return;
+        };
+        if let Ok((entry, _, meta)) = open_entry(&self.config, &self.me.root, dir_id, name, &bytes)
+        {
+            let _ = self.state.observe(&entry, &meta);
+        }
+    }
+
     /// Finishes interrupted changes, if there can be any.
     pub(crate) fn finish_changes(&mut self) -> Result<(), clatra_storage::Error> {
         if self.is_unfinished {
-            let outcomes = self.changes.recover()?.into_iter();
+            let outcomes = self.changes.recover()?;
+            for (_, outcome) in &outcomes {
+                if let Outcome::Applied { dir_id, name } = outcome {
+                    self.observe_applied(dir_id, name);
+                }
+            }
+            let outcomes = outcomes.into_iter();
             let notice = |(file_id, outcome)| Notice::Recovered { file_id, outcome };
             self.notices.extend(outcomes.map(notice));
             self.is_unfinished = false;
