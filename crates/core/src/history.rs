@@ -42,6 +42,8 @@ pub struct Branch {
     pub configs: Vec<Config>,
     /// Members removed anywhere in the branch.
     pub removed: Vec<[u8; 32]>,
+    /// Hashes of the versions that removed them.
+    pub removing: Vec<[u8; 32]>,
 }
 
 /// Looks for versions after `current`, which the device has accepted, among
@@ -110,7 +112,7 @@ pub fn choose_branch(
             next.rejected.remove(&hash);
         } else {
             next.rejected
-                .insert(hash, branch.removed.iter().copied().collect());
+                .insert(hash, branch.removing.iter().copied().collect());
         }
     }
     Ok((next, target))
@@ -127,7 +129,7 @@ pub struct Merged {
     pub ignored_removals: Vec<[u8; 32]>,
 }
 
-/// Continues `tip`, the end of the branch `chosen`, with what happened in
+/// Continues `tip`, the last version of the branch `chosen`, with what happened in
 /// other branches: whoever was removed there loses access, whoever was added
 /// and not removed gets it.
 ///
@@ -146,8 +148,9 @@ pub fn merge_fork(
 ) -> Result<Merged, FormatError> {
     let suite = Suite::from_id(tip.suite_id)?;
     let main = fork.branches.get(chosen).ok_or(FormatError::Fork)?;
-    let mut revoked: BTreeSet<_> = main.removed.iter().copied().collect();
-    revoked.extend(removed_between(&fork.ancestor, tip));
+    let tip_hash = tip.hash();
+    let end = main.configs.iter().position(|c| c.hash() == tip_hash);
+    let main = path_to(fork, chosen, end.ok_or(FormatError::Fork)?)?;
     let paths = lost
         .iter()
         .map(|(branch, last)| path_to(fork, *branch, *last))
@@ -156,6 +159,7 @@ pub fn merge_fork(
         let steps = path.windows(2);
         steps.flat_map(|p| removed_between(p[0], p[1])).collect()
     };
+    let revoked: BTreeSet<_> = removals(&main).into_iter().collect();
 
     let mut removed = BTreeSet::new();
     let mut added = BTreeMap::new();
@@ -303,7 +307,7 @@ impl<'a> Files<'a> {
     /// storage whom a member has revoked.
     fn is_settled(&self, branch: &Branch) -> bool {
         let known = self.rejected.get(&branch.configs[0].hash());
-        known.is_some_and(|known| branch.removed.iter().all(|id| known.contains(id)))
+        known.is_some_and(|known| branch.removing.iter().all(|v| known.contains(v)))
     }
 
     /// `first` and everything valid after it, leaving out what was signed by
@@ -317,18 +321,24 @@ impl<'a> Files<'a> {
     ) -> Option<Branch> {
         let mut configs = Vec::new();
         let mut removed = BTreeSet::new();
+        let mut removing = Vec::new();
         let mut queue = vec![(ancestor, first)];
         while let Some((parent, config)) = queue.pop() {
             if revoked.contains(&config.signer) || verify_successor(parent, config).is_err() {
                 continue;
             }
-            removed.extend(removed_between(parent, config));
+            let members = removed_between(parent, config);
+            if !members.is_empty() {
+                removing.push(config.hash());
+                removed.extend(members);
+            }
             configs.push(config.clone());
             queue.extend(self.children(config).map(|c| (config, c)));
         }
         (!configs.is_empty()).then(|| Branch {
             configs,
             removed: removed.into_iter().collect(),
+            removing,
         })
     }
 
@@ -810,5 +820,46 @@ mod tests {
         let m = merge_fork(&f, chosen, &[end(&f, 1 - chosen)], &main, &me).unwrap();
         assert_eq!(m.versions.len(), 1);
         assert_eq!(m.ignored_removals, [owner.id()]);
+    }
+
+    #[test]
+    fn side_branch_of_the_chosen_one_bars_nobody() {
+        let (owner, bob, mallory, files) = shared();
+        let carol = Person::new(&owner.0.root);
+        let start = touch(&files[2], &owner);
+        let main = touch(&start, &owner);
+        // Beside the chosen way, Mallory claims to remove Bob.
+        let (rogue, _) = rotate(&start, &mallory.0, &[bob.id()]).unwrap();
+        let honest = add_member(&files[2], &bob.0, carol.member()).unwrap();
+        let all = with(&files, &[&start, &main, &rogue, &honest]);
+        let f = fork(look(&files[2], &all));
+        let chosen = f
+            .branches
+            .iter()
+            .position(|b| b.configs[0] == start)
+            .unwrap();
+        let lost = [end(&f, 1 - chosen)];
+        let m = merge_fork(&f, chosen, &lost, &main, &owner.0).unwrap();
+        let last = m.versions.last().unwrap();
+        assert!(last.members.iter().any(|m| m.id() == carol.id()));
+        // The end of the chosen way has to be in that branch.
+        let wrong = merge_fork(&f, chosen, &lost, &honest, &owner.0);
+        assert_eq!(wrong.err(), Some(FormatError::Fork));
+    }
+
+    #[test]
+    fn rogue_removal_does_not_hide_an_honest_one() {
+        let (owner, bob, mallory, files) = shared();
+        let a = touch(&files[2], &owner);
+        let b = touch(&files[2], &bob);
+        let (rogue, _) = rotate(&b, &mallory.0, &[bob.id()]).unwrap();
+        let mut all = with(&files, &[&a, &b, &rogue]);
+        let state = DeviceState::of(&a);
+        let f = fork(find_update(&state, &a, &all).unwrap());
+        let (state, _) = choose_branch(&state, &a, &f, 0).unwrap();
+        assert_eq!(find_update(&state, &a, &all), Ok(Update::UpToDate));
+        // Later the owner's other device removes Bob there as well.
+        all.push(rotate(&b, &owner.0, &[bob.id()]).unwrap().0);
+        assert!(matches!(find_update(&state, &a, &all), Ok(Update::Fork(_))));
     }
 }

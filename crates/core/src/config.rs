@@ -440,7 +440,7 @@ pub struct DeviceState {
 }
 
 /// Branches a device has decided against, see [`crate::history`]: the hash of
-/// the first version and the members whose removal was known at that time.
+/// the first version, and of the versions known then that removed somebody.
 pub type Rejected = BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>;
 
 impl DeviceState {
