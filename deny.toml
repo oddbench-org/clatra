@@ -11,6 +11,8 @@ allow = ["GPL-3.0-only", "Apache-2.0", "MIT", "BSD-3-Clause", "Unicode-3.0", "Zl
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Unpublished crates of this workspace refer to each other by path.
+allow-wildcard-paths = true
 deny = [
     { crate = "reqwest" },
     { crate = "hyper" },
