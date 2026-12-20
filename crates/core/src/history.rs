@@ -87,6 +87,33 @@ pub fn find_update(
     Ok(Update::UpToDate)
 }
 
+/// The fork at `ancestor` as the files show it now, for what is left to decide
+/// after a branch was chosen: see [`open_changes`] and [`merge_fork`].
+/// `current` is the version the device is on, somewhere in one branch.
+/// Versions signed by members in `revoked` are left out, as for a fork shown.
+/// `None` if the ancestor has fewer than two branches.
+pub fn fork_at(
+    ancestor: &Config,
+    current: &Config,
+    available: &[Config],
+    revoked: &BTreeSet<[u8; 32]>,
+) -> Option<Fork> {
+    let state = DeviceState::of(ancestor);
+    let files = Files::new(&state, ancestor, available);
+    let children = files.children(ancestor);
+    let branches: Vec<_> = children
+        .filter_map(|c| files.branch(ancestor, c, revoked))
+        .collect();
+    if branches.len() < 2 {
+        return None;
+    }
+    let hash = current.hash();
+    let own = branches
+        .iter()
+        .position(|b| b.configs.iter().any(|c| c.hash() == hash));
+    Some(Fork::new(ancestor, branches, own))
+}
+
 /// Takes one branch of a fork and remembers to ignore the others. Returns the
 /// configuration the device is on now. The fork has to be the latest result of
 /// [`find_update`] for `current`.

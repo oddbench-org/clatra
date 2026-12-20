@@ -383,6 +383,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if self.config.members.iter().all(|m| m.id() != signer) {
             return Err(FormatError::NotAMember);
         }
+        self.open_in_branch(dir, disk_name, bytes)
+    }
+
+    /// As [`Storage::open_other`], whoever signed it.
+    pub(crate) fn open_in_branch(
+        &self,
+        dir: &Dir,
+        disk_name: &str,
+        bytes: &[u8],
+    ) -> Result<(Found, usize), FormatError> {
         for (index, (config, me)) in self.branches.iter().enumerate() {
             let Ok((entry, name, meta)) = open_entry(config, &me.root, dir.id(), disk_name, bytes)
             else {

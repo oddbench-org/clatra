@@ -51,6 +51,9 @@ pub enum Error {
     /// Written in a branch of the configuration that this device has left,
     /// see [`crate::Storage::adopt`].
     OtherBranch,
+    /// The branch has a version signed by somebody whose revocation this device
+    /// has accepted: they could have made it afterwards.
+    SignedByRevoked,
     NotFound,
     NotADirectory,
     NotAFile,
@@ -99,6 +102,7 @@ impl fmt::Display for Error {
             Error::FormerMember => "signed by a former member",
             Error::Unsettled => "another change of the access has to be settled first",
             Error::MembersChanged => "the members have changed meanwhile",
+            Error::SignedByRevoked => "signed by somebody whose access was revoked",
             Error::OtherBranch => "written in a branch of the configuration that was left",
             Error::NotFound => "not found",
             Error::NotADirectory => "not a directory",
