@@ -49,6 +49,13 @@ pub enum Notice {
     MissingHistory,
     /// A newer configuration cannot be used: it is damaged or forged.
     BadConfig { seq: u64 },
+    /// Somebody else has changed who has access. Show it: a stranger with a
+    /// stolen password can also add members.
+    Members {
+        added: Vec<[u8; 32]>,
+        removed: Vec<[u8; 32]>,
+        by: [u8; 32],
+    },
     /// What became of a change that was interrupted.
     Recovered { file_id: [u8; 16], outcome: Outcome },
     /// Data of an interrupted change that waits for a decision.
@@ -59,6 +66,16 @@ pub enum Notice {
     Reused { dir: Dir, name: String },
     /// Interrupted changes could not be finished now; they are not lost.
     NotRecovered(Error),
+}
+
+/// Somebody who was a member.
+pub(crate) struct Former {
+    pub key: VerifyingKey,
+    /// Last epoch as a member. A later entry is a forgery, even if it has a
+    /// valid wrapped key: that can be copied from another entry.
+    pub last_epoch: u32,
+    /// Hash of the first configuration without them.
+    pub removed_by: [u8; 32],
 }
 
 /// Why a newer configuration cannot be used.
@@ -95,8 +112,8 @@ pub struct Storage<D, L> {
     pub(crate) name_key: Secret<64>,
     fork: Option<Box<Fork>>,
     behind: Option<Behind>,
-    /// Keys of everybody who was a member before, some still are.
-    pub(crate) former: BTreeMap<[u8; 32], VerifyingKey>,
+    /// Everybody who was a member before, some still are.
+    pub(crate) former: BTreeMap<[u8; 32], Former>,
     pub(crate) notices: Vec<Notice>,
     /// There can be changes that only [`Changes::recover`] can finish.
     pub(crate) is_unfinished: bool,
@@ -145,7 +162,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
     /// [`Storage::offers`].
     pub fn open(disk: D, local: L, id: &[u8; 16], key: &Key) -> Result<Storage<D, L>, Error> {
         let store = Store::new(disk);
-        let state = State::open(local.clone(), id)?;
+        let mut state = State::open(local.clone(), id)?;
         let is_current = |c: &Config| c.hash() == state.device().config_hash;
         let available = configs(&store)?;
         let current = available.iter().find(|c| is_current(c)).cloned();
@@ -161,6 +178,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             }
             identity => identity?,
         };
+        let (config, notices) = catch_up(&mut state, config, &available, &identity)?;
         let me = payload(&config, identity).map_err(|e| match e {
             FormatError::NotAMember => Error::WrongKey,
             _ => Error::ConfigDamaged,
@@ -168,7 +186,9 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         // The state vouches for the signer, but the MAC is not a part of the
         // hash it remembers.
         config.open(&me).map_err(|_| Error::ConfigDamaged)?;
-        Storage::start(store, local, state, config, me)
+        let mut storage = Storage::start(store, local, state, config, me)?;
+        storage.notices.splice(0..0, notices);
+        Ok(storage)
     }
 
     /// What can be opened here on a device without a state. Usually one offer;
@@ -375,6 +395,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             Err(_) => return Ok(false),
             Ok(opened) => opened,
         };
+        if !self.state.has_published(&config.hash()) {
+            self.notices.extend(members_notice(&self.config, &config));
+        }
         self.state.set_device(device);
         (self.config, self.me, self.name_key) = (config, me, name_key);
         Ok(true)
@@ -408,17 +431,66 @@ fn configs<D: Disk>(store: &Store<D>) -> Result<Vec<Config>, Error> {
 
 /// Goes back through the history. Each version names the hash of the one
 /// before, so nobody can add anything to it.
-fn former_members(current: &Config, available: &[Config]) -> BTreeMap<[u8; 32], VerifyingKey> {
+fn former_members(current: &Config, available: &[Config]) -> BTreeMap<[u8; 32], Former> {
     let by_hash: BTreeMap<_, _> = available.iter().map(|c| (c.hash(), c)).collect();
     let mut former = BTreeMap::new();
     let mut config = current;
     while let Some(previous) = config.prev_hash.and_then(|h| by_hash.get(&h)) {
-        config = previous;
-        for member in &config.members {
-            former.insert(member.id(), member.verifying_key.clone());
+        let removed_by = config.hash();
+        for member in &previous.members {
+            // The latest membership counts, if there were several.
+            former.entry(member.id()).or_insert_with(|| Former {
+                key: member.verifying_key.clone(),
+                last_epoch: previous.epoch,
+                removed_by,
+            });
         }
+        config = previous;
     }
     former
+}
+
+fn members_notice(before: &Config, after: &Config) -> Option<Notice> {
+    let missing_in = |a: &Config, b: &Config| -> Vec<_> {
+        let ids = b.members.iter().map(Member::id);
+        ids.filter(|id| a.members.iter().all(|m| m.id() != *id))
+            .collect()
+    };
+    let (added, removed) = (missing_in(before, after), missing_in(after, before));
+    let by = after.signer;
+    let is_same = added.is_empty() && removed.is_empty();
+    (!is_same).then_some(Notice::Members { added, removed, by })
+}
+
+/// If this person has new keys, the configuration this device remembers does
+/// not know them. Goes on to the first version that does; every step is signed
+/// by a member of the version before.
+fn catch_up<L: Disk>(
+    state: &mut State<L>,
+    mut config: Config,
+    available: &[Config],
+    identity: &Identity,
+) -> Result<(Config, Vec<Notice>), Error> {
+    let id = identity.id();
+    let has_me = |config: &Config| config.members.iter().any(|m| m.id() == id);
+    let mut notices = Vec::new();
+    if has_me(&config) {
+        return Ok((config, notices));
+    }
+    let Ok(Update::Advance(versions)) = find_update(state.device(), &config, available) else {
+        return Err(Error::WrongKey);
+    };
+    let mut device = state.device().clone();
+    for next in versions {
+        device = advance(&device, &config, &next)?;
+        notices.extend(members_notice(&config, &next));
+        config = next;
+        if has_me(&config) {
+            state.set_device(device);
+            return Ok((config, notices));
+        }
+    }
+    Err(Error::WrongKey)
 }
 
 /// Verified versions after `current`, in all branches.
@@ -691,8 +763,18 @@ mod tests {
         let (next, _) = rotate(&both, &s.me, &[bob.id()]).unwrap();
         publish(&world.disk, &next);
         for storage in [&mut s, &mut carols] {
+            storage.take_notices();
             storage.refresh().unwrap();
-            assert!(storage.take_notices().is_empty());
+            let notices = storage.take_notices();
+            assert!(
+                // The first device also missed the additions.
+                matches!(
+                    notices.last(),
+                    Some(Notice::Members { added, removed, .. })
+                        if added.is_empty() && removed[..] == [bob.id()]
+                ),
+                "{notices:?}"
+            );
             assert_eq!((storage.config.seq, storage.config.epoch), (3, 1));
             let item = storage.get(&root, "a").unwrap();
             let file = storage.open_file(&item).unwrap();
@@ -739,7 +821,10 @@ mod tests {
         let fourth = add_member(&third, &s.me, member(&Identity::generate(), &s.me.root)).unwrap();
         publish(&world.disk, &fourth);
         s.refresh().unwrap();
-        assert!(matches!(s.take_notices()[..], [Notice::MissingHistory]));
+        assert!(matches!(
+            s.take_notices()[..],
+            [Notice::Members { .. }, Notice::MissingHistory]
+        ));
         // The gap is filled, but the next one is damaged.
         let mut bad = fourth.clone();
         bad.mac[0] ^= 1;
@@ -748,7 +833,7 @@ mod tests {
         s.refresh().unwrap();
         assert!(matches!(
             s.take_notices()[..],
-            [Notice::BadConfig { seq: 3 }]
+            [Notice::Members { .. }, Notice::BadConfig { seq: 3 }]
         ));
         assert_eq!((s.config.seq, s.is_behind()), (2, true));
         publish(&world.disk, &fourth);

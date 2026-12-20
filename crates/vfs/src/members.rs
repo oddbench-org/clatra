@@ -8,7 +8,7 @@ use clatra_core::{
     config::{Config, Member, add_member, replace_slots, rotate, verify_successor},
     header::VerifyingKey,
     memory::Alarm,
-    slots::{Identity, KemPublicKey, Slot, SlotPayload},
+    slots::{Identity, KemPublicKey, Slot, SlotPayload, with_root},
     types::{FormatError, Suite},
 };
 use clatra_storage::{MAX_CONFIG_LEN, Place, disk::Disk, layout::ConfigName};
@@ -55,8 +55,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     ///
     /// Afterwards their entries do not open until they are signed again: call
     /// [`Storage::sign_known_again`].
+    ///
+    /// `MembersChanged` if the list of members is no longer the one of
+    /// [`Storage::config`]: whoever is to be revoked may have added somebody
+    /// just now.
     pub fn revoke(&mut self, members: &[[u8; 32]]) -> Result<(), Error> {
-        self.settle()?;
+        self.settle_with_same_members()?;
         let (next, _) = rotate(&self.config, &self.me, members)?;
         self.publish(&next)
     }
@@ -67,13 +71,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// opened with them too. Entries have to be signed again as after
     /// [`Storage::revoke`].
     ///
-    /// If this fails half way, both keys are valid: open the storage with the
-    /// new ones and revoke the old ones.
+    /// Whoever knew the password could also add members: look at the list
+    /// first and revoke strangers afterwards.
+    ///
+    /// If this fails half way, both keys are valid, also after
+    /// `MembersChanged`: go on with the new ones and revoke the old ones.
     pub fn replace_identity(
         &mut self,
         slots: impl FnOnce(&SlotPayload) -> Result<Vec<Slot>, FormatError>,
     ) -> Result<(), Error> {
-        self.settle()?;
+        self.settle_with_same_members()?;
         let old = self.me.identity.id();
         let me = SlotPayload {
             root: clatra_core::Secret::from_bytes(*self.me.root.expose()),
@@ -87,7 +94,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if member.slots.is_empty() {
             return Err(FormatError::InvalidSuccessor.into());
         }
-        self.publish(&add_member(&self.config, &self.me, member)?)?;
+        let next = add_member(&self.config, &self.me, member)?;
+        check_opens(&next, &me.identity)?;
+        self.publish(&next)?;
         self.me = me;
         self.revoke(&[old])
     }
@@ -135,20 +144,20 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.finish_changes()?;
         let store = self.changes.store();
         let bytes = store.read_entry(dir.id(), &problem.disk_name)?;
-        let (found, key) = self.open_former(dir, &problem.disk_name, &bytes)?;
+        let (found, signer) = self.open_former(dir, &problem.disk_name, &bytes)?;
         let (entry, name, meta, hash): Found = found;
         if problem.hash != Some(hash) {
             return Err(clatra_storage::Error::Changed.into());
         }
         let file_id = entry.header.file_id;
         // An old entry can be put back here as anywhere else.
-        match self.state.memory().clone().observe(&entry, &meta) {
+        match self.state.memory().check(&entry, &meta) {
             Ok(()) | Err(Alarm::Reused) => {}
             Err(alarm) => return Err(Error::Alarm(alarm)),
         }
         let (enc_name, _) = self.disk_name(dir, &name)?;
         let target = self.target_at(&file_id, dir, &enc_name, 0);
-        let entry = sign_again(&target, &entry, &key)?;
+        let entry = sign_again(&target, &entry, &signer.key)?;
         self.state.reserve(&entry)?;
         let place = Place {
             dir_id: *dir.id(),
@@ -171,9 +180,20 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(())
     }
 
+    fn settle_with_same_members(&mut self) -> Result<(), Error> {
+        let ids = |config: &Config| -> Vec<_> { config.members.iter().map(Member::id).collect() };
+        let before = ids(&self.config);
+        self.settle()?;
+        if ids(&self.config) != before {
+            return Err(Error::MembersChanged);
+        }
+        Ok(())
+    }
+
     /// Stores a new version and goes on with it.
     fn publish(&mut self, next: &Config) -> Result<(), Error> {
         verify_successor(&self.config, next)?;
+        check_opens(next, &self.me.identity)?;
         let bytes = next.encode();
         if bytes.len() as u64 > MAX_CONFIG_LEN {
             // Nobody would read it.
@@ -182,12 +202,26 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let hash = next.hash();
         let name = ConfigName::new(next.seq, &hash);
         self.changes.store().put_config(&name, &bytes)?;
+        self.state.add_published(hash);
         self.refresh()?;
         if self.config.hash() != hash {
             return Err(Error::Unsettled);
         }
         Ok(())
     }
+}
+
+/// Every slot of a person has to lead to the root, or they could lock
+/// themselves out.
+fn check_opens(config: &Config, identity: &Identity) -> Result<(), FormatError> {
+    let id = identity.id();
+    let member = config.members.iter().find(|m| m.id() == id);
+    let suite = Suite::from_id(config.suite_id)?;
+    for slot in &member.ok_or(FormatError::NotAMember)?.slots {
+        let me = with_root(suite, Identity::from_seed(&identity.seed()), slot)?;
+        config.open(&me)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -200,7 +234,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        Key,
+        Key, Notice,
         testing::{Test, World, put_file},
     };
 
@@ -365,7 +399,8 @@ mod tests {
         let problems = a.list(&root).unwrap().problems;
         let old = problems.iter().find(|p| p.name.as_deref() == Some("x"));
         let old = old.unwrap();
-        assert!(matches!(old.why, Why::FormerMember { is_known: false }));
+        assert!(matches!(old.why, Why::Alarm(Alarm::Rollback)));
+        assert!(matches!(a.accept(&root, old), Err(Error::FormerMember)));
         assert!(matches!(
             a.sign_again(&root, old),
             Err(Error::Alarm(Alarm::Rollback))
@@ -548,5 +583,250 @@ mod tests {
             }
         }
         panic!("never succeeds");
+    }
+
+    fn second_device<'a>(world: &'a World, local: &'a TestDisk) -> Test<'a> {
+        let key = world.identity();
+        let key = Key::Identity(&key);
+        let mut offers = Storage::<_, &TestDisk>::offers(&world.disk, &key).unwrap();
+        Storage::accept_offer(&world.disk, local, offers.remove(0)).unwrap()
+    }
+
+    #[test]
+    fn other_device_opens_with_the_new_identity() {
+        let world = World::new();
+        let mut a = world.create();
+        let local = TestDisk::new();
+        drop(second_device(&world, &local));
+        let seed = std::cell::RefCell::new(None);
+        a.replace_identity(|me| {
+            *seed.borrow_mut() = Some(me.identity.seed());
+            let kem = me.identity.kem.public_key();
+            Ok(vec![seal_recipient_slot(Suite::Aes256Gcm, &kem, &me.root)])
+        })
+        .unwrap();
+        let new = Identity::from_seed(seed.borrow().as_ref().unwrap());
+        let opened = Storage::open(&world.disk, &local, &world.id(), &Key::Identity(&new));
+        let notices = opened.unwrap().take_notices();
+        assert!(
+            matches!(
+                &notices[..],
+                [Notice::Members { .. }, Notice::Members { .. }]
+            ),
+            "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn other_device_opens_with_the_new_password() {
+        let world = World::new();
+        let mut a = world.create();
+        a.replace_slots(|me| slot("one", me)).unwrap();
+        let local = TestDisk::new();
+        drop(second_device(&world, &local));
+        a.replace_identity(|me| slot("two", me)).unwrap();
+        let opened = Storage::open(&world.disk, &local, &world.id(), &password("two"));
+        assert!(opened.is_ok(), "{:?}", opened.err());
+    }
+
+    #[test]
+    fn trace_signed_by_a_former_member_is_still_a_trace() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        write(&mut b, &root, "x", b"1");
+        let old = b.get(&root, "x").unwrap();
+        a.get(&root, "x").unwrap();
+        b.rename(&root, &old, &root, "y", 1).unwrap();
+        a.get(&root, "y").unwrap();
+        // The old header is left, as after an interrupted move.
+        let store = a.changes.store();
+        let bytes = old.entry.encode();
+        store.put_entry(root.id(), old.disk_name(), &bytes).unwrap();
+        assert!(a.list(&root).unwrap().problems.is_empty());
+        a.create_file(&root, "x").unwrap();
+
+        a.revoke(&[bob.id()]).unwrap();
+        let result = a.sign_known_again().unwrap();
+        assert_eq!(result.count, 1);
+        let left = &result.left;
+        let stuck = left.iter().map(|(d, p)| a.sign_again(d, p).err());
+        let stuck: Vec<_> = stuck.collect();
+        let free = a.create_file(&root, "x").err();
+        assert!(
+            left.is_empty() && free.is_none(),
+            "{left:?} {stuck:?} {free:?}"
+        );
+    }
+
+    #[test]
+    fn forgery_of_the_new_epoch_is_not_signed() {
+        use clatra_core::header::sign_header;
+        use sha2::{Digest, Sha256};
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        drop(bob.join(&world, &mut a));
+        a.revoke(&[bob.id()]).unwrap();
+        write(&mut a, &root, "new", b"secret");
+        let item = a.get(&root, "new").unwrap();
+        assert_eq!(item.entry.header.epoch, 1);
+
+        // Bob does not know the root of epoch 1. He copies what he sees.
+        let (enc_name, disk_name) = a.disk_name(&root, "moved by bob").unwrap();
+        let mut header = item.entry.header.clone();
+        header.signer = bob.id();
+        header.version += 1;
+        header.enc_name_hash = Sha256::digest(&enc_name).into();
+        let forged = EntryFile {
+            signature: sign_header(&header, &a.config.vault_id, &bob.identity.signing),
+            header,
+            long_name: None,
+            leaves: item.entry.leaves.clone(),
+        };
+        let store = a.changes.store();
+        store
+            .put_entry(root.id(), &disk_name, &forged.encode())
+            .unwrap();
+        let problems = a.list(&root).unwrap().problems;
+        let offered = problems
+            .iter()
+            .find(|p| matches!(p.why, Why::FormerMember { .. }));
+        let signed = offered.map(|p| a.sign_again(&root, p).is_ok());
+        let moved = read(&mut a, &root, "moved by bob").ok();
+        let there = read(&mut a, &root, "new").is_ok();
+        assert!(
+            offered.is_none(),
+            "offered {:?}, signed {signed:?}, moved {moved:?}, still there {there}",
+            offered.map(|p| &p.why)
+        );
+    }
+
+    #[test]
+    fn member_added_with_the_old_keys_between_the_steps_is_noticed() {
+        let world = World::new();
+        let mut a = world.create();
+        let root = a.root();
+        let local = TestDisk::new();
+        // Somebody who knows the old password.
+        let mut thief = second_device(&world, &local);
+        let mallory = Person::new();
+
+        // The two steps of `replace_identity`.
+        let old = a.me.identity.id();
+        let me = SlotPayload {
+            root: clatra_core::Secret::from_bytes(*a.me.root.expose()),
+            identity: Identity::generate(),
+        };
+        let kem = me.identity.kem.public_key();
+        let member = Member {
+            verifying_key: me.identity.signing.verifying_key(),
+            kem_public: me.identity.kem.public_key(),
+            slots: vec![seal_recipient_slot(Suite::Aes256Gcm, &kem, &me.root)],
+        };
+        a.settle().unwrap();
+        a.publish(&add_member(&a.config, &a.me, member).unwrap())
+            .unwrap();
+        a.me = me;
+        thief.refresh().unwrap();
+        let mut m = mallory.join(&world, &mut thief);
+        let result = a.revoke(&[old]);
+
+        write(&mut a, &root, "after", b"secret");
+        let _ = m.refresh();
+        let leaked = read(&mut m, &root, "after").ok();
+        let members = a.config().members.len();
+        assert!(
+            result.is_err() || members == 1,
+            "{result:?}: {members} members, notices {:?}, stranger reads {leaked:?}",
+            a.take_notices().len()
+        );
+    }
+
+    #[test]
+    fn slots_that_do_not_open_are_not_published() {
+        let world = World::new();
+        let mut s = world.create();
+        let other = SlotPayload {
+            root: clatra_core::Secret::random(),
+            identity: Identity::generate(),
+        };
+        let kem = other.identity.kem.public_key();
+        let wrong = seal_recipient_slot(Suite::Aes256Gcm, &kem, &other.root);
+        let first = s.replace_slots(|_| Ok(vec![wrong]));
+        let second = s.replace_slots(|me| slot("one", me));
+        assert!(first.is_err());
+        assert!(second.is_ok(), "{first:?} then {second:?}");
+    }
+
+    /// The device cannot tell what was made after the revocation.
+    #[test]
+    fn only_the_device_that_revoked_knows_what_was_before() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        let local = TestDisk::new();
+        let mut other = second_device(&world, &local);
+        write(&mut b, &root, "x", b"1");
+        for s in [&mut a, &mut other] {
+            s.get(&root, "x").unwrap();
+        }
+        a.revoke(&[bob.id()]).unwrap();
+        other.take_notices();
+        other.refresh().unwrap();
+        assert!(matches!(
+            &other.take_notices()[..],
+            [Notice::Members { added, removed, by }]
+                if added.is_empty() && removed[..] == [bob.id()] && *by == world.identity().id()
+        ));
+        assert!(a.take_notices().is_empty());
+        assert_eq!(is_known(&mut other, &root), [false]);
+        assert_eq!(is_known(&mut a, &root), [true]);
+        drop(a);
+        assert_eq!(is_known(&mut world.open(), &root), [true]);
+    }
+
+    #[test]
+    fn unusable_entry_is_discarded_only_if_it_is_the_one_shown() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        write(&mut b, &root, "known", b"1");
+        a.get(&root, "known").unwrap();
+        let kept = b.find_former(&root, "known");
+        a.revoke(&[bob.id()]).unwrap();
+        put_file(&b, &root, "forged", b"!", 0);
+        let junk = a.disk_name(&root, "junk").unwrap().1;
+        let store = a.changes.store();
+        store.put_entry(root.id(), &junk, b"junk").unwrap();
+        let problems = a.list(&root).unwrap().problems;
+        assert_eq!(problems.len(), 3);
+        let store = a.changes.store();
+        store.put_entry(root.id(), &junk, b"other").unwrap();
+        for problem in &problems {
+            let result = a.discard(&root, problem);
+            assert_eq!(result.is_ok(), problem.disk_name != junk, "{result:?}");
+        }
+        let problems = a.list(&root).unwrap().problems;
+        assert_eq!(problems.len(), 1);
+        a.discard(&root, &problems[0]).unwrap();
+        assert!(a.list(&root).unwrap().problems.is_empty());
+        // What was known is remembered as deleted.
+        let known = kept;
+        let name = a.disk_name(&root, "known").unwrap().1;
+        let store = a.changes.store();
+        store.put_entry(root.id(), &name, &known.encode()).unwrap();
+        let problems = a.list(&root).unwrap().problems;
+        assert!(matches!(
+            problems[..],
+            [Problem {
+                why: Why::Alarm(Alarm::Rollback),
+                ..
+            }]
+        ));
+        a.create_file(&root, "junk").unwrap();
     }
 }

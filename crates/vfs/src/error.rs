@@ -45,6 +45,9 @@ pub enum Error {
     /// not all newer versions are here. Somebody may also have changed it at the
     /// same moment; then both changes are in the storage.
     Unsettled,
+    /// Members were added or removed since the configuration was looked at, see
+    /// [`crate::Notice::Members`]. Decide again with the new list.
+    MembersChanged,
     NotFound,
     NotADirectory,
     NotAFile,
@@ -92,6 +95,7 @@ impl fmt::Display for Error {
             Error::NewerConfig => "a newer configuration is not here yet",
             Error::FormerMember => "signed by a former member",
             Error::Unsettled => "another change of the access has to be settled first",
+            Error::MembersChanged => "the members have changed meanwhile",
             Error::NotFound => "not found",
             Error::NotADirectory => "not a directory",
             Error::NotAFile => "not a file",

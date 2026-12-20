@@ -17,7 +17,7 @@ use clatra_storage::{BlockFile, Outcome, Place, Signed, Via, disk::Disk};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Content, Dir, Error, Item, Storage,
+    Content, Dir, Error, Item, Problem, Storage,
     read::{fetch, mismatch},
 };
 
@@ -353,6 +353,33 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             let _ = self.changes.store().remove_directory(&dir_id);
         }
         Ok(())
+    }
+
+    /// Deletes the header of an entry that cannot be used, after a human has
+    /// decided so. Blocks stay: they can belong to another entry. `Changed` if
+    /// it is no longer the one that was shown.
+    pub fn discard(&mut self, dir: &Dir, problem: &Problem) -> Result<(), Error> {
+        self.finish_changes()?;
+        let Some(hash) = problem.hash else {
+            return Err(Error::NotFound);
+        };
+        let store = self.changes.store();
+        let bytes = store.read_entry(dir.id(), &problem.disk_name)?;
+        let entry = EntryFile::decode(&bytes);
+        let file_id = entry.map_or([0; 16], |e| e.header.file_id);
+        let place = Place {
+            dir_id: *dir.id(),
+            name: &problem.disk_name,
+            current: Some(hash),
+            file_id,
+        };
+        let removed = self.changes.delete(&place, None);
+        let is_gone = matches!(removed, Ok(()) | Err(clatra_storage::Error::Partial(_)));
+        if is_gone && self.state.memory().is_current(&file_id, &hash) {
+            self.state.removed(&file_id);
+            self.state.save()?;
+        }
+        Ok(removed?)
     }
 
     /// Cuts off what is stored after the signed content of a file. That is
