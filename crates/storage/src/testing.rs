@@ -15,7 +15,9 @@ use crate::disk::{Disk, NodeKind, components, too_large};
 pub enum Fault {
     /// This and every later operation fails until [`TestDisk::restart`].
     PowerLoss,
-    /// Only this operation fails, as when the disk is full.
+    /// Only this operation fails, as when the disk is full. A failed
+    /// [`Disk::sync`] loses the data written before it, as on Linux: flushing
+    /// again reports success although the data never reaches the disk.
     Once,
 }
 
@@ -107,6 +109,13 @@ impl TestDisk {
         }
     }
 
+    /// Starts again with everything that was written, as after a crash of the
+    /// program alone.
+    pub fn resume(&self) {
+        let mut state = self.state();
+        (state.fault, state.is_off) = (None, false);
+    }
+
     /// Cuts the power if it is still on and starts again. `seed` decides how
     /// much of the data that was not flushed is left.
     pub fn restart(&self, seed: u64) {
@@ -181,6 +190,8 @@ impl TestDisk {
         let index = find(&state, path)?;
         if !is_broken {
             state.nodes[index].flush();
+        } else if let Node::File { pending, .. } = &mut state.nodes[index] {
+            pending.retain(|change| matches!(change, Change::SetLen(_)));
         }
         broken(is_broken)
     }
@@ -280,12 +291,12 @@ impl Node {
     fn flush(&mut self) {
         match self {
             Node::File {
-                live,
-                flushed,
-                pending,
+                flushed, pending, ..
             } => {
-                flushed.clone_from(live);
-                pending.clear();
+                // Not a copy of `live`: a failed flush may have lost changes.
+                for change in pending.drain(..) {
+                    change.apply(flushed);
+                }
             }
             Node::Dir {
                 live,
@@ -308,9 +319,19 @@ impl Node {
                 for change in pending.drain(..) {
                     match change {
                         _ if random.below(2) == 0 => {}
-                        Change::Write(at, mut bytes) => {
-                            bytes.truncate(random.below(bytes.len() + 1));
-                            Change::Write(at, bytes).apply(flushed);
+                        Change::Write(at, bytes) => {
+                            // Parts reach the disk in any order, and the file
+                            // can be longer before its new part is written.
+                            let part = 1 + random.below(bytes.len().max(1));
+                            for (i, bytes) in bytes.chunks(part).enumerate() {
+                                let at = at + i * part;
+                                if random.below(2) == 0 {
+                                    Change::Write(at, bytes.to_vec()).apply(flushed);
+                                } else if random.below(2) == 0 {
+                                    let len = flushed.len().max(at + bytes.len());
+                                    flushed.resize(len, 0);
+                                }
+                            }
                         }
                         change => change.apply(flushed),
                     }
@@ -399,6 +420,9 @@ impl Disk for TestDisk {
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         self.rename_nodes(|state| {
             let node = state.find(from)?;
+            if state.find(to).is_ok_and(|to| state.names(to).is_ok()) {
+                return Err(ErrorKind::IsADirectory.into());
+            }
             let ((old_dir, old), (new_dir, new)) = (state.place(from)?, state.place(to)?);
             if old_dir == new_dir {
                 return Ok(vec![(old_dir, vec![(old, None), (new, Some(node))])]);

@@ -21,8 +21,12 @@ pub const MAX_ENTRY_LEN: u64 = (34 << 24) + (64 << 10);
 pub struct Listing<T> {
     pub items: Vec<T>,
     /// Paths that do not belong to the format, such as copies made by sync
-    /// clients and temporary files left by a crash. They are not an attack and
-    /// are never used, only reported.
+    /// clients and temporary files left by a crash. They are never used, only
+    /// reported.
+    ///
+    /// Do not delete them without asking. Where the file system ignores case,
+    /// somebody may have changed only the case of a name: the file is then
+    /// listed here, although it still opens under its true name.
     pub other: Vec<String>,
 }
 
@@ -115,6 +119,9 @@ impl<D: Disk> Store<D> {
 
     /// Stores a header file: afterwards the disk holds either the old or the
     /// new one, whole. The directory has to exist.
+    ///
+    /// After an error the new one can be in place without being flushed.
+    /// Reading it back does not show that, so to be sure store it again.
     pub fn put_entry(&self, dir_id: &[u8; 16], name: &str, bytes: &[u8]) -> io::Result<()> {
         let path = entry_path(dir_id, name)?;
         self.replace(&layout::directory_path(dir_id), &path, bytes)
@@ -158,6 +165,8 @@ impl<D: Disk> Store<D> {
             .write_at(&file.path(), file.offset(index)?, sealed)
     }
 
+    /// After an error write all blocks since the last success again: the system
+    /// may have dropped them, and flushing once more would not report it.
     pub fn sync_blocks(&self, file: &BlockFile) -> io::Result<()> {
         self.disk.sync(&file.path())
     }
@@ -167,9 +176,9 @@ impl<D: Disk> Store<D> {
         let path = file.path();
         if self.disk.len(&path)? > len {
             self.disk.set_len(&path, len)?;
-            self.disk.sync(&path)?;
         }
-        Ok(())
+        // Also if it is short already: an earlier cut may not be flushed.
+        self.disk.sync(&path)
     }
 
     /// Do this only after the header is gone.
@@ -312,6 +321,9 @@ mod tests {
     /// Runs `act` with a power loss at each of its operations in turn, several
     /// times each, and passes what is left on the disk to `check` together with
     /// whether `act` had succeeded.
+    ///
+    /// Also stops only the program, or fails only one operation, repeats `act`
+    /// and cuts the power after that.
     fn crash_everywhere(
         prepare: impl Fn(&Store<TestDisk>),
         act: impl Fn(&Store<TestDisk>) -> io::Result<()>,
@@ -327,6 +339,18 @@ mod tests {
                 done = act(&store).is_ok();
                 store.disk.restart(seed);
                 check(&store, done);
+
+                for fault in [Fault::PowerLoss, Fault::Once] {
+                    let store = Store::new(TestDisk::new());
+                    prepare(&store);
+                    store.disk.settle();
+                    store.disk.fail_after(step, fault);
+                    let _ = act(&store);
+                    store.disk.resume();
+                    act(&store).unwrap();
+                    store.disk.restart(seed);
+                    check(&store, true);
+                }
             }
             if done {
                 assert!(step > 0);

@@ -170,7 +170,14 @@ impl Disk for RealDisk {
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        fs::rename(self.resolve(from)?, self.resolve(to)?)
+        let to = self.resolve(to)?;
+        fs::rename(self.resolve(from)?, &to)?;
+        if cfg!(windows) {
+            // `sync_dir` can do nothing there. Flushing the file also flushes
+            // the journal of the file system with the new name.
+            OpenOptions::new().write(true).open(to)?.sync_all()?;
+        }
+        Ok(())
     }
 
     fn remove_file(&self, path: &str) -> io::Result<()> {
@@ -188,7 +195,8 @@ impl Disk for RealDisk {
 
     fn sync_dir(&self, path: &str) -> io::Result<()> {
         let full = self.resolve(path)?;
-        // Windows cannot flush a directory; its file system keeps a journal.
+        // Windows cannot flush a directory, see `rename`. A new or removed name
+        // may be lost there, but not out of order.
         if cfg!(unix) {
             File::open(full)?.sync_all()?;
         }
@@ -234,6 +242,7 @@ mod tests {
         let expected = [("a", NodeKind::Directory), ("g", NodeKind::File)];
         assert_eq!(root, expected.map(|(n, k)| (n.to_string(), k)));
         assert_eq!(kind(disk.list("x")), ErrorKind::NotFound);
+        assert_eq!(kind(disk.rename("g", "a")), ErrorKind::IsADirectory);
         disk.create("a/h", b"").unwrap();
         assert_eq!(kind(disk.remove_dir("a")), ErrorKind::DirectoryNotEmpty);
         disk.remove_file("a/h").unwrap();
