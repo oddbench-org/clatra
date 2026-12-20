@@ -1,6 +1,6 @@
 # Clatra
 
-Clatra encrypts your files on your own device before a cloud sync service such as Dropbox, Google Drive or OneDrive sees them. The service only stores files it cannot read, and it cannot change them, roll them back or swap them unnoticed.
+Clatra encrypts your files on your own device before any cloud or sync service sees them. It works with any folder that a sync client keeps up to date: Dropbox, Google Drive, OneDrive, iCloud Drive, Nextcloud, Syncthing, a network share or a USB drive. The service only stores files it cannot read, and it cannot change them, roll them back or swap them unnoticed.
 
 The name comes from the Latin *clatra*, "lattice": the post-quantum algorithms Clatra uses for sharing are built on lattices.
 
