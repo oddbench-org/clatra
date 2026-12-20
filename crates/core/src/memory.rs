@@ -149,15 +149,21 @@ impl EntryMemory {
     /// before anything of that entry can be seen outside this device.
     pub fn reserve(&mut self, entry: &EntryFile) {
         let header = &entry.header;
+        self.reserve_for_file(header.file_id, header.version);
         let place = (header.parent_dir_id, header.enc_name_hash);
-        for reserved in [
-            self.reserved_files.entry(header.file_id).or_default(),
-            self.reserved_places.entry(place).or_default(),
-        ] {
+        if header.version > self.version_at(&place.0, &place.1) {
+            let reserved = self.reserved_places.entry(place).or_default();
             *reserved = header.version.max(*reserved);
+            self.changed.places.insert(place);
         }
-        self.changed.files.insert(header.file_id);
-        self.changed.places.insert(place);
+    }
+
+    fn reserve_for_file(&mut self, id: [u8; 16], version: u64) {
+        if self.records.get(&id).is_none_or(|r| r.version < version) {
+            let reserved = self.reserved_files.entry(id).or_default();
+            *reserved = version.max(*reserved);
+            self.changed.files.insert(id);
+        }
     }
 
     /// Where the current entry of a file was seen: directory id and hash of
@@ -225,7 +231,10 @@ impl EntryMemory {
         if let Some(dir_id) = record.dir_id {
             self.directories.insert(dir_id, id);
         }
-        self.records.insert(id, record);
+        let used = self.records.insert(id, record).map(|old| old.version);
+        // A human can go back to an older entry; the versions up to the newer
+        // one stay used.
+        self.reserve_for_file(id, used.unwrap_or(0));
     }
 
     fn forget_position(&mut self, id: &[u8; 16], place: &Place, dir_id: Option<[u8; 16]>) {
@@ -783,5 +792,68 @@ mod tests {
         let whole = memory.encode().len();
         memory.observe(&entry(1, 2, 1), &FILE).unwrap();
         assert!(memory.changes().unwrap().len() < whole * 2 / 3);
+    }
+
+    #[test]
+    fn version_is_not_used_again_after_a_human_took_an_older_entry() {
+        let mut memory = EntryMemory::default();
+        let mut parts = vec![memory.encode()];
+        memory.observe(&entry(1, 3, 1), &FILE).unwrap();
+        memory.reserve(&entry(1, 6, 2));
+        parts.extend(memory.changes());
+        memory.mark_saved();
+        memory.observe(&entry(1, 7, 2), &FILE).unwrap();
+        parts.extend(memory.changes());
+        memory.mark_saved();
+        memory.accept(&entry(1, 3, 1), &FILE);
+        parts.extend(memory.changes());
+        memory.mark_saved();
+        // Other devices have seen version 7.
+        assert_eq!((used(&memory, 1, 1), used(&memory, 1, 3)), (7, 7));
+        assert!(EntryMemory::restore(parts.iter().map(|p| &p[..])).unwrap() == memory);
+        assert!(EntryMemory::decode(&memory.encode()).unwrap() == memory);
+        // It does not keep the accepted entry from being used.
+        assert_eq!(memory.observe(&entry(1, 3, 1), &FILE), Ok(()));
+        memory.observe(&entry(1, 8, 1), &FILE).unwrap();
+        assert_eq!(used(&memory, 1, 3), 0);
+    }
+
+    #[test]
+    fn version_seen_already_needs_no_reservation() {
+        let mut memory = EntryMemory::default();
+        memory.observe(&entry(1, 3, 1), &FILE).unwrap();
+        memory.mark_saved();
+        memory.reserve(&entry(1, 3, 1));
+        assert_eq!(memory.changes(), None);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn saved_parts_restore_the_same_memory(
+            steps in proptest::collection::vec((0..5, 1..4u8, 1..4u8, 1..9u64), 1..40),
+        ) {
+            let mut memory = EntryMemory::default();
+            let mut parts = vec![memory.encode()];
+            for (step, file_id, place, version) in steps {
+                let entry = entry(file_id, version, place);
+                let meta = match file_id {
+                    1 => FILE,
+                    _ => EntryMeta::Directory { dir_id: [7; 16], mtime_ms: 0 },
+                };
+                match step {
+                    0 => drop(memory.observe(&entry, &meta)),
+                    1 => memory.accept(&entry, &meta),
+                    2 => memory.removed(&[file_id; 16]),
+                    3 => memory.reserve(&entry),
+                    _ => {
+                        parts.extend(memory.changes());
+                        memory.mark_saved();
+                        let restored = EntryMemory::restore(parts.iter().map(|p| &p[..]));
+                        assert!(restored.unwrap() == memory);
+                        assert!(EntryMemory::decode(&memory.encode()).unwrap() == memory);
+                    }
+                }
+            }
+        }
     }
 }

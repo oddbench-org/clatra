@@ -3,8 +3,7 @@
 //!
 //! Every record is flushed before the next one is written, so a power loss can
 //! damage only the last one. Damage anywhere else is an error: the content must
-//! not be lost silently. A crash right after a failed flush that could not be
-//! repaired is the one case where the last records may be lost.
+//! not be lost silently.
 
 use std::{
     io::{self, ErrorKind},
@@ -43,6 +42,9 @@ pub struct Log<D> {
     len: u64,
     /// The end of the file is not certain; only a new file helps.
     is_broken: bool,
+    /// Last record of a file that was just opened. If its flush failed before,
+    /// it can be read although it is not on the disk.
+    unsure: Vec<u8>,
 }
 
 /// What was in the file.
@@ -51,7 +53,8 @@ pub struct Records {
     bytes: Vec<u8>,
     found: Vec<Range<usize>>,
     /// The last record was incomplete and is left out. Usually its writing was
-    /// interrupted, but damage to it looks the same.
+    /// interrupted, but damage to it looks the same, and so does damage that
+    /// wipes out everything up to the end of the file.
     pub is_cut: bool,
 }
 
@@ -73,6 +76,7 @@ impl<D: Disk> Log<D> {
             first_len: 0,
             len: 0,
             is_broken: true,
+            unsure: Vec::new(),
         };
         log.rewrite(content)?;
         Ok(log)
@@ -118,6 +122,11 @@ impl<D: Disk> Log<D> {
             first_len,
             len: offset as u64,
             is_broken: is_cut,
+            // The first one was flushed before the file got its name.
+            unsure: match &found[1..] {
+                [.., last] => bytes[last.start - HEAD..last.end + HASH].to_vec(),
+                [] => Vec::new(),
+            },
         };
         let records = Records {
             bytes,
@@ -142,6 +151,14 @@ impl<D: Disk> Log<D> {
 
     fn append(&mut self, content: &[u8]) -> io::Result<()> {
         let (record, hash) = record(&self.id, &self.last, content)?;
+        check_len(self.len + record.len() as u64)?;
+        if !self.unsure.is_empty() {
+            // Separately: only one record at a time may be in danger.
+            let start = self.len - self.unsure.len() as u64;
+            self.disk.write_at(&self.path, start, &self.unsure)?;
+            self.disk.sync(&self.path)?;
+            self.unsure.clear();
+        }
         self.disk.write_at(&self.path, self.len, &record)?;
         self.disk.sync(&self.path)?;
         self.len += record.len() as u64;
@@ -157,6 +174,7 @@ impl<D: Disk> Log<D> {
         let id = id.try_into().expect("16 bytes");
         let (record, hash) = record(&id, &[0; HASH], content)?;
         let bytes = [&MAGIC[..], &record].concat();
+        check_len(bytes.len() as u64)?;
         let temp = format!("{}/{}{TEMP_EXT}", self.dir, HEXLOWER.encode(name));
         let placed = self
             .disk
@@ -172,8 +190,17 @@ impl<D: Disk> Log<D> {
         self.len = bytes.len() as u64;
         self.first_len = self.len;
         self.is_broken = false;
+        self.unsure.clear();
         Ok(())
     }
+}
+
+/// What is written must be readable again.
+fn check_len(len: u64) -> io::Result<()> {
+    if len > MAX_LEN {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    Ok(())
 }
 
 /// The bytes of a record and its hash.
@@ -283,6 +310,51 @@ mod tests {
         assert!(records.is_cut);
         log.add(b"1", || b"01".to_vec()).unwrap();
         assert_eq!(read(&disk).unwrap(), ("01".into(), false));
+    }
+
+    #[test]
+    fn record_that_was_not_flushed_is_not_built_upon() {
+        for step in 0..4 {
+            for seed in 0..40 {
+                let disk = disk();
+                let mut log = create(&disk);
+                log.add(b"1", || panic!("adding is enough")).unwrap();
+                // The flush fails, and the program stops before the repair.
+                disk.fail_after(1, Fault::Once);
+                assert!(log.append(b"2").is_err());
+                let (mut log, records) = Log::open(&disk, DIR, "log").unwrap();
+                assert_eq!(records.iter().count(), 3);
+                // Once more, also with a power loss on the way.
+                disk.fail_after(step, Fault::PowerLoss);
+                let mut sure = log.add(b"3", || b"0123".to_vec()).is_ok();
+                if disk.resume() {
+                    sure &= log.add(b"4", || panic!("adding is enough")).is_ok();
+                    assert!(sure);
+                }
+                disk.restart(seed);
+                let (text, _) = read(&disk).unwrap();
+                assert!("01234".starts_with(&text) && text.len() >= 2, "{text}");
+                assert!(!sure || text == "01234", "{step} {seed}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn work_goes_on_after_opening_and_a_failure() {
+        // The last ones are never reached: no failure at all.
+        for step in 0..20 {
+            let disk = disk();
+            let mut log = create(&disk);
+            log.add(b"1", || panic!("adding is enough")).unwrap();
+            let (mut log, _) = Log::open(&disk, DIR, "log").unwrap();
+            disk.fail_after(step, Fault::Once);
+            for n in 2..=5 {
+                let change = n.to_string();
+                log.add(change.as_bytes(), || upto(n).into()).unwrap();
+            }
+            disk.resume();
+            assert_eq!(read(&disk).unwrap(), (upto(5), false), "{step}");
+        }
     }
 
     /// Records as text: the state after the n-th change is "012…n".

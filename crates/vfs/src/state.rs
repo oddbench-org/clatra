@@ -8,7 +8,11 @@ use std::{
     io::{self, ErrorKind},
 };
 
-use clatra_core::{config::DeviceState, entry::EntryFile, memory::EntryMemory};
+use clatra_core::{
+    config::DeviceState,
+    entry::{EntryFile, EntryMeta},
+    memory::{Alarm, EntryMemory},
+};
 use clatra_storage::{
     Log,
     disk::{Disk, Lock},
@@ -140,7 +144,9 @@ impl<L: Disk> State<L> {
         &self.device
     }
 
+    /// The state has to be of the same storage.
     pub fn set_device(&mut self, device: DeviceState) {
+        assert_eq!(device.vault_id, self.device.vault_id, "another storage");
         self.is_device_changed |= device != self.device;
         self.device = device;
     }
@@ -149,8 +155,19 @@ impl<L: Disk> State<L> {
         &self.memory
     }
 
-    pub fn memory_mut(&mut self) -> &mut EntryMemory {
-        &mut self.memory
+    /// See [`EntryMemory::observe`].
+    pub fn observe(&mut self, entry: &EntryFile, meta: &EntryMeta) -> Result<(), Alarm> {
+        self.memory.observe(entry, meta)
+    }
+
+    /// See [`EntryMemory::accept`].
+    pub fn accept(&mut self, entry: &EntryFile, meta: &EntryMeta) {
+        self.memory.accept(entry, meta);
+    }
+
+    /// See [`EntryMemory::removed`].
+    pub fn removed(&mut self, file_id: &[u8; 16]) {
+        self.memory.removed(file_id);
     }
 
     /// Writes down what has changed; nothing if nothing has. After an error the
@@ -207,9 +224,8 @@ fn decode(record: &[u8]) -> Option<(Option<DeviceState>, &[u8])> {
 mod tests {
     use super::*;
     use clatra_core::{
-        entry::{EntryKind, EntryMeta},
+        entry::EntryKind,
         header::{FileHeader, SIGNATURE_LEN, merkle_root},
-        memory::Alarm,
         types::Suite,
     };
     use clatra_storage::{
@@ -265,13 +281,13 @@ mod tests {
     fn state_survives_reopening() {
         let disk = TestDisk::new();
         let mut state = State::create(&disk, device(0)).unwrap();
-        state.memory_mut().observe(&entry(1, 3), &FILE).unwrap();
+        state.observe(&entry(1, 3), &FILE).unwrap();
         state.save().unwrap();
         state.set_device(device(1));
         state.save().unwrap();
         state.reserve(&entry(1, 7)).unwrap();
         // Not saved.
-        state.memory_mut().observe(&entry(2, 1), &FILE).unwrap();
+        state.observe(&entry(2, 1), &FILE).unwrap();
         drop(state);
         disk.restart(0);
 
@@ -279,7 +295,7 @@ mod tests {
         assert!(!state.was_cut());
         assert_eq!(*state.device(), device(1));
         assert_eq!((version(&state, 1), version(&state, 2)), (7, 0));
-        let old = state.memory_mut().observe(&entry(1, 2), &FILE);
+        let old = state.observe(&entry(1, 2), &FILE);
         assert_eq!(old, Err(Alarm::Rollback));
     }
 
@@ -287,12 +303,12 @@ mod tests {
     fn saving_nothing_writes_nothing() {
         let disk = TestDisk::new();
         let mut state = State::create(&disk, device(0)).unwrap();
-        state.memory_mut().observe(&entry(1, 3), &FILE).unwrap();
+        state.observe(&entry(1, 3), &FILE).unwrap();
         state.set_device(device(1));
         state.save().unwrap();
         disk.fail_after(0, Fault::PowerLoss);
         state.set_device(device(1));
-        state.memory_mut().observe(&entry(1, 3), &FILE).unwrap();
+        state.observe(&entry(1, 3), &FILE).unwrap();
         state.save().unwrap();
     }
 
@@ -377,7 +393,7 @@ mod tests {
                     state.reserve(&entry(1, 1))?;
                     saved = Some((0, 1));
                     state.set_device(device(1));
-                    state.memory_mut().observe(&entry(1, 1), &FILE).unwrap();
+                    state.observe(&entry(1, 1), &FILE).unwrap();
                     state.reserve(&entry(1, 2))?;
                     saved = Some((1, 2));
                     Ok(())
