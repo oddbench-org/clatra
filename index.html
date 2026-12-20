@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Clatra: encrypted storage for any synced folder</title>
-  <meta name="description" content="Clatra encrypts your files on your own device before Dropbox, iCloud, OneDrive or any other sync service stores them, and notices if anything is changed, rolled back or swapped. Open source, written in Rust.">
+  <meta name="description" content="Clatra encrypts your files on your device before any cloud sync service stores them, and notices if they are changed, rolled back or swapped. Open source, in Rust.">
   <link rel="canonical" href="https://clatra.app/">
   <link rel="alternate" hreflang="en" href="https://clatra.app/">
   <link rel="alternate" hreflang="ru" href="https://clatra.app/ru/">
@@ -12,7 +12,7 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Clatra">
   <meta property="og:title" content="Clatra: encrypted storage for any synced folder">
-  <meta property="og:description" content="Clatra encrypts your files on your own device before Dropbox, iCloud, OneDrive or any other sync service stores them, and notices if anything is changed, rolled back or swapped. Open source, written in Rust.">
+  <meta property="og:description" content="Clatra encrypts your files on your device before any cloud sync service stores them, and notices if they are changed, rolled back or swapped. Open source, in Rust.">
   <meta property="og:url" content="https://clatra.app/">
   <meta property="og:locale" content="en_US">
   <meta property="og:image" content="https://clatra.app/og.png">
@@ -22,22 +22,25 @@
   <meta name="theme-color" content="#eef2f4">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
-  <script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Clatra", "url": "https://clatra.app/", "description": "Clatra encrypts your files on your own device before Dropbox, iCloud, OneDrive or any other sync service stores them, and notices if anything is changed, rolled back or swapped. Open source, written in Rust.", "inLanguage": "en", "applicationCategory": "SecurityApplication", "operatingSystem": "Windows, macOS, Linux, iOS, Android", "codeRepository": "https://github.com/yujinio/clatra", "programmingLanguage": "Rust", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}}</script>
+  <script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Clatra", "url": "https://clatra.app/", "description": "Clatra encrypts your files on your device before any cloud sync service stores them, and notices if they are changed, rolled back or swapped. Open source, in Rust.", "inLanguage": "en", "applicationCategory": "SecurityApplication", "codeRepository": "https://github.com/yujinio/clatra", "programmingLanguage": "Rust"}</script>
   <script src="cipher.js" defer></script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
   <header class="bar">
     <a class="mark" href="./" aria-label="Clatra"><img src="favicon.svg" alt="" width="28" height="28"><span>Clatra</span></a>
-    <nav aria-label="Language"><a href="ru/" hreflang="ru" lang="ru">Русский</a></nav>
+    <div class="links">
+      <nav class="langs" aria-label="Language"><a href="./" aria-current="page" lang="en">EN</a> <span aria-hidden="true">/</span> <a href="ru/" hreflang="ru" lang="ru">RU</a></nav>
+      <a href="https://github.com/yujinio/clatra">GitHub</a>
+    </div>
   </header>
   <main id="main">
     <section class="hero">
       <div class="pitch">
         <h1>Encrypt your files before any cloud sees them.</h1>
-        <p class="lede">Clatra turns a folder synced by Dropbox, iCloud Drive, OneDrive, Google Drive, Nextcloud or Syncthing into encrypted storage. The service keeps the files but cannot read them, and Clatra notices if it changes, rolls back or swaps any of them.</p>
-        <p class="actions"><a class="button" href="https://github.com/yujinio/clatra">Source code on GitHub</a> <a class="quiet" href="https://github.com/yujinio/clatra#readme">Read the README</a></p>
-        <p class="status" role="note">Clatra is in early development. Nothing has been released yet, and the storage format may still change.</p>
+        <p class="lede">Clatra turns a folder synced by Dropbox, iCloud Drive, OneDrive, Google Drive, Nextcloud or Syncthing into encrypted storage. The service keeps the files but cannot read their contents or names, and Clatra notices if it changes, rolls back or swaps any of them.</p>
+        <p class="actions"><a class="button" href="https://github.com/yujinio/clatra">View the source on GitHub</a></p>
+        <p class="status" role="note">Clatra is in early development. Nothing has been released yet, the storage format may still change, and it has not had a security audit.</p>
       </div>
       <figure class="views">
         <table>
@@ -54,7 +57,7 @@
       </figure>
     </section>
     <section class="does" aria-labelledby="does">
-      <h2 id="does">What Clatra does</h2>
+      <h2 id="does">What Clatra is built to do</h2>
       <dl>
         <div>
           <dt>Works with the folder you already sync</dt>
@@ -65,20 +68,20 @@
           <dd>File and folder names are encrypted along with the data. With padding turned on, exact file sizes are hidden too.</dd>
         </div>
         <div>
-          <dt>Notices tampering</dt>
-          <dd>Every file is signed, and each device remembers what it has seen. If the service puts back an old version, swaps two files or changes a single byte, Clatra raises an alarm instead of showing the file.</dd>
+          <dt>Notices tampering and rollbacks</dt>
+          <dd>Every file is signed, and each device remembers which versions it has seen. If the service returns a version older than one this device has seen, swaps two files or changes a single byte, Clatra raises an alarm and refuses to open the file.</dd>
         </div>
         <div>
           <dt>Shares without a server</dt>
-          <dd>Add people by their public keys. Key exchange combines ML-KEM-768 with X25519, so keys shared today stay safe from a future quantum computer.</dd>
+          <dd>Add people by their public keys. Key exchange combines ML-KEM-768 with X25519, so an attacker has to break both, and ML-KEM is designed to withstand quantum computers.</dd>
         </div>
         <div>
-          <dt>Takes access away for real</dt>
-          <dd>Removing a member starts a new key epoch. Whatever is written afterwards is closed to them, and anything they signed is checked again before it is trusted.</dd>
+          <dt>Closes new files to removed members</dt>
+          <dd>Removing a member starts a new key epoch. Whatever is written afterwards is closed to them, and anything they signed is checked again. Files written earlier stay readable to them until they are re-encrypted, which is being built now, and nothing takes back what they have already copied.</dd>
         </div>
         <div>
           <dt>Survives a power cut</dt>
-          <dd>Changes go through a local journal. An interrupted write never leaves a file that looks valid but is not.</dd>
+          <dd>Changes go through a local journal. An interrupted write does not leave a file that looks valid but is not.</dd>
         </div>
         <div>
           <dt>Sends nothing anywhere</dt>
@@ -104,9 +107,10 @@
     <section class="limits" aria-labelledby="limits">
       <h2 id="limits">What it does not protect against</h2>
       <ul>
-        <li>Malware on a device while a storage is open.</li>
+        <li>Malware on a device while your files are unlocked.</li>
         <li>Seeing how many files and folders there are: the shape of the tree stays visible.</li>
-        <li>A forgotten password with no recovery key. There is no reset, so create a recovery key when you set up a storage.</li>
+        <li>Seeing file sizes (only approximate ones with padding on) and when files change.</li>
+        <li>A forgotten password with no recovery key. There is no reset, so create a recovery key at setup.</li>
       </ul>
     </section>
     <section class="road" aria-labelledby="road">

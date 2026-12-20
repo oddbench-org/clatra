@@ -37,7 +37,12 @@ a:hover { color: var(--patina-deep); text-decoration-thickness: 2px; }
 
 .bar { display: flex; align-items: center; justify-content: space-between; padding-block: 1.25rem; }
 .mark { display: inline-flex; align-items: center; gap: 0.6rem; color: var(--ink); text-decoration: none; font-weight: 700; font-size: 1.15rem; letter-spacing: 0.01em; }
-.bar nav a { color: var(--iron); }
+.links { display: flex; align-items: baseline; gap: 2rem; font-size: 1.05rem; }
+.links a { color: var(--ink); text-decoration: none; }
+.links a:hover { color: var(--patina); text-decoration: underline; }
+.langs { display: flex; align-items: baseline; gap: 0.4rem; }
+.langs span { color: var(--iron); }
+.langs a[aria-current] { font-weight: 700; text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 0.3em; }
 
 /* The lattice: the one decoration on the page, behind the hero only. */
 .hero {
