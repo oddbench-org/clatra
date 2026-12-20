@@ -6,6 +6,7 @@
 mod aead;
 pub mod blocks;
 mod cbor;
+pub mod change;
 pub mod config;
 pub mod entry;
 pub mod file;

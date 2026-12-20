@@ -134,6 +134,31 @@ impl<L: Disk> State<L> {
         })
     }
 
+    /// Puts a damaged state aside, so that this device can start anew as if it
+    /// did not know the storage. Returns the path of the old one. Only after a
+    /// human has agreed: rollbacks to anything older will not be noticed.
+    ///
+    /// Journals stay and are finished as usual.
+    pub fn set_aside(disk: L, storage_id: &[u8; 16]) -> Result<String, Error>
+    where
+        L: Clone,
+    {
+        match State::open(disk.clone(), storage_id) {
+            Err(Error::Damaged) => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(Error::Exists),
+        }
+        let dir = State::<L>::dir(storage_id);
+        let _lock = lock(&disk, &dir)?;
+        let names = disk.list(&dir)?;
+        let is_free = |path: &String| names.iter().all(|(name, _)| name != path);
+        let name = (1..).map(|n| format!("{LOG}.damaged-{n}")).find(is_free);
+        let path = format!("{dir}/{}", name.expect("the list is finite"));
+        disk.rename(&format!("{dir}/{LOG}"), &path)?;
+        disk.sync_dir(&dir)?;
+        Ok(path)
+    }
+
     /// The last change was not written completely. That is usual after a crash;
     /// otherwise it means damage, and the newest sightings may be forgotten.
     pub fn was_cut(&self) -> bool {

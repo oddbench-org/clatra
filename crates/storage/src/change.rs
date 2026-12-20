@@ -262,6 +262,11 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         }
     }
 
+    /// Whether the header file at this place is the one of `place`.
+    pub fn has(&self, place: &Place<'_>) -> bool {
+        self.check(place).is_ok()
+    }
+
     /// Moves an entry: `entry` is its new header for the place `to`. If there
     /// was another file at `to`, pass its blocks as `replaced`.
     ///

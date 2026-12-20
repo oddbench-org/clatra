@@ -174,6 +174,21 @@ impl EntryMemory {
         record.map(|r| r.place)
     }
 
+    /// Whether the header file with this hash is the entry in effect, as far as
+    /// this device knows. Check it before changing an entry: an old one may
+    /// have been put back, or the file was moved and this is only a trace.
+    pub fn is_current(&self, file_id: &[u8; 16], hash: &[u8; 32]) -> bool {
+        let record = self.records.get(file_id);
+        record.is_some_and(|r| !r.superseded && r.hash == *hash)
+    }
+
+    /// The directory in which the entry of the directory `dir_id` was last
+    /// seen. `None` for the root and for what is not known.
+    pub fn parent_of(&self, dir_id: &[u8; 16]) -> Option<[u8; 16]> {
+        let record = self.records.get(self.directories.get(dir_id)?)?;
+        Some(record.place.0)
+    }
+
     /// Remembers an entry that [`EntryMemory::observe`] refused, after a human
     /// has decided to use it.
     pub fn accept(&mut self, entry: &EntryFile, meta: &EntryMeta) {

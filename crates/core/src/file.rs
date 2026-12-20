@@ -11,11 +11,11 @@ use zeroize::Zeroizing;
 use crate::{
     aead::sealed_len,
     blocks::{BLOCK_SIZE, WriteCounter, open_block, seal_block},
+    change::sign,
     config::{Config, verify_file},
     entry::{EntryFile, EntryKind, EntryMeta, check_size, open_meta, padded_len, seal_meta},
-    header::{FileHeader, leaf_hash, sign_header, unwrap_file_key, wrap_file_key},
+    header::{FileHeader, leaf_hash, unwrap_file_key, wrap_file_key},
     keys::derive_epoch_keys,
-    names::shorten,
     slots::SlotPayload,
     tree::Tree,
     types::{FormatError, Secret, Suite, fill_random},
@@ -308,10 +308,13 @@ impl File {
         }
     }
 
-    /// Bytes the next commit has to store, unless the file gets a new key.
+    /// Bytes of content the next commit has to store in this mode.
     /// A file can grow a lot without writing, so check this against the free
     /// space and a sensible limit first.
-    pub fn pending_bytes(&self) -> u64 {
+    pub fn pending_bytes(&self, mode: WriteMode) -> u64 {
+        if mode == WriteMode::Replace {
+            return self.next_plain_len().unwrap_or(u64::MAX);
+        }
         let (changed, added) = self.blocks_to_write();
         changed.saturating_add(added).saturating_mul(BLOCK)
     }
@@ -407,13 +410,7 @@ impl File {
             merkle_root: tree.root(),
             signer: me.identity.id(),
         };
-        let is_long = shorten(target.enc_name, cfg.shorten_threshold).is_some();
-        let entry = EntryFile {
-            signature: sign_header(&header, &cfg.vault_id, &me.identity.signing),
-            header,
-            long_name: is_long.then(|| target.enc_name.into()),
-            leaves: tree.leaves().to_vec(),
-        };
+        let entry = sign(target, header, tree.leaves().to_vec());
         self.used_version = version;
         let signed = Signed {
             tree,
@@ -733,7 +730,8 @@ mod tests {
         let (disk, mut file) = disk_with(b"x", false);
         file.resize(1 << 40).unwrap();
         assert_eq!(file.dirty_bytes(), 0);
-        assert_eq!(file.pending_bytes(), 1 << 40);
+        assert_eq!(file.pending_bytes(WriteMode::Append), 1 << 40);
+        assert_eq!(file.pending_bytes(WriteMode::Replace), 1 << 40);
         file.write(1 << 39, b"y", disk.fetch()).unwrap();
         assert_eq!(file.dirty_bytes(), BLOCK_SIZE);
         assert_eq!(file.read((1 << 39) - 1, 3, disk.fetch()).unwrap(), b"\0y\0");

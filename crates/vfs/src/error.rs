@@ -41,6 +41,17 @@ pub enum Error {
     NotFound,
     NotADirectory,
     NotAFile,
+    /// There is an entry with this name already.
+    Exists,
+    /// There are entries in the directory, perhaps some that cannot be shown.
+    NotEmpty,
+    /// The folder of the directory is not here yet, so nobody knows what is in
+    /// it.
+    DirectoryMissing,
+    /// The change needs to store this many bytes, more than allowed.
+    TooLarge {
+        needed: u64,
+    },
     /// The entry contradicts what this device has seen.
     Alarm(Alarm),
     /// A part of the file is not here yet.
@@ -61,6 +72,9 @@ impl fmt::Display for Error {
                 let mib = needed_kib / 1024;
                 return write!(f, "wrong password, or it needs {mib} MiB of memory");
             }
+            Error::TooLarge { needed } => {
+                return write!(f, "the change needs {needed} bytes of free space");
+            }
             Error::NoStorage => "there is no storage here",
             Error::StorageExists => "there is a storage here already",
             Error::WrongKey => "wrong password or key",
@@ -72,6 +86,9 @@ impl fmt::Display for Error {
             Error::NotFound => "not found",
             Error::NotADirectory => "not a directory",
             Error::NotAFile => "not a file",
+            Error::Exists => "there is something with this name already",
+            Error::NotEmpty => "the directory is not empty",
+            Error::DirectoryMissing => "the directory is not here yet",
             Error::Alarm(Alarm::Rollback) => "an older version was put back",
             Error::Alarm(Alarm::Conflict) => "two versions contradict each other",
             Error::Alarm(Alarm::Leftover) => "the file was moved",
@@ -98,7 +115,10 @@ impl From<state::Error> for Error {
 
 impl From<clatra_storage::Error> for Error {
     fn from(e: clatra_storage::Error) -> Error {
-        Error::Storage(e)
+        match e {
+            clatra_storage::Error::BlocksMissing => Error::BlocksMissing,
+            e => Error::Storage(e),
+        }
     }
 }
 
