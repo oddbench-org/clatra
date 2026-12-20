@@ -24,15 +24,15 @@ use crate::{
 /// A file being changed. The changes are in memory until
 /// [`Storage::commit`]; dropping it gives them up.
 pub struct Edit {
-    content: Content,
-    dir: Dir,
-    name: String,
+    pub(crate) content: Content,
+    pub(crate) dir: Dir,
+    pub(crate) name: String,
     /// Full encrypted name and the one on the disk.
-    enc_name: String,
-    disk_name: String,
+    pub(crate) enc_name: String,
+    pub(crate) disk_name: String,
     /// Hash and version of the header file to be replaced.
-    current: Option<[u8; 32]>,
-    version: u64,
+    pub(crate) current: Option<[u8; 32]>,
+    pub(crate) version: u64,
 }
 
 impl Edit {
@@ -445,7 +445,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// The storage compares only the header on the disk with the one that was
     /// read. That does not help if an old one was put back, or if the file is
     /// now somewhere else and shares its blocks with this trace.
-    fn check_current(&self, file_id: &[u8; 16], hash: &[u8; 32]) -> Result<(), Error> {
+    pub(crate) fn check_current(&self, file_id: &[u8; 16], hash: &[u8; 32]) -> Result<(), Error> {
         if !self.state.memory().is_current(file_id, hash) {
             return Err(clatra_storage::Error::Changed.into());
         }
@@ -590,7 +590,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }))
     }
 
-    fn sealed_len(&self) -> Result<u32, FormatError> {
+    pub(crate) fn sealed_len(&self) -> Result<u32, FormatError> {
         let suite = clatra_core::Suite::from_id(self.config.suite_id)?;
         let len = sealed_block_len(suite, BLOCK_SIZE);
         Ok(u32::try_from(len).expect("a little over 64 KiB"))
@@ -606,14 +606,14 @@ fn place_of<'a>(dir: &Dir, item: &'a Item) -> Place<'a> {
     }
 }
 
-fn check_parent(dir: &Dir, item: &Item) -> Result<(), Error> {
+pub(crate) fn check_parent(dir: &Dir, item: &Item) -> Result<(), Error> {
     if item.entry.header.parent_dir_id != *dir.id() {
         return Err(Error::NotFound);
     }
     Ok(())
 }
 
-fn new_item(
+pub(crate) fn new_item(
     name: &str,
     disk_name: String,
     entry: EntryFile,

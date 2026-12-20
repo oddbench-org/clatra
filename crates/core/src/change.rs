@@ -111,6 +111,24 @@ pub fn sign_again(
     Ok(sign(target, header, entry.leaves.clone()))
 }
 
+/// The same directory or link at the same place, under a new key of the
+/// current epoch. For an entry of a past epoch, whose key a former member can
+/// know, or of a branch of the configuration that was left: open it with that
+/// configuration and pass what it gave. Files need new blocks: see
+/// [`crate::file::File::commit`].
+pub fn reseal(
+    target: &Target<'_>,
+    entry: &EntryFile,
+    meta: &EntryMeta,
+) -> Result<EntryFile, FormatError> {
+    let h = &entry.header;
+    if h.kind == EntryKind::File || meta.kind() != h.kind {
+        return Err(FormatError::Malformed);
+    }
+    let version = next_version(h.version.max(target.version_at_place))?;
+    seal(target, h.file_id, meta, version)
+}
+
 fn next_version(used: u64) -> Result<u64, FormatError> {
     used.checked_add(1).ok_or(FormatError::Malformed)
 }
@@ -278,5 +296,46 @@ mod tests {
         let other_name = target(&cfg, &me, [1; 16], "other", 0);
         let result = sign_again(&other_name, &old, &key);
         assert_eq!(result.unwrap_err(), FormatError::Malformed);
+    }
+
+    #[test]
+    fn resealed_entry_keeps_its_id_and_meta_under_a_new_key() {
+        let (cfg, me) = vault();
+        let name = enc_name(&cfg, &me, &[1; 16], "name");
+        let here = target(&cfg, &me, [1; 16], &name, 3);
+        let (old, meta) = create_directory(&here).unwrap();
+        let new = reseal(&here, &old, &meta).unwrap();
+        let h = &new.header;
+        assert_eq!(
+            (h.file_id, h.version, h.epoch),
+            (old.header.file_id, 5, cfg.epoch)
+        );
+        assert_ne!(h.wrapped_file_key, old.header.wrapped_file_key);
+        let key = unwrap_file_key(
+            &derive_epoch_keys(&me.root, &cfg.vault_id, cfg.epoch),
+            h.suite,
+            &h.file_id,
+            &h.wrapped_file_key,
+        )
+        .unwrap();
+        assert_eq!(
+            open_meta(h.suite, &key, &h.file_id, h.kind, &h.meta_enc).unwrap(),
+            meta
+        );
+
+        let link = EntryMeta::Symlink {
+            target: "x".into(),
+            mtime_ms: 0,
+        };
+        assert_eq!(
+            reseal(&here, &old, &link).unwrap_err(),
+            FormatError::Malformed
+        );
+        let mut file = old.clone();
+        file.header.kind = EntryKind::File;
+        assert_eq!(
+            reseal(&here, &file, &meta).unwrap_err(),
+            FormatError::Malformed
+        );
     }
 }

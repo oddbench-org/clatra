@@ -110,10 +110,13 @@ pub struct Storage<D, L> {
     pub(crate) config: Config,
     pub(crate) me: SlotPayload,
     pub(crate) name_key: Secret<64>,
-    fork: Option<Box<Fork>>,
+    pub(crate) fork: Option<Box<Fork>>,
     behind: Option<Behind>,
     /// Everybody who was a member before, some still are.
     pub(crate) former: BTreeMap<[u8; 32], Former>,
+    /// Versions of the branches this device has left that it can open, see
+    /// [`crate::Why::OtherBranch`].
+    pub(crate) branches: Vec<(Config, SlotPayload)>,
     pub(crate) notices: Vec<Notice>,
     /// There can be changes that only [`Changes::recover`] can finish.
     pub(crate) is_unfinished: bool,
@@ -251,6 +254,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             fork: None,
             behind: None,
             former: BTreeMap::new(),
+            branches: Vec::new(),
             notices: Vec::new(),
             is_unfinished: true,
             state,
@@ -346,6 +350,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         self.behind = behind;
         self.former = former_members(&self.config, &available);
+        self.branches = self.open_branches(&available);
         Ok(())
     }
 
@@ -384,7 +389,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     /// Returns `false` if the configuration cannot be used.
-    fn move_to(&mut self, config: Config, device: DeviceState) -> Result<bool, Error> {
+    pub(crate) fn move_to(&mut self, config: Config, device: DeviceState) -> Result<bool, Error> {
         let identity = Identity::from_seed(&self.me.identity.seed());
         let opened = payload(&config, identity).and_then(|me| {
             config.open(&me)?;
@@ -405,7 +410,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 }
 
 /// All configurations whose content fits their names; others are not ours.
-fn configs<D: Disk>(store: &Store<D>) -> Result<Vec<Config>, Error> {
+pub(crate) fn configs<D: Disk>(store: &Store<D>) -> Result<Vec<Config>, Error> {
     let found = store.configs().map_err(|e| match e.kind() {
         ErrorKind::NotFound => Error::NoStorage,
         _ => Error::Io(e),
@@ -584,7 +589,7 @@ fn unlock<'a>(configs: impl IntoIterator<Item = &'a Config>, key: &Key) -> Resul
 }
 
 /// The root in any slot of a member is sealed to their identity.
-fn payload(config: &Config, identity: Identity) -> Result<SlotPayload, FormatError> {
+pub(crate) fn payload(config: &Config, identity: Identity) -> Result<SlotPayload, FormatError> {
     let id = identity.id();
     let member = config.members.iter().find(|m| m.id() == id);
     let slots = &member.ok_or(FormatError::NotAMember)?.slots;

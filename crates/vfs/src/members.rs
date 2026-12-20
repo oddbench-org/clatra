@@ -171,7 +171,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     /// Makes sure that the configuration here is the latest one and that there
     /// is nothing to decide about it.
-    fn settle(&mut self) -> Result<(), Error> {
+    pub(crate) fn settle(&mut self) -> Result<(), Error> {
         self.finish_changes()?;
         self.refresh()?;
         if self.fork().is_some() || self.is_behind() {
@@ -180,7 +180,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(())
     }
 
-    fn settle_with_same_members(&mut self) -> Result<(), Error> {
+    pub(crate) fn settle_with_same_members(&mut self) -> Result<(), Error> {
         let ids = |config: &Config| -> Vec<_> { config.members.iter().map(Member::id).collect() };
         let before = ids(&self.config);
         self.settle()?;
@@ -191,7 +191,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     /// Stores a new version and goes on with it.
-    fn publish(&mut self, next: &Config) -> Result<(), Error> {
+    pub(crate) fn publish(&mut self, next: &Config) -> Result<(), Error> {
         verify_successor(&self.config, next)?;
         check_opens(next, &self.me.identity)?;
         let bytes = next.encode();
@@ -244,39 +244,8 @@ mod tests {
     use super::*;
     use crate::{
         Key, Notice,
-        testing::{Test, World, put_file},
+        testing::{Person, Test, World, put_file},
     };
-
-    /// Another person with a device of their own.
-    struct Person {
-        identity: Identity,
-        local: TestDisk,
-    }
-
-    impl Person {
-        fn new() -> Person {
-            Person {
-                identity: Identity::generate(),
-                local: TestDisk::new(),
-            }
-        }
-
-        fn id(&self) -> [u8; 32] {
-            self.identity.id()
-        }
-
-        fn join<'a>(&'a self, world: &'a World, by: &mut Test<'_>) -> Test<'a> {
-            self.add(by).unwrap();
-            let key = Key::Identity(&self.identity);
-            let mut offers = Storage::<_, &TestDisk>::offers(&world.disk, &key).unwrap();
-            Storage::accept_offer(&world.disk, &self.local, offers.remove(0)).unwrap()
-        }
-
-        fn add(&self, by: &mut Test<'_>) -> Result<(), Error> {
-            let key = self.identity.signing.verifying_key();
-            by.add_member(key, self.identity.kem.public_key())
-        }
-    }
 
     fn write(s: &mut Test<'_>, dir: &Dir, name: &str, content: &[u8]) {
         let mut edit = match s.get(dir, name) {
