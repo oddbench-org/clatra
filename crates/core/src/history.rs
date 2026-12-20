@@ -116,46 +116,66 @@ pub fn choose_branch(
     Ok((next, target))
 }
 
-/// Continues `tip`, the end of the branch `chosen`, with what happened in the
-/// branches `lost`: whoever was removed there loses access, whoever was added
-/// and not removed gets it. Starts a new epoch; returns the new versions in
-/// order and the new root.
+/// Result of [`merge_fork`].
+pub struct Merged {
+    /// New versions in order; the first starts a new epoch.
+    pub versions: Vec<Config>,
+    /// Root of the new epoch.
+    pub root: Secret<32>,
+    /// Members who still have access although a version that does not count
+    /// removed them. A human has to look at each.
+    pub ignored_removals: Vec<[u8; 32]>,
+}
+
+/// Continues `tip`, the end of the branch `chosen`, with what happened in
+/// other branches: whoever was removed there loses access, whoever was added
+/// and not removed gets it.
 ///
-/// Versions signed by a member whom the chosen branch removed do not count,
-/// nor does anything after them. Leave out of `lost` any other branch a human
-/// considers hostile.
+/// `lost` names, for every other branch to consider, the branch and the last
+/// of its versions that counts, with all before it. A branch may fork again,
+/// so a human decides which end is meant and which branches are hostile.
+///
+/// Versions signed by a member whom the chosen branch or another considered
+/// one removed do not count, nor does anything after them.
 pub fn merge_fork(
     fork: &Fork,
     chosen: usize,
-    lost: &[usize],
+    lost: &[(usize, usize)],
     tip: &Config,
     me: &SlotPayload,
-) -> Result<(Vec<Config>, Secret<32>), FormatError> {
+) -> Result<Merged, FormatError> {
     let suite = Suite::from_id(tip.suite_id)?;
-    let chosen = fork.branches.get(chosen).ok_or(FormatError::Fork)?;
-    let mut revoked: BTreeSet<_> = chosen.removed.iter().copied().collect();
+    let main = fork.branches.get(chosen).ok_or(FormatError::Fork)?;
+    let mut revoked: BTreeSet<_> = main.removed.iter().copied().collect();
     revoked.extend(removed_between(&fork.ancestor, tip));
+    let paths = lost
+        .iter()
+        .map(|(branch, last)| path_to(fork, *branch, *last))
+        .collect::<Result<Vec<_>, _>>()?;
+    let removals = |path: &[&Config]| -> Vec<[u8; 32]> {
+        let steps = path.windows(2);
+        steps.flat_map(|p| removed_between(p[0], p[1])).collect()
+    };
+
     let mut removed = BTreeSet::new();
-    let mut seen = BTreeMap::new();
-    for index in lost {
-        let branch = fork.branches.get(*index).ok_or(FormatError::Fork)?;
-        // Predecessors come before successors, so one pass is enough to leave
-        // out everything that follows a version signed by a revoked member.
-        let mut kept = BTreeMap::from([(fork.ancestor.hash(), &fork.ancestor)]);
-        for config in &branch.configs {
-            let parent = config.prev_hash.and_then(|h| kept.get(&h).copied());
-            let Some(parent) = parent.filter(|_| !revoked.contains(&config.signer)) else {
-                continue;
-            };
-            removed.extend(removed_between(parent, config));
-            seen.extend(config.members.iter().map(|m| (m.id(), m)));
-            kept.insert(config.hash(), config);
-        }
+    let mut added = BTreeMap::new();
+    let mut ignored = BTreeSet::new();
+    for (i, path) in paths.iter().enumerate() {
+        let others = paths.iter().enumerate().filter(|(j, _)| *j != i);
+        let mut barred = revoked.clone();
+        barred.extend(others.flat_map(|(_, p)| removals(p)));
+        let is_barred = |c: &&Config| barred.contains(&c.signer);
+        let counted = 1 + path[1..].iter().take_while(|c| !is_barred(c)).count();
+        removed.extend(removals(&path[..counted]));
+        ignored.extend(removals(&path[counted - 1..]));
+        let members = path[1..counted].iter().flat_map(|c| &c.members);
+        added.extend(members.map(|m| (m.id(), m)));
     }
     for member in &fork.ancestor.members {
-        seen.remove(&member.id());
+        added.remove(&member.id());
     }
     let present: BTreeSet<_> = tip.members.iter().map(Member::id).collect();
+    added.retain(|id, _| !removed.contains(id) && !revoked.contains(id) && !present.contains(id));
     let remove: Vec<_> = removed.intersection(&present).copied().collect();
 
     let (next, root) = rotate(tip, me, &remove)?;
@@ -163,20 +183,40 @@ pub fn merge_fork(
         root: Secret::from_bytes(*root.expose()),
         identity: Identity::from_seed(&me.identity.seed()),
     };
+    let mut last = next.clone();
     let mut versions = vec![next];
-    for (id, member) in seen {
-        if removed.contains(&id) || revoked.contains(&id) || present.contains(&id) {
-            continue;
-        }
+    for member in added.into_values() {
         let mut member = member.clone();
         for slot in &mut member.slots {
             slot.set_root(seal_root(suite, &member.kem_public, &root));
         }
-        let last = versions.last().expect("starts with the rotation");
-        let next = add_member(last, &me, member)?;
-        versions.push(next);
+        last = add_member(&last, &me, member)?;
+        versions.push(last.clone());
     }
-    Ok((versions, root))
+    let left: BTreeSet<_> = last.members.iter().map(Member::id).collect();
+    Ok(Merged {
+        versions,
+        root,
+        ignored_removals: ignored.intersection(&left).copied().collect(),
+    })
+}
+
+/// The versions from the ancestor to the given one, both included.
+fn path_to(fork: &Fork, branch: usize, last: usize) -> Result<Vec<&Config>, FormatError> {
+    let configs = &fork.branches.get(branch).ok_or(FormatError::Fork)?.configs;
+    let mut path = vec![configs.get(last).ok_or(FormatError::Fork)?];
+    // Predecessors come before successors.
+    for config in configs[..last].iter().rev() {
+        if path.last().and_then(|c| c.prev_hash) == Some(config.hash()) {
+            path.push(config);
+        }
+    }
+    if path.last().and_then(|c| c.prev_hash) != Some(fork.ancestor.hash()) {
+        return Err(FormatError::Fork);
+    }
+    path.push(&fork.ancestor);
+    path.reverse();
+    Ok(path)
 }
 
 impl Fork {
@@ -366,6 +406,11 @@ mod tests {
         find_update(&DeviceState::of(current), current, files).unwrap()
     }
 
+    /// The whole of a branch that does not fork again.
+    fn end(f: &Fork, branch: usize) -> (usize, usize) {
+        (branch, f.branches[branch].configs.len() - 1)
+    }
+
     fn fork(update: Update) -> Fork {
         match update {
             Update::Fork(fork) => *fork,
@@ -544,7 +589,11 @@ mod tests {
             root,
             identity: Identity::from_seed(&owner.0.identity.seed()),
         };
-        let (merged, root) = merge_fork(&f, chosen, &[1 - chosen], &main, &me).unwrap();
+        let Merged {
+            versions: merged,
+            root,
+            ..
+        } = merge_fork(&f, chosen, &[end(&f, 1 - chosen)], &main, &me).unwrap();
 
         let mut previous = &main;
         for next in &merged {
@@ -579,11 +628,13 @@ mod tests {
             .iter()
             .position(|b| b.configs[0] == main)
             .unwrap();
-        let (merged, _) = merge_fork(&f, chosen, &[1 - chosen], &main, &owner.0).unwrap();
+        let merged = merge_fork(&f, chosen, &[end(&f, 1 - chosen)], &main, &owner.0)
+            .unwrap()
+            .versions;
         assert_eq!(merged.len(), 1);
         assert!(merged[0].members.iter().all(|m| m.id() != mallory.id()));
         // Whoever was revoked there cannot do the merge.
-        let result = merge_fork(&f, chosen, &[1 - chosen], &main, &mallory.0);
+        let result = merge_fork(&f, chosen, &[end(&f, 1 - chosen)], &main, &mallory.0);
         assert_eq!(result.err(), Some(FormatError::InvalidSuccessor));
     }
 
@@ -648,7 +699,9 @@ mod tests {
             root,
             identity: Identity::from_seed(&owner.0.identity.seed()),
         };
-        let (merged, _) = merge_fork(&f, chosen, &[1 - chosen], &main, &me).unwrap();
+        let merged = merge_fork(&f, chosen, &[end(&f, 1 - chosen)], &main, &me)
+            .unwrap()
+            .versions;
         let members = &merged.last().unwrap().members;
         let has = |p: &Person| members.iter().any(|m| m.id() == p.id());
         assert!(has(&owner) && has(&bob) && has(&carol));
@@ -668,7 +721,9 @@ mod tests {
             root,
             identity: Identity::from_seed(&owner.0.identity.seed()),
         };
-        let (merged, _) = merge_fork(&f, chosen, &[1 - chosen], &m2, &me).unwrap();
+        let merged = merge_fork(&f, chosen, &[end(&f, 1 - chosen)], &m2, &me)
+            .unwrap()
+            .versions;
         let members = &merged.last().unwrap().members;
         assert!(members.iter().all(|m| m.id() != dave.id()));
     }
@@ -696,5 +751,64 @@ mod tests {
         // Rejected again, knowing about the removal.
         let (state, _) = choose_branch(&state, &current, &f, 0).unwrap();
         assert_eq!(look_again(&state, &all), Ok(Update::UpToDate));
+    }
+
+    #[test]
+    fn merge_follows_one_way_through_a_branch() {
+        let (owner, bob, mallory, files) = shared();
+        let main = touch(&files[2], &owner);
+        // In the other branch Mallory is revoked, and at the same time adds
+        // an accomplice.
+        let sock = Person::new(&owner.0.root);
+        let start = touch(&files[2], &bob);
+        let (revoked, _) = rotate(&start, &bob.0, &[mallory.id()]).unwrap();
+        let rogue = add_member(&start, &mallory.0, sock.member()).unwrap();
+        let all = with(&files, &[&main, &start, &revoked, &rogue]);
+        let f = fork(look(&files[2], &all));
+        let chosen = f
+            .branches
+            .iter()
+            .position(|b| b.configs[0] == main)
+            .unwrap();
+        let at = |c: &Config| {
+            let configs = &f.branches[1 - chosen].configs;
+            (1 - chosen, configs.iter().position(|x| x == c).unwrap())
+        };
+        let merge = |lost: &[(usize, usize)]| merge_fork(&f, chosen, lost, &main, &owner.0);
+        let has = |m: &Merged, p: &Person| {
+            let last = m.versions.last().unwrap();
+            last.members.iter().any(|m| m.id() == p.id())
+        };
+        let m = merge(&[at(&revoked)]).unwrap();
+        assert!(!has(&m, &mallory) && !has(&m, &sock));
+        // Even if both ends are named, the accomplice does not get in.
+        for lost in [[at(&revoked), at(&rogue)], [at(&rogue), at(&revoked)]] {
+            let m = merge(&lost).unwrap();
+            assert!(!has(&m, &mallory) && !has(&m, &sock) && has(&m, &bob));
+        }
+        assert!(merge(&[(1 - chosen, 9)]).is_err() && merge(&[(9, 0)]).is_err());
+    }
+
+    #[test]
+    fn merge_reports_removals_it_does_not_apply() {
+        let (owner, bob, mallory, files) = shared();
+        let (main, root) = rotate(&files[2], &owner.0, &[mallory.id()]).unwrap();
+        let eve = Person::new(&owner.0.root);
+        // Mallory changes something, after that Bob removes the owner.
+        let rogue = add_member(&files[2], &mallory.0, eve.member()).unwrap();
+        let (after, _) = rotate(&rogue, &bob.0, &[owner.id()]).unwrap();
+        let f = fork(look(&files[2], &with(&files, &[&main, &rogue, &after])));
+        let chosen = f
+            .branches
+            .iter()
+            .position(|b| b.configs[0] == main)
+            .unwrap();
+        let me = SlotPayload {
+            root,
+            identity: Identity::from_seed(&owner.0.identity.seed()),
+        };
+        let m = merge_fork(&f, chosen, &[end(&f, 1 - chosen)], &main, &me).unwrap();
+        assert_eq!(m.versions.len(), 1);
+        assert_eq!(m.ignored_removals, [owner.id()]);
     }
 }
