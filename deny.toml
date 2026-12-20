@@ -1,0 +1,25 @@
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+
+[licenses]
+version = 2
+allow = ["GPL-3.0-only", "Apache-2.0", "MIT", "BSD-3-Clause", "Unicode-3.0", "Zlib"]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    { crate = "reqwest" },
+    { crate = "hyper" },
+    { crate = "tokio" },
+    { crate = "rustls" },
+    { crate = "openssl" },
+    { crate = "curl" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -1,0 +1,67 @@
+[
+  {
+    "expected": {
+      "config_mac": "dd253e8a796fee6b7c3e16a48fa246b670577ec5b2944d1382884103cb6a1a14",
+      "epoch_chain": "f9006e955ecf15c09963cb944a8ec6001fc2380a6c7b8709fb5f4c89b31d48dd",
+      "file_wrap": "2a9009604c764b8d13cbd664a74faac6f6cef817ffb869ee2ee93d04ed2a5e1a"
+    },
+    "inputs": {
+      "epoch": 0,
+      "root": "46312edbfeeae6ead3a6d550482ffeb3350d0b456eb66fd9aeced39020a3564b",
+      "vault_id": "4e32de600783b486e8de52fcda7590fa"
+    },
+    "name": "epoch-keys-0"
+  },
+  {
+    "expected": {
+      "config_mac": "10227452e417eef6d6c059cfa338fc97e3c09027c666709766713cbab5df75ed",
+      "epoch_chain": "dbcb6f68e6b24d8e1293ea50b9f646fcb2bdce48e91777aaac96c4700459d7cc",
+      "file_wrap": "9b23d323a11bc3c28132566a32fb2e673641d0ee7170cb5729123c1d8a13045f"
+    },
+    "inputs": {
+      "epoch": 1,
+      "root": "46312edbfeeae6ead3a6d550482ffeb3350d0b456eb66fd9aeced39020a3564b",
+      "vault_id": "4e32de600783b486e8de52fcda7590fa"
+    },
+    "name": "epoch-keys-1"
+  },
+  {
+    "expected": {
+      "config_mac": "281ca404d42aaa07ee0c1762578301f611c213b20299997ec7a80070c7eede96",
+      "epoch_chain": "fc6763420d7ff45fe27932f28577c9352918a93c268a851f21779f4a1b3ff7b2",
+      "file_wrap": "a026e95d7d55d73bf78bb1609d04cc9b4e2fb9cb58f39a3964d264768000ec07"
+    },
+    "inputs": {
+      "epoch": 4294967295,
+      "root": "46312edbfeeae6ead3a6d550482ffeb3350d0b456eb66fd9aeced39020a3564b",
+      "vault_id": "4e32de600783b486e8de52fcda7590fa"
+    },
+    "name": "epoch-keys-4294967295"
+  },
+  {
+    "expected": {
+      "wrapped": "bca584ba0fc634a27799babeb413faea9afe957cb71edec3771d8fd1dce02006dbb122f173f4bfcf8ca55dd12718b0cdf581292c44dda0230dc4a587"
+    },
+    "inputs": {
+      "aad": "6173736f6369617465642064617461",
+      "kek": "4ad3b8b4f805c688b88d547ea443ff50b51a3f0a7b95fe4e939be05e4017ca13",
+      "key": "88fc19ecba919cf5f70f06ec85c7299a7835aa1e335d734b67106cfd95d323d2",
+      "randomness": "bca584ba0fc634a27799babe",
+      "suite": 1
+    },
+    "name": "wrap-suite1"
+  },
+  {
+    "expected": {
+      "wrapped": "3258f6aae2392e23a951b3a7e47b6a68c2a80fac240b73355f9ef0c86006998d96d811fcdb9d9283257153f7e781a8452383d5f3aab1e9d88feea73fb80be8e9cd4f7c793ab5d6bf"
+    },
+    "inputs": {
+      "aad": "6173736f6369617465642064617461",
+      "kek": "4ad3b8b4f805c688b88d547ea443ff50b51a3f0a7b95fe4e939be05e4017ca13",
+      "key": "88fc19ecba919cf5f70f06ec85c7299a7835aa1e335d734b67106cfd95d323d2",
+      "randomness": "3258f6aae2392e23a951b3a7e47b6a68c2a80fac240b7335",
+      "suite": 2
+    },
+    "name": "wrap-suite2"
+  }
+]
