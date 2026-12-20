@@ -227,12 +227,12 @@ impl Device {
             if find(&name, stamp).is_some() {
                 continue;
             }
-            if let Some(original) = original_name(&name) {
-                if let Some(entry) = find(original, stamp) {
-                    adopted.insert(stamp, entry);
-                    adopted.extend(listed(original, false).iter().map(|e| (e.stamp, *e)));
-                    copies.entry(original.into()).or_default().push(name);
-                }
+            if let Some(original) = original_name(&name)
+                && let Some(entry) = find(original, stamp)
+            {
+                adopted.insert(stamp, entry);
+                adopted.extend(listed(original, false).iter().map(|e| (e.stamp, *e)));
+                copies.entry(original.into()).or_default().push(name);
             }
         }
 

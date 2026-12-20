@@ -20,8 +20,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install 1.87 --profile minimal
-      - run: cargo +1.87 check --workspace --all-targets --locked
+      - run: rustup toolchain install 1.100 --profile minimal
+      - run: cargo +1.100 check --workspace --all-targets --locked
   deny:
     runs-on: ubuntu-latest
     steps:

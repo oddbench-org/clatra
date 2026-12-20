@@ -205,10 +205,7 @@ impl EntryFile {
         {
             return Err(FormatError::Malformed);
         }
-        let leaves: Vec<[u8; 32]> = leaves
-            .chunks_exact(32)
-            .map(|leaf| leaf.try_into().expect("32 bytes"))
-            .collect();
+        let leaves = leaves.as_chunks::<32>().0.to_vec();
         check_length(&header, leaves.len() as u64)?;
         if merkle_root(&leaves) != header.merkle_root {
             return Err(FormatError::AuthFailed);
