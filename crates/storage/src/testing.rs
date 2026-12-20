@@ -32,6 +32,8 @@ struct State {
     nodes: Vec<Node>,
     /// Operations left until the fault.
     fault: Option<(usize, Fault)>,
+    /// Reads left until one fails.
+    read_fault: Option<usize>,
     is_off: bool,
 }
 
@@ -93,6 +95,7 @@ impl TestDisk {
         TestDisk(Mutex::new(State {
             nodes: vec![Node::dir()],
             fault: None,
+            read_fault: None,
             is_off: false,
         }))
     }
@@ -100,6 +103,11 @@ impl TestDisk {
     /// Lets `count` changing operations succeed and breaks the next one.
     pub fn fail_after(&self, count: usize, fault: Fault) {
         self.state().fault = Some((count, fault));
+    }
+
+    /// Lets `count` reads succeed and fails the next one.
+    pub fn fail_read_after(&self, count: usize) {
+        self.state().read_fault = Some(count);
     }
 
     /// Flushes everything.
@@ -110,10 +118,11 @@ impl TestDisk {
     }
 
     /// Starts again with everything that was written, as after a crash of the
-    /// program alone.
-    pub fn resume(&self) {
+    /// program alone. Returns whether a fault was still waiting.
+    pub fn resume(&self) -> bool {
         let mut state = self.state();
-        (state.fault, state.is_off) = (None, false);
+        state.is_off = false;
+        state.fault.take().is_some() | state.read_fault.take().is_some()
     }
 
     /// Cuts the power if it is still on and starts again. `seed` decides how
@@ -121,7 +130,7 @@ impl TestDisk {
     pub fn restart(&self, seed: u64) {
         let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let mut state = self.state();
-        (state.fault, state.is_off) = (None, false);
+        (state.fault, state.read_fault, state.is_off) = (None, None, false);
         for node in &mut state.nodes {
             node.lose(&mut random);
         }
@@ -131,8 +140,7 @@ impl TestDisk {
         self.0.lock().expect("no test panics while holding it")
     }
 
-    /// Takes the state for a reading operation.
-    fn reading(&self) -> io::Result<MutexGuard<'_, State>> {
+    fn powered(&self) -> io::Result<MutexGuard<'_, State>> {
         let state = self.state();
         if state.is_off {
             return Err(io::Error::other("power is off"));
@@ -140,10 +148,20 @@ impl TestDisk {
         Ok(state)
     }
 
+    /// Takes the state for a reading operation.
+    fn reading(&self) -> io::Result<MutexGuard<'_, State>> {
+        let mut state = self.powered()?;
+        if let Some(left) = state.read_fault {
+            state.read_fault = left.checked_sub(1);
+            broken(left == 0)?;
+        }
+        Ok(state)
+    }
+
     /// Takes the state for a changing operation; the flag tells that it has to
     /// be broken.
     fn changing(&self) -> io::Result<(MutexGuard<'_, State>, bool)> {
-        let mut state = self.reading()?;
+        let mut state = self.powered()?;
         let Some((left, fault)) = state.fault else {
             return Ok((state, false));
         };

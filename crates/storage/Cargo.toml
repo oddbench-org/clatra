@@ -15,4 +15,5 @@ testing = []
 [dependencies]
 data-encoding = "2.11.1"
 getrandom = "0.4.4"
+sha2 = "0.11.0"
 

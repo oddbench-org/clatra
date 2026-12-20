@@ -247,6 +247,7 @@ version = "0.1.0"
 dependencies = [
  "data-encoding",
  "getrandom 0.4.4",
+ "sha2",
 ]
 
 [[package]]
