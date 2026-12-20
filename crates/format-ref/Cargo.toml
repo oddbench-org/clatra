@@ -1,0 +1,28 @@
+[package]
+name = "clatra-format-ref"
+description = "Reference implementation of the Clatra storage format, without I/O"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
+aes-siv = { version = "0.8.0", features = ["zeroize"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+ciborium = "0.2.2"
+data-encoding = "2.11.1"
+ed25519-dalek = "3.0.0"
+getrandom = "0.4.4"
+hkdf = "0.13.0"
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc", "zeroize"] }
+sha2 = "0.11.0"
+unicode-normalization = "0.1.26"
+x-wing = { version = "0.1.1", features = ["hazmat", "zeroize"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+
+[dev-dependencies]
+proptest = "1.11.0"
