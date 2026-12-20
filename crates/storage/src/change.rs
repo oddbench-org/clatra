@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeSet,
     io::{self, ErrorKind},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use sha2::{Digest, Sha256};
@@ -68,8 +68,54 @@ pub enum Outcome {
 pub struct Changes<D, L> {
     store: Store<D>,
     journal: Journal<L>,
-    /// Files with an [`Update`] in progress.
-    busy: Arc<Mutex<BTreeSet<[u8; 16]>>>,
+    busy: Arc<Mutex<Busy>>,
+}
+
+/// What is being changed right now.
+#[derive(Debug, Default)]
+struct Busy {
+    files: BTreeSet<[u8; 16]>,
+    places: BTreeSet<([u8; 16], String)>,
+    is_recovering: bool,
+}
+
+/// Exclusive right to change files and places, until dropped.
+#[derive(Debug)]
+struct Claim {
+    busy: Arc<Mutex<Busy>>,
+    /// Only what this claim has added.
+    own: Busy,
+}
+
+impl Claim {
+    fn take(busy: &Arc<Mutex<Busy>>, own: Busy) -> Result<Claim, Error> {
+        // The sets stay usable whatever happened to another thread.
+        let mut all = busy.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_idle = all.files.is_empty() && all.places.is_empty();
+        let is_free = all.files.is_disjoint(&own.files) && all.places.is_disjoint(&own.places);
+        if all.is_recovering || !is_free || (own.is_recovering && !is_idle) {
+            return Err(Error::Busy);
+        }
+        all.files.extend(&own.files);
+        all.places.extend(own.places.iter().cloned());
+        all.is_recovering = own.is_recovering;
+        drop(all);
+        Ok(Claim {
+            busy: Arc::clone(busy),
+            own,
+        })
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut all = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        all.files.retain(|file| !self.own.files.contains(file));
+        all.places.retain(|place| !self.own.places.contains(place));
+        if self.own.is_recovering {
+            all.is_recovering = false;
+        }
+    }
 }
 
 impl<D: Disk, L: Disk> Changes<D, L> {
@@ -91,8 +137,13 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     /// lost: call it again, for example when the storage is connected.
     ///
     /// The program can stop before it has shown the outcomes, so show also
-    /// what [`Changes::kept`] returns.
+    /// what [`Changes::kept`] returns. `Busy` while anything is being changed.
     pub fn recover(&self) -> Result<Vec<([u8; 16], Outcome)>, Error> {
+        let own = Busy {
+            is_recovering: true,
+            ..Busy::default()
+        };
+        let _claim = Claim::take(&self.busy, own)?;
         let mut outcomes = Vec::new();
         let sealed = self.journal.sealed()?;
         if !sealed.is_empty() {
@@ -135,7 +186,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         signed: Signed,
         via: Via,
     ) -> Result<Update<'a, D, L>, Error> {
-        self.check_finished(&place.file_id)?;
+        let claim = self.claim(&[&place], None)?;
         self.check(&place)?;
         let blocks = BlockFile {
             file_id: place.file_id,
@@ -146,19 +197,15 @@ impl<D: Disk, L: Disk> Changes<D, L> {
             return Err(Error::BlocksMissing);
         }
         if stored > signed.len {
-            if place.current.is_some() {
-                return Err(Error::ExtraBlocks);
-            }
-            // Nobody else knows the id of a new file: these are our own.
-            self.store.cut_blocks(&blocks, 0)?;
+            return Err(Error::ExtraBlocks);
         }
         let draft = match via {
             Via::Journal => Some(self.journal.begin()?),
             Via::Storage => None,
         };
-        self.busy().insert(place.file_id);
         Ok(Update {
             changes: self,
+            _claim: claim,
             place,
             blocks,
             signed_len: signed.len,
@@ -170,9 +217,24 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         })
     }
 
-    fn busy(&self) -> MutexGuard<'_, BTreeSet<[u8; 16]>> {
-        // A set stays usable whatever happened to another thread.
-        self.busy.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Reserves places with their files, and the file of `replaced`.
+    fn claim(&self, places: &[&Place<'_>], replaced: Option<&BlockFile>) -> Result<Claim, Error> {
+        let files = places.iter().map(|p| p.file_id);
+        let own = Busy {
+            files: files.chain(replaced.map(|b| b.file_id)).collect(),
+            places: places
+                .iter()
+                .map(|p| (p.dir_id, p.name.to_string()))
+                .collect(),
+            is_recovering: false,
+        };
+        let claim = Claim::take(&self.busy, own)?;
+        for file_id in &claim.own.files {
+            if self.journal.has_sealed(file_id)? {
+                return Err(Error::Unfinished);
+            }
+        }
+        Ok(claim)
     }
 
     fn stored_len(&self, blocks: &BlockFile) -> io::Result<u64> {
@@ -184,7 +246,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
 
     /// Stores a header without blocks: for directories, links and signatures.
     pub fn put(&self, place: &Place<'_>, entry: &[u8]) -> Result<(), Error> {
-        self.check_finished(&place.file_id)?;
+        let _claim = self.claim(&[place], None)?;
         self.replace(place, entry)
     }
 
@@ -216,13 +278,11 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         if is_same_place || from.file_id != to.file_id {
             return Err(Error::Io(ErrorKind::InvalidInput.into()));
         }
-        if let Some(blocks) = replaced {
-            self.check_finished(&blocks.file_id)?;
-        }
+        let _claim = self.claim(&[from, to], replaced)?;
         self.check(from)?;
-        self.put(to, entry)?;
+        self.replace(to, entry)?;
         let tidy = || {
-            self.delete(from, None)?;
+            self.delete_claimed(from, None)?;
             replaced.map_or(Ok(()), |blocks| Ok(self.store.remove_blocks(blocks)?))
         };
         tidy().map_err(|e| match e {
@@ -236,7 +296,11 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     ///
     /// After [`Error::Partial`] the header is gone, but blocks can be left.
     pub fn delete(&self, place: &Place<'_>, blocks: Option<&BlockFile>) -> Result<(), Error> {
-        self.check_finished(&place.file_id)?;
+        let _claim = self.claim(&[place], blocks)?;
+        self.delete_claimed(place, blocks)
+    }
+
+    fn delete_claimed(&self, place: &Place<'_>, blocks: Option<&BlockFile>) -> Result<(), Error> {
         self.check(place)?;
         if let Err(e) = self.store.remove_entry(&place.dir_id, place.name) {
             return Err(match self.current(&place.dir_id, place.name) {
@@ -247,16 +311,6 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         if let Some(blocks) = blocks {
             let removed = self.store.remove_blocks(blocks);
             removed.map_err(|e| Error::Partial(Box::new(Error::Io(e))))?;
-        }
-        Ok(())
-    }
-
-    fn check_finished(&self, file_id: &[u8; 16]) -> Result<(), Error> {
-        if self.busy().contains(file_id) {
-            return Err(Error::Busy);
-        }
-        if self.journal.has_sealed(file_id)? {
-            return Err(Error::Unfinished);
         }
         Ok(())
     }
@@ -337,6 +391,8 @@ impl<D: Disk, L: Disk> Changes<D, L> {
 #[derive(Debug)]
 pub struct Update<'a, D: Disk, L: Disk> {
     changes: &'a Changes<D, L>,
+    /// Released after the `drop` below.
+    _claim: Claim,
     place: Place<'a>,
     blocks: BlockFile,
     signed_len: u64,
@@ -452,7 +508,6 @@ impl<D: Disk, L: Disk> Drop for Update<'_, D, L> {
         if self.has_added {
             let _ = self.take_back();
         }
-        self.changes.busy().remove(&self.blocks.file_id);
     }
 }
 
@@ -1176,6 +1231,20 @@ mod tests {
             }
             assert!(matches!(c.put(&place, NEW), Err(Error::Busy)));
             assert!(matches!(c.delete(&place, Some(&FILE)), Err(Error::Busy)));
+            // Another file at the same place, and moving something there.
+            let onto = other_at(&name, Some(CUT));
+            assert!(matches!(c.put(&onto, NEW), Err(Error::Busy)));
+            let two = self::name(2);
+            let moved = c.relocate(&other_at(&two, None), &onto, NEW, Some(&FILE));
+            assert!(matches!(moved, Err(Error::Busy)));
+            // The same file at another place, and its blocks.
+            assert!(matches!(c.put(&at(&two, None), NEW), Err(Error::Busy)));
+            let (from, to) = (other_at(&two, None), other_at("elsewhere", None));
+            let moved = c.relocate(&from, &to, NEW, Some(&FILE));
+            assert!(matches!(moved, Err(Error::Busy)));
+            // Other files are free, and a refusal releases what it took.
+            c.put(&other_at(&two, None), NEW).unwrap();
+            c.delete(&other_at(&two, Some(NEW)), None).unwrap();
             drop(first);
         }
         // A refused update does not free the file, a finished one does.
@@ -1254,20 +1323,95 @@ mod tests {
     }
 
     #[test]
-    fn new_file_can_be_written_again_after_a_crash() {
+    fn blocks_without_a_header_are_not_removed_unasked() {
+        // The header may have been moved by another device.
         let disk = prepared();
         let c = changes(&disk);
         c.store().create_blocks(&OTHER).unwrap();
         c.store().write_block(&OTHER, 0, b"rest").unwrap();
-        c.store().write_block(&OTHER, 1, b"rest").unwrap();
         let name = name(2);
+        for via in [Via::Storage, Via::Journal] {
+            let result = c
+                .update(other_at(&name, None), signed_up_to(0), via)
+                .map(drop);
+            assert!(matches!(result, Err(Error::ExtraBlocks)));
+        }
+        assert_eq!(c.store().read_block(&OTHER, 0, 4).unwrap(), b"rest");
+    }
+
+    #[test]
+    fn threads_do_not_change_one_file_together() {
+        use std::sync::Barrier;
+        let name = name(1);
+        for round in 0..200 {
+            let disk = prepared_full();
+            let c = changes(&disk);
+            let start = Barrier::new(2);
+            let place = at(&name, Some(CUT));
+            let update = |block: &[u8; 4]| {
+                let c = c.clone();
+                start.wait();
+                let mut update = c.update(place, signed_up_to(8), Via::Storage)?;
+                update.write_block(2, block)?;
+                update.finish(block, 12)
+            };
+            let other = || {
+                start.wait();
+                match round % 4 {
+                    0 => c.put(&place, b"put"),
+                    1 => c.delete(&place, Some(&FILE)),
+                    2 => c.recover().map(|_| ()),
+                    _ => Err(Error::Busy),
+                }
+            };
+            let results = std::thread::scope(|s| {
+                let first = s.spawn(|| update(b"AAAA"));
+                let second = s.spawn(|| {
+                    if round % 4 == 3 {
+                        update(b"BBBB")
+                    } else {
+                        other()
+                    }
+                });
+                [first.join().unwrap(), second.join().unwrap()]
+            });
+            let is_recovery = round % 4 == 2;
+            let done = results.iter().filter(|r| r.is_ok()).count();
+            assert!(done == 1 || (is_recovery && done == 2), "{results:?}");
+            match entry(&c, 1).as_deref() {
+                Some(header @ (b"AAAA" | b"BBBB")) => assert_eq!(&content(&c)[8..], header),
+                Some(CUT | b"put") => assert_eq!(content(&c), b"aaaabbbb"),
+                None => assert!(c.store().blocks_len(&FILE).is_err()),
+                header => panic!("{header:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_waits_for_running_updates() {
+        let disk = prepared();
+        let c = changes(&disk);
+        let name = name(1);
         let mut update = c
-            .update(other_at(&name, None), signed_up_to(0), Via::Storage)
+            .update(at(&name, Some(OLD)), signed_up_to(10), Via::Journal)
             .unwrap();
-        update.write_block(0, b"new").unwrap();
-        update.finish(NEW, 3).unwrap();
-        assert_eq!(c.store().blocks_len(&OTHER).unwrap(), 3);
-        assert_eq!(c.store().read_block(&OTHER, 0, 3).unwrap(), b"new");
+        update.write_block(0, b"AAAA").unwrap();
+        assert!(matches!(c.recover(), Err(Error::Busy)));
+        update.finish(NEW, 10).unwrap();
+        assert_eq!(content(&c), b"AAAAbbbbcc");
+        assert_eq!(c.recover().unwrap(), []);
+        // And changes wait for a recovery.
+        let own = Busy {
+            is_recovering: true,
+            ..Busy::default()
+        };
+        let recovery = Claim::take(&c.busy, own).unwrap();
+        assert!(matches!(
+            c.put(&at(&name, Some(NEW)), OLD),
+            Err(Error::Busy)
+        ));
+        drop(recovery);
+        c.put(&at(&name, Some(NEW)), OLD).unwrap();
     }
 
     #[test]
@@ -1318,6 +1462,7 @@ mod tests {
         check(&blocks, |r| r.sealed_len = 3);
         check(&blocks, |r| r.blocks_len = 7);
         check(&[(1 << 40, b"AAAA")], |r| r.blocks_len = 1 << 50);
+        check(&[(0, b"AAAA")], |r| r.sealed_len = u32::MAX);
         check(&[(u64::MAX, b"AAAA")], |_| {});
         check(&[(1 << 40, b"AAAA")], |_| {});
         check(&[(1, b"BBBB"), (0, b"AAAA")], |_| {});

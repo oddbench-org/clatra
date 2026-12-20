@@ -25,6 +25,8 @@ const SEALED_EXT: &str = ".clj";
 const LOST_EXT: &str = ".lost";
 /// Blocks of the largest file, 1 TiB.
 const MAX_BLOCKS: u64 = 1 << 24;
+/// More than any sealed block takes.
+const MAX_SEALED_LEN: u64 = 1 << 17;
 /// Portion for computing the checksum.
 const CHUNK: u64 = 1 << 20;
 
@@ -44,7 +46,7 @@ pub enum Error {
     /// The new header may or may not be in the storage. Read it before going
     /// on; if it is there, store it again.
     Unclear(io::Error),
-    /// The file is being changed by another [`crate::Update`] right now.
+    /// The file or its place is being changed by somebody else right now.
     Busy,
     /// An earlier change of this file waits for [`crate::Changes::recover`].
     Unfinished,
@@ -53,9 +55,9 @@ pub enum Error {
     /// Signed blocks are not in the storage, probably not synced yet. Writing
     /// now would put zeros in their place on all devices.
     BlocksMissing,
-    /// There are blocks after the signed ones: a new version from another
-    /// device whose header has not arrived, or the rest of an interrupted
-    /// write. Nothing was overwritten. When syncing is over and the header is
+    /// There are blocks after the signed ones, or blocks of a file that should
+    /// be new: a version from another device whose header has not arrived, or
+    /// the rest of an interrupted write. Nothing was overwritten. When syncing is over and the header is
     /// the same, remove them with [`crate::Store::cut_blocks`].
     ExtraBlocks,
 }
@@ -353,7 +355,8 @@ fn check_blocks(record: &Record, blocks: &[BlockRef]) -> Result<(), Error> {
             .and_then(|s| s.checked_add(b.len as u64));
         b.len as u64 <= sealed_len && end.is_some_and(|end| end <= record.blocks_len)
     };
-    let is_too_long = record.blocks_len.div_ceil(sealed_len.max(1)) > MAX_BLOCKS;
+    let is_too_long =
+        sealed_len > MAX_SEALED_LEN || record.blocks_len.div_ceil(sealed_len.max(1)) > MAX_BLOCKS;
     if is_too_long || !is_ascending || !blocks.iter().all(fits) || !is_name(&record.name) {
         return Err(Error::Damaged);
     }
