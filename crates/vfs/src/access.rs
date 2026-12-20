@@ -94,6 +94,8 @@ pub struct Storage<D, L> {
     fork: Option<Box<Fork>>,
     behind: Option<Behind>,
     pub(crate) notices: Vec<Notice>,
+    /// There can be changes that only [`Changes::recover`] can finish.
+    pub(crate) is_unfinished: bool,
     /// Dropped last: it holds the lock.
     pub(crate) state: State<L>,
 }
@@ -225,6 +227,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             fork: None,
             behind: None,
             notices: Vec::new(),
+            is_unfinished: true,
             state,
         };
         if storage.state.was_cut() {
@@ -263,13 +266,20 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         // Earlier ones first: what is set aside now is in both lists.
         let kept = self.changes.kept()?;
         self.notices.extend(kept.into_iter().map(Notice::Kept));
-        match self.changes.recover() {
-            Ok(outcomes) => {
-                let notice = |(file_id, outcome)| Notice::Recovered { file_id, outcome };
-                self.notices.extend(outcomes.into_iter().map(notice));
-            }
+        if let Err(e) = self.finish_changes() {
             // Reading is still possible.
-            Err(e) => self.notices.push(Notice::NotRecovered(e)),
+            self.notices.push(Notice::NotRecovered(e));
+        }
+        Ok(())
+    }
+
+    /// Finishes interrupted changes, if there can be any.
+    pub(crate) fn finish_changes(&mut self) -> Result<(), clatra_storage::Error> {
+        if self.is_unfinished {
+            let outcomes = self.changes.recover()?.into_iter();
+            let notice = |(file_id, outcome)| Notice::Recovered { file_id, outcome };
+            self.notices.extend(outcomes.map(notice));
+            self.is_unfinished = false;
         }
         Ok(())
     }

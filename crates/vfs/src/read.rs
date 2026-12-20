@@ -11,7 +11,7 @@ use clatra_core::{
     names::{encrypt_name, shorten},
     types::FormatError,
 };
-use clatra_storage::{BlockFile, disk::Disk};
+use clatra_storage::{BlockFile, Store, disk::Disk};
 use sha2::{Digest, Sha256};
 
 use crate::{Error, Notice, Storage};
@@ -20,7 +20,7 @@ use crate::{Error, Notice, Storage};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dir {
     /// Ids from the root to this directory.
-    ids: Vec<[u8; 16]>,
+    pub(crate) ids: Vec<[u8; 16]>,
 }
 
 impl Dir {
@@ -40,6 +40,8 @@ pub struct Item {
     pub is_reused: bool,
     pub(crate) disk_name: String,
     pub(crate) entry: EntryFile,
+    /// Of the header file.
+    pub(crate) hash: [u8; 32],
 }
 
 impl Item {
@@ -98,6 +100,32 @@ pub struct Content {
 impl Content {
     pub fn size(&self) -> u64 {
         self.file.size()
+    }
+}
+
+/// Reads sealed blocks of a content stream of `plain_len` bytes.
+pub(crate) fn fetch<D: Disk>(
+    store: &Store<D>,
+    blocks: BlockFile,
+    plain_len: u64,
+) -> impl Fn(u64) -> Result<Vec<u8>, Error> {
+    let overhead = blocks.sealed_len as usize - BLOCK_SIZE;
+    move |index| {
+        let rest = plain_len - index * BLOCK_SIZE as u64;
+        let len = rest.min(BLOCK_SIZE as u64) as usize + overhead;
+        let block = store.read_block(&blocks, index, len);
+        block.map_err(|e| match e.kind() {
+            ErrorKind::NotFound | ErrorKind::UnexpectedEof => Error::BlocksMissing,
+            _ => Error::Io(e),
+        })
+    }
+}
+
+/// A stored block that does not fit is the only cause of this error here.
+pub(crate) fn mismatch(e: Error) -> Error {
+    match e {
+        Error::Format(FormatError::AuthFailed) => Error::BlockMismatch,
+        e => e,
     }
 }
 
@@ -241,25 +269,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     /// Up to `len` bytes, fewer at the end of the file.
     pub fn read(&self, content: &Content, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
-        let Content {
-            file,
-            blocks,
-            plain_len,
-        } = content;
-        let overhead = blocks.sealed_len as usize - BLOCK_SIZE;
-        let fetch = |index: u64| {
-            let rest = plain_len - index * BLOCK_SIZE as u64;
-            let len = rest.min(BLOCK_SIZE as u64) as usize + overhead;
-            let block = self.changes.store().read_block(blocks, index, len);
-            block.map_err(|e| match e.kind() {
-                ErrorKind::NotFound | ErrorKind::UnexpectedEof => Error::BlocksMissing,
-                _ => Error::Io(e),
-            })
-        };
-        file.read(offset, len, fetch).map_err(|e| match e {
-            Error::Format(FormatError::AuthFailed) => Error::BlockMismatch,
-            e => e,
-        })
+        let fetch = fetch(self.changes.store(), content.blocks, content.plain_len);
+        content.file.read(offset, len, fetch).map_err(mismatch)
     }
 
     /// Uses an entry that was refused with [`Why::Alarm`], after a human has
@@ -282,7 +293,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     /// Reads and verifies an entry; `None` if there is none.
-    fn find(&self, dir: &Dir, disk_name: &str) -> Result<Option<Found>, Error> {
+    pub(crate) fn find(&self, dir: &Dir, disk_name: &str) -> Result<Option<Found>, Error> {
         let bytes = match self.changes.store().read_entry(dir.id(), disk_name) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             bytes => bytes?,
@@ -313,19 +324,25 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     #[cfg(test)]
     pub(crate) fn find_item(&self, dir: &Dir, name: &str) -> Item {
         let (_, disk_name) = self.disk_name(dir, name).unwrap();
-        let (entry, name, meta, _) = self.find(dir, &disk_name).unwrap().unwrap();
+        let (entry, name, meta, hash) = self.find(dir, &disk_name).unwrap().unwrap();
         Item {
             name,
             meta,
             is_reused: false,
             disk_name,
             entry,
+            hash,
         }
     }
 
     /// Compares an entry with the memory.
-    fn admit(&mut self, dir: &Dir, disk_name: &str, found: Found) -> Result<Item, Error> {
-        let (entry, name, meta, _) = found;
+    pub(crate) fn admit(
+        &mut self,
+        dir: &Dir,
+        disk_name: &str,
+        found: Found,
+    ) -> Result<Item, Error> {
+        let (entry, name, meta, hash) = found;
         let is_reused = match self.state.observe(&entry, &meta) {
             Err(Alarm::Reused) => {
                 self.state.accept(&entry, &meta);
@@ -346,12 +363,17 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             is_reused,
             disk_name: disk_name.into(),
             entry,
+            hash,
         })
     }
 
     /// Looks for the newer entry of a file that was moved. `None` if it is
     /// there: then the old one is only a trace of the move.
-    fn judge_leftover(&self, dir: &Dir, disk_name: &str) -> Result<Option<Alarm>, Error> {
+    pub(crate) fn judge_leftover(
+        &self,
+        dir: &Dir,
+        disk_name: &str,
+    ) -> Result<Option<Alarm>, Error> {
         let Some((old, ..)) = self.find(dir, disk_name)? else {
             return Ok(None);
         };

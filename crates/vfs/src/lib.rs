@@ -7,7 +7,9 @@ mod read;
 pub mod state;
 #[cfg(test)]
 mod testing;
+mod write;
 
 pub use access::{Key, Notice, Offer, Storage, USUAL_ATTEMPTS};
 pub use error::Error;
 pub use read::{Content, Dir, Item, Listing, Problem, Why};
+pub use write::Edit;

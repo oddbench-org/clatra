@@ -1,0 +1,1237 @@
+//! Changes of files and directories.
+//!
+//! The order of every change: sign, write down that the version is used, store,
+//! remember, save what is remembered.
+
+use std::io::ErrorKind;
+
+use clatra_core::{
+    blocks::{BLOCK_SIZE, sealed_block_len},
+    change::{create_directory, create_symlink, relocate},
+    entry::{EntryFile, EntryKind, EntryMeta, check_directory},
+    file::{File, Target, WriteMode},
+    memory::Alarm,
+    types::FormatError,
+};
+use clatra_storage::{BlockFile, Outcome, Place, Signed, Via, disk::Disk};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    Content, Dir, Error, Item, Storage,
+    read::{fetch, mismatch},
+};
+
+/// A file being changed. The changes are in memory until
+/// [`Storage::commit`]; dropping it gives them up.
+pub struct Edit {
+    content: Content,
+    dir: Dir,
+    name: String,
+    /// Full encrypted name and the one on the disk.
+    enc_name: String,
+    disk_name: String,
+    /// Hash and version of the header file to be replaced.
+    current: Option<[u8; 32]>,
+    version: u64,
+}
+
+impl Edit {
+    /// Reads include the changes.
+    pub fn content(&self) -> &Content {
+        &self.content
+    }
+
+    /// Memory held by the changes; a commit frees it.
+    pub fn changed_bytes(&self) -> usize {
+        self.content.file.dirty_bytes()
+    }
+}
+
+/// What is at a place where an entry is to be stored.
+struct Spot {
+    enc_name: String,
+    disk_name: String,
+    hash: Option<[u8; 32]>,
+    version: u64,
+    /// `None` also if there is only a trace of a move.
+    item: Option<Item>,
+}
+
+impl<D: Disk, L: Disk> Storage<D, L> {
+    /// A new file, which does not exist until the first commit.
+    pub fn create_file(&mut self, dir: &Dir, name: &str) -> Result<Edit, Error> {
+        let spot = self.free_spot(dir, name)?;
+        let file = File::create(&self.config)?;
+        let blocks = BlockFile {
+            file_id: *file.file_id(),
+            sealed_len: self.sealed_len()?,
+        };
+        Ok(Edit {
+            content: Content {
+                file,
+                blocks,
+                plain_len: 0,
+            },
+            dir: dir.clone(),
+            name: name.into(),
+            enc_name: spot.enc_name,
+            disk_name: spot.disk_name,
+            current: spot.hash,
+            version: spot.version,
+        })
+    }
+
+    pub fn edit_file(&self, dir: &Dir, item: &Item) -> Result<Edit, Error> {
+        check_parent(dir, item)?;
+        Ok(Edit {
+            content: self.open_file(item)?,
+            dir: dir.clone(),
+            name: item.name.clone(),
+            enc_name: self.disk_name(dir, &item.name)?.0,
+            disk_name: item.disk_name.clone(),
+            current: Some(item.hash),
+            version: item.version(),
+        })
+    }
+
+    /// Changes only the memory.
+    pub fn write(&self, edit: &mut Edit, offset: u64, data: &[u8]) -> Result<(), Error> {
+        let Content {
+            file,
+            blocks,
+            plain_len,
+        } = &mut edit.content;
+        let fetch = fetch(self.changes.store(), *blocks, *plain_len);
+        file.write(offset, data, fetch).map_err(mismatch)
+    }
+
+    /// Changes only the memory. New bytes are zeros.
+    pub fn resize(&self, edit: &mut Edit, size: u64) -> Result<(), Error> {
+        Ok(edit.content.file.resize(size)?)
+    }
+
+    /// Puts the changes in force, also if only the time is new.
+    ///
+    /// `max_bytes` is how much may be stored: the free space, both here and
+    /// where the local data lies. A file can grow a lot without being written.
+    ///
+    /// After an error the changes are still in `edit`. But after `Pending` they
+    /// are also in the journal: they come into force with the next change or
+    /// opening, so do not commit them again. After `Changed` nothing can be
+    /// committed with this `edit`, and [`Storage::kept`] may have the data.
+    pub fn commit(
+        &mut self,
+        edit: &mut Edit,
+        mtime_ms: i64,
+        max_bytes: u64,
+    ) -> Result<Item, Error> {
+        self.finish_changes()?;
+        let file_id = edit.content.blocks.file_id;
+        let target = Target {
+            cfg: &self.config,
+            me: &self.me,
+            dir_id: *edit.dir.id(),
+            enc_name: &edit.enc_name,
+            mtime_ms,
+            version_at_place: self
+                .used_version(&file_id, &edit.dir, &edit.enc_name)
+                .max(edit.version),
+        };
+        let Content {
+            file,
+            blocks,
+            plain_len,
+        } = &mut edit.content;
+        let mode = file.write_mode(&target);
+        let needed = file.pending_bytes(mode);
+        if needed > max_bytes {
+            return Err(Error::TooLarge { needed });
+        }
+        let place = Place {
+            dir_id: *edit.dir.id(),
+            name: &edit.disk_name,
+            current: edit.current,
+            file_id,
+        };
+        let signed = Signed {
+            sealed_len: blocks.sealed_len,
+            len: stored_len(blocks, *plain_len),
+        };
+        let via = match mode {
+            WriteMode::Append => Via::Storage,
+            WriteMode::Cut | WriteMode::Overwrite | WriteMode::Replace => Via::Journal,
+        };
+        let mut update = self.changes.update(place, signed, via)?;
+        let fetch = fetch(self.changes.store(), *blocks, *plain_len);
+        let sink = |index, block: &[u8]| Ok(update.write_block(index, block)?);
+        let prepared = file.commit(&target, mode, fetch, sink).map_err(mismatch)?;
+        self.state.reserve(prepared.entry())?;
+        let bytes = prepared.entry().encode();
+        let new_len = prepared.entry().header.plain_len;
+        if let Err(e) = update.finish(&bytes, stored_len(blocks, new_len)) {
+            self.is_unfinished |= matches!(e, clatra_storage::Error::Pending(_));
+            return Err(e.into());
+        }
+        let entry = prepared.confirm();
+        *plain_len = new_len;
+        let size = file.size();
+        let hash = Sha256::digest(&bytes).into();
+        edit.current = Some(hash);
+        edit.version = entry.header.version;
+        let meta = EntryMeta::File { size, mtime_ms };
+        self.remember(&entry, &meta)?;
+        Ok(Item {
+            name: edit.name.clone(),
+            meta,
+            is_reused: false,
+            disk_name: edit.disk_name.clone(),
+            entry,
+            hash,
+        })
+    }
+
+    pub fn create_dir(&mut self, dir: &Dir, name: &str, mtime_ms: i64) -> Result<Item, Error> {
+        let spot = self.free_spot(dir, name)?;
+        // It has no id yet that could have used a version.
+        let target = self.target(&[0; 16], dir, &spot, mtime_ms);
+        let (entry, meta) = create_directory(&target)?;
+        let EntryMeta::Directory { dir_id, .. } = meta else {
+            unreachable!("a directory was made");
+        };
+        self.changes.store().create_directory(&dir_id)?;
+        let stored = self.put_new(dir, name, spot, entry, meta);
+        if let Err(Error::Storage(clatra_storage::Error::Io(_) | clatra_storage::Error::Changed)) =
+            stored
+        {
+            // The header is surely not there. An empty folder does no harm.
+            let _ = self.changes.store().remove_directory(&dir_id);
+        }
+        stored
+    }
+
+    /// `link` is stored as is and never followed here.
+    pub fn create_link(
+        &mut self,
+        dir: &Dir,
+        name: &str,
+        link: &str,
+        mtime_ms: i64,
+    ) -> Result<Item, Error> {
+        let spot = self.free_spot(dir, name)?;
+        let target = self.target(&[0; 16], dir, &spot, mtime_ms);
+        let (entry, meta) = create_symlink(&target, link)?;
+        self.put_new(dir, name, spot, entry, meta)
+    }
+
+    /// Renames or moves an entry. A file or a link at the new place is
+    /// replaced; a directory is neither replaced nor replaces anything. The
+    /// time is for directories; others keep theirs.
+    ///
+    /// After `Partial` the entry is at the new place, but something old is
+    /// left.
+    pub fn rename(
+        &mut self,
+        from: &Dir,
+        item: &Item,
+        to: &Dir,
+        name: &str,
+        mtime_ms: i64,
+    ) -> Result<Item, Error> {
+        check_parent(from, item)?;
+        self.finish_changes()?;
+        let spot = self.spot(to, name)?;
+        if from.id() == to.id() && item.disk_name == spot.disk_name {
+            return Ok(item.clone());
+        }
+        if let EntryMeta::Directory { dir_id, .. } = &item.meta {
+            check_directory(dir_id, &to.ids)?;
+        }
+        let is_dir = |item: &Item| item.meta.kind() == EntryKind::Directory;
+        let mut replaced = None;
+        if let Some(old) = &spot.item {
+            if is_dir(old) || is_dir(item) {
+                return Err(Error::Exists);
+            }
+            replaced = self.blocks_of(old)?;
+        }
+        let file_id = item.entry.header.file_id;
+        let target = self.target(&file_id, to, &spot, mtime_ms);
+        let (entry, meta) = relocate(&target, &item.entry)?;
+        self.state.reserve(&entry)?;
+        let old_place = place_of(from, item);
+        let new_place = Place {
+            dir_id: *to.id(),
+            name: &spot.disk_name,
+            current: spot.hash,
+            file_id,
+        };
+        let bytes = entry.encode();
+        let moved = self
+            .changes
+            .relocate(&old_place, &new_place, &bytes, replaced.as_ref());
+        let mut saved = Ok(());
+        if matches!(moved, Ok(()) | Err(clatra_storage::Error::Partial(_))) {
+            saved = self.remember(&entry, &meta);
+        }
+        moved?;
+        saved?;
+        Ok(new_item(name, spot.disk_name, entry, meta, &bytes))
+    }
+
+    /// Deletes a file, a link or an empty directory.
+    ///
+    /// After `Partial` the entry is gone, but its blocks can be left.
+    pub fn remove(&mut self, dir: &Dir, item: &Item) -> Result<(), Error> {
+        check_parent(dir, item)?;
+        self.finish_changes()?;
+        let folder = match &item.meta {
+            EntryMeta::Directory { dir_id, .. } => Some(*dir_id),
+            _ => None,
+        };
+        if folder.is_some() {
+            let inner = self.enter(dir, item)?;
+            self.clear_traces(&inner)?;
+        }
+        let blocks = self.blocks_of(item)?;
+        let removed = self.changes.delete(&place_of(dir, item), blocks.as_ref());
+        let mut saved = Ok(());
+        if matches!(removed, Ok(()) | Err(clatra_storage::Error::Partial(_))) {
+            self.state.removed(&item.entry.header.file_id);
+            saved = self.state.save();
+        }
+        removed?;
+        saved?;
+        if let Some(dir_id) = folder {
+            // Files of other programs can be there, or something has just
+            // arrived. Then the folder stays, and a check of the storage finds
+            // it.
+            let _ = self.changes.store().remove_directory(&dir_id);
+        }
+        Ok(())
+    }
+
+    /// Cuts off what is stored after the signed content of a file. That is
+    /// left by an interrupted write, or belongs to a newer version whose header
+    /// has not arrived: do this only when syncing is over or a human agrees.
+    pub fn cut_extra(&mut self, dir: &Dir, item: &Item) -> Result<(), Error> {
+        check_parent(dir, item)?;
+        self.finish_changes()?;
+        let blocks = self.blocks_of(item)?.ok_or(Error::NotAFile)?;
+        let current = self.find(dir, &item.disk_name)?.ok_or(Error::NotFound)?;
+        if current.3 != item.hash {
+            return Err(clatra_storage::Error::Changed.into());
+        }
+        let store = self.changes.store();
+        let len = stored_len(&blocks, item.entry.header.plain_len);
+        match store.cut_blocks(&blocks, len) {
+            // An empty file needs none.
+            Err(e) if e.kind() == ErrorKind::NotFound && len == 0 => Ok(()),
+            result => Ok(result?),
+        }
+    }
+
+    /// Data of changes that could not be made and wait for a human.
+    pub fn kept(&self) -> Result<Vec<Outcome>, Error> {
+        Ok(self.changes.kept()?)
+    }
+
+    /// Deletes what [`Storage::kept`] returned under this path.
+    pub fn remove_kept(&self, path: &str) -> Result<(), Error> {
+        Ok(self.changes.remove_kept(path)?)
+    }
+
+    /// Stores the header of a new directory or link.
+    fn put_new(
+        &mut self,
+        dir: &Dir,
+        name: &str,
+        spot: Spot,
+        entry: EntryFile,
+        meta: EntryMeta,
+    ) -> Result<Item, Error> {
+        self.state.reserve(&entry)?;
+        let place = Place {
+            dir_id: *dir.id(),
+            name: &spot.disk_name,
+            current: spot.hash,
+            file_id: entry.header.file_id,
+        };
+        let bytes = entry.encode();
+        self.changes.put(&place, &bytes)?;
+        self.remember(&entry, &meta)?;
+        Ok(new_item(name, spot.disk_name, entry, meta, &bytes))
+    }
+
+    /// Remembers an entry this device has stored. It is accepted without
+    /// questions: it was made from what is remembered.
+    fn remember(&mut self, entry: &EntryFile, meta: &EntryMeta) -> Result<(), Error> {
+        self.state.accept(entry, meta);
+        Ok(self.state.save()?)
+    }
+
+    fn free_spot(&mut self, dir: &Dir, name: &str) -> Result<Spot, Error> {
+        self.finish_changes()?;
+        let spot = self.spot(dir, name)?;
+        match spot.item {
+            Some(_) => Err(Error::Exists),
+            None => Ok(spot),
+        }
+    }
+
+    /// An entry that cannot be trusted is an error: it is not overwritten.
+    fn spot(&mut self, dir: &Dir, name: &str) -> Result<Spot, Error> {
+        let (enc_name, disk_name) = self.disk_name(dir, name)?;
+        let mut spot = Spot {
+            enc_name,
+            disk_name,
+            hash: None,
+            version: 0,
+            item: None,
+        };
+        let Some(found) = self.find(dir, &spot.disk_name)? else {
+            return Ok(spot);
+        };
+        spot.hash = Some(found.3);
+        spot.version = found.0.header.version;
+        spot.item = match self.admit(dir, &spot.disk_name, found) {
+            Err(Error::Alarm(Alarm::Leftover)) => {
+                match self.judge_leftover(dir, &spot.disk_name)? {
+                    Some(alarm) => return Err(Error::Alarm(alarm)),
+                    None => None,
+                }
+            }
+            item => Some(item?),
+        };
+        Ok(spot)
+    }
+
+    /// Makes sure that a directory is empty, and deletes what is left there of
+    /// entries that were moved away.
+    fn clear_traces(&mut self, dir: &Dir) -> Result<(), Error> {
+        let names = match self.changes.store().entries(dir.id()) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(Error::DirectoryMissing),
+            names => names?.items,
+        };
+        let mut traces = Vec::new();
+        for disk_name in names {
+            let found = match self.find(dir, &disk_name) {
+                Ok(Some(found)) => found,
+                Ok(None) => continue,
+                Err(Error::Io(e)) => return Err(Error::Io(e)),
+                Err(_) => return Err(Error::NotEmpty),
+            };
+            let (file_id, hash) = (found.0.header.file_id, found.3);
+            let is_trace = match self.admit(dir, &disk_name, found) {
+                Err(Error::Alarm(Alarm::Leftover)) => {
+                    self.judge_leftover(dir, &disk_name)?.is_none()
+                }
+                _ => false,
+            };
+            if !is_trace {
+                return Err(Error::NotEmpty);
+            }
+            traces.push((disk_name, file_id, hash));
+        }
+        for (name, file_id, hash) in traces {
+            let place = Place {
+                dir_id: *dir.id(),
+                name: &name,
+                current: Some(hash),
+                file_id,
+            };
+            // The blocks belong to the entry at its new place.
+            self.changes.delete(&place, None)?;
+        }
+        Ok(())
+    }
+
+    fn used_version(&self, file_id: &[u8; 16], dir: &Dir, enc_name: &str) -> u64 {
+        let hash = Sha256::digest(enc_name).into();
+        self.state.memory().used_version(file_id, dir.id(), &hash)
+    }
+
+    fn target<'a>(
+        &'a self,
+        file_id: &[u8; 16],
+        dir: &Dir,
+        spot: &'a Spot,
+        mtime_ms: i64,
+    ) -> Target<'a> {
+        let used = self.used_version(file_id, dir, &spot.enc_name);
+        Target {
+            cfg: &self.config,
+            me: &self.me,
+            dir_id: *dir.id(),
+            enc_name: &spot.enc_name,
+            mtime_ms,
+            version_at_place: used.max(spot.version),
+        }
+    }
+
+    fn blocks_of(&self, item: &Item) -> Result<Option<BlockFile>, Error> {
+        let h = &item.entry.header;
+        Ok((h.kind == EntryKind::File).then_some(BlockFile {
+            file_id: h.file_id,
+            sealed_len: self.sealed_len()?,
+        }))
+    }
+
+    fn sealed_len(&self) -> Result<u32, FormatError> {
+        let suite = clatra_core::Suite::from_id(self.config.suite_id)?;
+        let len = sealed_block_len(suite, BLOCK_SIZE);
+        Ok(u32::try_from(len).expect("a little over 64 KiB"))
+    }
+}
+
+fn place_of<'a>(dir: &Dir, item: &'a Item) -> Place<'a> {
+    Place {
+        dir_id: *dir.id(),
+        name: &item.disk_name,
+        current: Some(item.hash),
+        file_id: item.entry.header.file_id,
+    }
+}
+
+fn check_parent(dir: &Dir, item: &Item) -> Result<(), Error> {
+    if item.entry.header.parent_dir_id != *dir.id() {
+        return Err(Error::NotFound);
+    }
+    Ok(())
+}
+
+fn new_item(
+    name: &str,
+    disk_name: String,
+    entry: EntryFile,
+    meta: EntryMeta,
+    bytes: &[u8],
+) -> Item {
+    Item {
+        name: name.into(),
+        meta,
+        is_reused: false,
+        disk_name,
+        entry,
+        hash: Sha256::digest(bytes).into(),
+    }
+}
+
+/// Length of all sealed blocks of a content stream.
+fn stored_len(blocks: &BlockFile, plain_len: u64) -> u64 {
+    let overhead = u64::from(blocks.sealed_len) - BLOCK_SIZE as u64;
+    plain_len + plain_len.div_ceil(BLOCK_SIZE as u64) * overhead
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use clatra_core::{config::rotate, slots::Identity};
+    use clatra_storage::testing::{Fault, TestDisk};
+
+    use super::*;
+    use crate::{
+        Key, Notice, Why, state,
+        testing::{Test, World},
+    };
+
+    const MAX: u64 = u64::MAX;
+    const BLOCK: usize = BLOCK_SIZE;
+    /// More operations than any action here takes.
+    const LIMIT: usize = 200;
+
+    fn save(s: &mut Test<'_>, dir: &Dir, name: &str, content: &[u8]) -> Result<Item, Error> {
+        let mut edit = match s.get(dir, name) {
+            Ok(item) => s.edit_file(dir, &item)?,
+            Err(Error::NotFound) => s.create_file(dir, name)?,
+            Err(e) => return Err(e),
+        };
+        s.resize(&mut edit, content.len() as u64)?;
+        s.write(&mut edit, 0, content)?;
+        s.commit(&mut edit, 5, MAX)
+    }
+
+    fn load(s: &mut Test<'_>, dir: &Dir, name: &str) -> Result<Vec<u8>, Error> {
+        let item = s.get(dir, name)?;
+        let content = s.open_file(&item)?;
+        s.read(&content, 0, content.size() as usize)
+    }
+
+    fn names(s: &mut Test<'_>, dir: &Dir) -> Vec<String> {
+        let mut listing = s.list(dir).unwrap();
+        // Left by a power loss; a check of the storage finds them.
+        listing.problems.retain(|p| !p.disk_name.ends_with(".tmp"));
+        assert!(listing.problems.is_empty(), "{:?}", listing.problems);
+        listing.items.into_iter().map(|item| item.name).collect()
+    }
+
+    fn mkdir(s: &mut Test<'_>, dir: &Dir, name: &str) -> Dir {
+        let item = s.create_dir(dir, name, 3).unwrap();
+        s.enter(dir, &item).unwrap()
+    }
+
+    fn second<'a>(world: &'a World, local: &'a TestDisk) -> Test<'a> {
+        let key = world.identity();
+        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key));
+        Storage::accept_offer(&world.disk, local, offers.unwrap().remove(0)).unwrap()
+    }
+
+    #[test]
+    fn files_are_created_changed_and_read_again() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        // Long names are shortened on the disk.
+        let long = "n".repeat(200);
+        for name in ["a", &long] {
+            // Each length needs another way of writing.
+            let lens = [
+                0,
+                10,
+                BLOCK,
+                2 * BLOCK,
+                2 * BLOCK + 7,
+                3 * BLOCK,
+                BLOCK,
+                5,
+                0,
+            ];
+            for (i, len) in lens.into_iter().enumerate() {
+                let content = vec![i as u8; len];
+                let item = save(&mut s, &root, name, &content).unwrap();
+                assert_eq!(item.version(), i as u64 + 1);
+                assert_eq!(load(&mut s, &root, name).unwrap(), content);
+            }
+        }
+        // Several commits of one edit.
+        let mut edit = s.create_file(&root, "b").unwrap();
+        s.write(&mut edit, 0, b"one").unwrap();
+        s.commit(&mut edit, 1, MAX).unwrap();
+        s.write(&mut edit, 3, b" two").unwrap();
+        assert_eq!(s.read(edit.content(), 0, 99).unwrap(), b"one two");
+        assert_eq!(edit.changed_bytes(), BLOCK);
+        let item = s.commit(&mut edit, 2, MAX).unwrap();
+        assert_eq!(
+            item.meta,
+            EntryMeta::File {
+                size: 7,
+                mtime_ms: 2
+            }
+        );
+        drop(s);
+        let mut s = world.open();
+        assert_eq!(names(&mut s, &root), ["a", "b", &long]);
+        assert_eq!(load(&mut s, &root, "b").unwrap(), b"one two");
+        assert!(s.take_notices().is_empty());
+    }
+
+    #[test]
+    fn nothing_is_overwritten_unseen() {
+        let world = World::new();
+        let local = TestDisk::new();
+        let mut a = world.create();
+        let mut b = second(&world, &local);
+        let root = a.root();
+        let is_changed =
+            |e: Option<Error>| matches!(e, Some(Error::Storage(clatra_storage::Error::Changed)));
+        let mut first = a.create_file(&root, "x").unwrap();
+        let mut other = b.create_file(&root, "x").unwrap();
+        a.write(&mut first, 0, b"from a").unwrap();
+        let old = a.commit(&mut first, 1, MAX).unwrap();
+        assert!(is_changed(b.commit(&mut other, 1, MAX).err()));
+        assert!(matches!(
+            b.create_file(&root, "x").err(),
+            Some(Error::Exists)
+        ));
+        assert!(matches!(
+            b.create_dir(&root, "x", 1).err(),
+            Some(Error::Exists)
+        ));
+        a.write(&mut first, 0, b"lost").unwrap();
+        save(&mut b, &root, "x", b"from b").unwrap();
+        assert!(is_changed(a.commit(&mut first, 1, MAX).err()));
+        assert!(is_changed(a.remove(&root, &old).err()));
+        assert!(is_changed(a.rename(&root, &old, &root, "y", 1).err()));
+        assert!(is_changed(a.cut_extra(&root, &old).err()));
+        assert_eq!(load(&mut a, &root, "x").unwrap(), b"from b");
+        assert_eq!(names(&mut a, &root), ["x"]);
+    }
+
+    #[test]
+    fn size_is_limited_before_anything_is_written() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let mut edit = s.create_file(&root, "a").unwrap();
+        s.resize(&mut edit, 1 << 40).unwrap();
+        let result = s.commit(&mut edit, 1, 1 << 30);
+        assert!(matches!(result, Err(Error::TooLarge { needed }) if needed == 1 << 40));
+        s.resize(&mut edit, BLOCK as u64).unwrap();
+        s.commit(&mut edit, 1, BLOCK as u64).unwrap();
+        // Everything is written again with a new key.
+        let (next, root_key) = rotate(&s.config, &s.me, &[]).unwrap();
+        (s.config, s.me.root) = (next, root_key);
+        let item = s.get(&root, "a").unwrap();
+        let mut edit = s.edit_file(&root, &item).unwrap();
+        let result = s.commit(&mut edit, 1, BLOCK as u64 - 1);
+        assert!(matches!(result, Err(Error::TooLarge { .. })));
+        s.commit(&mut edit, 1, BLOCK as u64).unwrap();
+    }
+
+    #[test]
+    fn renamed_file_of_a_past_epoch_gets_a_new_key_with_new_content() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let old = save(&mut s, &root, "a", b"old").unwrap();
+        let dir = s.create_dir(&root, "d", 3).unwrap();
+        let (next, root_key) = rotate(&s.config, &s.me, &[]).unwrap();
+        (s.config, s.me.root) = (next, root_key);
+        let moved = s.rename(&root, &old, &root, "b", 9).unwrap();
+        let (before, after) = (&old.entry.header, &moved.entry.header);
+        assert_eq!((after.epoch, moved.meta.clone()), (0, old.meta));
+        assert_eq!(after.wrapped_file_key, before.wrapped_file_key);
+        assert_eq!(load(&mut s, &root, "b").unwrap(), b"old");
+        let changed = save(&mut s, &root, "b", b"old and new").unwrap();
+        assert_eq!(changed.entry.header.epoch, 1);
+        assert_ne!(
+            changed.entry.header.wrapped_file_key,
+            before.wrapped_file_key
+        );
+        assert_eq!(load(&mut s, &root, "b").unwrap(), b"old and new");
+        let dir = s.rename(&root, &dir, &root, "e", 9).unwrap();
+        assert_eq!(dir.entry.header.epoch, 1);
+        assert!(matches!(dir.meta, EntryMeta::Directory { mtime_ms: 9, .. }));
+    }
+
+    #[test]
+    fn entries_are_moved_and_replaced() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let d = mkdir(&mut s, &root, "d");
+        let e = mkdir(&mut s, &d, "e");
+        save(&mut s, &root, "new", b"new").unwrap();
+        let old = save(&mut s, &e, "old", b"old").unwrap();
+        let new = s.get(&root, "new").unwrap();
+        let same = s.rename(&root, &new, &root, "new", 1).unwrap();
+        assert_eq!(same.version(), new.version());
+        let moved = s.rename(&root, &new, &e, "old", 1).unwrap();
+        assert!(moved.version() > old.version());
+        assert_eq!(load(&mut s, &e, "old").unwrap(), b"new");
+        assert!(names(&mut s, &e) == ["old"] && names(&mut s, &root) == ["d"]);
+        let blocks = s.changes.store().block_files().unwrap().items;
+        assert_eq!(blocks, [moved.entry.header.file_id]);
+
+        let link = s.create_link(&root, "link", "../x", 4).unwrap();
+        let target = "../x".to_string();
+        let meta = EntryMeta::Symlink {
+            target,
+            mtime_ms: 4,
+        };
+        assert_eq!(s.rename(&root, &link, &d, "l", 1).unwrap().meta, meta);
+        assert_eq!(s.get(&d, "l").unwrap().meta, meta);
+
+        // Directories.
+        let item = s.get(&root, "d").unwrap();
+        let itself = s.rename(&root, &item, &e, "x", 1);
+        assert!(matches!(itself, Err(Error::Format(FormatError::Malformed))));
+        let file = save(&mut s, &root, "f", b"").unwrap();
+        assert!(matches!(
+            s.rename(&root, &item, &root, "f", 1),
+            Err(Error::Exists)
+        ));
+        assert!(matches!(
+            s.rename(&root, &file, &root, "d", 1),
+            Err(Error::Exists)
+        ));
+        assert!(matches!(
+            s.rename(&d, &file, &root, "g", 1),
+            Err(Error::NotFound)
+        ));
+        s.rename(&root, &item, &root, "z", 1).unwrap();
+        let found = s.find_dir("z/e").unwrap();
+        assert_eq!(load(&mut s, &found, "old").unwrap(), b"new");
+        assert!(s.take_notices().is_empty());
+    }
+
+    #[test]
+    fn trace_of_a_move_is_replaced_and_does_not_keep_a_directory() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let d = mkdir(&mut s, &root, "d");
+        for name in ["a", "b"] {
+            let item = save(&mut s, &d, name, name.as_bytes()).unwrap();
+            let bytes = item.entry.encode();
+            s.rename(&d, &item, &root, name, 1).unwrap();
+            // As after a crash.
+            let store = s.changes.store();
+            store.put_entry(d.id(), item.disk_name(), &bytes).unwrap();
+        }
+        assert!(names(&mut s, &d).is_empty());
+        let new = save(&mut s, &d, "a", b"another").unwrap();
+        let item = s.get(&root, "d").unwrap();
+        assert!(matches!(s.remove(&root, &item), Err(Error::NotEmpty)));
+        s.remove(&d, &new).unwrap();
+        s.remove(&root, &item).unwrap();
+        assert_eq!(names(&mut s, &root), ["a", "b"]);
+        assert_eq!(load(&mut s, &root, "a").unwrap(), b"a");
+        assert_eq!(load(&mut s, &root, "b").unwrap(), b"b");
+        assert_eq!(s.changes.store().directories().unwrap().items, [*root.id()]);
+    }
+
+    #[test]
+    fn only_an_empty_directory_is_deleted() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let d = mkdir(&mut s, &root, "d");
+        let item = s.get(&root, "d").unwrap();
+        let folder = clatra_storage::layout::directory_path(d.id());
+        // It may be damaged, or not be readable yet.
+        let damaged = format!("{folder}/{}.clh", s.disk_name(&d, "x").unwrap().1);
+        world.disk.create(&damaged, b"junk").unwrap();
+        assert!(matches!(s.remove(&root, &item), Err(Error::NotEmpty)));
+        world.disk.remove_file(&damaged).unwrap();
+        let foreign = format!("{folder}/.DS_Store");
+        world.disk.create(&foreign, b"").unwrap();
+        s.remove(&root, &item).unwrap();
+        assert!(names(&mut s, &root).is_empty());
+        world.disk.len(&foreign).unwrap();
+
+        let e = mkdir(&mut s, &root, "e");
+        let item = s.get(&root, "e").unwrap();
+        s.changes.store().remove_directory(e.id()).unwrap();
+        let result = s.remove(&root, &item);
+        assert!(matches!(result, Err(Error::DirectoryMissing)));
+    }
+
+    #[test]
+    fn deleted_entry_put_back_is_noticed() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let item = save(&mut s, &root, "a", b"a").unwrap();
+        s.remove(&root, &item).unwrap();
+        assert!(s.changes.store().block_files().unwrap().items.is_empty());
+        drop(s);
+        let mut s = world.open();
+        let store = s.changes.store();
+        let bytes = item.entry.encode();
+        store
+            .put_entry(root.id(), item.disk_name(), &bytes)
+            .unwrap();
+        let listing = s.list(&root).unwrap();
+        assert!(matches!(
+            listing.problems[0].why,
+            Why::Alarm(Alarm::Rollback)
+        ));
+        // Nor is it overwritten silently.
+        let result = s.create_file(&root, "a");
+        assert!(matches!(result.err(), Some(Error::Alarm(Alarm::Rollback))));
+    }
+
+    #[test]
+    fn missing_and_extra_blocks_stop_a_change() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let item = save(&mut s, &root, "a", b"signed").unwrap();
+        let path = clatra_storage::layout::blocks_path(&item.entry.header.file_id);
+        let len = world.disk.len(&path).unwrap();
+        world.disk.write_at(&path, len, b"extra").unwrap();
+        let result = save(&mut s, &root, "a", b"more");
+        assert!(matches!(
+            result,
+            Err(Error::Storage(clatra_storage::Error::ExtraBlocks))
+        ));
+        s.cut_extra(&root, &item).unwrap();
+        assert_eq!(world.disk.len(&path).unwrap(), len);
+        let item = save(&mut s, &root, "a", b"more").unwrap();
+        world.disk.set_len(&path, 3).unwrap();
+        let mut edit = s.edit_file(&root, &item).unwrap();
+        let result = s.commit(&mut edit, 1, MAX);
+        assert!(matches!(result, Err(Error::BlocksMissing)));
+    }
+
+    /// Whatever fails, the next change finishes what was begun.
+    #[test]
+    fn pending_change_is_finished_by_the_next_one() {
+        let mut was_pending = false;
+        for count in 0..LIMIT {
+            let world = World::new();
+            let mut s = world.create();
+            let root = s.root();
+            save(&mut s, &root, "a", b"old").unwrap();
+            world.disk.fail_after(count, Fault::Once);
+            let result = save(&mut s, &root, "a", b"new");
+            let is_done = world.disk.resume();
+            save(&mut s, &root, "b", b"b").unwrap();
+            let content = load(&mut s, &root, "a").unwrap();
+            if let Err(Error::Storage(clatra_storage::Error::Pending(_))) = result {
+                was_pending = true;
+                assert_eq!(content, b"new");
+                assert!(matches!(
+                    s.take_notices()[..],
+                    [Notice::Recovered {
+                        outcome: Outcome::Applied { .. },
+                        ..
+                    }]
+                ));
+            }
+            save(&mut s, &root, "a", b"newer").unwrap();
+            if is_done {
+                break;
+            }
+        }
+        assert!(was_pending);
+    }
+
+    /// The header of a failed change may have reached another device.
+    #[test]
+    fn version_of_a_failed_change_is_not_used_again() {
+        let mut was_unclear = false;
+        for count in 0..LIMIT {
+            let world = World::new();
+            let mut s = world.create();
+            let root = s.root();
+            world.disk.fail_after(count, Fault::Once);
+            let result = save(&mut s, &root, "a", b"1");
+            if world.disk.resume() {
+                break;
+            }
+            if let Err(Error::Storage(clatra_storage::Error::Unclear(_))) = result {
+                was_unclear = true;
+                let disk_name = s.disk_name(&root, "a").unwrap().1;
+                s.changes
+                    .store()
+                    .remove_entry(root.id(), &disk_name)
+                    .unwrap();
+                drop(s);
+                let mut s = world.open();
+                assert_eq!(save(&mut s, &root, "a", b"2").unwrap().version(), 2);
+            }
+        }
+        assert!(was_unclear);
+    }
+
+    #[test]
+    fn version_is_higher_than_that_of_a_trace() {
+        let world = World::new();
+        let mut a = world.create();
+        let root = a.root();
+        let d = mkdir(&mut a, &root, "d");
+        for name in ["x", "y"] {
+            for content in [b"1", b"2", b"3"] {
+                save(&mut a, &d, name, content).unwrap();
+            }
+            let item = a.get(&d, name).unwrap();
+            a.rename(&d, &item, &root, name, 1).unwrap();
+            let store = a.changes.store();
+            let bytes = item.entry.encode();
+            store.put_entry(d.id(), item.disk_name(), &bytes).unwrap();
+        }
+        // Another device has never seen the traces where they are.
+        let local = TestDisk::new();
+        let mut b = second(&world, &local);
+        assert_eq!(names(&mut b, &root), ["d", "x", "y"]);
+        assert_eq!(save(&mut b, &d, "x", b"new").unwrap().version(), 4);
+        assert_eq!(b.create_link(&d, "y", "z", 1).unwrap().version(), 4);
+    }
+
+    #[test]
+    fn old_header_of_a_vanished_file_is_not_overwritten() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let item = save(&mut s, &root, "a", b"a").unwrap();
+        let moved = s.rename(&root, &item, &root, "b", 1).unwrap();
+        let store = s.changes.store();
+        store.remove_entry(root.id(), moved.disk_name()).unwrap();
+        let bytes = item.entry.encode();
+        store
+            .put_entry(root.id(), item.disk_name(), &bytes)
+            .unwrap();
+        let result = s.create_file(&root, "a");
+        assert!(matches!(result.err(), Some(Error::Alarm(Alarm::Leftover))));
+    }
+
+    type Action = fn(&mut Test<'_>, &Dir) -> Result<(), Error>;
+
+    /// Cuts the power at every step; afterwards `a` and `b` have to be as
+    /// before or as after the action.
+    fn cut_power(is_local: bool, action: Action) {
+        type Seen = Vec<(String, Vec<u8>)>;
+        let seen = |s: &mut Test<'_>| -> Seen {
+            let root = s.root();
+            let all = names(s, &root).into_iter();
+            all.map(|n| (n.clone(), load(s, &root, &n).unwrap()))
+                .collect()
+        };
+        let long = vec![7; BLOCK];
+        for count in 0..LIMIT {
+            let world = World::new();
+            let mut s = world.create();
+            let root = s.root();
+            save(&mut s, &root, "a", &long).unwrap();
+            save(&mut s, &root, "b", b"b").unwrap();
+            let before = seen(&mut s);
+            let disk = if is_local { &world.local } else { &world.disk };
+            disk.fail_after(count, Fault::PowerLoss);
+            let result = action(&mut s, &root);
+            drop(s);
+            let is_done = result.is_ok();
+            world.disk.restart(count as u64);
+            world.local.restart(count as u64 + 1);
+            let mut s = world.open();
+            let now = seen(&mut s);
+            if is_done {
+                assert_ne!(now, before);
+                return;
+            }
+            if now != before {
+                // Doing the same without a fault gives the same.
+                let clean = World::new();
+                let mut c = clean.create();
+                let r = c.root();
+                save(&mut c, &r, "a", &long).unwrap();
+                save(&mut c, &r, "b", b"b").unwrap();
+                action(&mut c, &r).unwrap();
+                assert_eq!(now, seen(&mut c), "step {count}");
+            }
+            // The storage can still be used, with numbers not used before.
+            save(&mut s, &root, "c", b"c").unwrap();
+            assert_eq!(load(&mut s, &root, "c").unwrap(), b"c");
+        }
+        panic!("the action never succeeds");
+    }
+
+    #[test]
+    fn power_loss_while_overwriting() {
+        let action: Action = |s, root| save(s, root, "b", b"changed").map(drop);
+        cut_power(false, action);
+        cut_power(true, action);
+    }
+
+    #[test]
+    fn power_loss_while_appending() {
+        let action: Action = |s, root| {
+            let item = s.get(root, "a")?;
+            let mut edit = s.edit_file(root, &item)?;
+            s.write(&mut edit, BLOCK as u64, b"appended")?;
+            s.commit(&mut edit, 1, MAX).map(drop)
+        };
+        cut_power(false, action);
+        cut_power(true, action);
+    }
+
+    #[test]
+    fn power_loss_while_creating() {
+        let action: Action = |s, root| save(s, root, "d", b"new").map(drop);
+        cut_power(false, action);
+        cut_power(true, action);
+    }
+
+    #[test]
+    fn power_loss_while_replacing() {
+        let action: Action = |s, root| {
+            let item = s.get(root, "a")?;
+            s.rename(root, &item, root, "b", 1).map(drop)
+        };
+        cut_power(false, action);
+        cut_power(true, action);
+    }
+
+    #[test]
+    fn power_loss_while_deleting() {
+        let action: Action = |s, root| {
+            let item = s.get(root, "a")?;
+            s.remove(root, &item)
+        };
+        cut_power(false, action);
+        cut_power(true, action);
+    }
+
+    #[test]
+    fn damaged_state_is_set_aside() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        save(&mut s, &root, "a", b"a").unwrap();
+        drop(s);
+        let id = world.id();
+        let aside = || state::State::set_aside(&world.local, &id);
+        assert!(matches!(aside(), Err(state::Error::Exists)));
+        let dir = state::State::<&TestDisk>::dir(&id);
+        for n in 1..3 {
+            world
+                .local
+                .write_at(&format!("{dir}/state.log"), 0, &[0xff; 60])
+                .unwrap();
+            let result = world.try_open().err();
+            assert!(matches!(result, Some(Error::State(state::Error::Damaged))));
+            let path = aside().unwrap();
+            assert_eq!(path, format!("{dir}/state.log.damaged-{n}"));
+            world.local.len(&path).unwrap();
+            let result = world.try_open().err();
+            assert!(matches!(result, Some(Error::State(state::Error::Missing))));
+            let mut s = second(&world, &world.local);
+            assert_eq!(load(&mut s, &root, "a").unwrap(), b"a");
+        }
+    }
+
+    /// Two devices take turns on one folder; both have to see what a simple
+    /// model has.
+    #[test]
+    fn two_devices_agree_with_a_model() {
+        (1..=6).for_each(run_model);
+    }
+
+    #[test]
+    fn two_devices_agree_with_a_model_again() {
+        (7..=12).for_each(run_model);
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Node {
+        File(Vec<u8>),
+        Link(String),
+        Dir,
+    }
+
+    fn run_model(seed: u64) {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut random = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) as usize % n
+        };
+        let world = World::new();
+        let local = TestDisk::new();
+        let mut devices = [world.create(), second(&world, &local)];
+        // Two levels are enough: "name" and "dir/name".
+        let mut model: BTreeMap<String, Node> = BTreeMap::new();
+        for step in 0..120 {
+            let device = random(2);
+            if random(12) == 0 {
+                let key: Identity = world.identity();
+                let disk = if device == 0 { &world.local } else { &local };
+                let [a, b] = devices;
+                let (old, other) = if device == 0 { (a, b) } else { (b, a) };
+                drop(old);
+                let new = Storage::open(&world.disk, disk, &world.id(), &Key::Identity(&key));
+                let new = new.unwrap();
+                devices = if device == 0 {
+                    [new, other]
+                } else {
+                    [other, new]
+                };
+            }
+            let s = &mut devices[device];
+            let dirs: Vec<String> = model
+                .iter()
+                .filter(|(_, node)| **node == Node::Dir)
+                .map(|(path, _)| format!("{path}/"))
+                .chain([String::new()])
+                .collect();
+            let mut path = |top: bool| {
+                let parent = if top { "" } else { &dirs[random(dirs.len())] };
+                (parent.to_string(), ["a", "b", "c"][random(3)].to_string())
+            };
+            let is_top = step % 3 == 0;
+            let ((from, name), (to, new_name)) = (path(is_top), path(is_top));
+            let (full, new_full) = (format!("{from}{name}"), format!("{to}{new_name}"));
+            let dir = s.find_dir(&from).unwrap();
+            let there = model.get(&full).cloned();
+            let has_inner = model.keys().any(|k| k.starts_with(&format!("{full}/")));
+            match random(6) {
+                0 | 1 if there != Some(Node::Dir) && !matches!(there, Some(Node::Link(_))) => {
+                    let len = [0, 3, BLOCK, BLOCK + 1, 2 * BLOCK][random(5)];
+                    let content = vec![step as u8; len];
+                    save(s, &dir, &name, &content).unwrap();
+                    model.insert(full, Node::File(content));
+                }
+                2 if from.is_empty() && there.is_none() => {
+                    s.create_dir(&dir, &name, 1).unwrap();
+                    model.insert(full, Node::Dir);
+                }
+                3 if there.is_none() => {
+                    s.create_link(&dir, &name, &full, 1).unwrap();
+                    model.insert(full.clone(), Node::Link(full));
+                }
+                4 if there.is_some() => {
+                    let item = s.get(&dir, &name).unwrap();
+                    let result = s.remove(&dir, &item);
+                    if has_inner {
+                        assert!(matches!(result, Err(Error::NotEmpty)));
+                    } else {
+                        result.unwrap();
+                        model.remove(&full);
+                    }
+                }
+                5 if there.is_some() && (there != Some(Node::Dir) || to.is_empty()) => {
+                    let target = s.find_dir(&to).unwrap();
+                    let item = s.get(&dir, &name).unwrap();
+                    let result = s.rename(&dir, &item, &target, &new_name, 1);
+                    let occupant = model.get(&new_full);
+                    let has_dir = there == Some(Node::Dir) || occupant == Some(&Node::Dir);
+                    if full == new_full {
+                        result.unwrap();
+                    } else if occupant.is_some() && has_dir {
+                        assert!(matches!(result, Err(Error::Exists)), "{result:?}");
+                    } else {
+                        result.unwrap();
+                        let inner = format!("{full}/");
+                        let moved: Vec<_> = model
+                            .keys()
+                            .filter(|k| **k == full || k.starts_with(&inner))
+                            .cloned()
+                            .collect();
+                        for old in moved {
+                            let node = model.remove(&old).unwrap();
+                            model.insert(format!("{new_full}{}", &old[full.len()..]), node);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if random(4) == 0 {
+                let s = &mut devices[random(2)];
+                assert_eq!(snapshot(s), model, "seed {seed}, step {step}");
+            }
+        }
+        for s in &mut devices {
+            assert_eq!(snapshot(s), model, "seed {seed}");
+            let files = model
+                .values()
+                .filter(|n| matches!(n, Node::File(c) if !c.is_empty()));
+            assert!(s.changes.store().block_files().unwrap().items.len() >= files.count());
+            let folders = s.changes.store().directories().unwrap().items.len();
+            let dirs = model.values().filter(|n| **n == Node::Dir).count();
+            assert_eq!(folders, dirs + 1);
+        }
+    }
+
+    fn snapshot(s: &mut Test<'_>) -> BTreeMap<String, Node> {
+        let mut found = BTreeMap::new();
+        let mut open = vec![(String::new(), s.root())];
+        while let Some((prefix, dir)) = open.pop() {
+            for name in names(s, &dir) {
+                let item = s.get(&dir, &name).unwrap();
+                let path = format!("{prefix}{name}");
+                let node = match &item.meta {
+                    EntryMeta::File { .. } => Node::File(load(s, &dir, &name).unwrap()),
+                    EntryMeta::Symlink { target, .. } => Node::Link(target.clone()),
+                    EntryMeta::Directory { .. } => {
+                        open.push((format!("{path}/"), s.enter(&dir, &item).unwrap()));
+                        Node::Dir
+                    }
+                };
+                found.insert(path, node);
+            }
+        }
+        found
+    }
+}
