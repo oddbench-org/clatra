@@ -119,7 +119,9 @@ pub fn choose_branch(
 /// and not removed gets it. Starts a new epoch; returns the new versions in
 /// order and the new root.
 ///
-/// Leave out of `lost` any branch a human considers hostile.
+/// Versions signed by a member whom the chosen branch removed do not count,
+/// nor does anything after them. Leave out of `lost` any other branch a human
+/// considers hostile.
 pub fn merge_fork(
     fork: &Fork,
     lost: &[usize],
@@ -127,13 +129,23 @@ pub fn merge_fork(
     me: &SlotPayload,
 ) -> Result<(Vec<Config>, Secret<32>), FormatError> {
     let suite = Suite::from_id(tip.suite_id)?;
+    let revoked = removed_between(&fork.ancestor, tip);
     let mut removed = BTreeSet::new();
     let mut seen = BTreeMap::new();
     for index in lost {
         let branch = fork.branches.get(*index).ok_or(FormatError::Fork)?;
-        removed.extend(branch.removed.iter().copied());
-        let members = branch.configs.iter().flat_map(|c| &c.members);
-        seen.extend(members.map(|m| (m.id(), m)));
+        // Predecessors come before successors, so one pass is enough to leave
+        // out everything that follows a version signed by a revoked member.
+        let mut kept = BTreeMap::from([(fork.ancestor.hash(), &fork.ancestor)]);
+        for config in &branch.configs {
+            let parent = config.prev_hash.and_then(|h| kept.get(&h).copied());
+            let Some(parent) = parent.filter(|_| !revoked.contains(&config.signer)) else {
+                continue;
+            };
+            removed.extend(removed_between(parent, config));
+            seen.extend(config.members.iter().map(|m| (m.id(), m)));
+            kept.insert(config.hash(), config);
+        }
     }
     for member in &fork.ancestor.members {
         seen.remove(&member.id());
@@ -600,5 +612,28 @@ mod tests {
         }
         assert_eq!(state.rejected.len(), 2);
         assert_eq!(find_update(&state, &current, &all), Ok(Update::UpToDate));
+    }
+
+    #[test]
+    fn merge_ignores_what_a_revoked_member_did() {
+        let (owner, bob, mallory, files) = shared();
+        let (main, root) = rotate(&files[2], &owner.0, &[mallory.id()]).unwrap();
+        // Bob adds Carol. Mallory appends an accomplice, who then removes Bob.
+        let (carol, sock) = (Person::new(&owner.0.root), Person::new(&owner.0.root));
+        let honest = add_member(&files[2], &bob.0, carol.member()).unwrap();
+        let rogue = add_member(&honest, &mallory.0, sock.member()).unwrap();
+        let (worse, _) = rotate(&rogue, &sock.0, &[bob.id()]).unwrap();
+        let all = with(&files, &[&main, &honest, &rogue, &worse]);
+        let f = fork(look(&files[2], &all));
+        let chosen = f.branches.iter().position(|b| b.configs[0] == main);
+        let me = SlotPayload {
+            root,
+            identity: Identity::from_seed(&owner.0.identity.seed()),
+        };
+        let (merged, _) = merge_fork(&f, &[1 - chosen.unwrap()], &main, &me).unwrap();
+        let members = &merged.last().unwrap().members;
+        let has = |p: &Person| members.iter().any(|m| m.id() == p.id());
+        assert!(has(&owner) && has(&bob) && has(&carol));
+        assert!(!has(&mallory) && !has(&sock));
     }
 }
