@@ -17,7 +17,7 @@ use clatra_storage::{BlockFile, Outcome, Place, Signed, Via, disk::Disk};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Content, Dir, Error, Item, Storage,
+    Content, Dir, Error, Item, Problem, Storage,
     read::{fetch, mismatch},
 };
 
@@ -355,6 +355,33 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(())
     }
 
+    /// Deletes the header of an entry that cannot be used, after a human has
+    /// decided so. Blocks stay: they can belong to another entry. `Changed` if
+    /// it is no longer the one that was shown.
+    pub fn discard(&mut self, dir: &Dir, problem: &Problem) -> Result<(), Error> {
+        self.finish_changes()?;
+        let Some(hash) = problem.hash else {
+            return Err(Error::NotFound);
+        };
+        let store = self.changes.store();
+        let bytes = store.read_entry(dir.id(), &problem.disk_name)?;
+        let entry = EntryFile::decode(&bytes);
+        let file_id = entry.map_or([0; 16], |e| e.header.file_id);
+        let place = Place {
+            dir_id: *dir.id(),
+            name: &problem.disk_name,
+            current: Some(hash),
+            file_id,
+        };
+        let removed = self.changes.delete(&place, None);
+        let is_gone = matches!(removed, Ok(()) | Err(clatra_storage::Error::Partial(_)));
+        if is_gone && self.state.memory().is_current(&file_id, &hash) {
+            self.state.removed(&file_id);
+            self.state.save()?;
+        }
+        Ok(removed?)
+    }
+
     /// Cuts off what is stored after the signed content of a file. That is
     /// left by an interrupted write, or belongs to a newer version whose header
     /// has not arrived: do this only when syncing is over or a human agrees.
@@ -410,7 +437,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     /// Remembers an entry this device has stored. It is accepted without
     /// questions: it was made from what is remembered.
-    fn remember(&mut self, entry: &EntryFile, meta: &EntryMeta) -> Result<(), Error> {
+    pub(crate) fn remember(&mut self, entry: &EntryFile, meta: &EntryMeta) -> Result<(), Error> {
         self.state.accept(entry, meta);
         Ok(self.state.save()?)
     }
@@ -534,6 +561,24 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             enc_name: &spot.enc_name,
             mtime_ms,
             version_at_place: used.max(spot.version),
+        }
+    }
+
+    /// The place of an entry that stays where it is.
+    pub(crate) fn target_at<'a>(
+        &'a self,
+        file_id: &[u8; 16],
+        dir: &Dir,
+        enc_name: &'a str,
+        mtime_ms: i64,
+    ) -> Target<'a> {
+        Target {
+            cfg: &self.config,
+            me: &self.me,
+            dir_id: *dir.id(),
+            enc_name,
+            mtime_ms,
+            version_at_place: self.used_version(file_id, dir, enc_name),
         }
     }
 

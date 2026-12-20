@@ -84,6 +84,13 @@ impl EntryMemory {
     /// for entries returned by [`crate::entry::open_entry`], and after every
     /// own write.
     pub fn observe(&mut self, entry: &EntryFile, meta: &EntryMeta) -> Result<(), Alarm> {
+        self.check(entry, meta)?;
+        self.remember(entry.header.file_id, Record::of(entry, meta));
+        Ok(())
+    }
+
+    /// What [`EntryMemory::observe`] would return, without remembering.
+    pub fn check(&self, entry: &EntryFile, meta: &EntryMeta) -> Result<(), Alarm> {
         let id = entry.header.file_id;
         let record = Record::of(entry, meta);
         if let Some(known) = self.records.get(&id) {
@@ -120,7 +127,6 @@ impl EntryMemory {
                 None => Alarm::Reused,
             });
         }
-        self.remember(id, record);
         Ok(())
     }
 

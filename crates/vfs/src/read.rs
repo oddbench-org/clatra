@@ -4,7 +4,9 @@ use std::io::ErrorKind;
 
 use clatra_core::{
     blocks::{BLOCK_SIZE, sealed_block_len},
-    entry::{EntryFile, EntryKind, EntryMeta, check_directory, open_entry},
+    entry::{
+        EntryFile, EntryKind, EntryMeta, check_directory, open_entry, open_entry_of_former_member,
+    },
     file::File,
     header::verify_header,
     memory::Alarm,
@@ -14,7 +16,7 @@ use clatra_core::{
 use clatra_storage::{BlockFile, Store, disk::Disk};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Notice, Storage};
+use crate::{Error, Notice, Storage, access::Former};
 
 /// A directory and the way to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,8 +65,8 @@ pub struct Problem {
     /// If it could be decrypted.
     pub name: Option<String>,
     pub why: Why,
-    /// Of the header file, if it is valid.
-    hash: Option<[u8; 32]>,
+    /// Of the header file, if it could be read.
+    pub(crate) hash: Option<[u8; 32]>,
 }
 
 #[derive(Debug)]
@@ -76,6 +78,12 @@ pub enum Why {
     Invalid(FormatError),
     /// See [`Error::NewerConfig`].
     NewerConfig,
+    /// See [`Error::FormerMember`]. `is_known` if the access was taken away on
+    /// this device and it had accepted exactly this entry before. Otherwise a
+    /// human has to look at it: see [`Storage::sign_again`].
+    FormerMember {
+        is_known: bool,
+    },
     Io(std::io::Error),
     /// Not a file of the format, for example a copy made by a sync client.
     Foreign,
@@ -130,7 +138,7 @@ pub(crate) fn mismatch(e: Error) -> Error {
 }
 
 /// An entry that was read and checked, but not yet compared with the memory.
-type Found = (EntryFile, String, EntryMeta, [u8; 32]);
+pub(crate) type Found = (EntryFile, String, EntryMeta, [u8; 32]);
 
 impl<D: Disk, L: Disk> Storage<D, L> {
     pub fn root(&self) -> Dir {
@@ -187,10 +195,30 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 // Deleted meanwhile.
                 Ok(None) => continue,
                 Err(Error::NewerConfig) => (None, Why::NewerConfig),
+                Err(Error::FormerMember) => {
+                    let store = self.changes.store();
+                    // It was there a moment ago.
+                    let Ok(bytes) = store.read_entry(dir.id(), &disk_name) else {
+                        continue;
+                    };
+                    let Ok((found, signer)) = self.open_former(dir, &disk_name, &bytes) else {
+                        continue;
+                    };
+                    hash = Some(found.3);
+                    let file_id = &found.0.header.file_id;
+                    let is_known = self.state.has_published(&signer.removed_by)
+                        && self.state.memory().is_current(file_id, &found.3);
+                    (Some(found.1), Why::FormerMember { is_known })
+                }
                 Err(Error::Format(e)) => (None, Why::Invalid(e)),
                 Err(Error::Io(e)) => (None, Why::Io(e)),
                 Err(e) => return Err(e),
             };
+            if hash.is_none() {
+                // So that it can be deleted.
+                let bytes = self.changes.store().read_entry(dir.id(), &disk_name);
+                hash = bytes.ok().map(|bytes| Sha256::digest(bytes).into());
+            }
             listing.problems.push(Problem {
                 disk_name,
                 name,
@@ -280,6 +308,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if problem.hash != Some(found.3) {
             return Err(clatra_storage::Error::Changed.into());
         }
+        let signer = found.0.header.signer;
+        if self.config.members.iter().all(|m| m.id() != signer) {
+            return Err(Error::FormerMember);
+        }
         self.state.accept(&found.0, &found.2);
         Ok(self.state.save()?)
     }
@@ -301,12 +333,44 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let opened = open_entry(&self.config, &self.me.root, dir.id(), disk_name, &bytes);
         let (entry, name, meta) = match opened {
             Err(FormatError::EpochRollback) => return Err(self.judge_epoch(&bytes)?),
+            Err(FormatError::NotAMember) => {
+                let (found, _) = self.open_former(dir, disk_name, &bytes)?;
+                // What is older than the entry in effect is no different from
+                // any other: a trace of a move or an alarm.
+                return match self.state.memory().check(&found.0, &found.2) {
+                    Err(Alarm::Leftover | Alarm::Rollback | Alarm::Conflict) => Ok(Some(found)),
+                    Ok(()) | Err(Alarm::Reused) => Err(Error::FormerMember),
+                };
+            }
             opened => opened?,
         };
         if let EntryMeta::Directory { dir_id, .. } = &meta {
             check_directory(dir_id, &dir.ids)?;
         }
         Ok(Some((entry, name, meta, Sha256::digest(bytes).into())))
+    }
+
+    /// An entry signed by a former member, with the key it was signed with.
+    pub(crate) fn open_former(
+        &self,
+        dir: &Dir,
+        disk_name: &str,
+        bytes: &[u8],
+    ) -> Result<(Found, &Former), FormatError> {
+        let header = EntryFile::decode(bytes)?.header;
+        let signer = self.former.get(&header.signer);
+        let signer = signer.ok_or(FormatError::NotAMember)?;
+        if header.epoch > signer.last_epoch {
+            return Err(FormatError::NotAMember);
+        }
+        let key = &signer.key;
+        let root = &self.me.root;
+        let (entry, name, meta) =
+            open_entry_of_former_member(&self.config, root, dir.id(), disk_name, bytes, key)?;
+        if let EntryMeta::Directory { dir_id, .. } = &meta {
+            check_directory(dir_id, &dir.ids)?;
+        }
+        Ok(((entry, name, meta, Sha256::digest(bytes).into()), signer))
     }
 
     /// The core reports a newer epoch before it looks at the signature, so
@@ -396,6 +460,15 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             if let Ok((entry, ..)) = open_entry(&self.config, root, &dir_id, &name, &bytes)
                 && entry.header.file_id == old.header.file_id
                 && entry.header.version > old.header.version
+            {
+                return Ok(None);
+            }
+            // It may wait to be signed again after a revocation.
+            let hash = Sha256::digest(&bytes).into();
+            let threshold = self.config.shorten_threshold;
+            if self.state.memory().is_current(&old.header.file_id, &hash)
+                && EntryFile::decode(&bytes)
+                    .is_ok_and(|e| e.check_place(&dir_id, &name, threshold).is_ok())
             {
                 return Ok(None);
             }

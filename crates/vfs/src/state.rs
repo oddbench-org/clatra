@@ -4,6 +4,7 @@
 //! is lost or damaged is an error, and only a human may decide to start anew.
 
 use std::{
+    collections::BTreeSet,
     fmt,
     io::{self, ErrorKind},
 };
@@ -67,6 +68,10 @@ pub struct State<L> {
     log: Log<L>,
     device: DeviceState,
     is_device_changed: bool,
+    /// Hashes of the configurations this device has made, and those of them
+    /// that are not saved yet.
+    published: BTreeSet<[u8; 32]>,
+    new_published: BTreeSet<[u8; 32]>,
     memory: EntryMemory,
     was_cut: bool,
     _lock: Lock,
@@ -92,11 +97,13 @@ impl<L: Disk> State<L> {
             Ok(_) => return Err(Error::Exists),
         }
         let memory = EntryMemory::default();
-        let whole = encode(Some(&device), &memory.encode());
+        let whole = encode(Some(&device), &BTreeSet::new(), &memory.encode());
         Ok(State {
             log: Log::create(disk, &dir, LOG, &whole)?,
             device,
             is_device_changed: false,
+            published: BTreeSet::new(),
+            new_published: BTreeSet::new(),
             memory,
             was_cut: false,
             _lock: lock,
@@ -115,9 +122,11 @@ impl<L: Disk> State<L> {
             _ => Error::Damaged,
         })?;
         let mut device = None;
+        let mut published = BTreeSet::new();
         let mut changes = Vec::new();
         for record in records.iter() {
-            let (new, change) = decode(record).ok_or(Error::Damaged)?;
+            let (new, hashes, change) = decode(record).ok_or(Error::Damaged)?;
+            published.extend(hashes.iter().copied());
             device = new.or(device);
             if !change.is_empty() {
                 changes.push(change);
@@ -128,6 +137,8 @@ impl<L: Disk> State<L> {
             log,
             device: device.ok_or(Error::Damaged)?,
             is_device_changed: false,
+            published,
+            new_published: BTreeSet::new(),
             memory: EntryMemory::restore(changes).map_err(|_| Error::Damaged)?,
             was_cut: records.is_cut,
             _lock: lock,
@@ -199,16 +210,28 @@ impl<L: Disk> State<L> {
     /// changes are kept for the next attempt.
     pub fn save(&mut self) -> Result<(), Error> {
         let changes = self.memory.changes();
-        if changes.is_none() && !self.is_device_changed {
+        if changes.is_none() && !self.is_device_changed && self.new_published.is_empty() {
             return Ok(());
         }
         let device = self.is_device_changed.then_some(&self.device);
-        let change = encode(device, &changes.unwrap_or_default());
-        let whole = || encode(Some(&self.device), &self.memory.encode());
+        let change = encode(device, &self.new_published, &changes.unwrap_or_default());
+        let whole = || encode(Some(&self.device), &self.published, &self.memory.encode());
         self.log.add(&change, whole)?;
         self.memory.mark_saved();
         self.is_device_changed = false;
+        self.new_published.clear();
         Ok(())
+    }
+
+    /// Remembers that this device has made this configuration.
+    pub fn add_published(&mut self, config_hash: [u8; 32]) {
+        if self.published.insert(config_hash) {
+            self.new_published.insert(config_hash);
+        }
+    }
+
+    pub fn has_published(&self, config_hash: &[u8; 32]) -> bool {
+        self.published.contains(config_hash)
     }
 
     /// Call for every signed entry before its header is stored: after a crash
@@ -227,22 +250,32 @@ fn lock(disk: &impl Disk, dir: &str) -> Result<Lock, Error> {
         })
 }
 
-/// One record: the length of the device state, the state, changes of the memory.
-/// Both parts can be empty.
-fn encode(device: Option<&DeviceState>, memory: &[u8]) -> Vec<u8> {
+/// One record: the length of the device state, the state, the number of
+/// configurations made here, their hashes, changes of the memory. Every part
+/// can be empty.
+fn encode(device: Option<&DeviceState>, published: &BTreeSet<[u8; 32]>, memory: &[u8]) -> Vec<u8> {
     let device = device.map(DeviceState::encode).unwrap_or_default();
     let len = u32::try_from(device.len()).expect("a few hashes");
-    [&len.to_be_bytes(), &device[..], memory].concat()
+    let count = u32::try_from(published.len()).expect("each takes a signature");
+    let mut record = [&len.to_be_bytes(), &device[..], &count.to_be_bytes()].concat();
+    record.extend(published.iter().flatten());
+    record.extend(memory);
+    record
 }
 
-fn decode(record: &[u8]) -> Option<(Option<DeviceState>, &[u8])> {
+type Parts<'a> = (Option<DeviceState>, &'a [[u8; 32]], &'a [u8]);
+
+fn decode(record: &[u8]) -> Option<Parts<'_>> {
     let (len, rest) = record.split_first_chunk()?;
-    let (device, memory) = rest.split_at_checked(u32::from_be_bytes(*len) as usize)?;
+    let (device, rest) = rest.split_at_checked(u32::from_be_bytes(*len) as usize)?;
+    let (count, rest) = rest.split_first_chunk()?;
+    let len = (u32::from_be_bytes(*count) as usize).checked_mul(32)?;
+    let (hashes, memory) = rest.split_at_checked(len)?;
     let device = match device {
         [] => None,
         bytes => Some(DeviceState::decode(bytes).ok()?),
     };
-    Some((device, memory))
+    Some((device, hashes.as_chunks().0, memory))
 }
 
 #[cfg(test)]
