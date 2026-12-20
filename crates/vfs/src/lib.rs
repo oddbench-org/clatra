@@ -8,6 +8,6 @@ pub mod state;
 #[cfg(test)]
 mod testing;
 
-pub use access::{Key, Notice, Offer, Storage};
+pub use access::{Key, Notice, Offer, Storage, USUAL_ATTEMPTS};
 pub use error::Error;
 pub use read::{Content, Dir, Item, Listing, Problem, Why};

@@ -15,9 +15,8 @@ use clatra_storage::{Changes, Outcome, Store, disk::Disk, layout::ConfigName};
 
 use crate::{Dir, Error, state::State};
 
-/// How many times the most expensive password allowed may be computed. Slots
-/// are tried before the configuration is verified, so anybody can add some.
-const MAX_ATTEMPTS: u64 = 64;
+/// A sensible limit for [`Storage::offers`].
+pub const USUAL_ATTEMPTS: u32 = 64;
 
 /// What a person has to open a storage.
 pub enum Key<'a> {
@@ -54,6 +53,13 @@ pub enum Notice {
     NotRecovered(clatra_storage::Error),
 }
 
+/// Why a newer configuration cannot be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Behind {
+    MissingHistory,
+    BadConfig { seq: u64 },
+}
+
 /// A storage that this device does not know yet.
 pub struct Offer {
     config: Config,
@@ -80,7 +86,7 @@ pub struct Storage<D, L> {
     pub(crate) me: SlotPayload,
     pub(crate) name_key: Secret<64>,
     fork: Option<Box<Fork>>,
-    is_behind: bool,
+    behind: Option<Behind>,
     pub(crate) notices: Vec<Notice>,
     /// Dropped last: it holds the lock.
     pub(crate) state: State<L>,
@@ -132,11 +138,12 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         let available = configs(&store)?;
         let current = available.iter().find(|c| is_current(c)).cloned();
         let config = current.ok_or(Error::ConfigMissing)?;
-        let identity = match unlock([&config], key) {
-            // The password was changed on another device.
-            Err(Error::WrongKey) => {
+        // All of this is signed by members, so there is no limit.
+        let identity = match unlock([&config], key, None) {
+            // The password may have been changed on another device.
+            Err(error @ (Error::WrongKey | Error::TooMuchMemory { .. })) => {
                 let newer = successors(state.device(), &config, &available);
-                unlock(&newer, key)?
+                unlock(&newer, key, None).map_err(|_| error)?
             }
             identity => identity?,
         };
@@ -153,11 +160,16 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
     /// What can be opened here on a device without a state. Usually one offer;
     /// more if somebody has put another configuration there or a part of the
     /// history is missing.
-    pub fn offers(disk: D, key: &Key) -> Result<Vec<Offer>, Error> {
+    ///
+    /// Passwords are tried before anything is verified, so somebody can put
+    /// many slots there to keep the device busy. `max_attempts` limits the work
+    /// to so many computations at the memory limit of the key. After
+    /// [`Error::TooManySlots`] a human can decide to spend more time.
+    pub fn offers(disk: D, key: &Key, max_attempts: u32) -> Result<Vec<Offer>, Error> {
         let mut found = configs(&Store::new(disk))?;
         // With a new password the newest one is right.
         found.sort_by_key(|c| std::cmp::Reverse(c.seq));
-        let identity = unlock(&found, key)?;
+        let identity = unlock(&found, key, Some(max_attempts))?;
         let mut usable = Vec::new();
         for config in found {
             let Ok(me) = payload(&config, Identity::from_seed(&identity.seed())) else {
@@ -208,7 +220,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             config,
             me,
             fork: None,
-            is_behind: false,
+            behind: None,
             notices: Vec::new(),
             state,
         };
@@ -241,14 +253,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// A newer configuration exists that cannot be used yet, see
     /// [`Notice::MissingHistory`] and [`Notice::BadConfig`].
     pub fn is_behind(&self) -> bool {
-        self.is_behind
-    }
-
-    fn fall_behind(&mut self, was_behind: bool, notice: Notice) {
-        self.is_behind = true;
-        if !was_behind {
-            self.notices.push(notice);
-        }
+        self.behind.is_some()
     }
 
     fn recover(&mut self) -> Result<(), Error> {
@@ -270,46 +275,52 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// when syncing has brought something.
     pub fn refresh(&mut self) -> Result<(), Error> {
         let available = configs(self.changes.store())?;
+        let behind = self.follow(&available);
+        // Also what was accepted before an error.
+        self.state.save()?;
+        let behind = behind?;
+        if behind != self.behind {
+            self.notices.extend(behind.map(|behind| match behind {
+                Behind::MissingHistory => Notice::MissingHistory,
+                Behind::BadConfig { seq } => Notice::BadConfig { seq },
+            }));
+        }
+        self.behind = behind;
+        Ok(())
+    }
+
+    fn follow(&mut self, available: &[Config]) -> Result<Option<Behind>, Error> {
         self.fork = None;
-        let was_behind = std::mem::take(&mut self.is_behind);
         loop {
-            let update = find_update(self.state.device(), &self.config, &available);
-            let update = match update {
-                Err(FormatError::MissingHistory) => {
-                    self.fall_behind(was_behind, Notice::MissingHistory);
-                    break;
-                }
-                update => update?,
-            };
-            match update {
-                Update::UpToDate => break,
-                Update::Advance(versions) => {
-                    for next in versions {
-                        let device = advance(self.state.device(), &self.config, &next)?;
-                        let seq = next.seq;
-                        if !self.move_to(next, device)? {
-                            self.fall_behind(was_behind, Notice::BadConfig { seq });
-                            self.state.save()?;
-                            return Ok(());
+            let update = find_update(self.state.device(), &self.config, available);
+            let versions = match update {
+                Err(FormatError::MissingHistory) => return Ok(Some(Behind::MissingHistory)),
+                update => match update? {
+                    Update::UpToDate => return Ok(None),
+                    Update::Advance(versions) => versions,
+                    Update::Fork(fork) => {
+                        let Some(chosen) = fork.automatic else {
+                            self.fork = Some(fork);
+                            return Ok(None);
+                        };
+                        let device = self.state.device();
+                        let (device, config) = choose_branch(device, &self.config, &fork, chosen)?;
+                        let seq = config.seq;
+                        if !self.move_to(config, device)? {
+                            return Ok(Some(Behind::BadConfig { seq }));
                         }
+                        continue;
                     }
-                }
-                Update::Fork(fork) => {
-                    let Some(chosen) = fork.automatic else {
-                        self.fork = Some(fork);
-                        break;
-                    };
-                    let device = self.state.device();
-                    let (device, config) = choose_branch(device, &self.config, &fork, chosen)?;
-                    let seq = config.seq;
-                    if !self.move_to(config, device)? {
-                        self.fall_behind(was_behind, Notice::BadConfig { seq });
-                        break;
-                    }
+                },
+            };
+            for next in versions {
+                let device = advance(self.state.device(), &self.config, &next)?;
+                let seq = next.seq;
+                if !self.move_to(next, device)? {
+                    return Ok(Some(Behind::BadConfig { seq }));
                 }
             }
         }
-        Ok(self.state.save()?)
     }
 
     /// Returns `false` if the configuration cannot be used.
@@ -320,11 +331,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             Ok((config.name_key(&me.root)?, me))
         });
         let (name_key, me) = match opened {
-            Err(FormatError::NotAMember) => {
-                // What was accepted before stays.
-                self.state.save()?;
-                return Err(Error::Revoked);
-            }
+            Err(FormatError::NotAMember) => return Err(Error::Revoked),
             Err(_) => return Ok(false),
             Ok(opened) => opened,
         };
@@ -382,14 +389,16 @@ struct Attempt<'a> {
 
 /// Finds whose key it is. Versions share slots, so each is tried only once: a
 /// password takes about a second.
-fn unlock<'a>(configs: impl IntoIterator<Item = &'a Config>, key: &Key) -> Result<Identity, Error> {
+fn unlock<'a>(
+    configs: impl IntoIterator<Item = &'a Config>,
+    key: &Key,
+    max_attempts: Option<u32>,
+) -> Result<Identity, Error> {
     if let Key::Identity(identity) = key {
         return Ok(Identity::from_seed(&identity.seed()));
     }
-    let mut tried: Vec<Attempt> = Vec::new();
-    let (mut needed_kib, mut spent) = (None, 0);
+    let mut attempts: Vec<(Attempt, &Slot)> = Vec::new();
     for config in configs {
-        let suite = Suite::from_id(config.suite_id)?;
         for slot in config.members.iter().flat_map(|m| &m.slots) {
             let (params, wrapped) = match (key, slot) {
                 (
@@ -402,37 +411,47 @@ fn unlock<'a>(configs: impl IntoIterator<Item = &'a Config>, key: &Key) -> Resul
                 | (Key::Keyfile(_), Slot::Keyfile { wrapped, .. }) => (None, wrapped),
                 _ => continue,
             };
+            let suite = config.suite_id;
             let attempt = Attempt {
-                suite: config.suite_id,
+                suite,
                 params,
                 wrapped,
             };
-            if tried.contains(&attempt) {
-                continue;
+            if attempts.iter().all(|(known, _)| *known != attempt) {
+                attempts.push((attempt, slot));
             }
-            if let (Some(params), Key::Password { max_memory_kib, .. }) = (params, key) {
-                if params.m_kib > *max_memory_kib {
-                    needed_kib = needed_kib.max(Some(params.m_kib));
+        }
+    }
+    // So that a few expensive slots do not use up the limit.
+    let cost = |a: &Attempt| a.params.map_or(0, |p| u64::from(p.m_kib) * u64::from(p.t));
+    attempts.sort_by_key(|(attempt, _)| cost(attempt));
+    let (mut needed_kib, mut spent) = (None, 0);
+    for (attempt, slot) in attempts {
+        let suite = Suite::from_id(attempt.suite)?;
+        let identity = match key {
+            Key::Password {
+                password,
+                keyfile,
+                max_memory_kib,
+            } => {
+                let m_kib = attempt.params.map_or(0, |p| p.m_kib);
+                if m_kib > *max_memory_kib {
+                    needed_kib = needed_kib.max(Some(m_kib));
                     continue;
                 }
-                spent += u64::from(params.m_kib) * u64::from(params.t);
-                let passes = u64::from(Argon2Params::MIN_T);
-                if spent > MAX_ATTEMPTS * passes * u64::from(*max_memory_kib) {
+                spent += cost(&attempt);
+                let one = u64::from(Argon2Params::MIN_T) * u64::from(*max_memory_kib);
+                if max_attempts.is_some_and(|max| spent > one.saturating_mul(max.into())) {
                     return Err(Error::TooManySlots);
                 }
+                password_slot_identity(suite, password, *keyfile, slot)
             }
-            tried.push(attempt);
-            let identity = match key {
-                Key::Password {
-                    password, keyfile, ..
-                } => password_slot_identity(suite, password, *keyfile, slot),
-                Key::Recovery(key) => recovery_slot_identity(suite, key, slot),
-                Key::Keyfile(file) => keyfile_slot_identity(suite, file, slot),
-                Key::Identity(_) => unreachable!("returned above"),
-            };
-            if let Ok(identity) = identity {
-                return Ok(identity);
-            }
+            Key::Recovery(key) => recovery_slot_identity(suite, key, slot),
+            Key::Keyfile(file) => keyfile_slot_identity(suite, file, slot),
+            Key::Identity(_) => unreachable!("returned above"),
+        };
+        if let Ok(identity) = identity {
+            return Ok(identity);
         }
     }
     Err(match needed_kib {
@@ -483,7 +502,8 @@ mod tests {
         local: &'a TestDisk,
         identity: &Identity,
     ) -> Result<Test<'a>, Error> {
-        let mut offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(identity))?;
+        let mut offers =
+            Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(identity), USUAL_ATTEMPTS)?;
         assert_eq!(offers.len(), 1);
         Storage::accept_offer(&world.disk, local, offers.remove(0))
     }
@@ -524,7 +544,8 @@ mod tests {
     fn nothing_is_made_up_when_something_is_missing() {
         let world = World::new();
         let key = Identity::generate();
-        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key));
+        let offers =
+            Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key), USUAL_ATTEMPTS);
         assert!(matches!(offers.err(), Some(Error::NoStorage)));
         let s = world.create();
         let config = s.config().clone();
@@ -535,7 +556,8 @@ mod tests {
         drop(s);
         let again = Storage::create(&world.disk, &world.local, SUITE, false, |_| Ok(vec![]));
         assert!(matches!(again.err(), Some(Error::StorageExists)));
-        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key));
+        let offers =
+            Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key), USUAL_ATTEMPTS);
         assert!(matches!(offers.err(), Some(Error::WrongKey)));
 
         let name = ConfigName::new(0, &config.hash());
@@ -572,7 +594,9 @@ mod tests {
         let world = World::new();
         let s = world.create();
         let (alice, bob) = (world.identity(), Identity::generate());
-        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&alice)).unwrap();
+        let offers =
+            Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&alice), USUAL_ATTEMPTS)
+                .unwrap();
         assert_eq!(*offers[0].trust(), Trust::SignedBySelf);
 
         publish(
@@ -586,7 +610,9 @@ mod tests {
             &world.disk,
             &add_member(&fake.config, &fake.me, member(&bob, &fake.me.root)).unwrap(),
         );
-        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&bob)).unwrap();
+        let offers =
+            Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&bob), USUAL_ATTEMPTS)
+                .unwrap();
         assert_eq!(offers.len(), 2);
         for offer in &offers {
             let signer = if *offer.storage_id() == world.id() {
@@ -669,6 +695,18 @@ mod tests {
         publish(&world.disk, &fourth);
         s.refresh().unwrap();
         assert!(matches!(s.take_notices()[..], [Notice::MissingHistory]));
+        // The gap is filled, but the next one is damaged.
+        let mut bad = fourth.clone();
+        bad.mac[0] ^= 1;
+        publish(&world.disk, &bad);
+        publish(&world.disk, &third);
+        s.refresh().unwrap();
+        assert!(matches!(
+            s.take_notices()[..],
+            [Notice::BadConfig { seq: 3 }]
+        ));
+        assert_eq!((s.config.seq, s.is_behind()), (2, true));
+        publish(&world.disk, &fourth);
         drop(s);
         publish(&world.disk, &third);
         assert_eq!(world.open().config.seq, 3);
@@ -842,7 +880,8 @@ mod tests {
         }
         let next = replace_slots(&fake.config, &fake.me, vec![other_salt, other_root]).unwrap();
         publish(&disk, &next);
-        let offers = Storage::<_, &TestDisk>::offers(&disk, &password("secret")).unwrap();
+        let offers =
+            Storage::<_, &TestDisk>::offers(&disk, &password("secret"), USUAL_ATTEMPTS).unwrap();
         assert_eq!(offers.len(), 1);
         assert_eq!(*offers[0].storage_id(), s.config.vault_id);
     }
@@ -854,19 +893,24 @@ mod tests {
         let Slot::Password { wrapped, root, .. } = s.config.members[0].slots[0].clone() else {
             panic!("a password slot was asked for")
         };
-        // Each takes as much as twenty usual ones.
-        let slow = |salt| Slot::Password {
-            params: Argon2Params {
-                t: Argon2Params::MAX_T,
-                ..params(salt)
-            },
+        let copy = |salt, t| Slot::Password {
+            params: Argon2Params { t, ..params(salt) },
             wrapped: wrapped.clone(),
             root: root.clone(),
         };
-        let slots = (2..9).map(slow).collect();
-        publish(&disk, &replace_slots(&s.config, &s.me, slots).unwrap());
-        let offers = Storage::<_, &TestDisk>::offers(&disk, &password("secret"));
-        assert!(matches!(offers.err(), Some(Error::TooManySlots)));
+        let offers = |max| Storage::<_, &TestDisk>::offers(&disk, &password("secret"), max);
+        // Expensive ones come last, though the configuration is newer.
+        let slots = (2..9).map(|salt| copy(salt, Argon2Params::MAX_T)).collect();
+        let next = replace_slots(&s.config, &s.me, slots).unwrap();
+        publish(&disk, &next);
+        offers(2).unwrap();
+        let wrong = Storage::<_, &TestDisk>::offers(&disk, &password("other"), 2);
+        assert!(matches!(wrong.err(), Some(Error::TooManySlots)));
+        // As cheap as the real one; with more time it is found.
+        let slots = (2..6).map(|salt| copy(salt, Argon2Params::MIN_T)).collect();
+        publish(&disk, &replace_slots(&next, &s.me, slots).unwrap());
+        assert!(matches!(offers(2).err(), Some(Error::TooManySlots)));
+        offers(5).unwrap();
     }
 
     #[test]
@@ -874,7 +918,7 @@ mod tests {
         let (disk, local, second) = (TestDisk::new(), TestDisk::new(), TestDisk::new());
         let mut s = with_password(&disk, &local);
         let id = s.config.vault_id;
-        let offer = Storage::<_, &TestDisk>::offers(&disk, &password("secret"))
+        let offer = Storage::<_, &TestDisk>::offers(&disk, &password("secret"), USUAL_ATTEMPTS)
             .unwrap()
             .remove(0);
         drop(Storage::accept_offer(&disk, &second, offer).unwrap());
@@ -886,6 +930,25 @@ mod tests {
         assert!(matches!(wrong.err(), Some(Error::WrongKey)));
         let opened = Storage::open(&disk, &second, &id, &password("changed")).unwrap();
         assert_eq!(opened.config.seq, 1);
+        // Also if somebody else's slot needs too much memory.
+        drop(opened);
+        let mut state = State::open(&second, &id).unwrap();
+        let mut large = params(3);
+        large.m_kib *= 2;
+        let slot = seal_password_slot(SUITE, "large", None, large, &s.me).unwrap();
+        let third = replace_slots(&s.config, &s.me, vec![slot]).unwrap();
+        publish(&disk, &third);
+        state.set_device(DeviceState::of(&third));
+        state.save().unwrap();
+        drop(state);
+        let known = Storage::open(&disk, &second, &id, &password("again"));
+        assert!(matches!(known.err(), Some(Error::TooMuchMemory { .. })));
+        let me = payload(&third, Identity::from_seed(&s.me.identity.seed())).unwrap();
+        let slot = seal_password_slot(SUITE, "again", None, params(4), &me).unwrap();
+        publish(&disk, &replace_slots(&third, &me, vec![slot]).unwrap());
+        let opened = Storage::open(&disk, &second, &id, &password("again")).unwrap();
+        assert_eq!(opened.config.seq, 3);
+
         // Once it has caught up, the old one is of no use.
         drop(opened);
         let old = Storage::open(&disk, &second, &id, &password("secret"));

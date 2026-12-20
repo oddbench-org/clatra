@@ -25,7 +25,8 @@ pub enum Error {
         needed_kib: u32,
     },
     /// There are too many password slots to try them all. Somebody may have
-    /// added them to keep a new device busy.
+    /// added them to keep a new device busy; a higher limit helps if they are
+    /// real.
     TooManySlots,
     /// The configuration this device has accepted is damaged.
     ConfigDamaged,
@@ -34,6 +35,9 @@ pub enum Error {
     ConfigMissing,
     /// A member has revoked the access of this person.
     Revoked,
+    /// The entry was written with a newer configuration, which has not arrived
+    /// yet. Its signature is valid.
+    NewerConfig,
     NotFound,
     NotADirectory,
     NotAFile,
@@ -64,6 +68,7 @@ impl fmt::Display for Error {
             Error::ConfigDamaged => "the configuration is damaged",
             Error::ConfigMissing => "the configuration is not here yet",
             Error::Revoked => "your access to the storage was revoked",
+            Error::NewerConfig => "a newer configuration is not here yet",
             Error::NotFound => "not found",
             Error::NotADirectory => "not a directory",
             Error::NotAFile => "not a file",

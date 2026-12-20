@@ -6,6 +6,7 @@ use clatra_core::{
     blocks::{BLOCK_SIZE, sealed_block_len},
     entry::{EntryFile, EntryKind, EntryMeta, check_directory, open_entry},
     file::File,
+    header::verify_header,
     memory::Alarm,
     names::{encrypt_name, shorten},
     types::FormatError,
@@ -71,7 +72,7 @@ pub enum Why {
     Alarm(Alarm),
     /// Damaged, forged, or signed by somebody who is not a member.
     Invalid(FormatError),
-    /// Written with a newer configuration, which has not arrived yet.
+    /// See [`Error::NewerConfig`].
     NewerConfig,
     Io(std::io::Error),
     /// Not a file of the format, for example a copy made by a sync client.
@@ -157,7 +158,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 }
                 // Deleted meanwhile.
                 Ok(None) => continue,
-                Err(Error::Format(FormatError::EpochRollback)) => (None, Why::NewerConfig),
+                Err(Error::NewerConfig) => (None, Why::NewerConfig),
                 Err(Error::Format(e)) => (None, Why::Invalid(e)),
                 Err(Error::Io(e)) => (None, Why::Io(e)),
                 Err(e) => return Err(e),
@@ -286,12 +287,26 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             bytes => bytes?,
         };
-        let (entry, name, meta) =
-            open_entry(&self.config, &self.me.root, dir.id(), disk_name, &bytes)?;
+        let opened = open_entry(&self.config, &self.me.root, dir.id(), disk_name, &bytes);
+        let (entry, name, meta) = match opened {
+            Err(FormatError::EpochRollback) => return Err(self.judge_epoch(&bytes)?),
+            opened => opened?,
+        };
         if let EntryMeta::Directory { dir_id, .. } = &meta {
             check_directory(dir_id, &dir.ids)?;
         }
         Ok(Some((entry, name, meta, Sha256::digest(bytes).into())))
+    }
+
+    /// The core reports a newer epoch before it looks at the signature, so
+    /// that alone can be a forgery.
+    fn judge_epoch(&self, bytes: &[u8]) -> Result<Error, FormatError> {
+        let entry = EntryFile::decode(bytes)?;
+        let h = &entry.header;
+        let signer = self.config.members.iter().find(|m| m.id() == h.signer);
+        let key = &signer.ok_or(FormatError::NotAMember)?.verifying_key;
+        verify_header(h, &self.config.vault_id, &entry.signature, key)?;
+        Ok(Error::NewerConfig)
     }
 
     /// Reads an entry without remembering it.
@@ -502,6 +517,24 @@ mod tests {
         (s.config, s.me.root) = (before, root_before);
         let listing = s.list(&root).unwrap();
         assert!(matches!(listing.problems[0].why, Why::NewerConfig));
+        assert!(matches!(s.get(&root, "a"), Err(Error::NewerConfig)));
+
+        // Anybody can write a large number.
+        let store = s.changes.store();
+        let name = &listing.problems[0].disk_name;
+        let good = EntryFile::decode(&store.read_entry(root.id(), name).unwrap()).unwrap();
+        let mut forged = good.clone();
+        forged.header.epoch += 1;
+        store.put_entry(root.id(), name, &forged.encode()).unwrap();
+        let invalid = |s: &mut crate::testing::Test<'_>| match s.get(&root, "a") {
+            Err(Error::Format(e)) => e,
+            result => panic!("{result:?}"),
+        };
+        assert_eq!(invalid(&mut s), FormatError::BadSignature);
+        forged.header.signer = [1; 32];
+        let store = s.changes.store();
+        store.put_entry(root.id(), name, &forged.encode()).unwrap();
+        assert_eq!(invalid(&mut s), FormatError::NotAMember);
     }
 
     #[test]
