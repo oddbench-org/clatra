@@ -124,62 +124,57 @@ pub struct Merged {
     pub versions: Vec<Config>,
     /// Root of the new epoch.
     pub root: Secret<32>,
-    /// Members who still have access although a version that does not count
+    /// How many versions of the other branch counted.
+    pub counted: usize,
+    /// Members who still have access although some version anywhere in the fork
     /// removed them. A human has to look at each.
     pub ignored_removals: Vec<[u8; 32]>,
 }
 
-/// Continues `tip`, the last version of the branch `chosen`, with what happened in
-/// other branches: whoever was removed there loses access, whoever was added
-/// and not removed gets it.
+/// Continues `tip`, the last version of the branch `chosen`, with what
+/// happened in one other branch: whoever was removed there loses access,
+/// whoever was added and not removed gets it.
 ///
-/// `lost` names, for every other branch to consider, the branch and the last
-/// of its versions that counts, with all before it. A branch may fork again,
-/// so a human decides which end is meant and which branches are hostile.
+/// `lost` is the other branch and the last of its versions to consider. It may
+/// fork again, so a human decides which end is meant. To merge several, store
+/// the result and call [`find_update`] again before [`choose_branch`]: what
+/// the first merge removed then applies to the second.
 ///
-/// Versions signed by a member whom the chosen branch or another considered
-/// one removed do not count, nor does anything after them.
+/// The first version signed by a member whom the chosen branch removed does
+/// not count, nor does anything after it.
 pub fn merge_fork(
     fork: &Fork,
     chosen: usize,
-    lost: &[(usize, usize)],
+    lost: (usize, usize),
     tip: &Config,
     me: &SlotPayload,
 ) -> Result<Merged, FormatError> {
     let suite = Suite::from_id(tip.suite_id)?;
-    let main = fork.branches.get(chosen).ok_or(FormatError::Fork)?;
     let tip_hash = tip.hash();
-    let end = main.configs.iter().position(|c| c.hash() == tip_hash);
+    let main = &fork.branches.get(chosen).ok_or(FormatError::Fork)?.configs;
+    let end = main.iter().position(|c| c.hash() == tip_hash);
     let main = path_to(fork, chosen, end.ok_or(FormatError::Fork)?)?;
-    let paths = lost
-        .iter()
-        .map(|(branch, last)| path_to(fork, *branch, *last))
-        .collect::<Result<Vec<_>, _>>()?;
-    let removals = |path: &[&Config]| -> Vec<[u8; 32]> {
+    if lost.0 == chosen {
+        return Err(FormatError::Fork);
+    }
+    let path = path_to(fork, lost.0, lost.1)?;
+
+    let removals = |path: &[&Config]| -> BTreeSet<[u8; 32]> {
         let steps = path.windows(2);
         steps.flat_map(|p| removed_between(p[0], p[1])).collect()
     };
-    let revoked: BTreeSet<_> = removals(&main).into_iter().collect();
+    let revoked = removals(&main);
+    let counts = |c: &&&Config| !revoked.contains(&c.signer);
+    let counted = path[1..].iter().take_while(counts).count();
+    let removed = removals(&path[..=counted]);
 
-    let mut removed = BTreeSet::new();
-    let mut added = BTreeMap::new();
-    let mut ignored = BTreeSet::new();
-    for (i, path) in paths.iter().enumerate() {
-        let others = paths.iter().enumerate().filter(|(j, _)| *j != i);
-        let mut barred = revoked.clone();
-        barred.extend(others.flat_map(|(_, p)| removals(p)));
-        let is_barred = |c: &&Config| barred.contains(&c.signer);
-        let counted = 1 + path[1..].iter().take_while(|c| !is_barred(c)).count();
-        removed.extend(removals(&path[..counted]));
-        ignored.extend(removals(&path[counted - 1..]));
-        let members = path[1..counted].iter().flat_map(|c| &c.members);
-        added.extend(members.map(|m| (m.id(), m)));
+    let ids = |c: &Config| -> BTreeSet<_> { c.members.iter().map(Member::id).collect() };
+    let (before, present) = (ids(&fork.ancestor), ids(tip));
+    let members = path[1..=counted].iter().flat_map(|c| &c.members);
+    let mut added: BTreeMap<_, _> = members.map(|m| (m.id(), m)).collect();
+    for known in [&before, &present, &removed, &revoked] {
+        added.retain(|id, _| !known.contains(id));
     }
-    for member in &fork.ancestor.members {
-        added.remove(&member.id());
-    }
-    let present: BTreeSet<_> = tip.members.iter().map(Member::id).collect();
-    added.retain(|id, _| !removed.contains(id) && !revoked.contains(id) && !present.contains(id));
     let remove: Vec<_> = removed.intersection(&present).copied().collect();
 
     let (next, root) = rotate(tip, me, &remove)?;
@@ -197,11 +192,13 @@ pub fn merge_fork(
         last = add_member(&last, &me, member)?;
         versions.push(last.clone());
     }
-    let left: BTreeSet<_> = last.members.iter().map(Member::id).collect();
+    let all_removed = fork.branches.iter().flat_map(|b| b.removed.iter().copied());
+    let all_removed: BTreeSet<_> = all_removed.collect();
     Ok(Merged {
+        ignored_removals: all_removed.intersection(&ids(&last)).copied().collect(),
         versions,
         root,
-        ignored_removals: ignored.intersection(&left).copied().collect(),
+        counted,
     })
 }
 
@@ -603,7 +600,7 @@ mod tests {
             versions: merged,
             root,
             ..
-        } = merge_fork(&f, chosen, &[end(&f, 1 - chosen)], &main, &me).unwrap();
+        } = merge_fork(&f, chosen, end(&f, 1 - chosen), &main, &me).unwrap();
 
         let mut previous = &main;
         for next in &merged {
@@ -638,13 +635,13 @@ mod tests {
             .iter()
             .position(|b| b.configs[0] == main)
             .unwrap();
-        let merged = merge_fork(&f, chosen, &[end(&f, 1 - chosen)], &main, &owner.0)
+        let merged = merge_fork(&f, chosen, end(&f, 1 - chosen), &main, &owner.0)
             .unwrap()
             .versions;
         assert_eq!(merged.len(), 1);
         assert!(merged[0].members.iter().all(|m| m.id() != mallory.id()));
         // Whoever was revoked there cannot do the merge.
-        let result = merge_fork(&f, chosen, &[end(&f, 1 - chosen)], &main, &mallory.0);
+        let result = merge_fork(&f, chosen, end(&f, 1 - chosen), &main, &mallory.0);
         assert_eq!(result.err(), Some(FormatError::InvalidSuccessor));
     }
 
@@ -709,7 +706,7 @@ mod tests {
             root,
             identity: Identity::from_seed(&owner.0.identity.seed()),
         };
-        let merged = merge_fork(&f, chosen, &[end(&f, 1 - chosen)], &main, &me)
+        let merged = merge_fork(&f, chosen, end(&f, 1 - chosen), &main, &me)
             .unwrap()
             .versions;
         let members = &merged.last().unwrap().members;
@@ -731,7 +728,7 @@ mod tests {
             root,
             identity: Identity::from_seed(&owner.0.identity.seed()),
         };
-        let merged = merge_fork(&f, chosen, &[end(&f, 1 - chosen)], &m2, &me)
+        let merged = merge_fork(&f, chosen, end(&f, 1 - chosen), &m2, &me)
             .unwrap()
             .versions;
         let members = &merged.last().unwrap().members;
@@ -784,19 +781,31 @@ mod tests {
             let configs = &f.branches[1 - chosen].configs;
             (1 - chosen, configs.iter().position(|x| x == c).unwrap())
         };
-        let merge = |lost: &[(usize, usize)]| merge_fork(&f, chosen, lost, &main, &owner.0);
+        let merge = |lost| merge_fork(&f, chosen, lost, &main, &owner.0);
         let has = |m: &Merged, p: &Person| {
             let last = m.versions.last().unwrap();
             last.members.iter().any(|m| m.id() == p.id())
         };
-        let m = merge(&[at(&revoked)]).unwrap();
+        let m = merge(at(&revoked)).unwrap();
+        assert_eq!(m.counted, 2);
         assert!(!has(&m, &mallory) && !has(&m, &sock));
-        // Even if both ends are named, the accomplice does not get in.
-        for lost in [[at(&revoked), at(&rogue)], [at(&rogue), at(&revoked)]] {
-            let m = merge(&lost).unwrap();
-            assert!(!has(&m, &mallory) && !has(&m, &sock) && has(&m, &bob));
+        for wrong in [(1 - chosen, 9), (9, 0), (chosen, 0)] {
+            assert!(merge(wrong).is_err());
         }
-        assert!(merge(&[(1 - chosen, 9)]).is_err() && merge(&[(9, 0)]).is_err());
+
+        // The other end afterwards: the accomplice still does not get in.
+        let tip = m.versions.last().unwrap();
+        let all = with(&all, &m.versions.iter().collect::<Vec<_>>());
+        let f = fork(look(tip, &all));
+        let me = SlotPayload {
+            root: m.root,
+            identity: Identity::from_seed(&owner.0.identity.seed()),
+        };
+        // Versions of a revoked member are not even shown.
+        assert_eq!(f.own, Some(0));
+        assert!(!f.branches[1].configs.contains(&rogue));
+        let m = merge_fork(&f, 0, end(&f, 1), tip, &me).unwrap();
+        assert!(!has(&m, &mallory) && !has(&m, &sock) && has(&m, &bob));
     }
 
     #[test]
@@ -817,7 +826,7 @@ mod tests {
             root,
             identity: Identity::from_seed(&owner.0.identity.seed()),
         };
-        let m = merge_fork(&f, chosen, &[end(&f, 1 - chosen)], &main, &me).unwrap();
+        let m = merge_fork(&f, chosen, end(&f, 1 - chosen), &main, &me).unwrap();
         assert_eq!(m.versions.len(), 1);
         assert_eq!(m.ignored_removals, [owner.id()]);
     }
@@ -838,12 +847,14 @@ mod tests {
             .iter()
             .position(|b| b.configs[0] == start)
             .unwrap();
-        let lost = [end(&f, 1 - chosen)];
-        let m = merge_fork(&f, chosen, &lost, &main, &owner.0).unwrap();
+        let lost = end(&f, 1 - chosen);
+        let m = merge_fork(&f, chosen, lost, &main, &owner.0).unwrap();
         let last = m.versions.last().unwrap();
         assert!(last.members.iter().any(|m| m.id() == carol.id()));
         // The end of the chosen way has to be in that branch.
-        let wrong = merge_fork(&f, chosen, &lost, &honest, &owner.0);
+        // What was not applied is never silent.
+        assert_eq!(m.ignored_removals, [bob.id()]);
+        let wrong = merge_fork(&f, chosen, lost, &honest, &owner.0);
         assert_eq!(wrong.err(), Some(FormatError::Fork));
     }
 
