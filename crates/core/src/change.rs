@@ -7,7 +7,10 @@ use crate::{
     config::verify_file,
     entry::{EntryFile, EntryKind, EntryMeta, open_meta, seal_meta},
     file::Target,
-    header::{FileHeader, merkle_root, sign_header, unwrap_file_key, wrap_file_key},
+    header::{
+        FileHeader, VerifyingKey, merkle_root, sign_header, unwrap_file_key, verify_header,
+        wrap_file_key,
+    },
     keys::derive_epoch_keys,
     names::shorten,
     types::{FormatError, Secret, Suite, fill_random},
@@ -78,6 +81,34 @@ pub fn relocate(
         ..h.clone()
     };
     Ok((sign(target, header, entry.leaves.clone()), meta))
+}
+
+/// The same entry at the same place, signed by `me` instead of a former member
+/// whose key is `signer`. Everything else stays, so two devices of one person
+/// make the same file.
+///
+/// Only for an entry that this device knew before the revocation, or that a
+/// human has checked: a forgery would become authentic.
+pub fn sign_again(
+    target: &Target<'_>,
+    entry: &EntryFile,
+    signer: &VerifyingKey,
+) -> Result<EntryFile, FormatError> {
+    let Target { cfg, me, .. } = target;
+    let h = &entry.header;
+    verify_header(h, &cfg.vault_id, &entry.signature, signer)?;
+    cfg.check_root(&me.root)?;
+    let is_same_place = h.parent_dir_id == target.dir_id
+        && h.enc_name_hash == <[u8; 32]>::from(Sha256::digest(target.enc_name));
+    if !is_same_place || h.epoch > cfg.epoch {
+        return Err(FormatError::Malformed);
+    }
+    let header = FileHeader {
+        version: next_version(h.version.max(target.version_at_place))?,
+        signer: me.identity.id(),
+        ..h.clone()
+    };
+    Ok(sign(target, header, entry.leaves.clone()))
 }
 
 fn next_version(used: u64) -> Result<u64, FormatError> {
@@ -214,5 +245,38 @@ mod tests {
         me.root = old_root;
         let result = create_directory(&target(&cfg, &me, [2; 16], &to, 0));
         assert_eq!(result.unwrap_err(), FormatError::AuthFailed);
+    }
+
+    #[test]
+    fn only_the_signature_and_the_version_change() {
+        let (cfg, me) = vault();
+        let bob = SlotPayload {
+            root: Secret::from_bytes(*me.root.expose()),
+            identity: Identity::generate(),
+        };
+        let name = enc_name(&cfg, &me, &[1; 16], "name");
+        let here = target(&cfg, &me, [1; 16], &name, 0);
+        let by_bob = target(&cfg, &bob, [1; 16], &name, 2);
+        let (old, _) = create_directory(&by_bob).unwrap();
+        let key = bob.identity.signing.verifying_key();
+        let new = sign_again(&here, &old, &key).unwrap();
+        assert_eq!(new, sign_again(&here, &old, &key).unwrap());
+        assert!(verify_file(&cfg, &new.header, &new.signature).is_ok());
+        let expected = FileHeader {
+            version: 4,
+            signer: me.identity.id(),
+            ..old.header.clone()
+        };
+        assert_eq!(new.header, expected);
+
+        let wrong_key = me.identity.signing.verifying_key();
+        let result = sign_again(&here, &old, &wrong_key);
+        assert_eq!(result.unwrap_err(), FormatError::BadSignature);
+        let elsewhere = target(&cfg, &me, [2; 16], &name, 0);
+        let result = sign_again(&elsewhere, &old, &key);
+        assert_eq!(result.unwrap_err(), FormatError::Malformed);
+        let other_name = target(&cfg, &me, [1; 16], "other", 0);
+        let result = sign_again(&other_name, &old, &key);
+        assert_eq!(result.unwrap_err(), FormatError::Malformed);
     }
 }

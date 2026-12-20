@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, io::ErrorKind};
 use clatra_core::{
     config::{Config, DeviceState, Member, Trust, advance, create_vault},
     entry::open_entry,
+    header::VerifyingKey,
     history::{Fork, Update, choose_branch, find_update},
     slots::{
         Argon2Params, Identity, Slot, SlotPayload, keyfile_slot_identity, password_slot_identity,
@@ -94,6 +95,8 @@ pub struct Storage<D, L> {
     pub(crate) name_key: Secret<64>,
     fork: Option<Box<Fork>>,
     behind: Option<Behind>,
+    /// Keys of everybody who was a member before, some still are.
+    pub(crate) former: BTreeMap<[u8; 32], VerifyingKey>,
     pub(crate) notices: Vec<Notice>,
     /// There can be changes that only [`Changes::recover`] can finish.
     pub(crate) is_unfinished: bool,
@@ -227,6 +230,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             me,
             fork: None,
             behind: None,
+            former: BTreeMap::new(),
             notices: Vec::new(),
             is_unfinished: true,
             state,
@@ -321,6 +325,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }));
         }
         self.behind = behind;
+        self.former = former_members(&self.config, &available);
         Ok(())
     }
 
@@ -399,6 +404,21 @@ fn configs<D: Disk>(store: &Store<D>) -> Result<Vec<Config>, Error> {
         return Err(Error::NoStorage);
     }
     Ok(configs)
+}
+
+/// Goes back through the history. Each version names the hash of the one
+/// before, so nobody can add anything to it.
+fn former_members(current: &Config, available: &[Config]) -> BTreeMap<[u8; 32], VerifyingKey> {
+    let by_hash: BTreeMap<_, _> = available.iter().map(|c| (c.hash(), c)).collect();
+    let mut former = BTreeMap::new();
+    let mut config = current;
+    while let Some(previous) = config.prev_hash.and_then(|h| by_hash.get(&h)) {
+        config = previous;
+        for member in &config.members {
+            former.insert(member.id(), member.verifying_key.clone());
+        }
+    }
+    former
 }
 
 /// Verified versions after `current`, in all branches.

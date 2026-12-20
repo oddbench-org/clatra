@@ -38,6 +38,13 @@ pub enum Error {
     /// The entry was written with a newer configuration, which has not arrived
     /// yet. Its signature is valid.
     NewerConfig,
+    /// Signed by a former member. It can be from before the revocation or a
+    /// forgery made since; a current member has to sign it again.
+    FormerMember,
+    /// The configuration cannot be changed now: a fork waits for a decision, or
+    /// not all newer versions are here. Somebody may also have changed it at the
+    /// same moment; then both changes are in the storage.
+    Unsettled,
     NotFound,
     NotADirectory,
     NotAFile,
@@ -83,6 +90,8 @@ impl fmt::Display for Error {
             Error::ConfigMissing => "the configuration is not here yet",
             Error::Revoked => "your access to the storage was revoked",
             Error::NewerConfig => "a newer configuration is not here yet",
+            Error::FormerMember => "signed by a former member",
+            Error::Unsettled => "another change of the access has to be settled first",
             Error::NotFound => "not found",
             Error::NotADirectory => "not a directory",
             Error::NotAFile => "not a file",

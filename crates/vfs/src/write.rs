@@ -410,7 +410,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     /// Remembers an entry this device has stored. It is accepted without
     /// questions: it was made from what is remembered.
-    fn remember(&mut self, entry: &EntryFile, meta: &EntryMeta) -> Result<(), Error> {
+    pub(crate) fn remember(&mut self, entry: &EntryFile, meta: &EntryMeta) -> Result<(), Error> {
         self.state.accept(entry, meta);
         Ok(self.state.save()?)
     }
@@ -534,6 +534,24 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             enc_name: &spot.enc_name,
             mtime_ms,
             version_at_place: used.max(spot.version),
+        }
+    }
+
+    /// The place of an entry that stays where it is.
+    pub(crate) fn target_at<'a>(
+        &'a self,
+        file_id: &[u8; 16],
+        dir: &Dir,
+        enc_name: &'a str,
+        mtime_ms: i64,
+    ) -> Target<'a> {
+        Target {
+            cfg: &self.config,
+            me: &self.me,
+            dir_id: *dir.id(),
+            enc_name,
+            mtime_ms,
+            version_at_place: self.used_version(file_id, dir, enc_name),
         }
     }
 

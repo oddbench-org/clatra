@@ -10,7 +10,10 @@ use sha2::{Digest, Sha256};
 use crate::{
     aead, cbor,
     config::{Config, verify_file},
-    header::{FileHeader, SIGNATURE_LEN, check_length, merkle_root, unwrap_file_key},
+    header::{
+        FileHeader, SIGNATURE_LEN, VerifyingKey, check_length, merkle_root, unwrap_file_key,
+        verify_header,
+    },
     keys::derive_epoch_keys,
     names::{decrypt_name, shorten},
     types::{FormatError, Secret, Suite},
@@ -244,8 +247,38 @@ pub fn open_entry(
     bytes: &[u8],
 ) -> Result<(EntryFile, String, EntryMeta), FormatError> {
     let entry = EntryFile::decode(bytes)?;
+    verify_file(cfg, &entry.header, &entry.signature)?;
+    open_verified(cfg, root, dir_id, disk_name, entry)
+}
+
+/// As [`open_entry`], for an entry signed by a former member with the key
+/// `signer`. It proves little: after the revocation that person can still make
+/// entries of past epochs. Use it only to decide whether to sign the entry
+/// again, see [`crate::change::sign_again`].
+pub fn open_entry_of_former_member(
+    cfg: &Config,
+    root: &Secret<32>,
+    dir_id: &[u8; 16],
+    disk_name: &str,
+    bytes: &[u8],
+    signer: &VerifyingKey,
+) -> Result<(EntryFile, String, EntryMeta), FormatError> {
+    let entry = EntryFile::decode(bytes)?;
+    if entry.header.suite.id() != cfg.suite_id {
+        return Err(FormatError::UnknownSuite(entry.header.suite.id()));
+    }
+    verify_header(&entry.header, &cfg.vault_id, &entry.signature, signer)?;
+    open_verified(cfg, root, dir_id, disk_name, entry)
+}
+
+fn open_verified(
+    cfg: &Config,
+    root: &Secret<32>,
+    dir_id: &[u8; 16],
+    disk_name: &str,
+    entry: EntryFile,
+) -> Result<(EntryFile, String, EntryMeta), FormatError> {
     let h = &entry.header;
-    verify_file(cfg, h, &entry.signature)?;
     let enc = entry.check_place(dir_id, disk_name, cfg.shorten_threshold)?;
     let name = decrypt_name(&cfg.name_key(root)?, dir_id, enc)?;
     let keys = derive_epoch_keys(&cfg.epoch_root(root, h.epoch)?, &cfg.vault_id, h.epoch);
