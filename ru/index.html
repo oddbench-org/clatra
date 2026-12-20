@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clatra: шифрование файлов в любой синхронизируемой папке</title>
+  <meta name="description" content="Clatra шифрует файлы на вашем устройстве до того, как их получит Dropbox, iCloud, OneDrive, Яндекс Диск или другой сервис синхронизации, и замечает, если что-то подменили, откатили или изменили. Открытый код, Rust.">
+  <link rel="canonical" href="https://clatra.app/ru/">
+  <link rel="alternate" hreflang="en" href="https://clatra.app/">
+  <link rel="alternate" hreflang="ru" href="https://clatra.app/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://clatra.app/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Clatra">
+  <meta property="og:title" content="Clatra: шифрование файлов в любой синхронизируемой папке">
+  <meta property="og:description" content="Clatra шифрует файлы на вашем устройстве до того, как их получит Dropbox, iCloud, OneDrive, Яндекс Диск или другой сервис синхронизации, и замечает, если что-то подменили, откатили или изменили. Открытый код, Rust.">
+  <meta property="og:url" content="https://clatra.app/ru/">
+  <meta property="og:locale" content="ru_RU">
+  <meta property="og:image" content="https://clatra.app/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#eef2f4">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../style.css">
+  <script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Clatra", "url": "https://clatra.app/ru/", "description": "Clatra шифрует файлы на вашем устройстве до того, как их получит Dropbox, iCloud, OneDrive, Яндекс Диск или другой сервис синхронизации, и замечает, если что-то подменили, откатили или изменили. Открытый код, Rust.", "inLanguage": "ru", "applicationCategory": "SecurityApplication", "operatingSystem": "Windows, macOS, Linux, iOS, Android", "codeRepository": "https://github.com/yujinio/clatra", "programmingLanguage": "Rust", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}}</script>
+  <script src="../cipher.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Перейти к содержанию</a>
+  <header class="bar">
+    <a class="mark" href="../" aria-label="Clatra"><img src="../favicon.svg" alt="" width="28" height="28"><span>Clatra</span></a>
+    <nav aria-label="Язык"><a href="../" hreflang="en" lang="en">English</a></nav>
+  </header>
+  <main id="main">
+    <section class="hero">
+      <div class="pitch">
+        <h1>Шифруйте файлы до того, как их увидит облако.</h1>
+        <p class="lede">Clatra превращает папку, которую синхронизирует Dropbox, iCloud Drive, OneDrive, Google Диск, Яндекс Диск, Nextcloud или Syncthing, в зашифрованное хранилище. Сервис хранит файлы, но не может их прочитать, а Clatra замечает, если он что-то изменит, откатит или подменит.</p>
+        <p class="actions"><a class="button" href="https://github.com/yujinio/clatra">Исходный код на GitHub</a> <a class="quiet" href="https://github.com/yujinio/clatra#readme">Прочитать README</a></p>
+        <p class="status" role="note">Clatra в ранней разработке. Выпусков ещё не было, и формат хранилища может измениться.</p>
+      </div>
+      <figure class="views">
+        <table>
+          <caption>Одна папка с двух сторон</caption>
+          <thead><tr><th scope="col">На вашем устройстве</th><th scope="col">Что хранит сервис синхронизации</th></tr></thead>
+          <tbody>
+          <tr><td>Налоги 2026.pdf</td><td><code data-plain="Налоги 2026.pdf">3I7Ut8J2TSpaTXZ3BvhdhpACSta9o0Ab</code></td></tr>
+          <tr><td>Паспорт.jpg</td><td><code data-plain="Паспорт.jpg">6cjLzMk19s0fYSJq4VM4rho0</code></td></tr>
+          <tr><td>Заметки</td><td><code data-plain="Заметки">AE0zug0kasBMgbG68j47-Q</code></td></tr>
+          <tr><td>Заметки/Идеи.md</td><td><code data-plain="Идеи.md">7vX3nytJNK-H9VILablLDZguhbtV</code></td></tr>
+          <tr><td>Семейные фото</td><td><code data-plain="Семейные фото">tnKocmN6zXRm_LYODo_xhGOw5LK6KQ</code></td></tr>
+          </tbody>
+        </table>
+      </figure>
+    </section>
+    <section class="does" aria-labelledby="does">
+      <h2 id="does">Что умеет Clatra</h2>
+      <dl>
+        <div>
+          <dt>Работает с папкой, которую вы уже синхронизируете</dt>
+          <dd>Подойдёт любой сервис, который синхронизирует папку, а также сетевой диск или флешка. Каждый ваш файл становится одним зашифрованным файлом, поэтому клиент синхронизации загружает только то, что изменилось.</dd>
+        </div>
+        <div>
+          <dt>Скрывает имена, а не только содержимое</dt>
+          <dd>Имена файлов и папок шифруются вместе с данными. Если включить выравнивание, скрыт будет и точный размер файлов.</dd>
+        </div>
+        <div>
+          <dt>Замечает подмену</dt>
+          <dd>Каждый файл подписан, и каждое устройство помнит, что уже видело. Если сервис вернёт старую версию, поменяет местами два файла или изменит хотя бы байт, Clatra предупредит об этом, а не покажет такой файл.</dd>
+        </div>
+        <div>
+          <dt>Даёт общий доступ без сервера</dt>
+          <dd>Людей добавляют по их открытым ключам. Обмен ключами сочетает ML-KEM-768 и X25519, поэтому ключи, переданные сегодня, останутся в безопасности и перед квантовым компьютером будущего.</dd>
+        </div>
+        <div>
+          <dt>Отзывает доступ по-настоящему</dt>
+          <dd>Удаление участника начинает новую эпоху ключей. Всё, что записано после этого, ему недоступно, а всё, что он подписал, проверяется заново, прежде чем ему поверить.</dd>
+        </div>
+        <div>
+          <dt>Переживает отключение питания</dt>
+          <dd>Изменения проходят через локальный журнал. Прерванная запись никогда не оставит файл, который выглядит целым, но им не является.</dd>
+        </div>
+        <div>
+          <dt>Ничего никуда не отправляет</dt>
+          <dd>У Clatra нет своих серверов: ни учётных записей, ни телеметрии, ни проверки обновлений. Синхронизацией занимается ваш клиент синхронизации.</dd>
+        </div>
+      </dl>
+    </section>
+    <section class="crypto" aria-labelledby="crypto">
+      <h2 id="crypto">Криптография</h2>
+      <table>
+        <thead><tr><th scope="col">Назначение</th><th scope="col">Алгоритм</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Содержимое файлов</th><td>AES-256-GCM или XChaCha20-Poly1305</td></tr>
+          <tr><th scope="row">Имена файлов</th><td>AES-256-SIV</td></tr>
+          <tr><th scope="row">Пароли</th><td>Argon2id</td></tr>
+          <tr><th scope="row">Получение ключей</th><td>HKDF-SHA-512</td></tr>
+          <tr><th scope="row">Обмен ключами</th><td>X-Wing: ML-KEM-768 и X25519</td></tr>
+          <tr><th scope="row">Подписи</th><td>ML-DSA-65 и Ed25519, обе обязательны</td></tr>
+        </tbody>
+      </table>
+      <p>Clatra не реализует собственных криптографических алгоритмов. Она использует библиотеки <a href="https://github.com/RustCrypto">RustCrypto</a>, а к формату прилагаются тестовые векторы, чтобы любой мог проверить по ним другую реализацию.</p>
+    </section>
+    <section class="limits" aria-labelledby="limits">
+      <h2 id="limits">От чего она не защищает</h2>
+      <ul>
+        <li>От вредоносных программ на устройстве, пока хранилище открыто.</li>
+        <li>От подсчёта файлов и папок: форма дерева остаётся видна.</li>
+        <li>От забытого пароля без ключа восстановления. Сбросить пароль нельзя, поэтому создайте ключ восстановления вместе с хранилищем.</li>
+      </ul>
+    </section>
+    <section class="road" aria-labelledby="road">
+      <h2 id="road">Что уже есть</h2>
+      <ol>
+        <li class="now"><span>Формат хранилища и основные библиотеки</span> <em>сейчас в работе</em></li>
+        <li><span>Программа для командной строки</span> <em>следующая</em></li>
+        <li><span>Приложения для Windows, macOS и Linux</span> <em>в планах</em></li>
+        <li><span>Приложения для iOS и Android</span> <em>в планах</em></li>
+      </ol>
+      <p><a href="https://github.com/yujinio/clatra">Чтобы узнать о первом выпуске, следите за репозиторием на GitHub.</a></p>
+    </section>
+  </main>
+  <footer>
+    <p>Открытый код. Библиотеки формата и хранилища распространяются под Apache-2.0, приложения под GPL-3.0. <a href="https://github.com/yujinio/clatra">github.com/yujinio/clatra</a></p>
+    <p><i lang="la">Clatra</i> по-латыни значит «решётка»: постквантовые алгоритмы, которыми она пользуется для общего доступа, построены на решётках.</p>
+  </footer>
+</body>
+</html>

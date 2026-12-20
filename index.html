@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clatra: encrypted storage for any synced folder</title>
+  <meta name="description" content="Clatra encrypts your files on your own device before Dropbox, iCloud, OneDrive or any other sync service stores them, and notices if anything is changed, rolled back or swapped. Open source, written in Rust.">
+  <link rel="canonical" href="https://clatra.app/">
+  <link rel="alternate" hreflang="en" href="https://clatra.app/">
+  <link rel="alternate" hreflang="ru" href="https://clatra.app/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://clatra.app/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Clatra">
+  <meta property="og:title" content="Clatra: encrypted storage for any synced folder">
+  <meta property="og:description" content="Clatra encrypts your files on your own device before Dropbox, iCloud, OneDrive or any other sync service stores them, and notices if anything is changed, rolled back or swapped. Open source, written in Rust.">
+  <meta property="og:url" content="https://clatra.app/">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:image" content="https://clatra.app/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#eef2f4">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Clatra", "url": "https://clatra.app/", "description": "Clatra encrypts your files on your own device before Dropbox, iCloud, OneDrive or any other sync service stores them, and notices if anything is changed, rolled back or swapped. Open source, written in Rust.", "inLanguage": "en", "applicationCategory": "SecurityApplication", "operatingSystem": "Windows, macOS, Linux, iOS, Android", "codeRepository": "https://github.com/yujinio/clatra", "programmingLanguage": "Rust", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}}</script>
+  <script src="cipher.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="bar">
+    <a class="mark" href="./" aria-label="Clatra"><img src="favicon.svg" alt="" width="28" height="28"><span>Clatra</span></a>
+    <nav aria-label="Language"><a href="ru/" hreflang="ru" lang="ru">Русский</a></nav>
+  </header>
+  <main id="main">
+    <section class="hero">
+      <div class="pitch">
+        <h1>Encrypt your files before any cloud sees them.</h1>
+        <p class="lede">Clatra turns a folder synced by Dropbox, iCloud Drive, OneDrive, Google Drive, Nextcloud or Syncthing into encrypted storage. The service keeps the files but cannot read them, and Clatra notices if it changes, rolls back or swaps any of them.</p>
+        <p class="actions"><a class="button" href="https://github.com/yujinio/clatra">Source code on GitHub</a> <a class="quiet" href="https://github.com/yujinio/clatra#readme">Read the README</a></p>
+        <p class="status" role="note">Clatra is in early development. Nothing has been released yet, and the storage format may still change.</p>
+      </div>
+      <figure class="views">
+        <table>
+          <caption>One folder, two views</caption>
+          <thead><tr><th scope="col">On your device</th><th scope="col">What the sync service stores</th></tr></thead>
+          <tbody>
+          <tr><td>Taxes 2026.pdf</td><td><code data-plain="Taxes 2026.pdf">pU3KGCUwux1tEyze1iN7LtkeP3Ifyxlx</code></td></tr>
+          <tr><td>Passport.jpg</td><td><code data-plain="Passport.jpg">F0SU1kk8nVw0YL4xIB5p_tqg</code></td></tr>
+          <tr><td>Notes</td><td><code data-plain="Notes">7ui5mX9cfCmZ_a_lkyU81g</code></td></tr>
+          <tr><td>Notes/Ideas.md</td><td><code data-plain="Ideas.md">VK9N-tcUJ6Cus_7pIy-K8iEfnuSR</code></td></tr>
+          <tr><td>Family photos</td><td><code data-plain="Family photos">xbEL7LVWO_web5NCfsvI_ilV5c2ORg</code></td></tr>
+          </tbody>
+        </table>
+      </figure>
+    </section>
+    <section class="does" aria-labelledby="does">
+      <h2 id="does">What Clatra does</h2>
+      <dl>
+        <div>
+          <dt>Works with the folder you already sync</dt>
+          <dd>Any service that keeps a folder in sync will do, and so will a network share or a USB drive. Each of your files becomes one encrypted file, so the sync client uploads only what changed.</dd>
+        </div>
+        <div>
+          <dt>Hides names as well as contents</dt>
+          <dd>File and folder names are encrypted along with the data. With padding turned on, exact file sizes are hidden too.</dd>
+        </div>
+        <div>
+          <dt>Notices tampering</dt>
+          <dd>Every file is signed, and each device remembers what it has seen. If the service puts back an old version, swaps two files or changes a single byte, Clatra raises an alarm instead of showing the file.</dd>
+        </div>
+        <div>
+          <dt>Shares without a server</dt>
+          <dd>Add people by their public keys. Key exchange combines ML-KEM-768 with X25519, so keys shared today stay safe from a future quantum computer.</dd>
+        </div>
+        <div>
+          <dt>Takes access away for real</dt>
+          <dd>Removing a member starts a new key epoch. Whatever is written afterwards is closed to them, and anything they signed is checked again before it is trusted.</dd>
+        </div>
+        <div>
+          <dt>Survives a power cut</dt>
+          <dd>Changes go through a local journal. An interrupted write never leaves a file that looks valid but is not.</dd>
+        </div>
+        <div>
+          <dt>Sends nothing anywhere</dt>
+          <dd>Clatra has no servers of its own: no accounts, no telemetry, no update checks. Your sync client does the syncing.</dd>
+        </div>
+      </dl>
+    </section>
+    <section class="crypto" aria-labelledby="crypto">
+      <h2 id="crypto">Cryptography</h2>
+      <table>
+        <thead><tr><th scope="col">Purpose</th><th scope="col">Algorithm</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">File contents</th><td>AES-256-GCM or XChaCha20-Poly1305</td></tr>
+          <tr><th scope="row">File names</th><td>AES-256-SIV</td></tr>
+          <tr><th scope="row">Passwords</th><td>Argon2id</td></tr>
+          <tr><th scope="row">Key derivation</th><td>HKDF-SHA-512</td></tr>
+          <tr><th scope="row">Key exchange</th><td>X-Wing: ML-KEM-768 with X25519</td></tr>
+          <tr><th scope="row">Signatures</th><td>ML-DSA-65 and Ed25519, both required</td></tr>
+        </tbody>
+      </table>
+      <p>Clatra implements no cryptographic algorithms of its own. It builds on the <a href="https://github.com/RustCrypto">RustCrypto</a> libraries, and the format comes with test vectors so that anyone can check another implementation against it.</p>
+    </section>
+    <section class="limits" aria-labelledby="limits">
+      <h2 id="limits">What it does not protect against</h2>
+      <ul>
+        <li>Malware on a device while a storage is open.</li>
+        <li>Seeing how many files and folders there are: the shape of the tree stays visible.</li>
+        <li>A forgotten password with no recovery key. There is no reset, so create a recovery key when you set up a storage.</li>
+      </ul>
+    </section>
+    <section class="road" aria-labelledby="road">
+      <h2 id="road">Where it stands</h2>
+      <ol>
+        <li class="now"><span>Storage format and core libraries</span> <em>being built now</em></li>
+        <li><span>Command line app</span> <em>next</em></li>
+        <li><span>Desktop apps for Windows, macOS and Linux</span> <em>planned</em></li>
+        <li><span>Apps for iOS and Android</span> <em>planned</em></li>
+      </ol>
+      <p><a href="https://github.com/yujinio/clatra">To hear about the first release, watch the repository on GitHub.</a></p>
+    </section>
+  </main>
+  <footer>
+    <p>Open source. The format and storage libraries are licensed under Apache-2.0, the apps under GPL-3.0. <a href="https://github.com/yujinio/clatra">github.com/yujinio/clatra</a></p>
+    <p><i lang="la">Clatra</i> is Latin for “lattice”: the post-quantum algorithms it uses for sharing are built on lattices.</p>
+  </footer>
+</body>
+</html>
