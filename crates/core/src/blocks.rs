@@ -11,6 +11,11 @@ pub const BLOCK_SIZE: usize = 65_536;
 /// Block encryptions allowed under one AES-256-GCM file key.
 const GCM_WRITE_LIMIT: u64 = 1 << 32;
 
+/// Stored length of a block with this many plaintext bytes.
+pub fn sealed_block_len(suite: Suite, plain_len: usize) -> usize {
+    aead::sealed_len(suite, plain_len)
+}
+
 /// Returns `nonce || ciphertext || tag` under a fresh random nonce.
 pub fn seal_block(
     suite: Suite,

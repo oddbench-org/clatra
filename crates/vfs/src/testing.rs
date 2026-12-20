@@ -1,0 +1,153 @@
+//! A storage for tests, and entries written past the checks of a client.
+
+use std::cell::RefCell;
+
+use clatra_core::{
+    entry::{EntryFile, EntryMeta, seal_meta},
+    file::{File, Target},
+    header::{FileHeader, merkle_root, sign_header, wrap_file_key},
+    keys::derive_epoch_keys,
+    names::shorten,
+    slots::{Identity, seal_recipient_slot},
+    types::{Secret, Suite},
+};
+use clatra_storage::testing::TestDisk;
+use sha2::{Digest, Sha256};
+
+use crate::{Dir, Error, Key, Storage};
+
+pub type Test<'a> = Storage<&'a TestDisk, &'a TestDisk>;
+
+/// One storage, one person and one device.
+pub struct World {
+    pub disk: TestDisk,
+    pub local: TestDisk,
+    seed: RefCell<Option<Secret<96>>>,
+    id: RefCell<[u8; 16]>,
+}
+
+impl World {
+    pub fn new() -> World {
+        World {
+            disk: TestDisk::new(),
+            local: TestDisk::new(),
+            seed: RefCell::new(None),
+            id: RefCell::new([0; 16]),
+        }
+    }
+
+    pub fn create(&self) -> Test<'_> {
+        let suite = Suite::Aes256Gcm;
+        let storage = Storage::create(&self.disk, &self.local, suite, false, |me| {
+            *self.seed.borrow_mut() = Some(me.identity.seed());
+            let slot = seal_recipient_slot(suite, &me.identity.kem.public_key(), &me.root);
+            Ok(vec![slot])
+        });
+        let storage = storage.unwrap();
+        *self.id.borrow_mut() = storage.config().vault_id;
+        storage
+    }
+
+    pub fn identity(&self) -> Identity {
+        Identity::from_seed(self.seed.borrow().as_ref().expect("created before"))
+    }
+
+    pub fn id(&self) -> [u8; 16] {
+        *self.id.borrow()
+    }
+
+    pub fn open(&self) -> Test<'_> {
+        self.try_open().unwrap()
+    }
+
+    pub fn try_open(&self) -> Result<Test<'_>, Error> {
+        let key = self.identity();
+        Storage::open(&self.disk, &self.local, &self.id(), &Key::Identity(&key))
+    }
+}
+
+/// Stores a new file whose version is one above `version`.
+pub fn put_file(s: &Test<'_>, dir: &Dir, name: &str, content: &[u8], version: u64) -> EntryFile {
+    let (enc_name, disk_name) = s.disk_name(dir, name).unwrap();
+    let mut file = File::create(&s.config).unwrap();
+    let none = |_| -> Result<Vec<u8>, Error> { panic!("nothing is stored yet") };
+    file.write(0, content, none).unwrap();
+    let target = Target {
+        cfg: &s.config,
+        me: &s.me,
+        dir_id: *dir.id(),
+        enc_name: &enc_name,
+        mtime_ms: 1,
+        version_at_place: version,
+    };
+    let store = s.changes.store();
+    let blocks = clatra_storage::BlockFile {
+        file_id: *file.file_id(),
+        sealed_len: 12 + 65_536 + 16,
+    };
+    store.create_blocks(&blocks).unwrap();
+    let mode = file.write_mode(&target);
+    let sink = |index, block: &[u8]| Ok(store.write_block(&blocks, index, block)?);
+    let entry = file.commit(&target, mode, none, sink).unwrap().confirm();
+    store
+        .put_entry(dir.id(), &disk_name, &entry.encode())
+        .unwrap();
+    entry
+}
+
+/// A new directory of the given version, with its folder.
+pub fn put_dir(s: &Test<'_>, parent: &Dir, name: &str, version: u64) -> Dir {
+    let mut dir_id = [0; 16];
+    dir_id.copy_from_slice(&Secret::<32>::random().expose()[..16]);
+    s.changes.store().create_directory(&dir_id).unwrap();
+    put(s, parent, name, dir_id, dir_id, version);
+    let item = s.find_item(parent, name);
+    s.enter(parent, &item).unwrap()
+}
+
+/// A header for a directory that may exist already.
+pub fn put_dir_with_id(s: &Test<'_>, parent: &Dir, name: &str, dir_id: [u8; 16]) {
+    put(s, parent, name, [0xee; 16], dir_id, 1);
+}
+
+/// A directory whose entry and content have the same id.
+pub fn put_dir_at(s: &Test<'_>, parent: &Dir, name: &str, id: [u8; 16], version: u64) {
+    put(s, parent, name, id, id, version);
+}
+
+fn put(s: &Test<'_>, dir: &Dir, name: &str, file_id: [u8; 16], dir_id: [u8; 16], version: u64) {
+    let (enc_name, disk_name) = s.disk_name(dir, name).unwrap();
+    let cfg = &s.config;
+    let suite = Suite::from_id(cfg.suite_id).unwrap();
+    let keys = derive_epoch_keys(&s.me.root, &cfg.vault_id, cfg.epoch);
+    let key = Secret::random();
+    let meta = EntryMeta::Directory {
+        dir_id,
+        mtime_ms: 1,
+    };
+    let header = FileHeader {
+        suite,
+        kind: meta.kind(),
+        epoch: cfg.epoch,
+        file_id,
+        parent_dir_id: *dir.id(),
+        enc_name_hash: Sha256::digest(&enc_name).into(),
+        version,
+        plain_len: 0,
+        key_writes: 1,
+        meta_enc: seal_meta(suite, &key, &file_id, &meta).unwrap(),
+        wrapped_file_key: wrap_file_key(&keys, suite, &file_id, &key),
+        merkle_root: merkle_root(&[]),
+        signer: s.me.identity.id(),
+    };
+    let entry = EntryFile {
+        signature: sign_header(&header, &cfg.vault_id, &s.me.identity.signing),
+        header,
+        long_name: shorten(&enc_name, cfg.shorten_threshold).map(|_| enc_name),
+        leaves: Vec::new(),
+    };
+    let store = s.changes.store();
+    store
+        .put_entry(dir.id(), &disk_name, &entry.encode())
+        .unwrap();
+}
