@@ -487,7 +487,7 @@ pub fn verify_file(cfg: &Config, h: &FileHeader, sig: &[u8]) -> Result<(), Forma
     if h.epoch > cfg.epoch {
         return Err(FormatError::EpochRollback);
     }
-    verify_header(h, sig, &cfg.member(&h.signer)?.verifying_key)
+    verify_header(h, &cfg.vault_id, sig, &cfg.member(&h.signer)?.verifying_key)
 }
 
 fn name_key_aad(vault_id: &[u8; 16]) -> Vec<u8> {
@@ -602,6 +602,7 @@ fn decode_list<T>(
 mod tests {
     use super::*;
     use crate::{
+        entry::EntryKind,
         header::{merkle_root, sign_header},
         slots::{Argon2Params, open_recipient_slot, seal_password_slot},
     };
@@ -638,9 +639,10 @@ mod tests {
         p.identity.id()
     }
 
-    fn signed_header(p: &SlotPayload, epoch: u32) -> (FileHeader, Vec<u8>) {
+    fn signed_header(cfg: &Config, p: &SlotPayload, epoch: u32) -> (FileHeader, Vec<u8>) {
         let h = FileHeader {
             suite: SUITE,
+            kind: EntryKind::File,
             epoch,
             file_id: [1; 16],
             parent_dir_id: [2; 16],
@@ -653,7 +655,7 @@ mod tests {
             merkle_root: merkle_root(&[]),
             signer: id(p),
         };
-        let sig = sign_header(&h, &p.identity.signing);
+        let sig = sign_header(&h, &cfg.vault_id, &p.identity.signing);
         (h, sig)
     }
 
@@ -933,7 +935,7 @@ mod tests {
     #[test]
     fn revoked_signature_rejected() {
         let (owner, other, cfg) = shared();
-        let (h, sig) = signed_header(&other, 0);
+        let (h, sig) = signed_header(&cfg, &other, 0);
         assert_eq!(verify_file(&cfg, &h, &sig), Ok(()));
         let (next, _) = rotate(&cfg, &owner, &[id(&other)]).unwrap();
         assert_eq!(verify_file(&next, &h, &sig), Err(FormatError::NotAMember));
@@ -943,11 +945,11 @@ mod tests {
     fn old_epoch_write_rejected() {
         let (owner, other, cfg) = shared();
         let (next, _) = rotate(&cfg, &owner, &[id(&other)]).unwrap();
-        let (h, sig) = signed_header(&other, 0);
+        let (h, sig) = signed_header(&cfg, &other, 0);
         assert!(h.epoch < next.epoch);
         assert_eq!(verify_file(&next, &h, &sig), Err(FormatError::NotAMember));
         // A remaining member's old file stays valid.
-        let (h, sig) = signed_header(&owner, 0);
+        let (h, sig) = signed_header(&cfg, &owner, 0);
         assert_eq!(verify_file(&next, &h, &sig), Ok(()));
     }
 
@@ -1055,11 +1057,11 @@ mod tests {
     #[test]
     fn file_must_match_suite_and_known_epoch() {
         let (owner, cfg) = vault();
-        let (h, sig) = signed_header(&owner, 1);
+        let (h, sig) = signed_header(&cfg, &owner, 1);
         assert_eq!(verify_file(&cfg, &h, &sig), Err(FormatError::EpochRollback));
-        let (mut h, _) = signed_header(&owner, 0);
+        let (mut h, _) = signed_header(&cfg, &owner, 0);
         h.suite = Suite::XChaCha20Poly1305;
-        let sig = sign_header(&h, &owner.identity.signing);
+        let sig = sign_header(&h, &cfg.vault_id, &owner.identity.signing);
         assert_eq!(
             verify_file(&cfg, &h, &sig),
             Err(FormatError::UnknownSuite(2))
@@ -1163,7 +1165,7 @@ mod tests {
         let fake = Member::recipient(SUITE, vk, kem, &mallory.root);
         let back = add_member(&removed, &mallory, fake).unwrap();
         assert_ne!(back.members[1].id(), id(&owner));
-        let (h, sig) = signed_header(&owner, 0);
+        let (h, sig) = signed_header(&cfg, &owner, 0);
         assert_eq!(verify_file(&cfg, &h, &sig), Ok(()));
         assert_eq!(verify_file(&back, &h, &sig), Err(FormatError::NotAMember));
     }
@@ -1182,9 +1184,9 @@ mod tests {
     #[test]
     fn file_signed_with_another_members_key_rejected() {
         let (owner, other, cfg) = shared();
-        let (mut h, _) = signed_header(&other, 0);
+        let (mut h, _) = signed_header(&cfg, &other, 0);
         h.signer = id(&owner);
-        let sig = sign_header(&h, &other.identity.signing);
+        let sig = sign_header(&h, &cfg.vault_id, &other.identity.signing);
         assert_eq!(verify_file(&cfg, &h, &sig), Err(FormatError::BadSignature));
     }
 

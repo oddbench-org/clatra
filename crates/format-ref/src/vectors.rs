@@ -12,10 +12,8 @@ use crate::{
     blocks::{BLOCK_SIZE, seal_block_with},
     cbor,
     config::{Config, Member, create_vault_with, encode_slot, rotate_with, verify_successor},
-    header::{
-        FileHeader, FileMeta, leaf_hash, merkle_root, seal_meta_with, sign_header,
-        wrap_file_key_with,
-    },
+    entry::{EntryFile, EntryKind, EntryMeta, padded_len, seal_meta_with},
+    header::{FileHeader, leaf_hash, merkle_root, sign_header, wrap_file_key_with},
     keys::{derive_epoch_keys, wrap_key_with},
     names::{SHORTEN_THRESHOLD, encrypt_name, shorten},
     slots::{
@@ -201,46 +199,106 @@ fn headers() -> Vec<Value> {
     let signing = Identity::from_seed(&Secret::from_bytes(identity)).signing;
     let (root, vault_id) = (fixed::<32>("root"), fixed::<16>("vault id"));
     let (file_key, file_id) = (fixed::<32>("file key"), fixed::<16>("file id"));
-    for (suite, label) in SUITES {
-        let mut rng = Recorder::new(&format!("header {label}"));
-        let keys = derive_epoch_keys(&Secret::from_bytes(root), &vault_id, 1);
-        let key = Secret::from_bytes(file_key);
-        let meta = FileMeta {
+    let long_name = encrypt_name(
+        &Secret::from_bytes(fixed("name key")),
+        &fixed("directory"),
+        &"long name ".repeat(12),
+    )
+    .expect("valid name");
+    let metas = [
+        EntryMeta::File {
             size: BLOCK_SIZE as u64 + 1,
             mtime_ms: 1_700_000_000_000,
-        };
-        let wrapped = wrap_file_key_with(&keys, suite, &file_id, &key, &mut |b| rng.fill(b));
-        let meta_enc = seal_meta_with(suite, &key, &file_id, &meta, &mut |b| rng.fill(b));
-        let h = FileHeader {
-            suite,
-            epoch: 1,
-            file_id,
-            parent_dir_id: fixed("directory"),
-            enc_name_hash: fixed("encrypted name hash"),
-            version: 7,
-            plain_len: meta.size,
-            key_writes: 3,
-            meta_enc,
-            wrapped_file_key: wrapped,
-            merkle_root: merkle_root(&[leaf_hash(b"0"), leaf_hash(b"1")]),
-            signer: Identity::from_seed(&Secret::from_bytes(identity)).id(),
-        };
+        },
+        EntryMeta::Directory {
+            dir_id: fixed("child directory"),
+            mtime_ms: -1,
+        },
+        EntryMeta::Symlink {
+            target: "../цель".into(),
+            mtime_ms: 0,
+        },
+    ];
+    for (suite, label) in SUITES {
+        for meta in &metas {
+            let kind = meta.kind();
+            let mut rng = Recorder::new(&format!("header {label} {kind:?}"));
+            let keys = derive_epoch_keys(&Secret::from_bytes(root), &vault_id, 1);
+            let key = Secret::from_bytes(file_key);
+            let wrapped = wrap_file_key_with(&keys, suite, &file_id, &key, &mut |b| rng.fill(b));
+            let meta_enc = seal_meta_with(suite, &key, &file_id, meta, &mut |b| rng.fill(b))
+                .expect("valid metadata");
+            let (meta_json, plain_len, leaves) = match meta {
+                EntryMeta::File { size, mtime_ms } => (
+                    json!({ "size": size, "mtime_ms": mtime_ms }),
+                    *size,
+                    vec![leaf_hash(b"0"), leaf_hash(b"1")],
+                ),
+                EntryMeta::Directory { dir_id, mtime_ms } => (
+                    json!({ "dir_id": hex(dir_id), "mtime_ms": mtime_ms }),
+                    0,
+                    vec![],
+                ),
+                EntryMeta::Symlink { target, mtime_ms } => (
+                    json!({ "target_utf8": hex(target.as_bytes()), "mtime_ms": mtime_ms }),
+                    0,
+                    vec![],
+                ),
+            };
+            let h = FileHeader {
+                suite,
+                kind,
+                epoch: 1,
+                file_id,
+                parent_dir_id: fixed("directory"),
+                enc_name_hash: Sha256::digest(&long_name).into(),
+                version: 7,
+                plain_len,
+                key_writes: 3,
+                meta_enc,
+                wrapped_file_key: wrapped,
+                merkle_root: merkle_root(&leaves),
+                signer: Identity::from_seed(&Secret::from_bytes(identity)).id(),
+            };
+            let entry = EntryFile {
+                signature: sign_header(&h, &vault_id, &signing),
+                header: h.clone(),
+                long_name: Some(long_name.clone()),
+                leaves: leaves.clone(),
+            };
+            out.push(vector(
+                format!("entry-{kind:?}-{label}").to_lowercase(),
+                json!({
+                    "suite": suite.id(), "kind": kind as u8, "root": hex(&root),
+                    "vault_id": hex(&vault_id), "epoch": h.epoch, "file_key": hex(&file_key),
+                    "file_id": hex(&file_id), "parent_dir_id": hex(&h.parent_dir_id),
+                    "encrypted_name": long_name, "version": h.version,
+                    "plain_len": h.plain_len, "key_writes": h.key_writes, "meta": meta_json,
+                    "leaves": leaves.iter().map(|l| hex(l)).collect::<Vec<_>>(),
+                    "signer_identity": hex(&identity), "randomness": hex(&rng.bytes),
+                }),
+                json!({
+                    "header": hex(&h.encode()), "signer": hex(&h.signer),
+                    "verifying_key": hex(&signing.verifying_key().encode()),
+                    "signature": hex(&entry.signature), "file": hex(&entry.encode()),
+                }),
+            ));
+        }
+    }
+    for len in [
+        0,
+        1,
+        2,
+        9,
+        100,
+        BLOCK_SIZE as u64 + 1,
+        1 << 40,
+        (1 << 40) + 1,
+    ] {
         out.push(vector(
-            format!("header-{label}"),
-            json!({
-                "suite": suite.id(), "root": hex(&root), "vault_id": hex(&vault_id),
-                "epoch": h.epoch, "file_key": hex(&file_key), "file_id": hex(&file_id),
-                "parent_dir_id": hex(&h.parent_dir_id), "enc_name_hash": hex(&h.enc_name_hash),
-                "version": h.version, "plain_len": h.plain_len, "key_writes": h.key_writes,
-                "size": meta.size, "mtime_ms": meta.mtime_ms,
-                "merkle_root": hex(&h.merkle_root), "signer_identity": hex(&identity),
-                "randomness": hex(&rng.bytes),
-            }),
-            json!({
-                "header": hex(&h.encode()), "signer": hex(&h.signer),
-                "verifying_key": hex(&signing.verifying_key().encode()),
-                "signature": hex(&sign_header(&h, &signing)),
-            }),
+            format!("padded-length-{len}"),
+            json!({ "length": len }),
+            json!({ "padded": padded_len(len) }),
         ));
     }
     out
@@ -458,6 +516,49 @@ fn invalid() -> Vec<Value> {
         let mut cfg = rotated.clone();
         change(&mut cfg);
         decode(name, &cfg.encode());
+    }
+
+    let header = FileHeader {
+        suite,
+        kind: EntryKind::File,
+        epoch: 0,
+        file_id: [1; 16],
+        parent_dir_id: created.vault_id,
+        enc_name_hash: [2; 32],
+        version: 1,
+        plain_len: 1,
+        key_writes: 1,
+        meta_enc: vec![],
+        wrapped_file_key: vec![],
+        merkle_root: merkle_root(&[leaf_hash(b"0")]),
+        signer: payload.identity.id(),
+    };
+    let entry = EntryFile {
+        signature: sign_header(&header, &created.vault_id, &payload.identity.signing),
+        header,
+        long_name: None,
+        leaves: vec![leaf_hash(b"0")],
+    };
+    type EntryChange<'a> = (&'a str, &'a dyn Fn(&mut EntryFile));
+    let changes: [EntryChange; 6] = [
+        ("directory-with-content", &|e| {
+            e.header.kind = EntryKind::Directory
+        }),
+        ("link-with-content", &|e| e.header.kind = EntryKind::Symlink),
+        ("missing-leaf", &|e| e.leaves.clear()),
+        ("changed-leaf", &|e| e.leaves[0][0] ^= 1),
+        ("foreign-long-name", &|e| e.long_name = Some("other".into())),
+        ("short-signature", &|e| e.signature.truncate(1)),
+    ];
+    for (name, change) in changes {
+        let mut bad = entry.clone();
+        change(&mut bad);
+        let error = EntryFile::decode(&bad.encode()).expect_err(name);
+        out.push(vector(
+            format!("decode-entry-{name}"),
+            json!({ "operation": "decode_entry", "file": hex(&bad.encode()) }),
+            json!({ "error": format!("{error:?}") }),
+        ));
     }
 
     let mut unsigned = rotated.clone();

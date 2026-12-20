@@ -4,6 +4,7 @@ use clatra_format_ref::{
     Secret, Suite,
     blocks::open_block,
     config::{Config, Trust, verify_successor},
+    entry::EntryFile,
     names::decrypt_name,
     slots::{Identity, SlotPayload},
 };
@@ -106,6 +107,12 @@ fn vectors_open_with_public_api() {
         let name = decrypt_name(&key, &array(&i["parent_dir_id"]), encrypted).unwrap();
         assert_eq!(name, e["normalized"].as_str().unwrap(), "{}", v["name"]);
     }
+    for v in vectors("header") {
+        if let Some(file) = v["expected"].get("file") {
+            let entry = EntryFile::decode(&hex(file)).unwrap();
+            assert_eq!(entry.encode(), hex(file), "{}", v["name"]);
+        }
+    }
     for v in vectors("config") {
         let (i, e) = (&v["inputs"], &v["expected"]);
         let cfg = Config::decode(&hex(&e["config"])).unwrap();
@@ -125,6 +132,7 @@ fn invalid_vectors_are_rejected() {
         let decode = |field: &str| Config::decode(&hex(&i[field]));
         let result = match i["operation"].as_str().unwrap() {
             "decode_config" => decode("config").map(drop),
+            "decode_entry" => EntryFile::decode(&hex(&i["file"])).map(drop),
             "verify_successor" => {
                 verify_successor(&decode("previous").unwrap(), &decode("next").unwrap())
             }

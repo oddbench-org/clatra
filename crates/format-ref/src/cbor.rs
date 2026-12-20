@@ -53,6 +53,14 @@ impl Fields {
         self.bytes()?.try_into().map_err(|_| FormatError::Malformed)
     }
 
+    pub(crate) fn optional_bytes(&mut self) -> Result<Option<Vec<u8>>, FormatError> {
+        match self.next()? {
+            Value::Null => Ok(None),
+            Value::Bytes(b) => Ok(Some(b)),
+            _ => Err(FormatError::Malformed),
+        }
+    }
+
     pub(crate) fn optional_array<const N: usize>(
         &mut self,
     ) -> Result<Option<[u8; N]>, FormatError> {
