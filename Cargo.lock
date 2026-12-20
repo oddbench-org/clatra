@@ -211,6 +211,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "clatra-manifest-sim"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "cmac"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
