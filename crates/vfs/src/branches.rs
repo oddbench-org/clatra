@@ -307,7 +307,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let available = configs(self.changes.store())?;
         let by_hash: BTreeMap<_, _> = available.iter().map(|c| (c.hash(), c)).collect();
         let rejected = &self.state.device().rejected;
+        // Only a branch off the way to the current version: one rejected
+        // inside a branch that was left later is no longer a choice here.
+        let mut path = BTreeSet::new();
+        let mut config = Some(&self.config);
+        while let Some(c) = config {
+            path.insert(c.hash());
+            config = c.prev_hash.and_then(|h| by_hash.get(&h).copied());
+        }
         let left = rejected.keys().filter_map(|hash| by_hash.get(hash));
+        let left = left.filter(|c| c.prev_hash.is_some_and(|h| path.contains(&h)));
         let Some(first) = left.max_by_key(|c| c.seq) else {
             return Ok(None);
         };
@@ -928,5 +937,44 @@ mod tests {
         assert_eq!(removals(&a), [dave.id()]);
         a.merge_fork(&[dave.id()], &[]).unwrap();
         assert!(removals(&a).is_empty());
+    }
+
+    #[test]
+    fn open_changes_after_going_back_over_a_second_fork() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let mut b = bob.join(&world, &mut a);
+        let c = carol.join(&world, &mut a);
+        let base = a.config().clone();
+        let (a0, root) = rotate(&base, &a.me, &[]).unwrap();
+        let (b0, _) = rotate(&base, &b.me, &[]).unwrap();
+        put_config(&world, &a0);
+        put_config(&world, &b0);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &a0)).unwrap();
+
+        // A second fork, in the branch chosen.
+        let carol_there = SlotPayload {
+            root,
+            identity: Identity::from_seed(&c.me.identity.seed()),
+        };
+        let (a1, _) = rotate(&a0, &a.me, &[]).unwrap();
+        let (c1, _) = rotate(&a0, &carol_there, &[]).unwrap();
+        put_config(&world, &a1);
+        put_config(&world, &c1);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &a1)).unwrap();
+
+        // Bob's branch gets a new epoch, so the first fork is shown again, and
+        // this time the human takes Bob's branch.
+        b.refresh().unwrap();
+        b.choose_branch(branch_of(&b, &b0)).unwrap();
+        let (b1, _) = rotate(b.config(), &b.me, &[]).unwrap();
+        put_config(&world, &b1);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &b0)).unwrap();
+        assert_eq!(a.config().hash(), b1.hash());
+        a.open_changes().unwrap();
+        a.merge_fork(&[], &[]).unwrap();
     }
 }
