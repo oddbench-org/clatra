@@ -1,7 +1,7 @@
 //! The few file operations the storage needs.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     path::PathBuf,
 };
@@ -12,6 +12,25 @@ pub enum NodeKind {
     Directory,
     /// Symbolic links and everything else the storage never uses.
     Other,
+}
+
+/// Exclusive use of a part of the disk, until dropped.
+pub struct Lock {
+    _held: Box<dyn Send + Sync>,
+}
+
+impl Lock {
+    pub(crate) fn new(held: impl Send + Sync + 'static) -> Lock {
+        Lock {
+            _held: Box::new(held),
+        }
+    }
+}
+
+impl std::fmt::Debug for Lock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Lock")
+    }
 }
 
 /// A directory tree. Paths are relative to its root and separated by `/`; the
@@ -43,6 +62,11 @@ pub trait Disk {
     fn remove_dir(&self, path: &str) -> io::Result<()>;
     fn sync(&self, path: &str) -> io::Result<()>;
     fn sync_dir(&self, path: &str) -> io::Result<()>;
+
+    /// Locks a file made for this, against other programs and this one;
+    /// `WouldBlock` if it is locked already. The end of the program frees it,
+    /// the file itself stays.
+    fn lock(&self, path: &str) -> io::Result<Lock>;
 }
 
 impl<D: Disk + ?Sized> Disk for &D {
@@ -84,6 +108,9 @@ impl<D: Disk + ?Sized> Disk for &D {
     }
     fn sync_dir(&self, path: &str) -> io::Result<()> {
         (**self).sync_dir(path)
+    }
+    fn lock(&self, path: &str) -> io::Result<Lock> {
+        (**self).lock(path)
     }
 }
 
@@ -244,6 +271,19 @@ impl Disk for RealDisk {
         }
         Ok(())
     }
+
+    fn lock(&self, path: &str) -> io::Result<Lock> {
+        match self.create(path, b"") {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let file = self.writer(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Lock::new(file)),
+            Err(TryLockError::WouldBlock) => Err(ErrorKind::WouldBlock.into()),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -288,6 +328,16 @@ mod tests {
         disk.create("a/h", b"").unwrap();
         assert_eq!(kind(disk.remove_dir("a")), ErrorKind::DirectoryNotEmpty);
         disk.remove_file("a/h").unwrap();
+        assert_eq!(kind(disk.lock("x/l")), ErrorKind::NotFound);
+        let lock = disk.lock("a/l").unwrap();
+        let other = disk.lock("a/m").unwrap();
+        assert_eq!(kind(disk.lock("a/l")), ErrorKind::WouldBlock);
+        drop(lock);
+        let lock = disk.lock("a/l").unwrap();
+        assert_eq!(kind(disk.lock("a/l")), ErrorKind::WouldBlock);
+        drop((lock, other));
+        disk.remove_file("a/l").unwrap();
+        disk.remove_file("a/m").unwrap();
         disk.remove_dir("a").unwrap();
         for path in ["..", "../g", "/g", "./g", "a//g", "c:g", "..\\g"] {
             assert_eq!(kind(disk.read(path, 9)), ErrorKind::InvalidInput, "{path}");

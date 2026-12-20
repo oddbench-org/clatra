@@ -84,8 +84,9 @@ pub struct Target<'a> {
     /// Full encrypted name.
     pub enc_name: &'a str,
     pub mtime_ms: i64,
-    /// Latest version seen at this place, see
-    /// [`crate::memory::EntryMemory::version_at`]. The new one will be higher.
+    /// Latest version used at this place or for this file, see
+    /// [`crate::memory::EntryMemory::used_version`]. The new one will be
+    /// higher; reserve it before storing the header.
     pub version_at_place: u64,
 }
 

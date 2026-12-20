@@ -50,7 +50,7 @@ pub enum Error {
     Busy,
     /// An earlier change of this file waits for [`crate::Changes::recover`].
     Unfinished,
-    /// The journal of a change is damaged.
+    /// A file of this program outside the storage is damaged.
     Damaged,
     /// Signed blocks are not in the storage, probably not synced yet. Writing
     /// now would put zeros in their place on all devices.
@@ -72,7 +72,7 @@ impl fmt::Display for Error {
             Error::Busy => f.write_str("the file is being changed"),
             Error::Unfinished => f.write_str("an earlier change is not finished"),
             Error::Partial(e) => write!(f, "the change was made only in part: {e}"),
-            Error::Damaged => f.write_str("the journal is damaged"),
+            Error::Damaged => f.write_str("a file with local data is damaged"),
             Error::BlocksMissing => f.write_str("a part of the file is not here yet"),
             Error::ExtraBlocks => f.write_str("the file has a part that is not signed"),
         }

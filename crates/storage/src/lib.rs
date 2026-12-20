@@ -6,10 +6,12 @@ mod change;
 pub mod disk;
 mod journal;
 pub mod layout;
+mod log;
 mod store;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
 pub use change::{Changes, Outcome, Place, Signed, Update, Via};
 pub use journal::Error;
+pub use log::{Log, Records};
 pub use store::{BlockFile, Listing, MAX_CONFIG_LEN, MAX_ENTRY_LEN, Store};

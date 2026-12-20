@@ -5,10 +5,10 @@ use std::{
     fs,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
 };
 
-use crate::disk::{Disk, NodeKind, components, too_large};
+use crate::disk::{Disk, Lock, NodeKind, components, too_large};
 
 /// A fault in the program must not fill the memory.
 const MAX_LEN: usize = 64 << 20;
@@ -38,6 +38,8 @@ struct State {
     /// Reads left until one fails.
     read_fault: Option<usize>,
     is_off: bool,
+    /// Held as long as the [`Lock`] with the other end exists.
+    locks: BTreeMap<String, Weak<()>>,
 }
 
 type Names = BTreeMap<String, usize>;
@@ -100,6 +102,7 @@ impl TestDisk {
             fault: None,
             read_fault: None,
             is_off: false,
+            locks: BTreeMap::new(),
         }))
     }
 
@@ -134,6 +137,7 @@ impl TestDisk {
         let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let mut state = self.state();
         (state.fault, state.read_fault, state.is_off) = (None, None, false);
+        state.locks.clear();
         for node in &mut state.nodes {
             node.lose(&mut random);
         }
@@ -382,6 +386,21 @@ impl Node {
 }
 
 impl Disk for TestDisk {
+    fn lock(&self, path: &str) -> io::Result<Lock> {
+        let is_there = self.state().find(path).is_ok();
+        if !is_there {
+            self.create(path, b"")?;
+        }
+        let mut state = self.powered()?;
+        let is_held = |l: &Weak<()>| l.strong_count() > 0;
+        if state.locks.get(path).is_some_and(is_held) {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let held = Arc::new(());
+        state.locks.insert(path.into(), Arc::downgrade(&held));
+        Ok(Lock::new(held))
+    }
+
     fn read(&self, path: &str, limit: u64) -> io::Result<Vec<u8>> {
         let state = self.reading()?;
         let content = state.content(state.find(path)?)?;
