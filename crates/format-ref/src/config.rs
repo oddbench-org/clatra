@@ -26,7 +26,9 @@ const LABEL_PREV_ROOT: &str = "clatra/v1/prev-root";
 pub struct Member {
     pub verifying_key: VerifyingKey,
     pub kem_public: KemPublicKey,
-    pub slot: Slot,
+    /// Every way this person opens the storage, at least one. Keeping them in
+    /// one member means that revocation closes all of them at once.
+    pub slots: Vec<Slot>,
 }
 
 impl Member {
@@ -39,7 +41,7 @@ impl Member {
         root: &Secret<32>,
     ) -> Member {
         Member {
-            slot: seal_recipient_slot(suite, &kem_public, root),
+            slots: vec![seal_recipient_slot(suite, &kem_public, root)],
             verifying_key,
             kem_public,
         }
@@ -274,14 +276,18 @@ pub(crate) fn create_vault_with(
     .seal(&payload.identity, &payload.root)
 }
 
-pub fn add_member(cur: &Config, signer: &SlotPayload, new: Member) -> Config {
+pub fn add_member(cur: &Config, signer: &SlotPayload, new: Member) -> Result<Config, FormatError> {
+    if cur.member(&new.id()).is_ok() {
+        return Err(FormatError::InvalidSuccessor);
+    }
     let mut next = cur.clone();
     next.members.push(new);
-    seal_successor(cur, next, signer)
+    Ok(seal_successor(cur, next, signer))
 }
 
 /// Starts a new epoch without the members listed in `remove`. Returns the new
-/// configuration and root. A member cannot remove themselves.
+/// configuration and root. A member cannot remove themselves; an unknown id is
+/// an error, so that a revocation never silently removes nobody.
 pub fn rotate(
     cur: &Config,
     signer: &SlotPayload,
@@ -299,6 +305,9 @@ pub(crate) fn rotate_with(
     if remove.contains(&signer.identity.signing.verifying_key().id()) {
         return Err(FormatError::InvalidSuccessor);
     }
+    for id in remove {
+        cur.member(id)?;
+    }
     let suite = Suite::from_id(cur.suite_id)?;
     let name_key = cur.name_key(&signer.root)?;
     let mut root = zeroize::Zeroizing::new([0; 32]);
@@ -312,8 +321,9 @@ pub(crate) fn rotate_with(
         .ok_or(FormatError::InvalidSuccessor)?;
     next.members.retain(|m| !remove.contains(&m.id()));
     for member in &mut next.members {
-        let sealed = seal_root(suite, &member.kem_public, &root, rng);
-        member.slot.set_root(sealed);
+        for slot in &mut member.slots {
+            slot.set_root(seal_root(suite, &member.kem_public, &root, rng));
+        }
     }
     let chain = derive_epoch_keys(&root, &cur.vault_id, next.epoch).epoch_chain;
     let aad = prev_root_aad(&cur.vault_id, cur.epoch);
@@ -480,7 +490,7 @@ fn encode_member(m: &Member) -> Value {
     Value::Array(vec![
         cbor::bytes(&m.verifying_key.encode()),
         cbor::bytes(&m.kem_public.encode()),
-        encode_slot(&m.slot),
+        Value::Array(m.slots.iter().map(encode_slot).collect()),
     ])
 }
 
@@ -488,9 +498,12 @@ fn decode_member(mut f: Fields) -> Result<Member, FormatError> {
     let member = Member {
         verifying_key: VerifyingKey::decode(&f.bytes()?)?,
         kem_public: KemPublicKey::decode(&f.bytes()?)?,
-        slot: decode_slot(f.nested()?)?,
+        slots: decode_list(f.nested()?, |f| decode_slot(f.nested()?))?,
     };
     f.finish()?;
+    if member.slots.is_empty() {
+        return Err(FormatError::Malformed);
+    }
     Ok(member)
 }
 
@@ -605,7 +618,7 @@ mod tests {
     fn shared() -> (SlotPayload, SlotPayload, Config) {
         let (owner, cfg) = vault();
         let other = payload(&owner.root);
-        let cfg = add_member(&cfg, &owner, recipient(&other.identity, &owner.root));
+        let cfg = add_member(&cfg, &owner, recipient(&other.identity, &owner.root)).unwrap();
         (owner, other, cfg)
     }
 
@@ -677,7 +690,7 @@ mod tests {
             unreachable!()
         };
         params.t = 2;
-        cfg.members[0].slot = slot;
+        cfg.members[0].slots = vec![slot];
         assert_eq!(
             Config::decode(&cfg.encode()).err(),
             Some(FormatError::WeakKdfParams)
@@ -699,7 +712,7 @@ mod tests {
         let (owner, cfg) = vault();
         let outsider = payload(&owner.root);
         let me = recipient(&outsider.identity, &owner.root);
-        let next = add_member(&cfg, &outsider, me);
+        let next = add_member(&cfg, &outsider, me).unwrap();
         assert_eq!(verify_successor(&cfg, &next), Err(FormatError::NotAMember));
     }
 
@@ -863,7 +876,7 @@ mod tests {
     fn rotation_keeps_old_data_readable() {
         let (owner, c0) = vault();
         let (c1, r1) = rotate(&c0, &owner, &[]).unwrap();
-        let owner1 = open_recipient_slot(SUITE, &owner.identity, &c1.members[0].slot).unwrap();
+        let owner1 = open_recipient_slot(SUITE, &owner.identity, &c1.members[0].slots[0]).unwrap();
         assert_eq!(owner1.root.expose(), r1.expose());
         let (c2, r2) = rotate(&c1, &owner1, &[]).unwrap();
         assert_eq!(c2.epoch_root(&r2, 2).unwrap().expose(), r2.expose());
@@ -884,10 +897,11 @@ mod tests {
             p: 1,
             salt: [0; 16],
         };
-        base.members[0].slot = seal_password_slot(SUITE, "pw", None, params, &owner).unwrap();
+        base.members[0].slots =
+            vec![seal_password_slot(SUITE, "pw", None, params, &owner).unwrap()];
         let (next, root) = rotate(&base, &other, &[]).unwrap();
         let opened =
-            crate::slots::open_password_slot(SUITE, "pw", None, &next.members[0].slot).unwrap();
+            crate::slots::open_password_slot(SUITE, "pw", None, &next.members[0].slots[0]).unwrap();
         assert_eq!(opened.root.expose(), root.expose());
     }
 
@@ -898,7 +912,7 @@ mod tests {
         assert_eq!(verify_successor(&cfg, &next), Ok(()));
         assert_eq!(next.members.len(), 1);
         assert_eq!(
-            open_recipient_slot(SUITE, &other.identity, &next.members[0].slot).err(),
+            open_recipient_slot(SUITE, &other.identity, &next.members[0].slots[0]).err(),
             Some(FormatError::AuthFailed)
         );
         assert_eq!(next.open(&other).err(), Some(FormatError::NotAMember));
@@ -951,5 +965,152 @@ mod tests {
         let (owner, mut cfg) = vault();
         cfg.mac[0] ^= 1;
         assert_eq!(cfg.open(&owner), Err(FormatError::AuthFailed));
+    }
+
+    /// Applies `change` to a valid rotation and signs the result again.
+    fn changed_rotation(change: impl Fn(&mut Config)) -> Result<(), FormatError> {
+        let (owner, _, c0) = shared();
+        let (c1, r1) = rotate(&c0, &owner, &[]).unwrap();
+        let owner = SlotPayload {
+            root: r1,
+            identity: owner.identity,
+        };
+        let (mut c2, r2) = rotate(&c1, &owner, &[]).unwrap();
+        change(&mut c2);
+        verify_successor(&c1, &c2.seal(&owner.identity, &r2))
+    }
+
+    /// The same for a change that keeps the epoch.
+    fn changed_addition(change: impl Fn(&mut Config)) -> Result<(), FormatError> {
+        let (owner, cfg) = vault();
+        let new = recipient(&Identity::generate(), &owner.root);
+        let mut next = add_member(&cfg, &owner, new).unwrap();
+        change(&mut next);
+        verify_successor(&cfg, &next.seal(&owner.identity, &owner.root))
+    }
+
+    #[test]
+    fn successor_rules_are_enforced() {
+        const INVALID: Result<(), FormatError> = Err(FormatError::InvalidSuccessor);
+        assert_eq!(changed_rotation(|_| {}), Ok(()));
+        assert_eq!(changed_rotation(|c| c.format_version += 1), INVALID);
+        assert_eq!(changed_rotation(|c| c.vault_id[0] ^= 1), INVALID);
+        assert_eq!(changed_rotation(|c| c.suite_id = 2), INVALID);
+        assert_eq!(changed_rotation(|c| c.shorten_threshold += 1), INVALID);
+        assert_eq!(changed_rotation(|c| c.padding = true), INVALID);
+        assert_eq!(changed_rotation(|c| c.seq += 1), INVALID);
+        assert_eq!(changed_rotation(|c| c.epoch += 1), INVALID);
+        let extra_root = |c: &mut Config| c.wrapped_prev_roots.push(vec![]);
+        assert_eq!(changed_rotation(extra_root), INVALID);
+        assert_eq!(
+            changed_rotation(|c| c.wrapped_prev_roots[0][0] ^= 1),
+            INVALID
+        );
+        let drop_signer = |c: &mut Config| drop(c.members.remove(0));
+        assert_eq!(changed_rotation(drop_signer), Err(FormatError::NotAMember));
+
+        assert_eq!(changed_addition(|_| {}), Ok(()));
+        assert_eq!(changed_addition(extra_root), INVALID);
+        assert_eq!(changed_addition(|c| c.wrapped_name_key[0] ^= 1), INVALID);
+    }
+
+    #[test]
+    fn open_checks_signature_even_if_the_mac_is_valid() {
+        let (owner, mut cfg) = vault();
+        cfg.signature[0] ^= 1;
+        cfg.mac = cfg.keyed_mac(&owner.root).finalize().into_bytes().into();
+        assert_eq!(cfg.open(&owner), Err(FormatError::BadSignature));
+    }
+
+    #[test]
+    fn open_requires_own_kem_key() {
+        let (owner, mut cfg) = vault();
+        cfg.members[0].kem_public = Identity::generate().kem.public_key();
+        let cfg = cfg.seal(&owner.identity, &owner.root);
+        assert_eq!(cfg.open(&owner), Err(FormatError::NotAMember));
+    }
+
+    #[test]
+    fn advance_requires_the_accepted_configuration() {
+        let (owner, c0) = vault();
+        let (c1, _) = rotate(&c0, &owner, &[]).unwrap();
+        assert_eq!(
+            advance(&DeviceState::of(&c1), &c0, &c1),
+            Err(FormatError::InvalidSuccessor)
+        );
+    }
+
+    #[test]
+    fn file_must_match_suite_and_known_epoch() {
+        let (owner, cfg) = vault();
+        let (h, sig) = signed_header(&owner, 1);
+        assert_eq!(verify_file(&cfg, &h, &sig), Err(FormatError::EpochRollback));
+        let (mut h, _) = signed_header(&owner, 0);
+        h.suite = Suite::XChaCha20Poly1305;
+        let sig = sign_header(&h, &owner.identity.signing);
+        assert_eq!(
+            verify_file(&cfg, &h, &sig),
+            Err(FormatError::UnknownSuite(2))
+        );
+    }
+
+    #[test]
+    fn rotation_rejects_bad_removals() {
+        let (owner, _, cfg) = shared();
+        assert_eq!(
+            rotate(&cfg, &owner, &[id(&owner)]).err(),
+            Some(FormatError::InvalidSuccessor)
+        );
+        // A revocation that removes nobody must not look successful.
+        assert_eq!(
+            rotate(&cfg, &owner, &[[0; 32]]).err(),
+            Some(FormatError::NotAMember)
+        );
+    }
+
+    #[test]
+    fn member_cannot_be_added_twice() {
+        let (owner, other, cfg) = shared();
+        let again = recipient(&other.identity, &owner.root);
+        assert_eq!(
+            add_member(&cfg, &owner, again).err(),
+            Some(FormatError::InvalidSuccessor)
+        );
+    }
+
+    #[test]
+    fn member_without_slots_rejected_on_decode() {
+        let (_, mut cfg) = vault();
+        cfg.members[0].slots.clear();
+        assert_eq!(
+            Config::decode(&cfg.encode()).err(),
+            Some(FormatError::Malformed)
+        );
+    }
+
+    /// All ways one person opens the storage belong to one member, so they are
+    /// rotated and revoked together.
+    #[test]
+    fn slots_of_one_member_share_their_fate() {
+        use crate::slots::{open_recovery_slot, seal_recovery_slot};
+        let (owner, other, mut cfg) = shared();
+        let key = Secret::random();
+        cfg.members[1]
+            .slots
+            .push(seal_recovery_slot(SUITE, &key, &other));
+        let cfg = cfg.seal(&owner.identity, &owner.root);
+
+        let (kept, root) = rotate(&cfg, &owner, &[]).unwrap();
+        let slots = &kept.members[1].slots;
+        let by_key = open_recovery_slot(SUITE, &key, &slots[1]).unwrap();
+        assert_eq!(by_key.root.expose(), root.expose());
+        let by_identity = open_recipient_slot(SUITE, &other.identity, &slots[0]).unwrap();
+        assert_eq!(by_identity.root.expose(), root.expose());
+
+        let (revoked, _) = rotate(&cfg, &owner, &[id(&other)]).unwrap();
+        for slot in revoked.members.iter().flat_map(|m| &m.slots) {
+            assert!(open_recovery_slot(SUITE, &key, slot).is_err());
+            assert!(open_recipient_slot(SUITE, &other.identity, slot).is_err());
+        }
     }
 }

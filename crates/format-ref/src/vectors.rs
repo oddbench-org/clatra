@@ -337,7 +337,12 @@ fn configs() -> Vec<Value> {
             let root = &payload.root;
             Member {
                 verifying_key: payload.identity.signing.verifying_key(),
-                slot: seal_recipient_slot_with(suite, &kem_public, root, &mut |b| rng.fill(b)),
+                slots: vec![seal_recipient_slot_with(
+                    suite,
+                    &kem_public,
+                    root,
+                    &mut |b| rng.fill(b),
+                )],
                 kem_public,
             }
         };
