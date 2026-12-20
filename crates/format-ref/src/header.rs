@@ -113,11 +113,6 @@ pub struct VerifyingKey {
 }
 
 impl VerifyingKey {
-    /// SHA-256 of [`VerifyingKey::encode`].
-    pub fn id(&self) -> [u8; 32] {
-        Sha256::digest(self.encode()).into()
-    }
-
     pub fn encode(&self) -> Vec<u8> {
         [&self.ml_dsa.encode()[..], self.ed25519.as_bytes()].concat()
     }
@@ -177,7 +172,7 @@ pub struct FileHeader {
     pub meta_enc: Vec<u8>,
     pub wrapped_file_key: Vec<u8>,
     pub merkle_root: [u8; 32],
-    /// [`VerifyingKey::id`] of the member who signed the header.
+    /// Id of the member who signed the header, see [`crate::slots::member_id`].
     pub signer: [u8; 32],
 }
 
@@ -224,10 +219,9 @@ pub fn sign_header(h: &FileHeader, sk: &SigningKey) -> Vec<u8> {
     sk.sign(LABEL_SIGN_FILE, &h.encode())
 }
 
+/// Checks the signature only. [`crate::config::verify_file`] also finds the key
+/// by the `signer` field.
 pub fn verify_header(h: &FileHeader, sig: &[u8], vk: &VerifyingKey) -> Result<(), FormatError> {
-    if h.signer != vk.id() {
-        return Err(FormatError::BadSignature);
-    }
     vk.verify(LABEL_SIGN_FILE, &h.encode(), sig)
 }
 
@@ -325,7 +319,7 @@ mod tests {
 
     const SUITE: Suite = Suite::Aes256Gcm;
 
-    fn header(signer: &VerifyingKey) -> FileHeader {
+    fn header() -> FileHeader {
         FileHeader {
             suite: SUITE,
             epoch: 0,
@@ -338,7 +332,7 @@ mod tests {
             meta_enc: vec![4; 8],
             wrapped_file_key: vec![5; 60],
             merkle_root: merkle_root(&[]),
-            signer: signer.id(),
+            signer: [6; 32],
         }
     }
 
@@ -354,7 +348,7 @@ mod tests {
         let empty: [u8; 32] = Sha256::digest(b"").into();
         assert_eq!(merkle_root(&[]), empty);
         let (sk, vk) = SigningKey::generate();
-        let h = header(&vk);
+        let h = header();
         assert_eq!(verify_header(&h, &sign_header(&h, &sk), &vk), Ok(()));
         assert_eq!(check_length(&h, 0), Ok(()));
     }
@@ -389,16 +383,14 @@ mod tests {
 
     #[test]
     fn truncation_detected() {
-        let (_, vk) = SigningKey::generate();
-        let mut h = header(&vk);
+        let mut h = header();
         h.plain_len = 65_536;
         assert_eq!(check_length(&h, 0), Err(FormatError::Truncated));
     }
 
     #[test]
     fn boundary_exact() {
-        let (_, vk) = SigningKey::generate();
-        let mut h = header(&vk);
+        let mut h = header();
         h.plain_len = 65_536;
         assert_eq!(check_length(&h, 1), Ok(()));
         assert_eq!(check_length(&h, 2), Err(FormatError::Truncated));
@@ -409,7 +401,7 @@ mod tests {
     #[test]
     fn hybrid_needs_both() {
         let (sk, vk) = SigningKey::generate();
-        let h = header(&vk);
+        let h = header();
         let sig = sign_header(&h, &sk);
         assert_eq!(sig.len(), SIGNATURE_LEN);
         for i in [0, SIGNATURE_LEN - 64] {
@@ -426,7 +418,7 @@ mod tests {
     #[test]
     fn rename_changes_signature() {
         let (sk, vk) = SigningKey::generate();
-        let mut h = header(&vk);
+        let mut h = header();
         let sig = sign_header(&h, &sk);
         h.enc_name_hash[0] ^= 1;
         assert_eq!(verify_header(&h, &sig, &vk), Err(FormatError::BadSignature));
@@ -435,25 +427,15 @@ mod tests {
     #[test]
     fn rollback_field() {
         let (sk, vk) = SigningKey::generate();
-        let mut h = header(&vk);
+        let mut h = header();
         let sig = sign_header(&h, &sk);
         h.version = 2;
         assert_eq!(verify_header(&h, &sig, &vk), Err(FormatError::BadSignature));
     }
 
     #[test]
-    fn signer_field_must_match_key() {
-        let (sk, vk) = SigningKey::generate();
-        let mut h = header(&vk);
-        h.signer = [0; 32];
-        let sig = sign_header(&h, &sk);
-        assert_eq!(verify_header(&h, &sig, &vk), Err(FormatError::BadSignature));
-    }
-
-    #[test]
     fn header_encoding_roundtrip() {
-        let (_, vk) = SigningKey::generate();
-        let h = header(&vk);
+        let h = header();
         assert_eq!(FileHeader::decode(&h.encode()), Ok(h));
     }
 

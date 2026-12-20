@@ -11,7 +11,7 @@ use crate::{
     names::SHORTEN_THRESHOLD,
     slots::{
         Argon2Params, Identity, KemPublicKey, SealedRoot, Slot, SlotPayload, fingerprint,
-        seal_recipient_slot, seal_root,
+        member_id, seal_recipient_slot, seal_root,
     },
     types::{Entropy, FormatError, Secret, Suite, fill_random},
 };
@@ -48,7 +48,7 @@ impl Member {
     }
 
     pub fn id(&self) -> [u8; 32] {
-        self.verifying_key.id()
+        member_id(&self.verifying_key, &self.kem_public)
     }
 
     fn matches(&self, identity: &Identity) -> bool {
@@ -233,7 +233,7 @@ impl Config {
     }
 
     fn seal(mut self, identity: &Identity, root: &Secret<32>) -> Config {
-        self.signer = identity.signing.verifying_key().id();
+        self.signer = identity.id();
         let message = cbor::encode(self.signed_fields());
         self.signature = identity.signing.sign(LABEL_SIGN_CONFIG, &message);
         self.mac = self.keyed_mac(root).finalize().into_bytes().into();
@@ -302,7 +302,7 @@ pub(crate) fn rotate_with(
     remove: &[[u8; 32]],
     rng: Entropy<'_>,
 ) -> Result<(Config, Secret<32>), FormatError> {
-    if remove.contains(&signer.identity.signing.verifying_key().id()) {
+    if remove.contains(&signer.identity.id()) {
         return Err(FormatError::InvalidSuccessor);
     }
     for id in remove {
@@ -368,16 +368,6 @@ pub fn verify_successor(prev: &Config, next: &Config) -> Result<(), FormatError>
     next.verify_signature(&prev.member(&next.signer)?.verifying_key)?;
     next.member(&next.signer)?;
 
-    // New roots are sealed to this key, so replacing it would hand the storage
-    // to someone else. A new key means a new member.
-    let kem_keys_kept = prev.members.iter().all(|old| {
-        next.member(&old.id())
-            .map_or(true, |new| new.kem_public == old.kem_public)
-    });
-    if !kem_keys_kept {
-        return Err(FormatError::InvalidSuccessor);
-    }
-
     let epoch_valid = if next.epoch == prev.epoch {
         // Removing a member is only meaningful together with a new root.
         next.wrapped_prev_roots == prev.wrapped_prev_roots
@@ -385,6 +375,8 @@ pub fn verify_successor(prev: &Config, next: &Config) -> Result<(), FormatError>
             && prev.members.iter().all(|m| next.member(&m.id()).is_ok())
     } else {
         prev.epoch.checked_add(1) == Some(next.epoch)
+            // New members join in a separate version, where they are visible.
+            && next.members.iter().all(|m| prev.member(&m.id()).is_ok())
             && next.wrapped_prev_roots.len() == prev.wrapped_prev_roots.len() + 1
             && next
                 .wrapped_prev_roots
@@ -623,7 +615,7 @@ mod tests {
     }
 
     fn id(p: &SlotPayload) -> [u8; 32] {
-        p.identity.signing.verifying_key().id()
+        p.identity.id()
     }
 
     fn signed_header(p: &SlotPayload, epoch: u32) -> (FileHeader, Vec<u8>) {
@@ -1134,5 +1126,45 @@ mod tests {
             assert!(open_recovery_slot(SUITE, &key, slot).is_err());
             assert!(open_recipient_slot(SUITE, &mallory.identity, slot).is_err());
         }
+    }
+
+    /// Removing a member and adding them back with another KEM key must not
+    /// pass for the same member, or the attacker keeps receiving new roots.
+    #[test]
+    fn same_signing_key_with_another_kem_key_is_another_member() {
+        let (owner, mallory, cfg) = shared();
+        let (removed, root) = rotate(&cfg, &mallory, &[id(&owner)]).unwrap();
+        let mallory = SlotPayload {
+            root,
+            identity: mallory.identity,
+        };
+        let vk = owner.identity.signing.verifying_key();
+        let kem = mallory.identity.kem.public_key();
+        let fake = Member::recipient(SUITE, vk, kem, &mallory.root);
+        let back = add_member(&removed, &mallory, fake).unwrap();
+        assert_ne!(back.members[1].id(), id(&owner));
+        let (h, sig) = signed_header(&owner, 0);
+        assert_eq!(verify_file(&cfg, &h, &sig), Ok(()));
+        assert_eq!(verify_file(&back, &h, &sig), Err(FormatError::NotAMember));
+    }
+
+    #[test]
+    fn rotation_cannot_add_members() {
+        let (owner, cfg) = vault();
+        let (mut next, root) = rotate(&cfg, &owner, &[]).unwrap();
+        next.members.push(recipient(&Identity::generate(), &root));
+        assert_eq!(
+            verify_successor(&cfg, &next.seal(&owner.identity, &root)),
+            Err(FormatError::InvalidSuccessor)
+        );
+    }
+
+    #[test]
+    fn file_signed_with_another_members_key_rejected() {
+        let (owner, other, cfg) = shared();
+        let (mut h, _) = signed_header(&other, 0);
+        h.signer = id(&owner);
+        let sig = sign_header(&h, &other.identity.signing);
+        assert_eq!(verify_file(&cfg, &h, &sig), Err(FormatError::BadSignature));
     }
 }

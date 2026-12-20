@@ -221,7 +221,7 @@ fn headers() -> Vec<Value> {
             meta_enc,
             wrapped_file_key: wrapped,
             merkle_root: merkle_root(&[leaf_hash(b"0"), leaf_hash(b"1")]),
-            signer: signing.verifying_key().id(),
+            signer: Identity::from_seed(&Secret::from_bytes(identity)).id(),
         };
         out.push(vector(
             format!("header-{label}"),

@@ -23,6 +23,7 @@ const LABEL_PASSWORD: &str = "clatra/v1/slot-password";
 const LABEL_RECOVERY: &str = "clatra/v1/slot-recovery";
 const LABEL_KEYFILE: &str = "clatra/v1/slot-keyfile";
 const LABEL_ROOT: &str = "clatra/v1/slot-root";
+const LABEL_MEMBER: &str = "clatra/v1/member";
 const LABEL_FINGERPRINT: &str = "clatra/v1/fingerprint";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +105,10 @@ impl Identity {
             signing: SigningKey::from_seed(&Secret::from_bytes(*signing)),
             kem: KemSecretKey((*kem).into()),
         }
+    }
+
+    pub fn id(&self) -> [u8; 32] {
+        member_id(&self.signing.verifying_key(), &self.kem.public_key())
     }
 
     pub fn seed(&self) -> Secret<96> {
@@ -307,6 +312,17 @@ pub fn open_recipient_slot(
         root: open_root(suite, &identity.kem, root)?,
         identity: Identity::from_seed(&identity.seed()),
     })
+}
+
+/// Identifies a member by both public keys, so that nobody can keep an id while
+/// replacing one of the keys behind it.
+pub fn member_id(vk: &VerifyingKey, kem: &KemPublicKey) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(LABEL_MEMBER)
+        .chain_update(vk.encode())
+        .chain_update(kem.encode())
+        .finalize()
+        .into()
 }
 
 /// Eight groups of four base32 characters (160 bits) for comparison by people.
