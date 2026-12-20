@@ -1113,4 +1113,26 @@ mod tests {
             assert!(open_recipient_slot(SUITE, &other.identity, slot).is_err());
         }
     }
+
+    /// A slot planted in someone else's entry gives nothing after revocation:
+    /// roots are sealed to the key of the entry, not to the key in the slot.
+    #[test]
+    fn slot_planted_in_another_entry_does_not_survive_revocation() {
+        use crate::slots::{open_recovery_slot, seal_recovery_slot};
+        let (owner, mallory, cfg) = shared();
+        let key = Secret::random();
+        let mut planted = cfg.clone();
+        let slot = seal_recovery_slot(SUITE, &key, &mallory);
+        assert!(open_recovery_slot(SUITE, &key, &slot).is_ok());
+        planted.members[0].slots.push(slot);
+        let planted = seal_successor(&cfg, planted, &mallory);
+        assert_eq!(verify_successor(&cfg, &planted), Ok(()));
+
+        let (next, _) = rotate(&planted, &owner, &[id(&mallory)]).unwrap();
+        assert_eq!(next.members[0].slots.len(), 2);
+        for slot in &next.members[0].slots {
+            assert!(open_recovery_slot(SUITE, &key, slot).is_err());
+            assert!(open_recipient_slot(SUITE, &mallory.identity, slot).is_err());
+        }
+    }
 }
