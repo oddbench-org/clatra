@@ -2,10 +2,14 @@
 //! loses nothing. The crate knows no keys: it moves sealed bytes.
 #![forbid(unsafe_code)]
 
+mod change;
 pub mod disk;
+mod journal;
 pub mod layout;
 mod store;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+pub use change::{Changes, Outcome, Place, Signed, Update, Via};
+pub use journal::Error;
 pub use store::{BlockFile, Listing, MAX_CONFIG_LEN, MAX_ENTRY_LEN, Store};

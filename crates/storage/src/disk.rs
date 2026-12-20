@@ -45,6 +45,48 @@ pub trait Disk {
     fn sync_dir(&self, path: &str) -> io::Result<()>;
 }
 
+impl<D: Disk + ?Sized> Disk for &D {
+    fn read(&self, path: &str, limit: u64) -> io::Result<Vec<u8>> {
+        (**self).read(path, limit)
+    }
+    fn read_at(&self, path: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        (**self).read_at(path, offset, len)
+    }
+    fn len(&self, path: &str) -> io::Result<u64> {
+        (**self).len(path)
+    }
+    fn list(&self, dir: &str) -> io::Result<Vec<(String, NodeKind)>> {
+        (**self).list(dir)
+    }
+    fn create_dir(&self, path: &str) -> io::Result<()> {
+        (**self).create_dir(path)
+    }
+    fn create(&self, path: &str, content: &[u8]) -> io::Result<()> {
+        (**self).create(path, content)
+    }
+    fn write_at(&self, path: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        (**self).write_at(path, offset, bytes)
+    }
+    fn set_len(&self, path: &str, len: u64) -> io::Result<()> {
+        (**self).set_len(path, len)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        (**self).rename(from, to)
+    }
+    fn remove_file(&self, path: &str) -> io::Result<()> {
+        (**self).remove_file(path)
+    }
+    fn remove_dir(&self, path: &str) -> io::Result<()> {
+        (**self).remove_dir(path)
+    }
+    fn sync(&self, path: &str) -> io::Result<()> {
+        (**self).sync(path)
+    }
+    fn sync_dir(&self, path: &str) -> io::Result<()> {
+        (**self).sync_dir(path)
+    }
+}
+
 /// Splits a path, refusing one that could leave the tree.
 pub(crate) fn components(path: &str) -> io::Result<Vec<&str>> {
     if path.is_empty() {

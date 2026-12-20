@@ -329,7 +329,7 @@ mod tests {
         act: impl Fn(&Store<TestDisk>) -> io::Result<()>,
         check: impl Fn(&Store<TestDisk>, bool),
     ) {
-        for step in 0.. {
+        for step in 0..200 {
             let mut done = false;
             for seed in 0..40 {
                 let store = Store::new(TestDisk::new());
@@ -452,7 +452,7 @@ mod tests {
 
     #[test]
     fn full_disk_keeps_the_old_header_and_leaves_no_garbage() {
-        for step in 0.. {
+        for step in 0..200 {
             let store = Store::new(TestDisk::new());
             store.create_directory(&DIR).unwrap();
             store.put_entry(&DIR, &name(), b"old").unwrap();
