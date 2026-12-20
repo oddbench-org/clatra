@@ -1,12 +1,15 @@
 //! Storage configuration: members, epochs and the signed version chain.
 
+use std::ops::RangeInclusive;
+
 use ciborium::Value;
 use hkdf::hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::{
+    aead::sealed_len,
     cbor::{self, Fields},
-    header::{FileHeader, VerifyingKey, verify_header},
+    header::{FileHeader, SIGNATURE_LEN, VerifyingKey, verify_header},
     keys::{derive_epoch_keys, unwrap_secret, wrap_key_with},
     names::SHORTEN_THRESHOLD,
     slots::{
@@ -17,6 +20,10 @@ use crate::{
 };
 
 pub const FORMAT_VERSION: u16 = 1;
+
+/// Between the length of a shortened name and what common file systems allow
+/// for a name with an extension.
+pub const THRESHOLD_RANGE: RangeInclusive<u16> = 43..=250;
 
 const LABEL_SIGN_CONFIG: &str = "clatra/v1/sign-config";
 const LABEL_NAME_KEY: &str = "clatra/v1/name-key";
@@ -99,7 +106,7 @@ impl Config {
         }
         let vault_id = f.array()?;
         let suite_id = f.int()?;
-        Suite::from_id(suite_id)?;
+        let suite = Suite::from_id(suite_id)?;
         let cfg = Config {
             format_version,
             vault_id,
@@ -120,10 +127,23 @@ impl Config {
         let mut ids: Vec<_> = cfg.members.iter().map(Member::id).collect();
         ids.sort_unstable();
         ids.dedup();
-        if ids.len() != cfg.members.len() {
+        if ids.len() != cfg.members.len() || !cfg.has_valid_shape(suite) {
             return Err(FormatError::Malformed);
         }
         Ok(cfg)
+    }
+
+    /// Checks lengths and numbers that do not need any key.
+    fn has_valid_shape(&self, suite: Suite) -> bool {
+        let roots = &self.wrapped_prev_roots;
+        let slots = self.members.iter().flat_map(|m| &m.slots);
+        self.signature.len() == SIGNATURE_LEN
+            && self.prev_hash.is_none() == (self.seq == 0)
+            && THRESHOLD_RANGE.contains(&self.shorten_threshold)
+            && roots.len() as u64 == u64::from(self.epoch)
+            && roots.iter().all(|r| r.len() == sealed_len(suite, 32))
+            && self.wrapped_name_key.len() == sealed_len(suite, 64)
+            && slots.into_iter().all(|s| s.has_valid_shape(suite))
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -232,7 +252,7 @@ impl Config {
             .chain_update(&self.signature)
     }
 
-    fn seal(mut self, identity: &Identity, root: &Secret<32>) -> Config {
+    pub(crate) fn seal(mut self, identity: &Identity, root: &Secret<32>) -> Config {
         self.signer = identity.id();
         let message = cbor::encode(self.signed_fields());
         self.signature = identity.signing.sign(LABEL_SIGN_CONFIG, &message);
@@ -264,7 +284,7 @@ pub(crate) fn create_vault_with(
         epoch: 0,
         seq: 0,
         prev_hash: None,
-        shorten_threshold: SHORTEN_THRESHOLD as u16,
+        shorten_threshold: SHORTEN_THRESHOLD,
         padding: false,
         members: vec![first],
         wrapped_prev_roots: Vec::new(),
@@ -1166,5 +1186,56 @@ mod tests {
         h.signer = id(&owner);
         let sig = sign_header(&h, &other.identity.signing);
         assert_eq!(verify_file(&cfg, &h, &sig), Err(FormatError::BadSignature));
+    }
+
+    /// What `decode` says about a valid rotated configuration after `change`.
+    fn decode_changed(change: impl Fn(&mut Config)) -> Option<FormatError> {
+        let (owner, cfg) = vault();
+        let (mut cfg, _) = rotate(&cfg, &owner, &[]).unwrap();
+        change(&mut cfg);
+        Config::decode(&cfg.encode()).err()
+    }
+
+    #[test]
+    fn decode_rejects_impossible_fields() {
+        const MALFORMED: Option<FormatError> = Some(FormatError::Malformed);
+        assert_eq!(decode_changed(|_| {}), None);
+        assert_eq!(decode_changed(|c| c.signature.truncate(1)), MALFORMED);
+        assert_eq!(decode_changed(|c| c.prev_hash = None), MALFORMED);
+        assert_eq!(decode_changed(|c| c.seq = 0), MALFORMED);
+        assert_eq!(decode_changed(|c| c.epoch = 2), MALFORMED);
+        assert_eq!(decode_changed(|c| c.shorten_threshold = 42), MALFORMED);
+        assert_eq!(decode_changed(|c| c.shorten_threshold = 251), MALFORMED);
+        assert_eq!(decode_changed(|c| c.shorten_threshold = 43), None);
+        assert_eq!(decode_changed(|c| c.shorten_threshold = 250), None);
+        assert_eq!(decode_changed(|c| c.wrapped_name_key.push(0)), MALFORMED);
+        assert_eq!(
+            decode_changed(|c| c.wrapped_prev_roots[0].push(0)),
+            MALFORMED
+        );
+    }
+
+    #[test]
+    fn decode_rejects_slots_of_wrong_length() {
+        use crate::slots::seal_recovery_slot;
+        let (owner, mut cfg) = vault();
+        let good = seal_recovery_slot(SUITE, &Secret::random(), &owner);
+        let changes: [fn(&mut Vec<u8>, &mut SealedRoot); 3] = [
+            |identity, _| identity.push(0),
+            |_, root| root.kem_ct.push(0),
+            |_, root| root.wrapped.push(0),
+        ];
+        for change in changes {
+            let mut slot = good.clone();
+            let Slot::Recovery { wrapped, root } = &mut slot else {
+                unreachable!()
+            };
+            change(wrapped, root);
+            cfg.members[0].slots = vec![slot];
+            assert_eq!(
+                Config::decode(&cfg.encode()).err(),
+                Some(FormatError::Malformed)
+            );
+        }
     }
 }

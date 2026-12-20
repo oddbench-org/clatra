@@ -11,13 +11,13 @@ use sha2::{Digest, Sha256};
 use crate::{
     blocks::{BLOCK_SIZE, seal_block_with},
     cbor,
-    config::{Member, create_vault_with, encode_slot, rotate_with},
+    config::{Config, Member, create_vault_with, encode_slot, rotate_with, verify_successor},
     header::{
         FileHeader, FileMeta, leaf_hash, merkle_root, seal_meta_with, sign_header,
         wrap_file_key_with,
     },
     keys::{derive_epoch_keys, wrap_key_with},
-    names::{encrypt_name, shorten},
+    names::{SHORTEN_THRESHOLD, encrypt_name, shorten},
     slots::{
         Argon2Params, Identity, Slot, SlotPayload, fingerprint, seal_keyfile_slot_with,
         seal_password_slot_with, seal_recipient_slot_with, seal_recovery_slot_with,
@@ -80,6 +80,7 @@ pub fn generate() -> BTreeMap<&'static str, String> {
         ("header.json", headers()),
         ("slots.json", slots()),
         ("config.json", configs()),
+        ("invalid.json", invalid()),
     ];
     files
         .into_iter()
@@ -147,9 +148,10 @@ fn names() -> Vec<Value> {
             json!({
                 "name_key": hex(&name_key), "parent_dir_id": hex(&dir),
                 "name_utf8": hex(name.as_bytes()),
+                "threshold": SHORTEN_THRESHOLD,
             }),
             json!({
-                "normalized": normalized, "shortened": shorten(&encrypted),
+                "normalized": normalized, "shortened": shorten(&encrypted, SHORTEN_THRESHOLD),
                 "encrypted": encrypted,
             }),
         )
@@ -374,6 +376,115 @@ fn configs() -> Vec<Value> {
                 "config": hex(&rotated.encode()), "hash": hex(&rotated.hash()),
                 "root": hex(new_root.expose()),
             }),
+        ));
+    }
+    out
+}
+
+/// Inputs every implementation must reject, and with which error.
+fn invalid() -> Vec<Value> {
+    let suite = Suite::Aes256Gcm;
+    let (_, _, payload) = payload();
+    let mut rng = Recorder::new("invalid");
+    let kem_public = payload.identity.kem.public_key();
+    let slot = seal_recipient_slot_with(suite, &kem_public, &payload.root, &mut |b| rng.fill(b));
+    let first = Member {
+        verifying_key: payload.identity.signing.verifying_key(),
+        kem_public,
+        slots: vec![slot],
+    };
+    let created = create_vault_with(suite, first, &payload, &mut |b| rng.fill(b));
+    let (rotated, root) =
+        rotate_with(&created, &payload, &[], &mut |b| rng.fill(b)).expect("the signer is a member");
+    let password_slot = |t: u32, m_kib: u32| {
+        let params = Argon2Params {
+            m_kib,
+            t,
+            p: 1,
+            salt: [0; 16],
+        };
+        let Slot::Recipient { root } = created.members[0].slots[0].clone() else {
+            unreachable!("created above");
+        };
+        vec![Slot::Password {
+            params,
+            wrapped: vec![0; 12 + 96 + 16],
+            root,
+        }]
+    };
+    let mut out = Vec::new();
+
+    let canonical = rotated.encode();
+    let mut trailing = canonical.clone();
+    trailing.push(0);
+    // The same version number in two bytes instead of one.
+    let long_integer = [&canonical[..1], &[0x18, 0x01], &canonical[2..]].concat();
+    let mut decode = |name: &str, bytes: &[u8]| {
+        let error = Config::decode(bytes).expect_err(name);
+        out.push(vector(
+            format!("decode-config-{name}"),
+            json!({ "operation": "decode_config", "config": hex(bytes) }),
+            json!({ "error": format!("{error:?}") }),
+        ));
+    };
+    decode("truncated", &canonical[..canonical.len() - 1]);
+    decode("trailing-byte", &trailing);
+    decode("long-integer", &long_integer);
+    type Change<'a> = (&'a str, &'a dyn Fn(&mut Config));
+    let changes: [Change; 13] = [
+        ("unknown-version", &|c| c.format_version = 2),
+        ("unknown-suite", &|c| c.suite_id = 3),
+        ("weak-kdf-passes", &|c| {
+            c.members[0].slots = password_slot(2, 65_536)
+        }),
+        ("weak-kdf-memory", &|c| {
+            c.members[0].slots = password_slot(3, 65_535)
+        }),
+        ("excessive-kdf-memory", &|c| {
+            c.members[0].slots = password_slot(3, u32::MAX)
+        }),
+        ("duplicate-member", &|c| {
+            c.members.push(c.members[0].clone())
+        }),
+        ("no-slots", &|c| c.members[0].slots.clear()),
+        ("short-signature", &|c| c.signature.truncate(1)),
+        ("missing-previous-hash", &|c| c.prev_hash = None),
+        ("previous-hash-in-first", &|c| c.seq = 0),
+        ("wrong-root-count", &|c| c.wrapped_prev_roots.clear()),
+        ("low-threshold", &|c| c.shorten_threshold = 42),
+        ("high-threshold", &|c| c.shorten_threshold = 251),
+    ];
+    for (name, change) in changes {
+        let mut cfg = rotated.clone();
+        change(&mut cfg);
+        decode(name, &cfg.encode());
+    }
+
+    let mut unsigned = rotated.clone();
+    unsigned.signature[0] ^= 1;
+    let resealed = |change: &dyn Fn(&mut Config)| {
+        let mut cfg = rotated.clone();
+        change(&mut cfg);
+        cfg.seal(&payload.identity, &root)
+    };
+    let stranger = Identity::from_seed(&Secret::from_bytes(fixed("stranger")));
+    let successors = [
+        ("bad-signature", unsigned),
+        ("unknown-signer", rotated.clone().seal(&stranger, &root)),
+        ("other-ancestor", resealed(&|c| c.prev_hash = Some([0; 32]))),
+        ("skipped-version", resealed(&|c| c.seq += 1)),
+        ("changed-padding", resealed(&|c| c.padding = true)),
+        ("changed-threshold", resealed(&|c| c.shorten_threshold += 1)),
+    ];
+    for (name, next) in successors {
+        let error = verify_successor(&created, &next).expect_err(name);
+        out.push(vector(
+            format!("successor-{name}"),
+            json!({
+                "operation": "verify_successor",
+                "previous": hex(&created.encode()), "next": hex(&next.encode()),
+            }),
+            json!({ "error": format!("{error:?}") }),
         ));
     }
     out

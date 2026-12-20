@@ -7,9 +7,9 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::types::{FormatError, Secret};
 
-/// Encrypted names longer than this many characters are replaced by a hash.
+/// Default for new storages: longer encrypted names are replaced by a hash.
 /// Provisional until cloud client limits are measured.
-pub const SHORTEN_THRESHOLD: usize = 140;
+pub const SHORTEN_THRESHOLD: u16 = 140;
 
 pub fn encrypt_name(
     name_key: &Secret<64>,
@@ -41,9 +41,10 @@ pub fn decrypt_name(
     Ok(name)
 }
 
-/// Returns the replacement for an encrypted name above [`SHORTEN_THRESHOLD`].
-pub fn shorten(enc: &str) -> Option<String> {
-    (enc.len() > SHORTEN_THRESHOLD).then(|| BASE64URL_NOPAD.encode(&Sha256::digest(enc)))
+/// Returns the replacement for an encrypted name above the threshold, which
+/// comes from the configuration of the storage.
+pub fn shorten(enc: &str, threshold: u16) -> Option<String> {
+    (enc.len() > usize::from(threshold)).then(|| BASE64URL_NOPAD.encode(&Sha256::digest(enc)))
 }
 
 fn seal_name(name_key: &Secret<64>, parent_dir_id: &[u8; 16], name: &str) -> String {
@@ -137,8 +138,9 @@ mod tests {
 
     #[test]
     fn shorten_threshold() {
-        assert_eq!(shorten(&"x".repeat(140)), None);
-        assert_eq!(shorten(&"x".repeat(141)).unwrap().len(), 43);
+        assert_eq!(shorten(&"x".repeat(140), 140), None);
+        assert!(shorten(&"x".repeat(140), 139).is_some());
+        assert_eq!(shorten(&"x".repeat(141), 140).unwrap().len(), 43);
     }
 
     proptest! {

@@ -8,7 +8,8 @@
     "inputs": {
       "name_key": "5a2608f97cdc5b7c0ac9df244301bdc17f95be382fcee4818eacb27eee439948d7d1e05b1163ac7a7561b25fc23d87eecbbc62493b9d1fbb8f54d1a22e56e0d8",
       "name_utf8": "7265706f72742e747874",
-      "parent_dir_id": "d8761a03648177ab4a60342b2d651f96"
+      "parent_dir_id": "d8761a03648177ab4a60342b2d651f96",
+      "threshold": 140
     },
     "name": "ascii"
   },
@@ -21,7 +22,8 @@
     "inputs": {
       "name_key": "5a2608f97cdc5b7c0ac9df244301bdc17f95be382fcee4818eacb27eee439948d7d1e05b1163ac7a7561b25fc23d87eecbbc62493b9d1fbb8f54d1a22e56e0d8",
       "name_utf8": "65cc812e747874",
-      "parent_dir_id": "d8761a03648177ab4a60342b2d651f96"
+      "parent_dir_id": "d8761a03648177ab4a60342b2d651f96",
+      "threshold": 140
     },
     "name": "decomposed"
   },
@@ -34,7 +36,8 @@
     "inputs": {
       "name_key": "5a2608f97cdc5b7c0ac9df244301bdc17f95be382fcee4818eacb27eee439948d7d1e05b1163ac7a7561b25fc23d87eecbbc62493b9d1fbb8f54d1a22e56e0d8",
       "name_utf8": "c3a92e747874",
-      "parent_dir_id": "d8761a03648177ab4a60342b2d651f96"
+      "parent_dir_id": "d8761a03648177ab4a60342b2d651f96",
+      "threshold": 140
     },
     "name": "composed"
   },
@@ -47,7 +50,8 @@
     "inputs": {
       "name_key": "5a2608f97cdc5b7c0ac9df244301bdc17f95be382fcee4818eacb27eee439948d7d1e05b1163ac7a7561b25fc23d87eecbbc62493b9d1fbb8f54d1a22e56e0d8",
       "name_utf8": "d09ed182d187d191d1822e706466",
-      "parent_dir_id": "d8761a03648177ab4a60342b2d651f96"
+      "parent_dir_id": "d8761a03648177ab4a60342b2d651f96",
+      "threshold": 140
     },
     "name": "cyrillic"
   },
@@ -60,7 +64,8 @@
     "inputs": {
       "name_key": "5a2608f97cdc5b7c0ac9df244301bdc17f95be382fcee4818eacb27eee439948d7d1e05b1163ac7a7561b25fc23d87eecbbc62493b9d1fbb8f54d1a22e56e0d8",
       "name_utf8": "6c6f6e67206e616d65206c6f6e67206e616d65206c6f6e67206e616d65206c6f6e67206e616d65206c6f6e67206e616d65206c6f6e67206e616d65206c6f6e67206e616d65206c6f6e67206e616d65206c6f6e67206e616d65206c6f6e67206e616d65206c6f6e67206e616d65206c6f6e67206e616d6520",
-      "parent_dir_id": "d8761a03648177ab4a60342b2d651f96"
+      "parent_dir_id": "d8761a03648177ab4a60342b2d651f96",
+      "threshold": 140
     },
     "name": "shortened"
   }

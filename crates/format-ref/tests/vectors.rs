@@ -3,14 +3,16 @@ use std::{collections::BTreeMap, fs, path::Path, process::Command};
 use clatra_format_ref::{
     Secret, Suite,
     blocks::open_block,
-    config::{Config, Trust},
+    config::{Config, Trust, verify_successor},
     names::decrypt_name,
     slots::{Identity, SlotPayload},
 };
 use data_encoding::HEXLOWER;
 use serde_json::Value;
 
-const FILES: [&str; 6] = ["blocks", "config", "header", "keys", "names", "slots"];
+const FILES: [&str; 7] = [
+    "blocks", "config", "header", "invalid", "keys", "names", "slots",
+];
 
 fn stored() -> BTreeMap<String, Vec<u8>> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/v1");
@@ -113,5 +115,22 @@ fn vectors_open_with_public_api() {
             identity: Identity::from_seed(&Secret::from_bytes(array(&i["signer_identity"]))),
         };
         assert_eq!(cfg.open(&me), Ok(Trust::SignedBySelf), "{}", v["name"]);
+    }
+}
+
+#[test]
+fn invalid_vectors_are_rejected() {
+    for v in vectors("invalid") {
+        let i = &v["inputs"];
+        let decode = |field: &str| Config::decode(&hex(&i[field]));
+        let result = match i["operation"].as_str().unwrap() {
+            "decode_config" => decode("config").map(drop),
+            "verify_successor" => {
+                verify_successor(&decode("previous").unwrap(), &decode("next").unwrap())
+            }
+            other => panic!("unknown operation {other}"),
+        };
+        let error = format!("{:?}", result.expect_err("must be rejected"));
+        assert_eq!(v["expected"]["error"], error, "{}", v["name"]);
     }
 }
