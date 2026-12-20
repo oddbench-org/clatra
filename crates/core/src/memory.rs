@@ -4,13 +4,13 @@
 //! The memory is not secret, but it must be kept outside the synced folder and
 //! whole: without it the device cannot tell an old file from a current one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ciborium::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    cbor,
+    cbor::{self, Fields},
     entry::{EntryFile, EntryMeta},
     types::FormatError,
 };
@@ -65,6 +65,18 @@ pub struct EntryMemory {
     versions: BTreeMap<Place, u64>,
     /// Current entry of each directory, derived from `records`.
     directories: BTreeMap<[u8; 16], [u8; 16]>,
+    /// Versions this device has signed but not yet seen in the storage. They
+    /// must not be used again, but say nothing about entries found there.
+    reserved_files: BTreeMap<[u8; 16], u64>,
+    reserved_places: BTreeMap<Place, u64>,
+    /// What [`EntryMemory::changes`] returns.
+    changed: Changed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Changed {
+    files: BTreeSet<[u8; 16]>,
+    places: BTreeSet<Place>,
 }
 
 impl EntryMemory {
@@ -112,11 +124,40 @@ impl EntryMemory {
         Ok(())
     }
 
-    /// Latest version seen at a place, 0 if none. A new entry there needs a
-    /// higher one, whatever file was there before.
+    /// Latest version seen at a place, 0 if none. For a new entry see
+    /// [`EntryMemory::used_version`].
     pub fn version_at(&self, dir_id: &[u8; 16], enc_name_hash: &[u8; 32]) -> u64 {
         let version = self.versions.get(&(*dir_id, *enc_name_hash));
         version.copied().unwrap_or(0)
+    }
+
+    /// A new entry of this file at this place needs a higher version, whatever
+    /// file was there before and even if an earlier write was interrupted.
+    pub fn used_version(
+        &self,
+        file_id: &[u8; 16],
+        dir_id: &[u8; 16],
+        enc_name_hash: &[u8; 32],
+    ) -> u64 {
+        let of_file = self.reserved_files.get(file_id);
+        let at_place = self.reserved_places.get(&(*dir_id, *enc_name_hash));
+        let reserved = of_file.max(at_place).copied().unwrap_or(0);
+        reserved.max(self.version_at(dir_id, enc_name_hash))
+    }
+
+    /// Remembers that the version of a signed entry is used up. Save the memory
+    /// before anything of that entry can be seen outside this device.
+    pub fn reserve(&mut self, entry: &EntryFile) {
+        let header = &entry.header;
+        let place = (header.parent_dir_id, header.enc_name_hash);
+        for reserved in [
+            self.reserved_files.entry(header.file_id).or_default(),
+            self.reserved_places.entry(place).or_default(),
+        ] {
+            *reserved = header.version.max(*reserved);
+        }
+        self.changed.files.insert(header.file_id);
+        self.changed.places.insert(place);
     }
 
     /// Where the current entry of a file was seen: directory id and hash of
@@ -142,14 +183,20 @@ impl EntryMemory {
 
     /// Call when this device deletes an entry.
     pub fn removed(&mut self, file_id: &[u8; 16]) {
-        if let Some(record) = self.records.get_mut(file_id) {
+        if let Some(record) = self.records.get_mut(file_id).filter(|r| !r.superseded) {
             record.superseded = true;
+            self.changed.files.insert(*file_id);
             let (place, dir_id) = (record.place, record.dir_id);
             self.forget_position(file_id, &place, dir_id);
         }
     }
 
     fn remember(&mut self, id: [u8; 16], record: Record) {
+        if self.records.get(&id) == Some(&record) {
+            return;
+        }
+        self.changed.files.insert(id);
+        self.changed.places.insert(record.place);
         if let Some(old) = self.records.get(&id) {
             let (place, dir_id) = (old.place, old.dir_id);
             self.forget_position(&id, &place, dir_id);
@@ -160,6 +207,21 @@ impl EntryMemory {
         self.places.insert(record.place, id);
         let version = self.versions.entry(record.place).or_default();
         *version = record.version.max(*version);
+        let version = *version;
+        if self
+            .reserved_places
+            .get(&record.place)
+            .is_some_and(|v| *v <= version)
+        {
+            self.reserved_places.remove(&record.place);
+        }
+        if self
+            .reserved_files
+            .get(&id)
+            .is_some_and(|v| *v <= record.version)
+        {
+            self.reserved_files.remove(&id);
+        }
         if let Some(dir_id) = record.dir_id {
             self.directories.insert(dir_id, id);
         }
@@ -176,7 +238,30 @@ impl EntryMemory {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let records = self.records.iter().map(|(id, r)| {
+        self.encode_parts(|_| true, |_| true)
+    }
+
+    /// Everything that changed since [`EntryMemory::mark_saved`], to be added to
+    /// what was saved before; `None` if nothing did.
+    pub fn changes(&self) -> Option<Vec<u8>> {
+        let Changed { files, places } = &self.changed;
+        if files.is_empty() && places.is_empty() {
+            return None;
+        }
+        Some(self.encode_parts(|id| files.contains(id), |place| places.contains(place)))
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.changed = Changed::default();
+    }
+
+    fn encode_parts(
+        &self,
+        has_file: impl Fn(&[u8; 16]) -> bool,
+        has_place: impl Fn(&Place) -> bool,
+    ) -> Vec<u8> {
+        let records = self.records.iter().filter(|(id, _)| has_file(id));
+        let records = records.map(|(id, r)| {
             Value::Array(vec![
                 cbor::bytes(id),
                 r.version.into(),
@@ -187,41 +272,70 @@ impl EntryMemory {
                 r.superseded.into(),
             ])
         });
-        let versions = self.versions.iter().map(|((dir_id, name), version)| {
-            Value::Array(vec![
-                cbor::bytes(dir_id),
-                cbor::bytes(name),
-                (*version).into(),
-            ])
-        });
+        let of_places = |versions: &BTreeMap<Place, u64>| {
+            let versions = versions.iter().filter(|(place, _)| has_place(place));
+            let versions = versions.map(|((dir_id, name), version)| {
+                Value::Array(vec![
+                    cbor::bytes(dir_id),
+                    cbor::bytes(name),
+                    (*version).into(),
+                ])
+            });
+            Value::Array(versions.collect())
+        };
+        let reserved = self.reserved_files.iter().filter(|(id, _)| has_file(id));
+        let reserved = reserved.map(|(id, v)| Value::Array(vec![cbor::bytes(id), (*v).into()]));
         cbor::encode(vec![
             MEMORY_VERSION.into(),
             Value::Array(records.collect()),
-            Value::Array(versions.collect()),
+            of_places(&self.versions),
+            Value::Array(reserved.collect()),
+            of_places(&self.reserved_places),
         ])
     }
 
     pub fn decode(bytes: &[u8]) -> Result<EntryMemory, FormatError> {
-        let mut f = cbor::decode(bytes)?;
+        EntryMemory::restore([bytes])
+    }
+
+    /// Puts together what [`EntryMemory::encode`] returned and all the
+    /// [`EntryMemory::changes`] after it, in the same order.
+    pub fn restore<'a>(
+        parts: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<EntryMemory, FormatError> {
+        let mut memory = EntryMemory::default();
+        for part in parts {
+            memory.add(part)?;
+        }
+        for (id, record) in &memory.records {
+            let taken = !record.superseded
+                && (memory.places.insert(record.place, *id).is_some()
+                    || record
+                        .dir_id
+                        .is_some_and(|d| memory.directories.insert(d, *id).is_some()));
+            let known = memory.versions.get(&record.place);
+            if taken || known.is_none_or(|v| *v < record.version) {
+                return Err(FormatError::Malformed);
+            }
+        }
+        // A part does not tell that a reserved version was seen since.
+        let records = &memory.records;
+        memory
+            .reserved_files
+            .retain(|id, v| records.get(id).is_none_or(|seen| seen.version < *v));
+        let versions = &memory.versions;
+        memory
+            .reserved_places
+            .retain(|place, v| versions.get(place).is_none_or(|seen| seen < v));
+        Ok(memory)
+    }
+
+    fn add(&mut self, part: &[u8]) -> Result<(), FormatError> {
+        let mut f = cbor::decode(part)?;
         if f.int::<u8>()? != MEMORY_VERSION {
             return Err(FormatError::Malformed);
         }
-        let mut list = f.nested()?;
-        let mut versions = f.nested()?;
-        f.finish()?;
-        let mut memory = EntryMemory::default();
-        while !versions.is_empty() {
-            let mut f = versions.nested()?;
-            let (place, version) = ((f.array()?, f.array()?), f.int()?);
-            f.finish()?;
-            let last = memory.versions.last_key_value();
-            if last.is_some_and(|(last, _)| *last >= place) {
-                return Err(FormatError::Malformed);
-            }
-            memory.versions.insert(place, version);
-        }
-        while !list.is_empty() {
-            let mut f = list.nested()?;
+        let records = decode_map(f.nested()?, |f| {
             let id = f.array()?;
             let record = Record {
                 version: f.int()?,
@@ -230,21 +344,37 @@ impl EntryMemory {
                 dir_id: f.optional_array()?,
                 superseded: f.bool()?,
             };
-            f.finish()?;
-            let in_order = memory.records.last_key_value().is_none_or(|(k, _)| *k < id);
-            let taken = !record.superseded
-                && (memory.places.insert(record.place, id).is_some()
-                    || record
-                        .dir_id
-                        .is_some_and(|d| memory.directories.insert(d, id).is_some()));
-            let known = memory.versions.get(&record.place);
-            if !in_order || taken || known.is_none_or(|v| *v < record.version) {
-                return Err(FormatError::Malformed);
-            }
-            memory.records.insert(id, record);
-        }
-        Ok(memory)
+            Ok((id, record))
+        })?;
+        let version_at = |f: &mut Fields| Ok(((f.array()?, f.array()?), f.int()?));
+        let versions = decode_map(f.nested()?, version_at)?;
+        let reserved_files = decode_map(f.nested()?, |f| Ok((f.array()?, f.int()?)))?;
+        let reserved_places = decode_map(f.nested()?, version_at)?;
+        f.finish()?;
+        self.records.extend(records);
+        self.versions.extend(versions);
+        self.reserved_files.extend(reserved_files);
+        self.reserved_places.extend(reserved_places);
+        Ok(())
     }
+}
+
+/// Reads a list of items in strictly ascending order of their keys.
+fn decode_map<K: Ord, V>(
+    mut list: Fields,
+    read: impl Fn(&mut Fields) -> Result<(K, V), FormatError>,
+) -> Result<BTreeMap<K, V>, FormatError> {
+    let mut map = BTreeMap::new();
+    while !list.is_empty() {
+        let mut item = list.nested()?;
+        let (key, value) = read(&mut item)?;
+        item.finish()?;
+        if map.last_key_value().is_some_and(|(last, _)| *last >= key) {
+            return Err(FormatError::Malformed);
+        }
+        map.insert(key, value);
+    }
+    Ok(map)
 }
 
 impl Record {
@@ -412,6 +542,7 @@ mod tests {
         memory.observe(&entry(2, 4, 1), &FILE).unwrap();
         memory.observe(&entry(3, 1, 3), &dir).unwrap();
         let mut decoded = EntryMemory::decode(&memory.encode()).unwrap();
+        memory.mark_saved();
         assert!(decoded == memory);
         assert_eq!(
             decoded.observe(&entry(1, 3, 1), &FILE),
@@ -450,14 +581,16 @@ mod tests {
             let mut memory = EntryMemory::default();
             memory.observe(e, &FILE).unwrap();
             let bytes = memory.encode();
-            // The last 53 bytes are the only item of the second list.
-            let (record, version) = bytes[3..].split_at(bytes.len() - 3 - 53);
+            // After the two lists of 53 bytes in all there are two empty ones.
+            let bytes = &bytes[3..bytes.len() - 2];
+            let (record, version) = bytes.split_at(bytes.len() - 53);
             (record[..record.len() - 1].to_vec(), version.to_vec())
         };
         let ((r1, v1), (r2, v2)) = (one(&entry(1, 1, 1)), one(&entry(2, 1, 2)));
         let join = |records: [&[u8]; 2], versions: [&[u8]; 2]| {
-            let head = [0x83, MEMORY_VERSION, 0x82];
-            let bytes = [&head[..], &records.concat(), &[0x82], &versions.concat()].concat();
+            let head = [0x85, MEMORY_VERSION, 0x82];
+            let parts = [&head[..], &records.concat(), &[0x82], &versions.concat()];
+            let bytes = [&parts.concat()[..], &[0x80, 0x80]].concat();
             EntryMemory::decode(&bytes).is_ok()
         };
         assert!(join([&r1, &r2], [&v1, &v2]));
@@ -553,5 +686,102 @@ mod tests {
         memory.observe(&entry(2, 1, 2), &dir(7)).unwrap();
         let copy = memory.observe(&entry(3, 1, 1), &dir(7));
         assert_eq!(copy, Err(Alarm::Conflict));
+    }
+
+    const PLACE: ([u8; 16], [u8; 32]) = ([1; 16], [1; 32]);
+
+    fn used(memory: &EntryMemory, file_id: u8, place: u8) -> u64 {
+        memory.used_version(&[file_id; 16], &PLACE.0, &[place; 32])
+    }
+
+    #[test]
+    fn signed_version_is_not_used_again() {
+        let mut memory = EntryMemory::default();
+        memory.observe(&entry(1, 3, 1), &FILE).unwrap();
+        assert_eq!((used(&memory, 1, 1), used(&memory, 2, 1)), (3, 3));
+        memory.reserve(&entry(1, 5, 1));
+        // A file at this place, and this file elsewhere.
+        assert_eq!((used(&memory, 2, 1), used(&memory, 1, 2)), (5, 5));
+        assert_eq!(used(&memory, 2, 2), 0);
+        // Never goes back.
+        memory.reserve(&entry(1, 4, 1));
+        assert_eq!(used(&memory, 1, 1), 5);
+        memory.observe(&entry(1, 4, 1), &FILE).unwrap();
+        assert_eq!((used(&memory, 1, 1), used(&memory, 1, 2)), (5, 5));
+        // Seen: nothing is left to keep.
+        memory.observe(&entry(1, 5, 1), &FILE).unwrap();
+        assert!(memory.reserved_files.is_empty() && memory.reserved_places.is_empty());
+        assert_eq!(used(&memory, 1, 1), 5);
+    }
+
+    #[test]
+    fn reserved_version_raises_no_alarm() {
+        // The write was interrupted after the header was stored.
+        let mut memory = EntryMemory::default();
+        memory.reserve(&entry(1, 1, 1));
+        assert_eq!(memory.version_at(&PLACE.0, &PLACE.1), 0);
+        assert_eq!(memory.observe(&entry(1, 1, 1), &FILE), Ok(()));
+        memory.reserve(&entry(2, 2, 1));
+        assert_eq!(memory.observe(&entry(2, 2, 1), &FILE), Ok(()));
+        // Or before it, and another device was faster.
+        memory.reserve(&entry(2, 3, 1));
+        assert_eq!(memory.observe(&entry(3, 3, 1), &FILE), Ok(()));
+    }
+
+    #[test]
+    fn saved_changes_add_up_to_the_whole() {
+        let dir = |n| EntryMeta::Directory {
+            dir_id: [n; 16],
+            mtime_ms: 0,
+        };
+        let steps: [&dyn Fn(&mut EntryMemory); 11] = [
+            &|m| m.observe(&entry(1, 1, 1), &FILE).unwrap(),
+            &|m| m.observe(&entry(2, 2, 1), &FILE).unwrap(),
+            &|m| m.observe(&entry(3, 1, 3), &dir(7)).unwrap(),
+            &|m| m.observe(&entry(3, 2, 4), &dir(7)).unwrap(),
+            &|m| m.accept(&entry(4, 1, 5), &dir(7)),
+            &|m| m.removed(&[2; 16]),
+            &|m| m.reserve(&entry(5, 1, 6)),
+            &|m| m.reserve(&entry(2, 9, 1)),
+            &|m| m.observe(&entry(5, 1, 6), &FILE).unwrap(),
+            &|m| m.accept(&entry(1, 1, 1), &FILE),
+            &|m| m.observe(&entry(2, 9, 1), &FILE).unwrap(),
+        ];
+        // Saved after every step, and only at some of them.
+        for period in 1..=4 {
+            let mut memory = EntryMemory::default();
+            let mut parts = vec![memory.encode()];
+            assert_eq!(memory.changes(), None);
+            for (i, step) in steps.iter().enumerate() {
+                step(&mut memory);
+                let change = memory.changes().expect("every step changes something");
+                if i % period == 0 {
+                    parts.push(change);
+                    memory.mark_saved();
+                    assert_eq!(memory.changes(), None);
+                    let restored = EntryMemory::restore(parts.iter().map(|p| &p[..]));
+                    assert!(restored.unwrap() == memory, "step {i}, period {period}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_new_is_not_a_change() {
+        let mut memory = EntryMemory::default();
+        for e in [entry(1, 1, 1), entry(2, 1, 2)] {
+            memory.observe(&e, &FILE).unwrap();
+        }
+        memory.removed(&[2; 16]);
+        memory.mark_saved();
+        memory.observe(&entry(1, 1, 1), &FILE).unwrap();
+        memory.removed(&[2; 16]);
+        memory.removed(&[9; 16]);
+        assert!(memory.observe(&entry(2, 1, 2), &FILE).is_err());
+        assert_eq!(memory.changes(), None);
+        // Only what has changed is written again.
+        let whole = memory.encode().len();
+        memory.observe(&entry(1, 2, 1), &FILE).unwrap();
+        assert!(memory.changes().unwrap().len() < whole * 2 / 3);
     }
 }

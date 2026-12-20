@@ -1,0 +1,425 @@
+//! What a device remembers about a storage, outside the synced folder.
+//!
+//! Without it an old version cannot be told from a current one. So a state that
+//! is lost or damaged is an error, and only a human may decide to start anew.
+
+use std::{
+    fmt,
+    io::{self, ErrorKind},
+};
+
+use clatra_core::{config::DeviceState, entry::EntryFile, memory::EntryMemory};
+use clatra_storage::{
+    Log,
+    disk::{Disk, Lock},
+};
+use data_encoding::HEXLOWER;
+
+const LOG: &str = "state.log";
+const LOCK: &str = "lock";
+
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    /// This device has no state for the storage: it was never opened here, or
+    /// the state was lost. Then old files can no longer be noticed. Ask a human
+    /// before [`State::create`].
+    Missing,
+    /// There is a state already; it must not be replaced by an empty one.
+    Exists,
+    /// Another program on this device uses the storage.
+    InUse,
+    /// As [`Error::Missing`], but what is left of the state is still there.
+    Damaged,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io(e) => e.fmt(f),
+            Error::Missing => f.write_str("this device does not know the storage"),
+            Error::Exists => f.write_str("this device already knows the storage"),
+            Error::InUse => f.write_str("another program is using the storage"),
+            Error::Damaged => f.write_str("the local data about the storage is damaged"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Error {
+        Error::Io(e)
+    }
+}
+
+/// The state of one storage, locked against other programs.
+///
+/// Changes are only in memory until [`State::save`]. Save before showing the
+/// result of an operation to the user: what is lost in a crash before that
+/// cannot be noticed when it is rolled back.
+#[derive(Debug)]
+pub struct State<L> {
+    log: Log<L>,
+    device: DeviceState,
+    is_device_changed: bool,
+    memory: EntryMemory,
+    was_cut: bool,
+    _lock: Lock,
+}
+
+impl<L: Disk> State<L> {
+    /// The directory of a storage on the local disk, also for its journals.
+    pub fn dir(storage_id: &[u8; 16]) -> String {
+        HEXLOWER.encode(storage_id)
+    }
+
+    /// Starts the state of a storage that is new on this device.
+    pub fn create(disk: L, device: DeviceState) -> Result<State<L>, Error> {
+        let dir = State::<L>::dir(&device.vault_id);
+        match disk.create_dir(&dir) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => disk.sync_dir("")?,
+        }
+        let lock = lock(&disk, &dir)?;
+        match disk.len(&format!("{dir}/{LOG}")) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => return Err(Error::Exists),
+        }
+        let memory = EntryMemory::default();
+        let whole = encode(Some(&device), &memory.encode());
+        Ok(State {
+            log: Log::create(disk, &dir, LOG, &whole)?,
+            device,
+            is_device_changed: false,
+            memory,
+            was_cut: false,
+            _lock: lock,
+        })
+    }
+
+    pub fn open(disk: L, storage_id: &[u8; 16]) -> Result<State<L>, Error> {
+        let missing = |e: Error| match e {
+            Error::Io(e) if e.kind() == ErrorKind::NotFound => Error::Missing,
+            e => e,
+        };
+        let dir = State::<L>::dir(storage_id);
+        let lock = lock(&disk, &dir).map_err(missing)?;
+        let (log, records) = Log::open(disk, &dir, LOG).map_err(|e| match e {
+            clatra_storage::Error::Io(e) => missing(Error::Io(e)),
+            _ => Error::Damaged,
+        })?;
+        let mut device = None;
+        let mut changes = Vec::new();
+        for record in records.iter() {
+            let (new, change) = decode(record).ok_or(Error::Damaged)?;
+            device = new.or(device);
+            if !change.is_empty() {
+                changes.push(change);
+            }
+        }
+        let device = device.filter(|d| d.vault_id == *storage_id);
+        Ok(State {
+            log,
+            device: device.ok_or(Error::Damaged)?,
+            is_device_changed: false,
+            memory: EntryMemory::restore(changes).map_err(|_| Error::Damaged)?,
+            was_cut: records.is_cut,
+            _lock: lock,
+        })
+    }
+
+    /// The last change was not written completely. That is usual after a crash;
+    /// otherwise it means damage, and the newest sightings may be forgotten.
+    pub fn was_cut(&self) -> bool {
+        self.was_cut
+    }
+
+    pub fn device(&self) -> &DeviceState {
+        &self.device
+    }
+
+    pub fn set_device(&mut self, device: DeviceState) {
+        self.is_device_changed |= device != self.device;
+        self.device = device;
+    }
+
+    pub fn memory(&self) -> &EntryMemory {
+        &self.memory
+    }
+
+    pub fn memory_mut(&mut self) -> &mut EntryMemory {
+        &mut self.memory
+    }
+
+    /// Writes down what has changed; nothing if nothing has. After an error the
+    /// changes are kept for the next attempt.
+    pub fn save(&mut self) -> Result<(), Error> {
+        let changes = self.memory.changes();
+        if changes.is_none() && !self.is_device_changed {
+            return Ok(());
+        }
+        let device = self.is_device_changed.then_some(&self.device);
+        let change = encode(device, &changes.unwrap_or_default());
+        let whole = || encode(Some(&self.device), &self.memory.encode());
+        self.log.add(&change, whole)?;
+        self.memory.mark_saved();
+        self.is_device_changed = false;
+        Ok(())
+    }
+
+    /// Call for every signed entry before its header is stored: after a crash
+    /// its version will not be used for something else.
+    pub fn reserve(&mut self, entry: &EntryFile) -> Result<(), Error> {
+        self.memory.reserve(entry);
+        self.save()
+    }
+}
+
+fn lock(disk: &impl Disk, dir: &str) -> Result<Lock, Error> {
+    disk.lock(&format!("{dir}/{LOCK}"))
+        .map_err(|e| match e.kind() {
+            ErrorKind::WouldBlock => Error::InUse,
+            _ => Error::Io(e),
+        })
+}
+
+/// One record: the length of the device state, the state, changes of the memory.
+/// Both parts can be empty.
+fn encode(device: Option<&DeviceState>, memory: &[u8]) -> Vec<u8> {
+    let device = device.map(DeviceState::encode).unwrap_or_default();
+    let len = u32::try_from(device.len()).expect("a few hashes");
+    [&len.to_be_bytes(), &device[..], memory].concat()
+}
+
+fn decode(record: &[u8]) -> Option<(Option<DeviceState>, &[u8])> {
+    let (len, rest) = record.split_first_chunk()?;
+    let (device, memory) = rest.split_at_checked(u32::from_be_bytes(*len) as usize)?;
+    let device = match device {
+        [] => None,
+        bytes => Some(DeviceState::decode(bytes).ok()?),
+    };
+    Some((device, memory))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clatra_core::{
+        entry::{EntryKind, EntryMeta},
+        header::{FileHeader, SIGNATURE_LEN, merkle_root},
+        memory::Alarm,
+        types::Suite,
+    };
+    use clatra_storage::{
+        disk::RealDisk,
+        testing::{Fault, TempDir, TestDisk},
+    };
+
+    const ID: [u8; 16] = [5; 16];
+    const FILE: EntryMeta = EntryMeta::File {
+        size: 0,
+        mtime_ms: 0,
+    };
+
+    fn device(seq: u64) -> DeviceState {
+        DeviceState {
+            vault_id: ID,
+            epoch: 0,
+            seq,
+            config_hash: [seq as u8; 32],
+            rejected: Default::default(),
+        }
+    }
+
+    fn entry(file_id: u8, version: u64) -> EntryFile {
+        EntryFile {
+            header: FileHeader {
+                suite: Suite::Aes256Gcm,
+                kind: EntryKind::File,
+                epoch: 0,
+                file_id: [file_id; 16],
+                parent_dir_id: [1; 16],
+                enc_name_hash: [file_id; 32],
+                version,
+                plain_len: 0,
+                key_writes: 1,
+                meta_enc: vec![0; 44],
+                wrapped_file_key: vec![0; 60],
+                merkle_root: merkle_root(&[]),
+                signer: [0; 32],
+            },
+            signature: vec![0; SIGNATURE_LEN],
+            long_name: None,
+            leaves: vec![],
+        }
+    }
+
+    fn version(state: &State<&TestDisk>, file_id: u8) -> u64 {
+        let memory = state.memory();
+        memory.used_version(&[file_id; 16], &[1; 16], &[file_id; 32])
+    }
+
+    #[test]
+    fn state_survives_reopening() {
+        let disk = TestDisk::new();
+        let mut state = State::create(&disk, device(0)).unwrap();
+        state.memory_mut().observe(&entry(1, 3), &FILE).unwrap();
+        state.save().unwrap();
+        state.set_device(device(1));
+        state.save().unwrap();
+        state.reserve(&entry(1, 7)).unwrap();
+        // Not saved.
+        state.memory_mut().observe(&entry(2, 1), &FILE).unwrap();
+        drop(state);
+        disk.restart(0);
+
+        let mut state = State::open(&disk, &ID).unwrap();
+        assert!(!state.was_cut());
+        assert_eq!(*state.device(), device(1));
+        assert_eq!((version(&state, 1), version(&state, 2)), (7, 0));
+        let old = state.memory_mut().observe(&entry(1, 2), &FILE);
+        assert_eq!(old, Err(Alarm::Rollback));
+    }
+
+    #[test]
+    fn saving_nothing_writes_nothing() {
+        let disk = TestDisk::new();
+        let mut state = State::create(&disk, device(0)).unwrap();
+        state.memory_mut().observe(&entry(1, 3), &FILE).unwrap();
+        state.set_device(device(1));
+        state.save().unwrap();
+        disk.fail_after(0, Fault::PowerLoss);
+        state.set_device(device(1));
+        state.memory_mut().observe(&entry(1, 3), &FILE).unwrap();
+        state.save().unwrap();
+    }
+
+    #[test]
+    fn lost_state_is_not_a_new_one() {
+        let disk = TestDisk::new();
+        assert!(matches!(State::open(&disk, &ID), Err(Error::Missing)));
+        drop(State::create(&disk, device(0)).unwrap());
+        assert!(matches!(
+            State::create(&disk, device(0)),
+            Err(Error::Exists)
+        ));
+        assert!(matches!(State::open(&disk, &[6; 16]), Err(Error::Missing)));
+
+        let path = format!("{}/{LOG}", State::<&TestDisk>::dir(&ID));
+        let good = disk.read(&path, 1 << 20).unwrap();
+        disk.write_at(&path, good.len() as u64 / 2, b"damage")
+            .unwrap();
+        assert!(matches!(State::open(&disk, &ID), Err(Error::Damaged)));
+        assert!(matches!(
+            State::create(&disk, device(0)),
+            Err(Error::Exists)
+        ));
+        disk.set_len(&path, 0).unwrap();
+        assert!(matches!(State::open(&disk, &ID), Err(Error::Damaged)));
+        disk.remove_file(&path).unwrap();
+        assert!(matches!(State::open(&disk, &ID), Err(Error::Missing)));
+        State::create(&disk, device(0)).unwrap();
+
+        // The state of another storage, put here by mistake.
+        let mut other = device(0);
+        other.vault_id = [6; 16];
+        drop(State::create(&disk, other).unwrap());
+        let from = format!("{}/{LOG}", State::<&TestDisk>::dir(&[6; 16]));
+        disk.rename(&from, &path).unwrap();
+        assert!(matches!(State::open(&disk, &ID), Err(Error::Damaged)));
+    }
+
+    #[test]
+    fn read_error_is_not_a_missing_state() {
+        let disk = TestDisk::new();
+        drop(State::create(&disk, device(0)).unwrap());
+        let mut failed = 0;
+        for step in 0.. {
+            disk.fail_read_after(step);
+            let result = State::open(&disk, &ID);
+            if disk.resume() {
+                result.unwrap();
+                break;
+            }
+            assert!(matches!(result, Err(Error::Io(_))));
+            failed += 1;
+        }
+        assert!(failed > 0);
+    }
+
+    #[test]
+    fn second_program_is_refused() {
+        let dir = TempDir::new();
+        let disk = RealDisk::new(dir.path());
+        let state = State::create(&disk, device(0)).unwrap();
+        assert!(matches!(State::open(&disk, &ID), Err(Error::InUse)));
+        assert!(matches!(State::create(&disk, device(0)), Err(Error::InUse)));
+        drop(state);
+        let state = State::open(&disk, &ID).unwrap();
+        assert!(matches!(State::open(&disk, &ID), Err(Error::InUse)));
+        drop(state);
+        State::open(&disk, &ID).unwrap();
+    }
+
+    #[test]
+    fn power_loss_at_any_step_keeps_what_was_saved() {
+        for step in 0.. {
+            let mut is_reached = false;
+            for seed in 0..20 {
+                let disk = TestDisk::new();
+                disk.fail_after(step, Fault::PowerLoss);
+                let mut saved = None;
+                let _ = (|| -> Result<(), Error> {
+                    let mut state = State::create(&disk, device(0))?;
+                    saved = Some((0, 0));
+                    state.reserve(&entry(1, 1))?;
+                    saved = Some((0, 1));
+                    state.set_device(device(1));
+                    state.memory_mut().observe(&entry(1, 1), &FILE).unwrap();
+                    state.reserve(&entry(1, 2))?;
+                    saved = Some((1, 2));
+                    Ok(())
+                })();
+                is_reached |= !disk.resume();
+                disk.restart(seed);
+                let found = match State::open(&disk, &ID) {
+                    Ok(state) => Some((state.device().seq, version(&state, 1))),
+                    Err(Error::Missing) => None,
+                    Err(e) => panic!("{step} {seed}: {e:?}"),
+                };
+                // Both parts of one change are there, or none.
+                let steps = [None, Some((0, 0)), Some((0, 1)), Some((1, 2))];
+                assert!(steps.contains(&found), "{found:?}");
+                assert!(found >= saved, "{step} {seed}: {found:?} < {saved:?}");
+                if found.is_none() {
+                    State::create(&disk, device(0)).unwrap();
+                }
+            }
+            if !is_reached {
+                assert!(step > 8);
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn failed_save_is_repeated() {
+        for step in 0..8 {
+            let disk = TestDisk::new();
+            let mut state = State::create(&disk, device(0)).unwrap();
+            disk.fail_after(step, Fault::PowerLoss);
+            state.set_device(device(1));
+            let result = state.reserve(&entry(1, 4));
+            disk.resume();
+            if result.is_err() {
+                state.save().unwrap();
+            }
+            drop(state);
+            disk.restart(step as u64);
+            let state = State::open(&disk, &ID).unwrap();
+            assert_eq!((state.device().seq, version(&state, 1)), (1, 4));
+        }
+    }
+}

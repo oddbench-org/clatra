@@ -1,0 +1,17 @@
+[package]
+name = "clatra-vfs"
+description = "Files and directories of a Clatra storage on disk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+clatra-core = { path = "../core" }
+clatra-storage = { path = "../storage" }
+data-encoding = "2.11.1"
+
+[dev-dependencies]
+clatra-storage = { path = "../storage", features = ["testing"] }
