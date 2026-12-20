@@ -9,16 +9,16 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
-    aead,
+    aead::sealed_len,
     blocks::BLOCK_SIZE,
     cbor,
+    entry::EntryKind,
     keys::{EpochKeys, unwrap_secret, wrap_key_with},
     types::{Entropy, FormatError, Secret, Suite, fill_random},
 };
 
 const LABEL_SIGN_FILE: &str = "clatra/v1/sign-file";
 const LABEL_FILE_KEY: &str = "clatra/v1/file-key";
-const LABEL_FILE_META: &str = "clatra/v1/file-meta";
 
 const ML_DSA_SIGNATURE_LEN: usize = 3309;
 const ML_DSA_PUBLIC_LEN: usize = 1952;
@@ -156,6 +156,7 @@ impl VerifyingKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileHeader {
     pub suite: Suite,
+    pub kind: EntryKind,
     pub epoch: u32,
     pub file_id: [u8; 16],
     pub parent_dir_id: [u8; 16],
@@ -168,7 +169,7 @@ pub struct FileHeader {
     pub plain_len: u64,
     /// Encryptions made under the file key, see [`crate::blocks::WriteCounter`].
     pub key_writes: u64,
-    /// Encrypted [`FileMeta`].
+    /// Encrypted [`crate::entry::EntryMeta`].
     pub meta_enc: Vec<u8>,
     pub wrapped_file_key: Vec<u8>,
     pub merkle_root: [u8; 32],
@@ -180,6 +181,7 @@ impl FileHeader {
     pub fn encode(&self) -> Vec<u8> {
         cbor::encode(vec![
             self.suite.id().into(),
+            (self.kind as u8).into(),
             self.epoch.into(),
             cbor::bytes(&self.file_id),
             cbor::bytes(&self.parent_dir_id),
@@ -198,6 +200,7 @@ impl FileHeader {
         let mut f = cbor::decode(bytes)?;
         let header = FileHeader {
             suite: Suite::from_id(f.int()?)?,
+            kind: EntryKind::from_id(f.int()?)?,
             epoch: f.int()?,
             file_id: f.array()?,
             parent_dir_id: f.array()?,
@@ -211,18 +214,45 @@ impl FileHeader {
             signer: f.array()?,
         };
         f.finish()?;
+        let is_empty = header.plain_len == 0 && header.merkle_root == merkle_root(&[]);
+        let meta_len = header.kind.meta_len();
+        let meta_len =
+            sealed_len(header.suite, *meta_len.start())..=sealed_len(header.suite, *meta_len.end());
+        if (header.kind != EntryKind::File && !is_empty)
+            || !meta_len.contains(&header.meta_enc.len())
+            || header.wrapped_file_key.len() != sealed_len(header.suite, 32)
+        {
+            return Err(FormatError::Malformed);
+        }
         Ok(header)
+    }
+
+    /// Plaintext length of block `index`, `None` past the end.
+    pub fn block_len(&self, index: u64) -> Option<u64> {
+        let size = BLOCK_SIZE as u64;
+        let rest = self.plain_len.checked_sub(index.checked_mul(size)?)?;
+        (rest > 0).then_some(rest.min(size))
     }
 }
 
-pub fn sign_header(h: &FileHeader, sk: &SigningKey) -> Vec<u8> {
-    sk.sign(LABEL_SIGN_FILE, &h.encode())
+pub fn sign_header(h: &FileHeader, vault_id: &[u8; 16], sk: &SigningKey) -> Vec<u8> {
+    sk.sign(LABEL_SIGN_FILE, &signed_message(h, vault_id))
 }
 
 /// Checks the signature only. [`crate::config::verify_file`] also finds the key
 /// by the `signer` field.
-pub fn verify_header(h: &FileHeader, sig: &[u8], vk: &VerifyingKey) -> Result<(), FormatError> {
-    vk.verify(LABEL_SIGN_FILE, &h.encode(), sig)
+pub fn verify_header(
+    h: &FileHeader,
+    vault_id: &[u8; 16],
+    sig: &[u8],
+    vk: &VerifyingKey,
+) -> Result<(), FormatError> {
+    vk.verify(LABEL_SIGN_FILE, &signed_message(h, vault_id), sig)
+}
+
+/// One identity may belong to several storages; their headers must not mix.
+fn signed_message(h: &FileHeader, vault_id: &[u8; 16]) -> Vec<u8> {
+    [&vault_id[..], &h.encode()].concat()
 }
 
 /// Compares the signed length with the number of blocks actually present.
@@ -263,65 +293,18 @@ pub fn unwrap_file_key(
     unwrap_secret(&keys.file_wrap, suite, &aad, wrapped)
 }
 
-/// Metadata hidden from the storage provider.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileMeta {
-    /// True content size, without padding.
-    pub size: u64,
-    /// Modification time, milliseconds since the Unix epoch.
-    pub mtime_ms: i64,
-}
-
-/// Encrypts under the file key, so it counts as one [`WriteCounter`] write.
-///
-/// [`WriteCounter`]: crate::blocks::WriteCounter
-pub fn seal_meta(
-    suite: Suite,
-    file_key: &Secret<32>,
-    file_id: &[u8; 16],
-    meta: &FileMeta,
-) -> Vec<u8> {
-    seal_meta_with(suite, file_key, file_id, meta, &mut fill_random)
-}
-
-pub(crate) fn seal_meta_with(
-    suite: Suite,
-    file_key: &Secret<32>,
-    file_id: &[u8; 16],
-    meta: &FileMeta,
-    rng: Entropy<'_>,
-) -> Vec<u8> {
-    let aad = [LABEL_FILE_META.as_bytes(), file_id].concat();
-    let plain = [meta.size.to_be_bytes(), meta.mtime_ms.to_be_bytes()].concat();
-    aead::seal(suite, file_key, &aad, &plain, rng)
-}
-
-pub fn open_meta(
-    suite: Suite,
-    file_key: &Secret<32>,
-    file_id: &[u8; 16],
-    sealed: &[u8],
-) -> Result<FileMeta, FormatError> {
-    let aad = [LABEL_FILE_META.as_bytes(), file_id].concat();
-    let plain = aead::open(suite, file_key, &aad, sealed)?;
-    let plain: [u8; 16] = plain.try_into().map_err(|_| FormatError::Malformed)?;
-    let (size, mtime) = plain.split_at(8);
-    Ok(FileMeta {
-        size: u64::from_be_bytes(size.try_into().expect("8 bytes")),
-        mtime_ms: i64::from_be_bytes(mtime.try_into().expect("8 bytes")),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::blocks::seal_block;
 
     const SUITE: Suite = Suite::Aes256Gcm;
+    const VAULT: [u8; 16] = [9; 16];
 
     fn header() -> FileHeader {
         FileHeader {
             suite: SUITE,
+            kind: EntryKind::File,
             epoch: 0,
             file_id: [1; 16],
             parent_dir_id: [2; 16],
@@ -329,7 +312,7 @@ mod tests {
             version: 1,
             plain_len: 0,
             key_writes: 0,
-            meta_enc: vec![4; 8],
+            meta_enc: vec![4; 44],
             wrapped_file_key: vec![5; 60],
             merkle_root: merkle_root(&[]),
             signer: [6; 32],
@@ -349,7 +332,10 @@ mod tests {
         assert_eq!(merkle_root(&[]), empty);
         let (sk, vk) = SigningKey::generate();
         let h = header();
-        assert_eq!(verify_header(&h, &sign_header(&h, &sk), &vk), Ok(()));
+        assert_eq!(
+            verify_header(&h, &VAULT, &sign_header(&h, &VAULT, &sk), &vk),
+            Ok(())
+        );
         assert_eq!(check_length(&h, 0), Ok(()));
     }
 
@@ -402,15 +388,18 @@ mod tests {
     fn hybrid_needs_both() {
         let (sk, vk) = SigningKey::generate();
         let h = header();
-        let sig = sign_header(&h, &sk);
+        let sig = sign_header(&h, &VAULT, &sk);
         assert_eq!(sig.len(), SIGNATURE_LEN);
         for i in [0, SIGNATURE_LEN - 64] {
             let mut bad = sig.clone();
             bad[i] ^= 1;
-            assert_eq!(verify_header(&h, &bad, &vk), Err(FormatError::BadSignature));
+            assert_eq!(
+                verify_header(&h, &VAULT, &bad, &vk),
+                Err(FormatError::BadSignature)
+            );
         }
         assert_eq!(
-            verify_header(&h, &sig[..SIGNATURE_LEN - 64], &vk),
+            verify_header(&h, &VAULT, &sig[..SIGNATURE_LEN - 64], &vk),
             Err(FormatError::BadSignature)
         );
     }
@@ -419,18 +408,24 @@ mod tests {
     fn rename_changes_signature() {
         let (sk, vk) = SigningKey::generate();
         let mut h = header();
-        let sig = sign_header(&h, &sk);
+        let sig = sign_header(&h, &VAULT, &sk);
         h.enc_name_hash[0] ^= 1;
-        assert_eq!(verify_header(&h, &sig, &vk), Err(FormatError::BadSignature));
+        assert_eq!(
+            verify_header(&h, &VAULT, &sig, &vk),
+            Err(FormatError::BadSignature)
+        );
     }
 
     #[test]
     fn rollback_field() {
         let (sk, vk) = SigningKey::generate();
         let mut h = header();
-        let sig = sign_header(&h, &sk);
+        let sig = sign_header(&h, &VAULT, &sk);
         h.version = 2;
-        assert_eq!(verify_header(&h, &sig, &vk), Err(FormatError::BadSignature));
+        assert_eq!(
+            verify_header(&h, &VAULT, &sig, &vk),
+            Err(FormatError::BadSignature)
+        );
     }
 
     #[test]
@@ -453,17 +448,13 @@ mod tests {
     }
 
     #[test]
-    fn meta_roundtrip() {
-        let key = Secret::from_bytes([6; 32]);
-        let meta = FileMeta {
-            size: 10,
-            mtime_ms: -5,
-        };
-        let sealed = seal_meta(SUITE, &key, &[1; 16], &meta);
-        assert_eq!(open_meta(SUITE, &key, &[1; 16], &sealed), Ok(meta));
+    fn signature_is_bound_to_the_vault() {
+        let (sk, vk) = SigningKey::generate();
+        let h = header();
+        let sig = sign_header(&h, &VAULT, &sk);
         assert_eq!(
-            open_meta(SUITE, &key, &[2; 16], &sealed),
-            Err(FormatError::AuthFailed)
+            verify_header(&h, &[8; 16], &sig, &vk),
+            Err(FormatError::BadSignature)
         );
     }
 }
