@@ -1,4 +1,13 @@
 //! Connects the format, the storage on disk and the local state of a device.
 #![forbid(unsafe_code)]
 
+mod access;
+mod error;
+mod read;
 pub mod state;
+#[cfg(test)]
+mod testing;
+
+pub use access::{Key, Notice, Offer, Storage};
+pub use error::Error;
+pub use read::{Content, Dir, Item, Listing, Problem, Why};

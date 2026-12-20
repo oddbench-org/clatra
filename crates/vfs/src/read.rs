@@ -1,0 +1,584 @@
+//! Directories and the content of files.
+
+use std::io::ErrorKind;
+
+use clatra_core::{
+    blocks::{BLOCK_SIZE, sealed_block_len},
+    entry::{EntryFile, EntryKind, EntryMeta, check_directory, open_entry},
+    file::File,
+    memory::Alarm,
+    names::{encrypt_name, shorten},
+    types::FormatError,
+};
+use clatra_storage::{BlockFile, disk::Disk};
+use sha2::{Digest, Sha256};
+
+use crate::{Error, Storage};
+
+/// A directory and the way to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dir {
+    /// Ids from the root to this directory.
+    ids: Vec<[u8; 16]>,
+}
+
+impl Dir {
+    pub(crate) fn id(&self) -> &[u8; 16] {
+        self.ids.last().expect("at least the root")
+    }
+}
+
+/// A verified entry.
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub name: String,
+    pub meta: EntryMeta,
+    /// The name was seen with a newer entry that is gone now. Usually another
+    /// device did not know about it; it can also be an old file put back.
+    pub is_reused: bool,
+    pub(crate) disk_name: String,
+    pub(crate) entry: EntryFile,
+}
+
+impl Item {
+    /// Name of the header file without extension.
+    pub fn disk_name(&self) -> &str {
+        &self.disk_name
+    }
+
+    pub fn version(&self) -> u64 {
+        self.entry.header.version
+    }
+}
+
+/// Something in a directory that is not shown as an entry.
+#[derive(Debug)]
+pub struct Problem {
+    /// Name without extension, or the path of a foreign file.
+    pub disk_name: String,
+    /// If it could be decrypted.
+    pub name: Option<String>,
+    pub why: Why,
+    /// Of the header file, if it is valid.
+    hash: Option<[u8; 32]>,
+}
+
+#[derive(Debug)]
+pub enum Why {
+    /// `Rollback` or `Conflict`; or `Leftover` if the newer entry of the file
+    /// is not where it was seen.
+    Alarm(Alarm),
+    /// Damaged, forged, or signed by somebody who is not a member.
+    Invalid(FormatError),
+    Io(std::io::Error),
+    /// Not a file of the format, for example a copy made by a sync client.
+    Foreign,
+    /// The directory itself is not here yet.
+    NotHere,
+}
+
+#[derive(Debug, Default)]
+pub struct Listing {
+    /// Sorted by name.
+    pub items: Vec<Item>,
+    pub problems: Vec<Problem>,
+}
+
+/// A file opened for reading.
+pub struct Content {
+    pub(crate) file: File,
+    pub(crate) blocks: BlockFile,
+    pub(crate) plain_len: u64,
+}
+
+impl Content {
+    pub fn size(&self) -> u64 {
+        self.file.size()
+    }
+}
+
+/// An entry that was read and checked, but not yet compared with the memory.
+type Found = (EntryFile, String, EntryMeta, [u8; 32]);
+
+impl<D: Disk, L: Disk> Storage<D, L> {
+    pub fn root(&self) -> Dir {
+        Dir {
+            ids: vec![self.config.vault_id],
+        }
+    }
+
+    /// Reads a directory and remembers what was seen.
+    pub fn list(&mut self, dir: &Dir) -> Result<Listing, Error> {
+        let mut listing = Listing::default();
+        let found = match self.changes.store().entries(dir.id()) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                listing.problems.push(Problem {
+                    disk_name: String::new(),
+                    name: None,
+                    why: Why::NotHere,
+                    hash: None,
+                });
+                return Ok(listing);
+            }
+            found => found?,
+        };
+        listing
+            .problems
+            .extend(found.other.into_iter().map(|path| Problem {
+                disk_name: path,
+                name: None,
+                why: Why::Foreign,
+                hash: None,
+            }));
+        for disk_name in found.items {
+            let mut hash = None;
+            let (name, why) = match self.find(dir, &disk_name) {
+                Ok(Some(found)) => {
+                    let name = found.1.clone();
+                    hash = Some(found.3);
+                    match self.admit(&disk_name, found) {
+                        Ok(item) => {
+                            listing.items.push(item);
+                            continue;
+                        }
+                        Err(Error::Alarm(Alarm::Leftover)) => {
+                            let Some(alarm) = self.judge_leftover(dir, &disk_name)? else {
+                                continue;
+                            };
+                            (Some(name), Why::Alarm(alarm))
+                        }
+                        Err(Error::Alarm(alarm)) => (Some(name), Why::Alarm(alarm)),
+                        Err(Error::Format(e)) => (Some(name), Why::Invalid(e)),
+                        Err(e) => return Err(e),
+                    }
+                }
+                // Deleted meanwhile.
+                Ok(None) => continue,
+                Err(Error::Format(e)) => (None, Why::Invalid(e)),
+                Err(Error::Io(e)) => (None, Why::Io(e)),
+                Err(e) => return Err(e),
+            };
+            listing.problems.push(Problem {
+                disk_name,
+                name,
+                why,
+                hash,
+            });
+        }
+        // A newer entry of the same file can come later in the list.
+        let memory = self.state.memory();
+        listing.items.retain(|item| {
+            let h = &item.entry.header;
+            memory.place_of(&h.file_id) == Some((h.parent_dir_id, h.enc_name_hash))
+        });
+        listing.items.sort_by(|a, b| a.name.cmp(&b.name));
+        self.state.save()?;
+        Ok(listing)
+    }
+
+    /// One entry of a directory.
+    pub fn get(&mut self, dir: &Dir, name: &str) -> Result<Item, Error> {
+        let (_, disk_name) = self.disk_name(dir, name)?;
+        let found = self.find(dir, &disk_name)?.ok_or(Error::NotFound)?;
+        let item = match self.admit(&disk_name, found) {
+            // The file is now somewhere else.
+            Err(Error::Alarm(Alarm::Leftover)) => {
+                Err(match self.judge_leftover(dir, &disk_name)? {
+                    Some(alarm) => Error::Alarm(alarm),
+                    None => Error::NotFound,
+                })
+            }
+            result => result,
+        };
+        self.state.save()?;
+        item
+    }
+
+    pub fn enter(&self, dir: &Dir, item: &Item) -> Result<Dir, Error> {
+        let EntryMeta::Directory { dir_id, .. } = &item.meta else {
+            return Err(Error::NotADirectory);
+        };
+        if item.entry.header.parent_dir_id != *dir.id() {
+            return Err(Error::NotFound);
+        }
+        check_directory(dir_id, &dir.ids)?;
+        let mut ids = dir.ids.clone();
+        ids.push(*dir_id);
+        Ok(Dir { ids })
+    }
+
+    /// Follows directories from the root; `/` separates them.
+    pub fn find_dir(&mut self, path: &str) -> Result<Dir, Error> {
+        let mut dir = self.root();
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            let item = self.get(&dir, name)?;
+            dir = self.enter(&dir, &item)?;
+        }
+        Ok(dir)
+    }
+
+    pub fn open_file(&self, item: &Item) -> Result<Content, Error> {
+        let h = &item.entry.header;
+        if h.kind != EntryKind::File {
+            return Err(Error::NotAFile);
+        }
+        let file = File::open(&self.config, &self.me.root, &item.entry)?;
+        let sealed_len = sealed_block_len(h.suite, BLOCK_SIZE);
+        Ok(Content {
+            file,
+            blocks: BlockFile {
+                file_id: h.file_id,
+                sealed_len: u32::try_from(sealed_len).expect("a little over 64 KiB"),
+            },
+            plain_len: h.plain_len,
+        })
+    }
+
+    /// Up to `len` bytes, fewer at the end of the file.
+    pub fn read(&self, content: &Content, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
+        let Content {
+            file,
+            blocks,
+            plain_len,
+        } = content;
+        let overhead = blocks.sealed_len as usize - BLOCK_SIZE;
+        let fetch = |index: u64| {
+            let rest = plain_len - index * BLOCK_SIZE as u64;
+            let len = rest.min(BLOCK_SIZE as u64) as usize + overhead;
+            let block = self.changes.store().read_block(blocks, index, len);
+            block.map_err(|e| match e.kind() {
+                ErrorKind::NotFound | ErrorKind::UnexpectedEof => Error::BlocksMissing,
+                _ => Error::Io(e),
+            })
+        };
+        file.read(offset, len, fetch).map_err(|e| match e {
+            Error::Format(FormatError::AuthFailed) => Error::BlockMismatch,
+            e => e,
+        })
+    }
+
+    /// Uses an entry that was refused with [`Why::Alarm`], after a human has
+    /// decided so. `Changed` if it is no longer the one that was shown.
+    pub fn accept(&mut self, dir: &Dir, problem: &Problem) -> Result<(), Error> {
+        let found = self.find(dir, &problem.disk_name)?.ok_or(Error::NotFound)?;
+        if problem.hash != Some(found.3) {
+            return Err(clatra_storage::Error::Changed.into());
+        }
+        self.state.accept(&found.0, &found.2);
+        Ok(self.state.save()?)
+    }
+
+    /// The full encrypted name and the one on the disk.
+    pub(crate) fn disk_name(&self, dir: &Dir, name: &str) -> Result<(String, String), Error> {
+        let full = encrypt_name(&self.name_key, dir.id(), name)?;
+        let short = shorten(&full, self.config.shorten_threshold);
+        let on_disk = short.unwrap_or_else(|| full.clone());
+        Ok((full, on_disk))
+    }
+
+    /// Reads and verifies an entry; `None` if there is none.
+    fn find(&self, dir: &Dir, disk_name: &str) -> Result<Option<Found>, Error> {
+        let bytes = match self.changes.store().read_entry(dir.id(), disk_name) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            bytes => bytes?,
+        };
+        let (entry, name, meta) =
+            open_entry(&self.config, &self.me.root, dir.id(), disk_name, &bytes)?;
+        if let EntryMeta::Directory { dir_id, .. } = &meta {
+            check_directory(dir_id, &dir.ids)?;
+        }
+        Ok(Some((entry, name, meta, Sha256::digest(bytes).into())))
+    }
+
+    /// Reads an entry without remembering it.
+    #[cfg(test)]
+    pub(crate) fn find_item(&self, dir: &Dir, name: &str) -> Item {
+        let (_, disk_name) = self.disk_name(dir, name).unwrap();
+        let (entry, name, meta, _) = self.find(dir, &disk_name).unwrap().unwrap();
+        Item {
+            name,
+            meta,
+            is_reused: false,
+            disk_name,
+            entry,
+        }
+    }
+
+    /// Compares an entry with the memory.
+    fn admit(&mut self, disk_name: &str, found: Found) -> Result<Item, Error> {
+        let (entry, name, meta, _) = found;
+        let is_reused = match self.state.observe(&entry, &meta) {
+            Err(Alarm::Reused) => {
+                self.state.accept(&entry, &meta);
+                true
+            }
+            result => {
+                result.map_err(Error::Alarm)?;
+                false
+            }
+        };
+        Ok(Item {
+            name,
+            meta,
+            is_reused,
+            disk_name: disk_name.into(),
+            entry,
+        })
+    }
+
+    /// Looks for the newer entry of a file that was moved. `None` if it is
+    /// there: then the old one is only a trace of the move.
+    fn judge_leftover(&self, dir: &Dir, disk_name: &str) -> Result<Option<Alarm>, Error> {
+        let Some((old, ..)) = self.find(dir, disk_name)? else {
+            return Ok(None);
+        };
+        let Some((dir_id, _)) = self.state.memory().place_of(&old.header.file_id) else {
+            return Ok(Some(Alarm::Rollback));
+        };
+        let store = self.changes.store();
+        let names = match store.entries(&dir_id) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+            names => names?.items,
+        };
+        for name in names {
+            let Ok(bytes) = store.read_entry(&dir_id, &name) else {
+                continue;
+            };
+            let root = &self.me.root;
+            if let Ok((entry, ..)) = open_entry(&self.config, root, &dir_id, &name, &bytes)
+                && entry.header.file_id == old.header.file_id
+                && entry.header.version > old.header.version
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Alarm::Leftover))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{World, put_dir, put_dir_at, put_dir_with_id, put_file};
+
+    fn names(listing: &Listing) -> Vec<&str> {
+        listing.items.iter().map(|i| &i.name[..]).collect()
+    }
+
+    fn alarms(listing: &Listing) -> Vec<Alarm> {
+        let alarm = |p: &Problem| match p.why {
+            Why::Alarm(alarm) => alarm,
+            ref why => panic!("{why:?}"),
+        };
+        listing.problems.iter().map(alarm).collect()
+    }
+
+    #[test]
+    fn tree_is_listed_and_read() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let long = "n".repeat(200);
+        put_file(&s, &root, &long, b"long", 0);
+        put_file(&s, &root, "b", b"", 0);
+        let docs = put_dir(&s, &root, "docs", 1);
+        let content: Vec<u8> = (0..BLOCK_SIZE * 2 + 5).map(|i| (i % 251) as u8).collect();
+        put_file(&s, &docs, "a", &content, 0);
+
+        let listing = s.list(&root).unwrap();
+        assert_eq!(names(&listing), ["b", "docs", &long]);
+        assert!(listing.problems.is_empty());
+        assert_eq!(s.enter(&root, &listing.items[1]).unwrap(), docs);
+        assert_eq!(s.find_dir("/docs/").unwrap(), docs);
+        assert!(matches!(s.find_dir("b"), Err(Error::NotADirectory)));
+        assert!(matches!(s.find_dir("docs/x"), Err(Error::NotFound)));
+        assert!(matches!(
+            s.enter(&docs, &listing.items[1]),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            s.open_file(&listing.items[1]),
+            Err(Error::NotAFile)
+        ));
+
+        let item = s.get(&docs, "a").unwrap();
+        let file = s.open_file(&item).unwrap();
+        assert_eq!(file.size(), content.len() as u64);
+        assert_eq!(s.read(&file, 0, usize::MAX).unwrap(), content);
+        let at = BLOCK_SIZE * 2 - 3;
+        assert_eq!(s.read(&file, at as u64, 6).unwrap(), content[at..at + 6]);
+        assert_eq!(s.read(&file, content.len() as u64, 9).unwrap(), b"");
+        let item = s.get(&root, "b").unwrap();
+        assert_eq!(s.read(&s.open_file(&item).unwrap(), 0, 9).unwrap(), b"");
+    }
+
+    #[test]
+    fn missing_and_foreign_blocks_are_told_apart() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let content = vec![7; BLOCK_SIZE * 2];
+        put_file(&s, &root, "a", &content, 0);
+        let item = s.get(&root, "a").unwrap();
+        let file = s.open_file(&item).unwrap();
+        let store = s.changes.store();
+        store
+            .cut_blocks(&file.blocks, u64::from(file.blocks.sealed_len) + 9)
+            .unwrap();
+        assert!(matches!(
+            s.read(&file, 0, usize::MAX),
+            Err(Error::BlocksMissing)
+        ));
+        assert_eq!(s.read(&file, 0, 5).unwrap(), [7; 5]);
+        store.write_block(&file.blocks, 0, &[1; 40]).unwrap();
+        assert!(matches!(s.read(&file, 0, 5), Err(Error::BlockMismatch)));
+        store.remove_blocks(&file.blocks).unwrap();
+        assert!(matches!(s.read(&file, 0, 5), Err(Error::BlocksMissing)));
+    }
+
+    #[test]
+    fn what_is_not_an_entry_is_reported() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        put_file(&s, &root, "good", b"1", 0);
+        let docs = put_dir(&s, &root, "docs", 1);
+        let good = s.get(&root, "good").unwrap();
+        let store = s.changes.store();
+        // At another place, a damaged one, a copy, and a loop.
+        store
+            .put_entry(docs.id(), good.disk_name(), &good.entry.encode())
+            .unwrap();
+        let other = s.disk_name(&docs, "other").unwrap().1;
+        store.put_entry(docs.id(), &other, b"damage").unwrap();
+        let folder = clatra_storage::layout::directory_path(docs.id());
+        world
+            .disk
+            .create(&format!("{folder}/copy (1).clh"), b"")
+            .unwrap();
+        put_dir_with_id(&s, &docs, "loop", *root.id());
+        put_dir_with_id(&s, &docs, "self", *docs.id());
+
+        let listing = s.list(&docs).unwrap();
+        assert!(listing.items.is_empty());
+        let invalid = |p: &&Problem| matches!(p.why, Why::Invalid(_));
+        assert_eq!(listing.problems.iter().filter(invalid).count(), 4);
+        let is_foreign = |p: &Problem| matches!(p.why, Why::Foreign);
+        assert!(is_foreign(&listing.problems[0]) && listing.problems.len() == 5);
+        assert!(matches!(s.get(&docs, "other"), Err(Error::Format(_))));
+        assert_eq!(names(&s.list(&root).unwrap()), ["docs", "good"]);
+
+        // The header came before the folder.
+        s.changes.store().remove_directory(&[9; 16]).unwrap();
+        let early = Dir {
+            ids: vec![*root.id(), [9; 16]],
+        };
+        let listing = s.list(&early).unwrap();
+        assert!(matches!(listing.problems[0].why, Why::NotHere));
+    }
+
+    #[test]
+    fn rollback_is_noticed_after_a_restart() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        put_file(&s, &root, "a", b"old", 0);
+        let old = s.get(&root, "a").unwrap();
+        let new = put_file(&s, &root, "a", b"new", 4);
+        assert_eq!(s.list(&root).unwrap().items[0].version(), 5);
+        drop(s);
+
+        let mut s = world.open();
+        let store = s.changes.store();
+        store
+            .put_entry(root.id(), old.disk_name(), &old.entry.encode())
+            .unwrap();
+        assert!(matches!(
+            s.get(&root, "a"),
+            Err(Error::Alarm(Alarm::Rollback))
+        ));
+        let listing = s.list(&root).unwrap();
+        assert_eq!(
+            (listing.items.len(), alarms(&listing)),
+            (0, vec![Alarm::Rollback])
+        );
+        assert_eq!(listing.problems[0].name.as_deref(), Some("a"));
+        // A human decides about what was shown, not about what came since.
+        let problem = &listing.problems[0];
+        s.changes
+            .store()
+            .put_entry(root.id(), old.disk_name(), &new.encode())
+            .unwrap();
+        let changed = s.accept(&root, problem);
+        assert!(matches!(
+            changed,
+            Err(Error::Storage(clatra_storage::Error::Changed))
+        ));
+        s.changes
+            .store()
+            .put_entry(root.id(), old.disk_name(), &old.entry.encode())
+            .unwrap();
+        s.accept(&root, problem).unwrap();
+        drop(s);
+        let mut s = world.open();
+        assert_eq!(s.list(&root).unwrap().items[0].version(), 1);
+    }
+
+    #[test]
+    fn trace_of_a_move_is_hidden_unless_the_file_is_gone() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let docs = put_dir(&s, &root, "docs", 1);
+        let id = [3; 16];
+        put_dir_at(&s, &root, "old", id, 1);
+        s.list(&root).unwrap();
+        // Moved to another directory; the old header is still there.
+        put_dir_at(&s, &docs, "new", id, 2);
+        assert_eq!(names(&s.list(&docs).unwrap()), ["new"]);
+        let listing = s.list(&root).unwrap();
+        assert_eq!(names(&listing), ["docs"]);
+        assert!(listing.problems.is_empty());
+        assert!(matches!(s.get(&root, "old"), Err(Error::NotFound)));
+
+        let name = s.disk_name(&docs, "new").unwrap().1;
+        s.changes.store().remove_entry(docs.id(), &name).unwrap();
+        let listing = s.list(&root).unwrap();
+        assert_eq!(alarms(&listing), [Alarm::Leftover]);
+        // Another file there, or one that is not newer, is not the one.
+        put_dir_at(&s, &docs, "new", [4; 16], 3);
+        assert_eq!(alarms(&s.list(&root).unwrap()), [Alarm::Leftover]);
+        put_dir_at(&s, &docs, "new", id, 1);
+        assert_eq!(alarms(&s.list(&root).unwrap()), [Alarm::Leftover]);
+        let alone = s.get(&root, "old");
+        assert!(matches!(alone, Err(Error::Alarm(Alarm::Leftover))));
+    }
+
+    #[test]
+    fn newer_entry_in_the_same_directory_wins_in_any_order() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        for n in 0..8u8 {
+            put_dir_at(&s, &root, &format!("old{n}"), [n + 1; 16], 1);
+            put_dir_at(&s, &root, &format!("new{n}"), [n + 1; 16], 2);
+        }
+        let listing = s.list(&root).unwrap();
+        assert!(listing.problems.is_empty());
+        assert_eq!(listing.items.len(), 8);
+        assert!(listing.items.iter().all(|i| i.name.starts_with("new")));
+    }
+
+    #[test]
+    fn name_used_before_is_shown_with_a_mark() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let old = put_file(&s, &root, "lock", b"1", 5);
+        s.list(&root).unwrap();
+        s.state.removed(&old.header.file_id);
+        put_file(&s, &root, "lock", b"2", 0);
+        assert!(s.list(&root).unwrap().items[0].is_reused);
+        assert!(!s.list(&root).unwrap().items[0].is_reused);
+    }
+}
