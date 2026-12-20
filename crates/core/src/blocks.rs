@@ -50,6 +50,12 @@ impl WriteCounter {
         self.0
     }
 
+    /// Whether the key allows this many more encryptions.
+    pub(crate) fn allows(self, suite: Suite, more: u64) -> bool {
+        let total = self.0.checked_add(more);
+        total.is_some_and(|t| suite != Suite::Aes256Gcm || t <= GCM_WRITE_LIMIT)
+    }
+
     /// Call before each block encryption. On `KeyLimitReached` the file must
     /// be re-encrypted under a new file key.
     pub fn bump(&mut self, suite: Suite) -> Result<(), FormatError> {

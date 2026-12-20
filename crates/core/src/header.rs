@@ -35,6 +35,15 @@ pub fn leaf_hash(sealed_block: &[u8]) -> [u8; 32] {
         .into()
 }
 
+pub(crate) fn node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update([0x01])
+        .chain_update(left)
+        .chain_update(right)
+        .finalize()
+        .into()
+}
+
 /// Root of the block hash tree. An unpaired node moves up unchanged, which
 /// yields the tree shape of RFC 6962; repeating the last leaf changes the root.
 pub fn merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
@@ -46,12 +55,7 @@ pub fn merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
         level = level
             .chunks(2)
             .map(|pair| match pair {
-                [l, r] => Sha256::new()
-                    .chain_update([0x01])
-                    .chain_update(l)
-                    .chain_update(r)
-                    .finalize()
-                    .into(),
+                [l, r] => node_hash(l, r),
                 _ => pair[0],
             })
             .collect();

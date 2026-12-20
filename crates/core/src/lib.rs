@@ -8,10 +8,12 @@ pub mod blocks;
 mod cbor;
 pub mod config;
 pub mod entry;
+pub mod file;
 pub mod header;
 pub mod keys;
 pub mod names;
 pub mod slots;
+mod tree;
 pub mod types;
 
 pub use types::{FormatError, Secret, Suite};
