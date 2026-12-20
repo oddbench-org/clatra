@@ -127,7 +127,7 @@ pub struct Change {
     /// Who signed the versions that did it.
     pub signers: Vec<[u8; 32]>,
     /// Some version in the fork removed one of these signers or, for an
-    /// addition, the member. Such an addition may be an attempt to keep access
+    /// addition, the member; or a signer was added by somebody like that. Such an addition may be an attempt to keep access
     /// after a revocation.
     pub disputed: bool,
 }
@@ -145,11 +145,18 @@ pub struct OpenChanges {
 /// of old versions, and from the files alone it cannot be told who revoked
 /// whom first. Show the list to a human and pass the decision to
 /// [`merge_fork`].
-pub fn open_changes(fork: &Fork, tip: &Config) -> OpenChanges {
+///
+/// `tip` is the last version of the chosen branch and must be part of `fork`;
+/// otherwise call [`find_update`] again, or a later revocation would be missed.
+pub fn open_changes(fork: &Fork, tip: &Config) -> Result<OpenChanges, FormatError> {
+    let tip_hash = tip.hash();
+    let mut versions = fork.branches.iter().flat_map(|b| &b.configs);
+    if !versions.any(|c| c.hash() == tip_hash) {
+        return Err(FormatError::Fork);
+    }
     let mut additions = BTreeMap::new();
     let mut removals = BTreeMap::new();
-    // `tip` may be newer than what was known when the fork was found.
-    let mut removed: BTreeSet<_> = removed_between(&fork.ancestor, tip).into_iter().collect();
+    let mut removed = BTreeSet::new();
     for branch in &fork.branches {
         // Predecessors come before successors.
         let mut seen = BTreeMap::from([(fork.ancestor.hash(), &fork.ancestor)]);
@@ -177,19 +184,31 @@ pub fn open_changes(fork: &Fork, tip: &Config) -> OpenChanges {
             seen.insert(config.hash(), config);
         }
     }
+    // Whoever a disputed signer added is disputed too, and so on.
+    let mut doubtful = removed;
+    loop {
+        let before = doubtful.len();
+        for (id, change) in &mut additions {
+            let by_doubtful = change.signers.iter().any(|s| doubtful.contains(s));
+            if by_doubtful || doubtful.contains(id) {
+                change.disputed = true;
+                doubtful.insert(*id);
+            }
+        }
+        if doubtful.len() == before {
+            break;
+        }
+    }
+    for change in removals.values_mut() {
+        change.disputed = change.signers.iter().any(|s| doubtful.contains(s));
+    }
     let present: BTreeSet<_> = tip.members.iter().map(Member::id).collect();
     additions.retain(|id, _| !present.contains(id));
     removals.retain(|id, _| present.contains(id));
-    for (id, change) in &mut additions {
-        change.disputed = removed.contains(id);
-    }
-    for change in additions.values_mut().chain(removals.values_mut()) {
-        change.disputed |= change.signers.iter().any(|s| removed.contains(s));
-    }
-    OpenChanges {
+    Ok(OpenChanges {
         additions: additions.into_values().collect(),
         removals: removals.into_values().collect(),
-    }
+    })
 }
 
 /// Continues `tip` with the changes a human has approved out of
@@ -203,7 +222,7 @@ pub fn merge_fork(
     admit: &[[u8; 32]],
 ) -> Result<(Vec<Config>, Secret<32>), FormatError> {
     let suite = Suite::from_id(tip.suite_id)?;
-    let additions = open_changes(fork, tip).additions;
+    let additions = open_changes(fork, tip)?.additions;
     let admitted = admit.iter().map(|id| {
         let found = additions.iter().find(|a| a.member.id() == *id);
         found
@@ -681,7 +700,7 @@ mod tests {
         let b1 = add_member(&files[2], &bob.0, carol.member()).unwrap();
         let (b2, _) = rotate(&b1, &bob.0, &[mallory.id()]).unwrap();
         let f = fork(look(&files[2], &with(&files, &[&main, &b1, &b2])));
-        let open = open_changes(&f, &main);
+        let open = open_changes(&f, &main).unwrap();
         let change = |p: &Person, change: &Change| {
             assert_eq!(change.member.id(), p.id());
             assert_eq!(
@@ -707,13 +726,10 @@ mod tests {
             assert_eq!(opened.root.expose(), root.expose());
             assert!(last.open(&opened).is_ok());
         }
-        assert_eq!(
-            open_changes(&f, last),
-            OpenChanges {
-                additions: vec![],
-                removals: vec![]
-            }
-        );
+        let all = with(&files, &[&main, &b1, &b2]);
+        let all = with(&all, &merged.iter().collect::<Vec<_>>());
+        let open = open_changes(&fork(look(last, &all)), last).unwrap();
+        assert!(open.additions.is_empty() && open.removals.is_empty());
     }
 
     #[test]
@@ -728,7 +744,7 @@ mod tests {
             &files[2],
             &with(&files, &[&main, &honest, &rogue, &worse]),
         ));
-        let open = open_changes(&f, &main);
+        let open = open_changes(&f, &main).unwrap();
         assert_eq!(
             ids(&open.additions),
             BTreeSet::from([carol.id(), sock.id()])
@@ -767,7 +783,7 @@ mod tests {
         let rogue = add_member(&start, &mallory.0, sock.member()).unwrap();
         let all = with(&files, &[&main, &start, &revoked, &rogue]);
         let f = fork(look(&files[2], &all));
-        let open = open_changes(&f, &main);
+        let open = open_changes(&f, &main).unwrap();
         assert_eq!(ids(&open.additions), BTreeSet::from([dave.id(), sock.id()]));
         assert!(open.additions.iter().all(|a| a.disputed));
         assert_eq!(ids(&open.removals), BTreeSet::from([mallory.id()]));
@@ -775,14 +791,37 @@ mod tests {
     }
 
     #[test]
-    fn revocation_after_the_fork_was_found_counts() {
+    fn outdated_fork_is_not_used() {
         let (owner, bob, mallory, files) = shared();
         let sock = Person::new(&owner.0.root);
         let main = touch(&files[2], &bob);
         let rogue = add_member(&files[2], &mallory.0, sock.member()).unwrap();
-        let f = fork(look(&files[2], &with(&files, &[&main, &rogue])));
-        assert!(!open_changes(&f, &main).additions[0].disputed);
-        let (tip, _) = rotate(&main, &owner.0, &[mallory.id()]).unwrap();
-        assert!(open_changes(&f, &tip).additions[0].disputed);
+        let all = with(&files, &[&main, &rogue]);
+        let f = fork(look(&files[2], &all));
+        assert!(!open_changes(&f, &main).unwrap().additions[0].disputed);
+        // A revocation the fork does not know about.
+        let (tip, root) = rotate(&main, &owner.0, &[mallory.id()]).unwrap();
+        assert_eq!(open_changes(&f, &tip), Err(FormatError::Fork));
+        let me = as_member(&owner, &root);
+        let merged = merge_fork(&f, &tip, &me, &[], &[sock.id()]);
+        assert_eq!(merged.err(), Some(FormatError::Fork));
+        assert_eq!(open_changes(&f, &files[2]), Err(FormatError::Fork));
+    }
+
+    #[test]
+    fn dispute_extends_to_accomplices_of_accomplices() {
+        let (owner, bob, mallory, files) = shared();
+        let new = || Person::new(&owner.0.root);
+        let (first, second, third) = (new(), new(), new());
+        let (main, _) = rotate(&files[2], &owner.0, &[mallory.id()]).unwrap();
+        let r1 = add_member(&files[2], &mallory.0, first.member()).unwrap();
+        let r2 = add_member(&r1, &first.0, second.member()).unwrap();
+        let r3 = add_member(&r2, &second.0, third.member()).unwrap();
+        let (r4, _) = rotate(&r3, &third.0, &[bob.id()]).unwrap();
+        let all = with(&files, &[&main, &r1, &r2, &r3, &r4]);
+        let open = open_changes(&fork(look(&files[2], &all)), &main).unwrap();
+        assert_eq!((open.additions.len(), open.removals.len()), (3, 1));
+        let mut changes = open.additions.iter().chain(&open.removals);
+        assert!(changes.all(|c| c.disputed));
     }
 }
