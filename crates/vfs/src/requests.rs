@@ -272,6 +272,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         me.map_or(&[], |me| &me.slots)
     }
 
+    /// The keys of this person, which open the storage without a password.
+    /// Only to keep them where the platform keeps secrets, if the person
+    /// asks for that.
+    pub fn own_identity(&self) -> Identity {
+        Identity::from_seed(&self.me.identity.seed())
+    }
+
     /// The member id of this person.
     pub fn own_id(&self) -> [u8; 32] {
         self.me.identity.id()

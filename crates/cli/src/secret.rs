@@ -2,10 +2,10 @@
 //! are seen by other users of the machine and kept in shell histories.
 
 use std::{
+    cell::RefCell,
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     path::{Path, PathBuf},
-    sync::OnceLock,
 };
 
 use clap::Args;
@@ -141,14 +141,17 @@ fn typed(
     }
 }
 
-/// The directory whose owner is this user, see [`open_private`].
-static OWN: OnceLock<PathBuf> = OnceLock::new();
+// The directory whose owner is this user, see `open_private`. Of the thread, because the tests run the program many times in one
+// process, each with a state directory of its own.
+thread_local! {
+    static OWN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
 
 /// Tells whose files passwords may be read from: those of the owner of
 /// this directory, which is the state directory that this user has made or
 /// was allowed to use.
 pub fn trust_owner_of(dir: &Path) {
-    let _ = OWN.set(dir.to_owned());
+    OWN.with(|own| *own.borrow_mut() = Some(dir.to_owned()));
 }
 
 /// Opens a file with a password. Other users of the machine must not be
@@ -178,7 +181,8 @@ fn open_private(path: &Path) -> Result<File, Failure> {
         }
         // The standard library does not tell who this user is. The state
         // directory is theirs.
-        let own = OWN.get().map(std::fs::metadata).transpose()?;
+        let own = OWN.with(|own| own.borrow().as_ref().map(std::fs::metadata));
+        let own = own.transpose()?;
         if own.is_some_and(|own| own.uid() != meta.uid()) {
             return Err(Failure::new(format!(
                 "{} belongs to another user of this machine, who can change it. Nothing was \
