@@ -81,13 +81,22 @@ pub(crate) fn parse_blocks(first: &str, file: &str) -> Option<[u8; 16]> {
 /// Whether a path that the listings call `other` would be a path of the
 /// format if upper and lower case were the same. Where the file system
 /// ignores case such a file still serves under its true name, so it must
-/// never be taken for a foreign one.
+/// never be taken for a foreign one. Windows also ignores dots and spaces at
+/// the end of a name, and some file systems fold more letters than ASCII has.
 ///
 /// The name of an entry is base64url, where case carries data: there only
 /// the extension is compared without case.
+///
+/// `false` for a path that is exactly one of the format: it is in `other`
+/// only because a file is where a folder belongs, or the reverse.
 pub fn is_ours_in_another_case(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let parts: Vec<_> = lower.split('/').collect();
+    !fits(path) && fits(&folded(path))
+}
+
+/// Whether the path has the form of one of the format, as it is written.
+/// Says nothing about what is there.
+pub fn fits(path: &str) -> bool {
+    let parts: Vec<_> = path.split('/').collect();
     match parts[..] {
         [CONFIGS | DIRECTORIES | BLOCKS] => true,
         [CONFIGS, file] => ConfigName::parse(file).is_some(),
@@ -95,21 +104,39 @@ pub fn is_ours_in_another_case(path: &str) -> bool {
         [DIRECTORIES, first, rest] => parse_id(first, rest).is_some(),
         [BLOCKS, first, file] => parse_blocks(first, file).is_some(),
         [DIRECTORIES, first, rest, file] => {
-            let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
-            let stem = name.get(..name.len().saturating_sub(ENTRY_EXT.len()));
-            parse_id(first, rest).is_some()
-                && file.ends_with(ENTRY_EXT)
-                && stem.is_some_and(is_name)
+            parse_id(first, rest).is_some() && parse_entry(file).is_some()
         }
         _ => false,
     }
 }
 
+/// The path as a file system that ignores case could have kept it, but for
+/// the name of an entry.
+fn folded(path: &str) -> String {
+    // Upper case first: a letter such as the dotless i becomes one of ours
+    // only on that way.
+    let fold = |part: &str| {
+        part.trim_end_matches(['.', ' '])
+            .to_uppercase()
+            .to_lowercase()
+    };
+    let mut parts: Vec<_> = path.split('/').map(fold).collect();
+    let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+    let name = name.trim_end_matches(['.', ' ']);
+    if parts.len() == 4
+        && let Some(at) = name.len().checked_sub(ENTRY_EXT.len())
+        && let Some((stem, ext)) = name.split_at_checked(at)
+    {
+        parts[3] = format!("{stem}{}", fold(ext));
+    }
+    parts.join("/")
+}
+
 /// Files and folders that sync clients and operating systems keep in a folder
-/// they look after. In the folder of the storage itself they are expected,
-/// and deleting one can stop the syncing.
+/// they look after. They are expected anywhere in the storage, and deleting
+/// one can stop the syncing.
 pub fn is_of_a_sync_client(name: &str) -> bool {
-    const NAMES: [&str; 22] = [
+    const NAMES: [&str; 23] = [
         ".stfolder",
         ".stignore",
         ".stversions",
@@ -132,12 +159,31 @@ pub fn is_of_a_sync_client(name: &str) -> bool {
         ".owncloudsync.log",
         ".tmp.drivedownload",
         ".tmp.driveupload",
+        "@eadir",
     ];
     let lower = name.to_ascii_lowercase();
     NAMES.contains(&&*lower)
-        || ["._", ".sync_", ".syncthing.", ".~lock."]
+        || ["._", ".sync_"]
             .iter()
             .any(|start| lower.starts_with(start))
+}
+
+/// Whether a sync client or a browser names a file like this while it is
+/// still arriving. It can be a file of the storage on its way, so it is
+/// neither used nor deleted.
+pub fn is_in_transit(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let starts = [".syncthing.", "~syncthing~", ".~", "~$", ".goutputstream-"];
+    let ends = [
+        ".partial",
+        ".part",
+        ".!sync",
+        ".crdownload",
+        ".filepart",
+        ".download",
+    ];
+    starts.iter().any(|start| lower.starts_with(start))
+        || ends.iter().any(|end| lower.ends_with(end))
 }
 
 fn id_path(base: &str, id: &[u8; 16]) -> String {
@@ -200,9 +246,24 @@ mod tests {
             format!("config/3-{}.CLC", "EF".repeat(16)),
             format!("d/ab/{}/{name}.CLH", rest.to_lowercase()),
             format!("d/AB/{rest}/{name}.clh"),
+            // What Windows and some file systems take for the same name.
+            format!("b/ab/{}.clb.", rest.to_lowercase()),
+            format!("b/ab/{}.clb ", rest.to_lowercase()),
+            format!("d/ab/{}/{name}.clh. ", rest.to_lowercase()),
+            "conf\u{131}g".to_string(),
         ];
         for path in ours {
             assert!(is_ours_in_another_case(&path), "{path}");
+        }
+        // Exactly ours: in the wrong case they are not.
+        let lower = rest.to_lowercase();
+        for path in [
+            "d",
+            "b/ab",
+            &format!("d/ab/{lower}"),
+            &format!("b/ab/{lower}.clb"),
+        ] {
+            assert!(fits(path) && !is_ours_in_another_case(path), "{path}");
         }
         let foreign = [
             "notes.txt".to_string(),
@@ -233,8 +294,19 @@ mod tests {
         ] {
             assert!(is_of_a_sync_client(name), "{name:?}");
         }
-        for name in ["notes.txt", "d", ".hidden", "sync"] {
+        for name in ["notes.txt", "d", ".hidden", "sync", ".syncthing.x.tmp"] {
             assert!(!is_of_a_sync_client(name), "{name:?}");
+        }
+        for name in [
+            ".syncthing.x.clh.tmp",
+            "~syncthing~x.tmp",
+            "x.clb.part",
+            ".~x",
+        ] {
+            assert!(is_in_transit(name), "{name:?}");
+        }
+        for name in ["notes.txt", "0123456789abcdef.tmp", "x (1).clh"] {
+            assert!(!is_in_transit(name), "{name:?}");
         }
     }
 

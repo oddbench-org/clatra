@@ -22,7 +22,8 @@ pub struct Listing<T> {
     pub items: Vec<T>,
     /// Paths that do not belong to the format, such as copies made by sync
     /// clients and temporary files left by a crash. They are never used, only
-    /// reported.
+    /// reported. What sync clients and systems keep in every folder they look
+    /// after, see [`layout::is_of_a_sync_client`], is left out.
     ///
     /// Do not delete them without asking. Where the file system ignores case,
     /// somebody may have changed only the case of a name: the file is then
@@ -188,17 +189,11 @@ impl<D: Disk> Store<D> {
 
     // What does not belong to the format.
 
-    /// Names in the storage folder itself that neither the format uses nor a
-    /// sync client or the system is known to keep there.
+    /// Names in the storage folder itself that the format does not use.
     pub fn top(&self) -> io::Result<Vec<String>> {
-        let is_ours = |name: &str| {
-            let ours = [CONFIGS, DIRECTORIES, BLOCKS];
-            (ours.contains(&name) || layout::is_of_a_sync_client(name)).then_some(())
-        };
-        let mut found = self.listing("", NodeKind::Directory, is_ours)?;
-        // Their kind does not matter: some are files.
-        let is_kept = |path: &String| layout::is_of_a_sync_client(&path[1..]);
-        found.other.retain(|path| !is_kept(path));
+        let ours = [CONFIGS, DIRECTORIES, BLOCKS];
+        let is_ours = |name: &str| ours.contains(&name).then_some(());
+        let found = self.listing("", NodeKind::Directory, is_ours)?;
         // The listing puts the folder before each name, here the empty one.
         let names = found.other.iter().map(|path| path[1..].to_string());
         Ok(names.collect())
@@ -207,12 +202,14 @@ impl<D: Disk> Store<D> {
     /// Deletes a file or an empty folder that the listings report as `other`,
     /// after a human has decided so. `InvalidInput` for anything that is, or
     /// has become, a file of the format, also one whose name differs from the
-    /// format only in case, and for what sync clients keep in the storage
-    /// folder: none of that is ever deleted this way.
+    /// format only in case, and for a file that may still be arriving: none of
+    /// that is ever deleted this way.
     pub fn remove_other(&self, path: &str) -> io::Result<()> {
         let dir = parent(path);
+        let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
         let is_listed = self.others_in(dir)?.iter().any(|other| other == path);
-        if !is_listed || layout::is_ours_in_another_case(path) {
+        let is_kept = layout::is_ours_in_another_case(path) || layout::is_in_transit(name);
+        if !is_listed || is_kept {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "not a foreign file",
@@ -308,6 +305,8 @@ impl<D: Disk> Store<D> {
         for (name, kind) in self.disk.list(dir)? {
             match parse(&name).filter(|_| kind == wanted) {
                 Some(item) => items.push(item),
+                // Sync clients and systems put theirs anywhere.
+                None if layout::is_of_a_sync_client(&name) => {}
                 None => other.push(format!("{dir}/{name}")),
             }
         }
@@ -619,6 +618,41 @@ mod tests {
             let refused = store.remove_other(path).unwrap_err();
             assert_eq!(refused.kind(), ErrorKind::InvalidInput, "{path}");
         }
+    }
+
+    #[test]
+    fn right_name_of_the_wrong_kind_is_foreign() {
+        let store = Store::new(TestDisk::new());
+        store.create_directory(&DIR).unwrap();
+        let entry = layout::entry_path(&DIR, &name());
+        store.disk.create("d/ab", b"junk").unwrap();
+        store.disk.create_dir(&entry).unwrap();
+        assert_eq!(store.directories().unwrap().other, ["d/ab"]);
+        assert_eq!(
+            store.entries(&DIR).unwrap().other,
+            std::slice::from_ref(&entry)
+        );
+        store.remove_other("d/ab").unwrap();
+        store.remove_other(&entry).unwrap();
+        assert_eq!(store.directories().unwrap().other, [""; 0]);
+    }
+
+    #[test]
+    fn files_of_sync_clients_are_neither_listed_nor_removed() {
+        let store = Store::new(TestDisk::new());
+        store.create_directory(&DIR).unwrap();
+        store.create_blocks(&FILE).unwrap();
+        let dir = layout::directory_path(&DIR);
+        let junk = ["d/.DS_Store".to_string(), format!("{dir}/desktop.ini")];
+        let arriving = format!("{dir}/.syncthing.{}.clh.tmp", name());
+        for path in junk.iter().chain([&arriving]) {
+            store.disk.create(path, b"x").unwrap();
+            let refused = store.remove_other(path).unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::InvalidInput, "{path}");
+        }
+        assert_eq!(store.directories().unwrap().other, [""; 0]);
+        // It may become an entry, so it is told.
+        assert_eq!(store.entries(&DIR).unwrap().other, [arriving]);
     }
 
     #[test]
