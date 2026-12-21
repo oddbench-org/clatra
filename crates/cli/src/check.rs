@@ -5,7 +5,12 @@ use std::io::{self, IsTerminal, Write};
 
 use clatra_vfs::{Finding, Fix, Kind, Report};
 
-use crate::{failure::Failure, names::escape, secret, session::Open};
+use crate::{
+    failure::Failure,
+    names::{escape, is_deceptive},
+    secret,
+    session::Open,
+};
 
 pub fn check(storage: &mut Open, json: bool, data: bool) -> Result<(), Failure> {
     let report = storage.check(data)?;
@@ -149,7 +154,15 @@ fn quote(text: &str) -> String {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
-            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            // As in the text output: nothing that changes how a terminal or
+            // a reader shows what follows. Characters past the first plane
+            // take two escapes.
+            c if c.is_control() || is_deceptive(c) => {
+                let mut units = [0; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
             c => out.push(c),
         }
     }
@@ -160,6 +173,14 @@ fn quote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_escapes_what_changes_how_text_reads() {
+        assert_eq!(
+            quote("a\u{202e}b\u{9b}c\u{7f}"),
+            "\"a\\u202eb\\u009bc\\u007f\""
+        );
+    }
 
     #[test]
     fn strings_of_json_are_escaped() {
