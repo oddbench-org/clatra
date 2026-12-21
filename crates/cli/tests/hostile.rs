@@ -344,3 +344,184 @@ fn state_directory_reached_with_dots_is_still_inside() {
         text(&out.stderr)
     );
 }
+
+/// A file a sync client left, and blocks that no file has.
+fn litter(place: &Place) -> (PathBuf, PathBuf) {
+    let copy = place.path("storage/notes (conflicted copy).txt");
+    let blocks = place.path(&format!("storage/b/ab/{}.clb", "cd".repeat(15)));
+    fs::write(&copy, "x").unwrap();
+    fs::create_dir_all(blocks.parent().unwrap()).unwrap();
+    fs::write(&blocks, "lost").unwrap();
+    (copy, blocks)
+}
+
+#[test]
+fn check_tells_by_its_exit_code_how_bad_it_is() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("x", b"old");
+    let clean = place.run(&["check", "--data"]);
+    assert_eq!(clean.status.code(), Some(0), "{}", text(&clean.stderr));
+    assert_eq!(text(&clean.stdout), "");
+
+    copy_tree(&place.path("storage"), &place.path("kept"));
+    let (copy, _) = litter(&place);
+    let found = place.run(&["check"]);
+    assert_eq!(found.status.code(), Some(1));
+    let lines = text(&found.stdout);
+    assert!(
+        lines.contains("foreign         notes (conflicted copy).txt"),
+        "{lines}"
+    );
+    assert!(lines.contains("orphan-blocks   b/ab/"), "{lines}");
+    // Looking deletes nothing.
+    assert!(copy.exists());
+
+    place.put("x", b"new");
+    fs::remove_dir_all(place.path("storage")).unwrap();
+    copy_tree(&place.path("kept"), &place.path("storage"));
+    let alarm = place.run(&["check"]);
+    assert_eq!(alarm.status.code(), Some(4), "{}", text(&alarm.stderr));
+    assert!(text(&alarm.stdout).contains("alarm           x:"));
+}
+
+#[test]
+fn check_gives_one_object_to_scripts() {
+    let place = Place::new();
+    place.create("storage");
+    let clean = ok(place.run(&["check", "--json"]));
+    assert_eq!(clean, "{\"complete\":true,\"findings\":[]}\n");
+    fs::write(place.path("storage/a \"b\".txt"), "x").unwrap();
+    litter(&place);
+    let found = place.run(&["check", "--json"]);
+    assert_eq!(found.status.code(), Some(1));
+    let json = text(&found.stdout);
+    assert_eq!(json.lines().count(), 1, "{json}");
+    assert!(
+        json.starts_with("{\"complete\":true,\"findings\":[{\"kind\":\""),
+        "{json}"
+    );
+    assert_eq!(
+        json.matches("\"kind\":\"foreign\",\"path\":null,").count(),
+        2,
+        "{json}"
+    );
+    assert!(json.contains("\"disk_path\":\"a \\\"b\\\".txt\""), "{json}");
+    assert!(json.contains("\"kind\":\"orphan-blocks\""), "{json}");
+    assert_eq!(
+        json.matches("\"certain\":true,\"repair\":\"consent\"}")
+            .count(),
+        3,
+        "{json}"
+    );
+}
+
+#[test]
+fn repair_without_consent_deletes_nothing() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("x", b"1");
+    let (copy, blocks) = litter(&place);
+    let out = place.run(&["repair"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    assert_eq!(said.matches("skipped ").count(), 2, "{said}");
+    assert!(
+        said.contains("--yes foreign") && said.contains("--yes orphan-blocks"),
+        "{said}"
+    );
+    assert!(copy.exists() && blocks.exists());
+    // No word agrees to everything.
+    let out = place.run(&["repair", "--yes", "all"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("no kind of finding"));
+    assert!(copy.exists() && blocks.exists());
+}
+
+#[test]
+fn repair_deletes_only_the_kinds_agreed_to() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("x", b"1");
+    let (copy, blocks) = litter(&place);
+    let out = place.run(&["repair", "--yes", "foreign"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("repaired  foreign"));
+    assert!(!copy.exists() && blocks.exists());
+    litter(&place);
+    ok(place.run(&["repair", "--yes", "orphan-blocks,foreign"]));
+    assert!(!copy.exists() && !blocks.exists());
+    assert_eq!(ok(place.run(&["check"])), "");
+    assert_eq!(ok(place.run(&["cat", "x"])), "1");
+}
+
+fn files_in(dir: &Path, found: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files_in(&path, found);
+        } else {
+            found.push(path);
+        }
+    }
+}
+
+#[test]
+fn blocks_named_in_another_case_are_not_foreign() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("x", b"1");
+    let mut files = Vec::new();
+    files_in(&place.path("storage/b"), &mut files);
+    assert_eq!(files.len(), 1);
+    let name = files[0]
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_uppercase();
+    let upper = files[0].with_file_name(name);
+    fs::rename(&files[0], &upper).unwrap();
+    // Only where the file system does not tell the two apart.
+    if !files[0].exists() {
+        return;
+    }
+    assert_eq!(ok(place.run(&["cat", "x"])), "1");
+    let out = place.run(&["repair", "--yes", "foreign"]);
+    let said = text(&out.stdout);
+    assert!(said.contains("left      wrong-case"), "{said}");
+    let cat = place.run(&["cat", "x"]);
+    assert_eq!(text(&cat.stdout), "1", "{}", text(&cat.stderr));
+}
+
+#[test]
+fn foreign_in_a_leftover_folder_needs_its_own_consent() {
+    let place = Place::new();
+    place.create("storage");
+    let folder = place.path(&format!("storage/d/ab/{}", "cd".repeat(15)));
+    fs::create_dir_all(&folder).unwrap();
+    let copy = folder.join("thesis (conflicted copy).clh");
+    fs::write(&copy, "x").unwrap();
+    let out = place.run(&["repair", "--yes", "leftover-folder"]);
+    assert!(copy.exists());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("agreed to"),
+        "{}",
+        text(&out.stderr)
+    );
+    place.run(&["repair", "--yes", "leftover-folder,foreign"]);
+    assert!(!folder.exists());
+}
+
+#[test]
+fn sync_client_files_are_not_litter() {
+    let place = Place::new();
+    place.create("storage");
+    fs::create_dir(place.path("storage/.stfolder")).unwrap();
+    fs::write(place.path("storage/.DS_Store"), "x").unwrap();
+    let out = place.run(&["check"]);
+    place.run(&["repair", "--yes", "foreign"]);
+    assert!(place.path("storage/.stfolder").exists());
+    assert_eq!(out.status.code(), Some(0));
+}

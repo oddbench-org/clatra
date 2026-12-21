@@ -22,7 +22,8 @@ pub struct Listing<T> {
     pub items: Vec<T>,
     /// Paths that do not belong to the format, such as copies made by sync
     /// clients and temporary files left by a crash. They are never used, only
-    /// reported.
+    /// reported. What sync clients and systems keep in every folder they look
+    /// after, see [`layout::is_of_a_sync_client`], is left out.
     ///
     /// Do not delete them without asking. Where the file system ignores case,
     /// somebody may have changed only the case of a name: the file is then
@@ -186,6 +187,70 @@ impl<D: Disk> Store<D> {
         self.remove(&file.path())
     }
 
+    // What does not belong to the format.
+
+    /// Names in the storage folder itself that the format does not use.
+    pub fn top(&self) -> io::Result<Vec<String>> {
+        let ours = [CONFIGS, DIRECTORIES, BLOCKS];
+        let is_ours = |name: &str| ours.contains(&name).then_some(());
+        let found = self.listing("", NodeKind::Directory, is_ours)?;
+        // The listing puts the folder before each name, here the empty one.
+        let names = found.other.iter().map(|path| path[1..].to_string());
+        Ok(names.collect())
+    }
+
+    /// Deletes a file or an empty folder that the listings report as `other`,
+    /// after a human has decided so. `InvalidInput` for anything that is, or
+    /// has become, a file of the format, also one whose name differs from the
+    /// format only in case, and for a file that may still be arriving: none of
+    /// that is ever deleted this way.
+    pub fn remove_other(&self, path: &str) -> io::Result<()> {
+        let dir = parent(path);
+        let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+        let is_listed = self.others_in(dir)?.iter().any(|other| other == path);
+        let is_kept = layout::is_ours_in_another_case(path) || layout::is_in_transit(name);
+        if !is_listed || is_kept {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "not a foreign file",
+            ));
+        }
+        let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+        let nodes = self.disk.list(dir)?;
+        match nodes.iter().find(|(node, _)| node == name) {
+            Some((_, NodeKind::Directory)) => self.disk.remove_dir(path)?,
+            Some(_) => self.disk.remove_file(path)?,
+            None => return Err(ErrorKind::NotFound.into()),
+        }
+        self.sync_parent(path)
+    }
+
+    /// What the listing of the folder `dir` reports as `other`.
+    fn others_in(&self, dir: &str) -> io::Result<Vec<String>> {
+        let parts: Vec<_> = dir.split('/').collect();
+        Ok(match parts[..] {
+            [""] => self.top()?,
+            [CONFIGS] => self.configs()?.other,
+            [DIRECTORIES | BLOCKS] => {
+                let found = self.listing(dir, NodeKind::Directory, first_level)?;
+                found.other
+            }
+            [DIRECTORIES, first] if first_level(first).is_some() => {
+                let parse = |name: &str| layout::parse_id(first, name);
+                self.listing(dir, NodeKind::Directory, parse)?.other
+            }
+            [BLOCKS, first] if first_level(first).is_some() => {
+                let parse = |name: &str| layout::parse_blocks(first, name);
+                self.listing(dir, NodeKind::File, parse)?.other
+            }
+            [DIRECTORIES, first, rest] => match layout::parse_id(first, rest) {
+                Some(dir_id) => self.entries(&dir_id)?.other,
+                None => return Err(ErrorKind::InvalidInput.into()),
+            },
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        })
+    }
+
     // Helpers.
 
     /// Atomic replacement: write aside, flush, rename, flush the name.
@@ -240,6 +305,8 @@ impl<D: Disk> Store<D> {
         for (name, kind) in self.disk.list(dir)? {
             match parse(&name).filter(|_| kind == wanted) {
                 Some(item) => items.push(item),
+                // Sync clients and systems put theirs anywhere.
+                None if layout::is_of_a_sync_client(&name) => {}
                 None => other.push(format!("{dir}/{name}")),
             }
         }
@@ -255,11 +322,7 @@ impl<D: Disk> Store<D> {
         wanted: NodeKind,
         parse: impl Fn(&str, &str) -> Option<[u8; 16]>,
     ) -> io::Result<Listing<[u8; 16]>> {
-        let is_first = |name: &str| {
-            let is_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
-            (name.len() == 2 && name.bytes().all(is_hex)).then(|| name.to_string())
-        };
-        let first = match self.listing(base, NodeKind::Directory, is_first) {
+        let first = match self.listing(base, NodeKind::Directory, first_level) {
             // Nothing has been stored yet.
             Err(e) if e.kind() == ErrorKind::NotFound => Listing {
                 items: Vec::new(),
@@ -275,6 +338,12 @@ impl<D: Disk> Store<D> {
         }
         Ok(Listing { items, other })
     }
+}
+
+/// The folder for all ids that start with these two characters.
+fn first_level(name: &str) -> Option<String> {
+    let is_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    (name.len() == 2 && name.bytes().all(is_hex)).then(|| name.to_string())
 }
 
 fn entry_path(dir_id: &[u8; 16], name: &str) -> io::Result<String> {
@@ -491,6 +560,171 @@ mod tests {
         let blocks = store.block_files().unwrap();
         assert_eq!(blocks.items, [FILE.file_id]);
         assert_eq!(blocks.other, ["b/XY", "b/notes.txt"]);
+    }
+
+    #[test]
+    fn top_lists_what_is_not_of_the_format() {
+        let store = Store::new(TestDisk::new());
+        store
+            .put_config(&ConfigName::new(1, &[3; 32]), b"c")
+            .unwrap();
+        store.create_directory(&DIR).unwrap();
+        store.create_blocks(&FILE).unwrap();
+        assert_eq!(store.top().unwrap(), [""; 0]);
+        store.disk.create("notes.txt", b"").unwrap();
+        store.disk.create_dir("D").unwrap();
+        store.disk.create_dir(".stfolder").unwrap();
+        store.disk.create(".DS_Store", b"").unwrap();
+        assert_eq!(store.top().unwrap(), ["D", "notes.txt"]);
+        // What a sync client needs is never deleted as foreign.
+        for path in [".stfolder", ".DS_Store"] {
+            let refused = store.remove_other(path).unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn names_in_another_case_are_not_removed_as_foreign() {
+        let store = Store::new(TestDisk::new());
+        store.create_directory(&DIR).unwrap();
+        store.create_blocks(&FILE).unwrap();
+        let hex = "AB".repeat(15);
+        let dir = layout::directory_path(&DIR);
+        let entry = format!("{dir}/{}.CLH", name());
+        let paths = [
+            "B".to_string(),
+            "d/AB".to_string(),
+            format!("d/01/{hex}"),
+            format!("b/02/{hex}.CLB"),
+            format!("b/02/{hex}.clb"),
+            entry,
+        ];
+        store.disk.create_dir("config").unwrap();
+        for path in &paths {
+            match path.contains('.') {
+                true => store.disk.create(path, b"x").unwrap(),
+                false => store.disk.create_dir(path).unwrap(),
+            }
+        }
+        let mut other = store.top().unwrap();
+        other.extend(store.directories().unwrap().other);
+        other.extend(store.block_files().unwrap().other);
+        other.extend(store.entries(&DIR).unwrap().other);
+        other.sort();
+        let mut expected = paths.to_vec();
+        expected.sort();
+        assert_eq!(other, expected);
+        for path in &paths {
+            let refused = store.remove_other(path).unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::InvalidInput, "{path}");
+        }
+    }
+
+    #[test]
+    fn right_name_of_the_wrong_kind_is_foreign() {
+        let store = Store::new(TestDisk::new());
+        store.create_directory(&DIR).unwrap();
+        let entry = layout::entry_path(&DIR, &name());
+        store.disk.create("d/ab", b"junk").unwrap();
+        store.disk.create_dir(&entry).unwrap();
+        assert_eq!(store.directories().unwrap().other, ["d/ab"]);
+        assert_eq!(
+            store.entries(&DIR).unwrap().other,
+            std::slice::from_ref(&entry)
+        );
+        store.remove_other("d/ab").unwrap();
+        store.remove_other(&entry).unwrap();
+        assert_eq!(store.directories().unwrap().other, [""; 0]);
+    }
+
+    #[test]
+    fn files_of_sync_clients_are_neither_listed_nor_removed() {
+        let store = Store::new(TestDisk::new());
+        store.create_directory(&DIR).unwrap();
+        store.create_blocks(&FILE).unwrap();
+        let dir = layout::directory_path(&DIR);
+        let junk = ["d/.DS_Store".to_string(), format!("{dir}/desktop.ini")];
+        let arriving = format!("{dir}/.syncthing.{}.clh.tmp", name());
+        for path in junk.iter().chain([&arriving]) {
+            store.disk.create(path, b"x").unwrap();
+            let refused = store.remove_other(path).unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::InvalidInput, "{path}");
+        }
+        assert_eq!(store.directories().unwrap().other, [""; 0]);
+        // It may become an entry, so it is told.
+        assert_eq!(store.entries(&DIR).unwrap().other, [arriving]);
+    }
+
+    #[test]
+    fn only_foreign_files_are_removed_as_such() {
+        let store = Store::new(TestDisk::new());
+        let config = ConfigName::new(1, &[3; 32]);
+        store.put_config(&config, b"c").unwrap();
+        store.create_directory(&DIR).unwrap();
+        store.put_entry(&DIR, &name(), b"1").unwrap();
+        store.create_blocks(&FILE).unwrap();
+        let dir = layout::directory_path(&DIR);
+        let entry = layout::entry_path(&DIR, &name());
+        let blocks = layout::blocks_path(&FILE.file_id);
+        let (blocks_dir, _) = blocks.rsplit_once('/').unwrap();
+        let ours = [
+            "config",
+            "d",
+            "b",
+            "d/01",
+            blocks_dir,
+            &dir,
+            &entry,
+            &blocks,
+            &config.path(),
+            "",
+            "d/01/x/y/z",
+            "../x",
+            "d/../x",
+            "/x",
+            "/etc/x",
+            "d/01/../../x",
+        ];
+        for path in ours {
+            let result = store.remove_other(path);
+            assert_eq!(
+                result.unwrap_err().kind(),
+                ErrorKind::InvalidInput,
+                "{path}"
+            );
+        }
+        assert_eq!(store.read_entry(&DIR, &name()).unwrap(), b"1");
+        assert_eq!(store.block_files().unwrap().items, [FILE.file_id]);
+
+        let copy = format!("{dir}/{} (1).clh", name());
+        let aside = format!("{dir}/0123456789abcdef.tmp");
+        let foreign = [
+            "notes.txt",
+            "config/1-copy.clc",
+            "d/XY",
+            "d/01/junk",
+            "b/02/junk",
+            &copy,
+            &aside,
+        ];
+        for path in foreign {
+            match path {
+                "d/XY" => store.disk.create_dir(path).unwrap(),
+                _ => store.disk.create(path, b"x").unwrap(),
+            }
+            store.remove_other(path).unwrap();
+        }
+        assert_eq!(store.top().unwrap(), [""; 0]);
+        assert_eq!(store.configs().unwrap().other, [""; 0]);
+        assert_eq!(store.directories().unwrap().other, [""; 0]);
+        assert_eq!(store.block_files().unwrap().other, [""; 0]);
+        assert_eq!(store.entries(&DIR).unwrap().other, [""; 0]);
+        let gone = store.remove_other("notes.txt").unwrap_err();
+        assert_eq!(gone.kind(), ErrorKind::InvalidInput);
+        // Only an empty folder.
+        store.disk.create_dir("d/XY").unwrap();
+        store.disk.create("d/XY/x", b"").unwrap();
+        assert!(store.remove_other("d/XY").is_err());
     }
 
     #[test]

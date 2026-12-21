@@ -12,7 +12,7 @@ const MAX_BYTES: usize = 255;
 
 /// Characters that change how the text around them looks: they can make a name
 /// read as another one, such as `cod.exe` as `exe.doc`.
-fn is_deceptive(c: char) -> bool {
+pub fn is_deceptive(c: char) -> bool {
     c.is_control()
         || matches!(c,
             // Direction marks, embeddings, overrides and isolates.

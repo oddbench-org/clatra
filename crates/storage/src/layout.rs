@@ -78,6 +78,114 @@ pub(crate) fn parse_blocks(first: &str, file: &str) -> Option<[u8; 16]> {
     parse_id(first, file.strip_suffix(BLOCKS_EXT)?)
 }
 
+/// Whether a path that the listings call `other` would be a path of the
+/// format if upper and lower case were the same. Where the file system
+/// ignores case such a file still serves under its true name, so it must
+/// never be taken for a foreign one. Windows also ignores dots and spaces at
+/// the end of a name, and some file systems fold more letters than ASCII has.
+///
+/// The name of an entry is base64url, where case carries data: there only
+/// the extension is compared without case.
+///
+/// `false` for a path that is exactly one of the format: it is in `other`
+/// only because a file is where a folder belongs, or the reverse.
+pub fn is_ours_in_another_case(path: &str) -> bool {
+    !fits(path) && fits(&folded(path))
+}
+
+/// Whether the path has the form of one of the format, as it is written.
+/// Says nothing about what is there.
+pub fn fits(path: &str) -> bool {
+    let parts: Vec<_> = path.split('/').collect();
+    match parts[..] {
+        [CONFIGS | DIRECTORIES | BLOCKS] => true,
+        [CONFIGS, file] => ConfigName::parse(file).is_some(),
+        [DIRECTORIES | BLOCKS, first] => parse_id(first, &"0".repeat(30)).is_some(),
+        [DIRECTORIES, first, rest] => parse_id(first, rest).is_some(),
+        [BLOCKS, first, file] => parse_blocks(first, file).is_some(),
+        [DIRECTORIES, first, rest, file] => {
+            parse_id(first, rest).is_some() && parse_entry(file).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// The path as a file system that ignores case could have kept it, but for
+/// the name of an entry.
+fn folded(path: &str) -> String {
+    // Upper case first: a letter such as the dotless i becomes one of ours
+    // only on that way.
+    let fold = |part: &str| {
+        part.trim_end_matches(['.', ' '])
+            .to_uppercase()
+            .to_lowercase()
+    };
+    let mut parts: Vec<_> = path.split('/').map(fold).collect();
+    let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+    let name = name.trim_end_matches(['.', ' ']);
+    if parts.len() == 4
+        && let Some(at) = name.len().checked_sub(ENTRY_EXT.len())
+        && let Some((stem, ext)) = name.split_at_checked(at)
+    {
+        parts[3] = format!("{stem}{}", fold(ext));
+    }
+    parts.join("/")
+}
+
+/// Files and folders that sync clients and operating systems keep in a folder
+/// they look after. They are expected anywhere in the storage, and deleting
+/// one can stop the syncing.
+pub fn is_of_a_sync_client(name: &str) -> bool {
+    const NAMES: [&str; 23] = [
+        ".stfolder",
+        ".stignore",
+        ".stversions",
+        ".ds_store",
+        ".localized",
+        ".fseventsd",
+        ".spotlight-v100",
+        ".trashes",
+        ".temporaryitems",
+        "desktop.ini",
+        "thumbs.db",
+        "icon\r",
+        "$recycle.bin",
+        "system volume information",
+        ".dropbox",
+        ".dropbox.attr",
+        ".dropbox.cache",
+        ".sync",
+        ".nextcloudsync.log",
+        ".owncloudsync.log",
+        ".tmp.drivedownload",
+        ".tmp.driveupload",
+        "@eadir",
+    ];
+    let lower = name.to_ascii_lowercase();
+    NAMES.contains(&&*lower)
+        || ["._", ".sync_"]
+            .iter()
+            .any(|start| lower.starts_with(start))
+}
+
+/// Whether a sync client or a browser names a file like this while it is
+/// still arriving. It can be a file of the storage on its way, so it is
+/// neither used nor deleted.
+pub fn is_in_transit(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let starts = [".syncthing.", "~syncthing~", ".~", "~$", ".goutputstream-"];
+    let ends = [
+        ".partial",
+        ".part",
+        ".!sync",
+        ".crdownload",
+        ".filepart",
+        ".download",
+    ];
+    starts.iter().any(|start| lower.starts_with(start))
+        || ends.iter().any(|end| lower.ends_with(end))
+}
+
 fn id_path(base: &str, id: &[u8; 16]) -> String {
     let hex = HEXLOWER.encode(id);
     let (first, rest) = hex.split_at(2);
@@ -122,6 +230,84 @@ mod tests {
         assert_eq!(parse_blocks("ab", &rest), None);
         assert_eq!(parse_id("a", &format!("b{rest}")), None);
         assert_eq!(parse_id("AB", &rest), None);
+    }
+
+    #[test]
+    fn paths_in_another_case_are_told_from_foreign_ones() {
+        let rest = "AB".repeat(15);
+        let name = BASE64URL_NOPAD.encode(&[7; 17]);
+        let ours = [
+            "D".to_string(),
+            "Config".to_string(),
+            "b/AB".to_string(),
+            format!("d/ab/{rest}"),
+            format!("B/ab/{rest}.CLB"),
+            format!("b/ab/{rest}.clb"),
+            format!("config/3-{}.CLC", "EF".repeat(16)),
+            format!("d/ab/{}/{name}.CLH", rest.to_lowercase()),
+            format!("d/AB/{rest}/{name}.clh"),
+            // What Windows and some file systems take for the same name.
+            format!("b/ab/{}.clb.", rest.to_lowercase()),
+            format!("b/ab/{}.clb ", rest.to_lowercase()),
+            format!("d/ab/{}/{name}.clh. ", rest.to_lowercase()),
+            "conf\u{131}g".to_string(),
+        ];
+        for path in ours {
+            assert!(is_ours_in_another_case(&path), "{path}");
+        }
+        // Exactly ours: in the wrong case they are not.
+        let lower = rest.to_lowercase();
+        for path in [
+            "d",
+            "b/ab",
+            &format!("d/ab/{lower}"),
+            &format!("b/ab/{lower}.clb"),
+        ] {
+            assert!(fits(path) && !is_ours_in_another_case(path), "{path}");
+        }
+        let foreign = [
+            "notes.txt".to_string(),
+            "d/xy".to_string(),
+            "d/ab/junk".to_string(),
+            format!("b/ab/{rest}.clb.tmp"),
+            format!("b/ab/{rest}/x"),
+            "config/03-ab.clc".to_string(),
+            format!("d/ab/{rest}/{name} (1).clh"),
+            format!("d/ab/{rest}/0123456789abcdef.tmp"),
+            format!("d/ab/{rest}/.clh"),
+            String::new(),
+        ];
+        for path in foreign {
+            assert!(!is_ours_in_another_case(&path), "{path}");
+        }
+    }
+
+    #[test]
+    fn files_of_sync_clients_are_known() {
+        for name in [
+            ".stfolder",
+            ".DS_Store",
+            "Desktop.ini",
+            "Icon\r",
+            "._notes",
+            ".sync_a1.db",
+        ] {
+            assert!(is_of_a_sync_client(name), "{name:?}");
+        }
+        for name in ["notes.txt", "d", ".hidden", "sync", ".syncthing.x.tmp"] {
+            assert!(!is_of_a_sync_client(name), "{name:?}");
+        }
+        for name in [
+            ".syncthing.x.clh.tmp",
+            "~syncthing~x.tmp",
+            "x.clb.part",
+            ".~x",
+        ] {
+            assert!(is_in_transit(name), "{name:?}");
+        }
+        for name in ["notes.txt", "0123456789abcdef.tmp", "x (1).clh"] {
+            assert!(!is_in_transit(name), "{name:?}");
+        }
     }
 
     #[test]

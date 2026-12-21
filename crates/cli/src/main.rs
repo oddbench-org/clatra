@@ -2,6 +2,7 @@
 //! and prints; everything else is in `clatra-vfs`.
 #![forbid(unsafe_code)]
 
+mod check;
 mod commands;
 mod failure;
 mod names;
@@ -85,6 +86,30 @@ enum Command {
         /// New path; into it if it is a directory.
         to: String,
     },
+    /// Looks over the whole storage for what is damaged, unreachable or left
+    /// behind. Changes nothing, neither in the storage nor in what this device
+    /// remembers of it.
+    Check {
+        #[command(flatten)]
+        open: Opening,
+        /// One object for scripts instead of lines for humans.
+        #[arg(long)]
+        json: bool,
+        /// Also read every file, which finds parts that belong to another
+        /// version. It takes as long as reading everything.
+        #[arg(long)]
+        data: bool,
+    },
+    /// Tidies up what `check` finds. Whatever would be deleted is asked about
+    /// first, each file on its own.
+    Repair {
+        #[command(flatten)]
+        open: Opening,
+        /// Kinds of findings, as `check` names them, to delete without asking.
+        /// Without a terminal nothing else is deleted.
+        #[arg(long, value_name = "KIND", value_delimiter = ',')]
+        yes: Vec<String>,
+    },
     /// Copies a local directory tree into the storage.
     Import(tree::Import),
     /// Copies a directory tree of the storage to a new local directory.
@@ -115,6 +140,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Mkdir { open, path } => commands::mkdir(&mut open.storage(&state)?, &path),
         Command::Rm { open, path } => commands::rm(&mut open.storage(&state)?, &path),
         Command::Mv { open, from, to } => commands::mv(&mut open.storage(&state)?, &from, &to),
+        Command::Check { open, json, data } => check::check(&mut open.storage(&state)?, json, data),
+        Command::Repair { open, yes } => check::repair(&mut open.storage(&state)?, &yes),
         Command::Import(args) => tree::import(&mut args.open.storage(&state)?, &args),
         Command::Export(args) => tree::export(&mut args.open.storage(&state)?, &args),
     }

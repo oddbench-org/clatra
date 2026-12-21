@@ -3,6 +3,7 @@
 
 mod access;
 mod branches;
+mod check;
 mod error;
 mod members;
 mod read;
@@ -13,6 +14,7 @@ mod write;
 
 pub use access::{Key, Notice, Offer, Storage, USUAL_ATTEMPTS};
 pub use branches::OldEntries;
+pub use check::{Finding, Fix, Kind, Report, UNFINISHED};
 pub use error::Error;
 pub use members::SignedAgain;
 pub use read::{Content, Dir, Item, Listing, Problem, Why};

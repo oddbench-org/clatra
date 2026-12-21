@@ -73,6 +73,8 @@ pub struct State<L> {
     published: BTreeSet<[u8; 32]>,
     new_published: BTreeSet<[u8; 32]>,
     memory: EntryMemory,
+    /// The memory to go back to, see [`State::begin_trial`].
+    before_trial: Option<EntryMemory>,
     was_cut: bool,
     _lock: Lock,
 }
@@ -105,6 +107,7 @@ impl<L: Disk> State<L> {
             published: BTreeSet::new(),
             new_published: BTreeSet::new(),
             memory,
+            before_trial: None,
             was_cut: false,
             _lock: lock,
         })
@@ -140,6 +143,7 @@ impl<L: Disk> State<L> {
             published,
             new_published: BTreeSet::new(),
             memory: EntryMemory::restore(changes).map_err(|_| Error::Damaged)?,
+            before_trial: None,
             was_cut: records.is_cut,
             _lock: lock,
         })
@@ -206,9 +210,26 @@ impl<L: Disk> State<L> {
         self.memory.removed(file_id);
     }
 
+    /// From now until [`State::end_trial`] nothing is saved, and what is
+    /// remembered meanwhile is forgotten then. For looking at entries the way
+    /// a listing does, with one entry judged by those seen before it, when
+    /// only looking was asked for.
+    pub(crate) fn begin_trial(&mut self) {
+        self.before_trial.get_or_insert_with(|| self.memory.clone());
+    }
+
+    pub(crate) fn end_trial(&mut self) {
+        if let Some(memory) = self.before_trial.take() {
+            self.memory = memory;
+        }
+    }
+
     /// Writes down what has changed; nothing if nothing has. After an error the
     /// changes are kept for the next attempt.
     pub fn save(&mut self) -> Result<(), Error> {
+        if self.before_trial.is_some() {
+            return Ok(());
+        }
         let changes = self.memory.changes();
         if changes.is_none() && !self.is_device_changed && self.new_published.is_empty() {
             return Ok(());
