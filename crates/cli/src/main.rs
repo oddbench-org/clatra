@@ -87,7 +87,8 @@ enum Command {
         to: String,
     },
     /// Looks over the whole storage for what is damaged, unreachable or left
-    /// behind. Changes nothing.
+    /// behind. Changes nothing, neither in the storage nor in what this device
+    /// remembers of it.
     Check {
         #[command(flatten)]
         open: Opening,
@@ -100,7 +101,7 @@ enum Command {
         data: bool,
     },
     /// Tidies up what `check` finds. Whatever would be deleted is asked about
-    /// first.
+    /// first, each file on its own.
     Repair {
         #[command(flatten)]
         open: Opening,

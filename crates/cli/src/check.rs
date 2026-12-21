@@ -21,15 +21,9 @@ pub fn check(storage: &mut Open, json: bool, data: bool) -> Result<(), Failure> 
         for finding in &report.findings {
             writeln!(out, "{}", line(finding))?;
         }
-        if !report.is_complete {
-            eprintln!(
-                "Not everything could be read, so what looks unused or unreachable may only be \
-                 late. Check again when syncing is over."
-            );
-        }
     }
     out.flush()?;
-    verdict(report.findings.iter().map(|f| f.kind))
+    verdict(report.findings.iter().map(|f| f.kind), report.is_complete)
 }
 
 pub fn repair(storage: &mut Open, yes: &[String]) -> Result<(), Failure> {
@@ -57,7 +51,7 @@ pub fn repair(storage: &mut Open, yes: &[String]) -> Result<(), Failure> {
             }
         }
     }
-    verdict(left.into_iter())
+    verdict(left.into_iter(), report.is_complete)
 }
 
 /// The kinds given on the command line. No word stands for all of them: what
@@ -87,12 +81,21 @@ fn ask(text: &str) -> Result<bool, Failure> {
     Ok(answer.is_some_and(|answer| ["y", "yes"].contains(&&*answer.to_ascii_lowercase())))
 }
 
-/// The exit code says the worst of what is there, or is left.
-fn verdict(kinds: impl Iterator<Item = Kind>) -> Result<(), Failure> {
+/// The exit code says the worst of what is there, or is left. A report that
+/// is not complete is never a clean one: the human is told, also beside the
+/// output for a script.
+fn verdict(kinds: impl Iterator<Item = Kind>, is_complete: bool) -> Result<(), Failure> {
+    if !is_complete {
+        eprintln!(
+            "warning: not everything could be read, so what looks unused or unreachable may \
+             only be late, and more may be wrong than is shown. Check again when syncing is over."
+        );
+    }
     let kinds: Vec<_> = kinds.filter(|kind| !kind.is_note()).collect();
     let alarms = kinds.iter().filter(|kind| **kind == Kind::Alarm).count();
     match (kinds.len(), alarms) {
-        (0, _) => Ok(()),
+        (0, _) if is_complete => Ok(()),
+        (0, _) => Err(Failure::new("the check is not complete")),
         (n, 0) => Err(Failure::new(format!("{n} findings"))),
         (n, alarms) => Err(Failure::alarm(format!(
             "{n} findings; {alarms} contradict what this device has seen"
@@ -189,8 +192,14 @@ mod tests {
 
     #[test]
     fn exit_code_is_that_of_the_worst_finding() {
-        let code = |kinds: &[Kind]| verdict(kinds.iter().copied()).map_err(|f| f.code());
+        let of = |kinds: &[Kind], is_complete| {
+            verdict(kinds.iter().copied(), is_complete).map_err(|f| f.code())
+        };
+        let code = |kinds: &[Kind]| of(kinds, true);
         assert_eq!(code(&[]), Ok(()));
+        assert_eq!(of(&[], false), Err(1));
+        assert_eq!(of(&[Kind::NotHere], false), Err(1));
+        assert_eq!(of(&[Kind::Alarm], false), Err(4));
         assert_eq!(
             code(&[Kind::NotHere, Kind::NewerConfig, Kind::Unreadable]),
             Ok(())

@@ -454,3 +454,74 @@ fn repair_deletes_only_the_kinds_agreed_to() {
     assert_eq!(ok(place.run(&["check"])), "");
     assert_eq!(ok(place.run(&["cat", "x"])), "1");
 }
+
+fn files_in(dir: &Path, found: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files_in(&path, found);
+        } else {
+            found.push(path);
+        }
+    }
+}
+
+#[test]
+fn blocks_named_in_another_case_are_not_foreign() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("x", b"1");
+    let mut files = Vec::new();
+    files_in(&place.path("storage/b"), &mut files);
+    assert_eq!(files.len(), 1);
+    let name = files[0]
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_uppercase();
+    let upper = files[0].with_file_name(name);
+    fs::rename(&files[0], &upper).unwrap();
+    // Only where the file system does not tell the two apart.
+    if !files[0].exists() {
+        return;
+    }
+    assert_eq!(ok(place.run(&["cat", "x"])), "1");
+    let out = place.run(&["repair", "--yes", "foreign"]);
+    let said = text(&out.stdout);
+    assert!(said.contains("left      wrong-case"), "{said}");
+    let cat = place.run(&["cat", "x"]);
+    assert_eq!(text(&cat.stdout), "1", "{}", text(&cat.stderr));
+}
+
+#[test]
+fn foreign_in_a_leftover_folder_needs_its_own_consent() {
+    let place = Place::new();
+    place.create("storage");
+    let folder = place.path(&format!("storage/d/ab/{}", "cd".repeat(15)));
+    fs::create_dir_all(&folder).unwrap();
+    let copy = folder.join("thesis (conflicted copy).clh");
+    fs::write(&copy, "x").unwrap();
+    let out = place.run(&["repair", "--yes", "leftover-folder"]);
+    assert!(copy.exists());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("agreed to"),
+        "{}",
+        text(&out.stderr)
+    );
+    place.run(&["repair", "--yes", "leftover-folder,foreign"]);
+    assert!(!folder.exists());
+}
+
+#[test]
+fn sync_client_files_are_not_litter() {
+    let place = Place::new();
+    place.create("storage");
+    fs::create_dir(place.path("storage/.stfolder")).unwrap();
+    fs::write(place.path("storage/.DS_Store"), "x").unwrap();
+    let out = place.run(&["check"]);
+    place.run(&["repair", "--yes", "foreign"]);
+    assert!(place.path("storage/.stfolder").exists());
+    assert_eq!(out.status.code(), Some(0));
+}
