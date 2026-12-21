@@ -14,6 +14,7 @@ use clatra_core::{
     types::{Secret, Suite},
 };
 use clatra_storage::disk::RealDisk;
+pub use clatra_vfs::UNFINISHED;
 use clatra_vfs::{Dir, Error, Item, Storage, Why};
 use data_encoding::HEXLOWER;
 use zeroize::Zeroizing;
@@ -308,10 +309,6 @@ pub fn open_regular(path: &Path, follow: bool) -> Result<(fs::File, i64), Failur
     let mtime = opened.modified().map(ms_of).unwrap_or_else(|_| now());
     Ok((file, mtime))
 }
-
-/// The start of the hidden name of a file being stored in parts. Left behind
-/// only if that was interrupted.
-pub const UNFINISHED: &str = ".clatra-part-";
 
 /// A file is stored in parts of this size, so that memory does not grow with
 /// it.
