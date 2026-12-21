@@ -61,6 +61,19 @@ Clatra protects your files from the storage provider and from anybody with acces
 
 Please report vulnerabilities privately through [GitHub security advisories](https://github.com/yujinio/clatra/security/advisories/new), not in public issues.
 
+## Supporting the project
+
+Clatra has no tracking and no ads. If you would like to help it along, you can donate:
+
+| | |
+| --- | --- |
+| Ko-fi | <https://ko-fi.com/W7W51Y1N6Q> |
+| USDT or USDC (ERC-20, Ethereum) | `0x0112Ae671493cA16DBE21B71FC9f3Eb173D786f2` |
+| Bitcoin | `bc1qedjx3xmrk6qmv8jvqz473asnx0g3amkct2gshd` |
+| Monero | `894pA3Ddjd3jbrxsqszxiCWi2a4KBPuNs6UDYqfmKcmodDQEJJLGCbKABphz6fHXxaApfVAgekX3N9GKnF3rN7eGTv1RrcM` |
+
+Send USDT and USDC on the Ethereum network only. Before sending, compare the address with the one on [clatra.app](https://clatra.app/#donate).
+
 ## Licence
 
 The libraries that implement the format and the storage (`clatra-core`, `clatra-format-ref`, `clatra-storage` and `clatra-vfs`) are licensed under the [Apache License 2.0](LICENSE-APACHE), so that any program can read and write Clatra storages.
