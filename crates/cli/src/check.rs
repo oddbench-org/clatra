@@ -18,7 +18,19 @@ pub fn check(storage: &mut Open, json: bool, data: bool) -> Result<(), Failure> 
     if json {
         writeln!(out, "{}", to_json(&report))?;
     } else {
-        for finding in &report.findings {
+        let (cased, others): (Vec<_>, Vec<_>) = report
+            .findings
+            .iter()
+            .partition(|finding| finding.kind.is_about_case());
+        for finding in others {
+            writeln!(out, "{}", line(finding))?;
+        }
+        // Apart from the rest: nothing is missing here, and most of it
+        // `repair` puts right without a question.
+        if !cased.is_empty() {
+            writeln!(out, "Names that differ from the right ones only in case:")?;
+        }
+        for finding in cased {
             writeln!(out, "{}", line(finding))?;
         }
     }
@@ -28,11 +40,37 @@ pub fn check(storage: &mut Open, json: bool, data: bool) -> Result<(), Failure> 
 
 pub fn repair(storage: &mut Open, yes: &[String]) -> Result<(), Failure> {
     let agreed = kinds(yes)?;
-    let report = storage.check(false)?;
+    let mut report = storage.check(false)?;
+    // Names first, and from the outside in: what is in a folder under a name
+    // in another case is seen only when the folder has its own again.
+    let mut failed = Vec::new();
+    for _ in 0..MOST_ROUNDS {
+        let mut is_renamed = false;
+        for finding in report.findings.iter().filter(|f| f.fix() == Fix::Safe) {
+            if failed.contains(&finding.disk_path) {
+                continue;
+            }
+            match storage.repair(finding) {
+                Ok(()) => {
+                    println!("repaired  {}", line(finding));
+                    is_renamed = true;
+                }
+                Err(e) => {
+                    eprintln!("! {}: {e}", place(finding));
+                    failed.push(finding.disk_path.clone());
+                }
+            }
+        }
+        if !is_renamed {
+            break;
+        }
+        report = storage.check(false)?;
+    }
     let mut left = Vec::new();
     for finding in &report.findings {
         let text = line(finding);
-        if finding.fix() == Fix::None {
+        // A name that could not be given back was told above.
+        if finding.fix() != Fix::Consent {
             println!("left      {text}");
             left.push(finding.kind);
             continue;
@@ -53,6 +91,11 @@ pub fn repair(storage: &mut Open, yes: &[String]) -> Result<(), Failure> {
     }
     verdict(left.into_iter(), report.is_complete)
 }
+
+/// The storage folder, a folder for the first characters of an id, the folder
+/// of a directory and an entry in it can each be in another case, and one
+/// more look shows that nothing is left.
+const MOST_ROUNDS: usize = 5;
 
 /// The kinds given on the command line. No word stands for all of them: what
 /// may be deleted while syncing is over differs from kind to kind.
@@ -138,6 +181,7 @@ fn finding_json(finding: &Finding) -> String {
     };
     let repair = match finding.fix() {
         Fix::None => "none",
+        Fix::Safe => "auto",
         Fix::Consent => "consent",
     };
     format!(

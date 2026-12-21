@@ -487,11 +487,60 @@ fn blocks_named_in_another_case_are_not_foreign() {
         return;
     }
     assert_eq!(ok(place.run(&["cat", "x"])), "1");
-    let out = place.run(&["repair", "--yes", "foreign"]);
+    let out = place.run(&["check"]);
     let said = text(&out.stdout);
-    assert!(said.contains("left      wrong-case"), "{said}");
-    let cat = place.run(&["cat", "x"]);
-    assert_eq!(text(&cat.stdout), "1", "{}", text(&cat.stderr));
+    let (before, cased) = said
+        .split_once("Names that differ from the right ones only in case:\n")
+        .unwrap_or_else(|| panic!("{said}"));
+    assert_eq!(before, "");
+    assert!(
+        cased.starts_with("wrong-case") && cased.lines().count() == 1,
+        "{said}"
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let json = text(&place.run(&["check", "--json"]).stdout);
+    assert!(json.contains(r#""repair":"auto""#), "{json}");
+    // An entry names these blocks, so nobody is asked.
+    let out = place.run(&["repair"]);
+    let said = text(&out.stdout);
+    assert!(said.starts_with("repaired  wrong-case"), "{said}");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let mut now = Vec::new();
+    files_in(&place.path("storage/b"), &mut now);
+    assert_eq!(now, files);
+    assert_eq!(ok(place.run(&["check"])), "");
+    assert_eq!(ok(place.run(&["cat", "x"])), "1");
+}
+
+#[test]
+fn folder_in_another_case_gets_its_name_back_with_what_is_in_it() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("x", b"1");
+    let mut files = Vec::new();
+    files_in(&place.path("storage/d"), &mut files);
+    assert_eq!(files.len(), 1);
+    // The folder of the directory, and the extension of the entry in it.
+    let folder = files[0].parent().unwrap();
+    let entry = files[0].with_extension("CLH");
+    fs::rename(&files[0], &entry).unwrap();
+    let name = folder.file_name().unwrap().to_str().unwrap().to_uppercase();
+    fs::rename(folder, folder.with_file_name(name)).unwrap();
+    // A step of an earlier repair that was interrupted.
+    let mut blocks = Vec::new();
+    files_in(&place.path("storage/b"), &mut blocks);
+    fs::rename(&blocks[0], blocks[0].with_extension("clr")).unwrap();
+
+    let out = place.run(&["repair"]);
+    let said = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{said}{}", text(&out.stderr));
+    assert_eq!(said.matches("repaired  ").count(), 3, "{said}");
+    assert!(said.contains("repaired  half-renamed"), "{said}");
+    let mut now = Vec::new();
+    files_in(&place.path("storage/d"), &mut now);
+    assert_eq!(now, files);
+    assert_eq!(ok(place.run(&["check"])), "");
+    assert_eq!(ok(place.run(&["cat", "x"])), "1");
 }
 
 #[test]

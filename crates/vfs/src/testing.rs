@@ -36,6 +36,14 @@ impl World {
         }
     }
 
+    /// On a disk that takes names in another case for the same name.
+    pub fn ignoring_case() -> World {
+        World {
+            disk: TestDisk::ignoring_case(),
+            ..World::new()
+        }
+    }
+
     pub fn create(&self) -> Test<'_> {
         let suite = Suite::Aes256Gcm;
         let storage = Storage::create(&self.disk, &self.local, suite, false, |me| {

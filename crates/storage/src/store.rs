@@ -203,12 +203,15 @@ impl<D: Disk> Store<D> {
     /// after a human has decided so. `InvalidInput` for anything that is, or
     /// has become, a file of the format, also one whose name differs from the
     /// format only in case, and for a file that may still be arriving: none of
-    /// that is ever deleted this way.
+    /// that is ever deleted this way. Neither is one on its way to its own
+    /// name, see [`Store::restore_name`].
     pub fn remove_other(&self, path: &str) -> io::Result<()> {
         let dir = parent(path);
         let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
         let is_listed = self.others_in(dir)?.iter().any(|other| other == path);
-        let is_kept = layout::is_ours_in_another_case(path) || layout::is_in_transit(name);
+        let is_kept = layout::is_ours_in_another_case(path)
+            || layout::is_in_transit(name)
+            || layout::is_renaming(name);
         if !is_listed || is_kept {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -223,6 +226,43 @@ impl<D: Disk> Store<D> {
             None => return Err(ErrorKind::NotFound.into()),
         }
         self.sync_parent(path)
+    }
+
+    /// Gives a file or a folder of the format its name back. `found` differs
+    /// from `right` only in case, or is what an interrupted call has left,
+    /// see [`layout::renaming_path`]; anything else is `InvalidInput`.
+    ///
+    /// The way leads through that other name, flushed at each step: a rename
+    /// that changes only case can be nothing at all to a file system or a
+    /// sync client. Nothing is ever replaced: `AlreadyExists` if there is
+    /// something under the right name too, or under the name on the way.
+    ///
+    /// Between looking and renaming a sync client can put a file under the
+    /// right name; file systems do not let the two be one action.
+    pub fn restore_name(&self, found: &str, right: &str) -> io::Result<()> {
+        let dir = parent(right);
+        let aside = layout::renaming_path(right);
+        let is_on_the_way = found == aside;
+        let is_same = is_on_the_way || layout::differ_only_in_case(found, right);
+        if parent(found) != dir || !layout::fits(right) || !is_same {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "not the same name"));
+        }
+        // The names as they are: where case is ignored, asking for one name
+        // finds the other.
+        let nodes = self.disk.list(dir)?;
+        let has = |path: &str| nodes.iter().any(|(name, _)| name == last(path));
+        if has(right) || (has(&aside) && !is_on_the_way) {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        if !has(found) {
+            return Err(ErrorKind::NotFound.into());
+        }
+        if !is_on_the_way {
+            self.disk.rename(found, &aside)?;
+            self.disk.sync_dir(dir)?;
+        }
+        self.disk.rename(&aside, right)?;
+        self.disk.sync_dir(dir)
     }
 
     /// What the listing of the folder `dir` reports as `other`.
@@ -351,6 +391,10 @@ fn entry_path(dir_id: &[u8; 16], name: &str) -> io::Result<String> {
         return Err(io::Error::new(ErrorKind::InvalidInput, "invalid name"));
     }
     Ok(layout::entry_path(dir_id, name))
+}
+
+fn last(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
 fn parent(path: &str) -> &str {
@@ -618,6 +662,182 @@ mod tests {
             let refused = store.remove_other(path).unwrap_err();
             assert_eq!(refused.kind(), ErrorKind::InvalidInput, "{path}");
         }
+    }
+
+    /// A file of each kind and a folder, under names in another case.
+    fn in_another_case() -> Vec<(String, String)> {
+        let entry = layout::entry_path(&[0xab; 16], &name());
+        let (folder, file) = entry.rsplit_once('/').unwrap();
+        let rights = [
+            ConfigName::new(3, &[0xef; 32]).path(),
+            layout::blocks_path(&[0xcd; 16]),
+            folder.to_string(),
+            "d/ab".to_string(),
+        ];
+        let upper = |path: &String| {
+            let (dir, name) = path.rsplit_once('/').unwrap();
+            (format!("{dir}/{}", name.to_uppercase()), path.clone())
+        };
+        let mut all: Vec<_> = rights.iter().map(upper).collect();
+        let lower = file.to_ascii_lowercase();
+        assert_ne!(lower, file);
+        all.insert(0, (format!("{folder}/{lower}"), entry));
+        all
+    }
+
+    fn put_in_another_case(store: &Store<TestDisk>) {
+        store
+            .put_config(&ConfigName::new(3, &[0xef; 32]), b"config")
+            .unwrap();
+        store.create_directory(&[0xab; 16]).unwrap();
+        store.put_entry(&[0xab; 16], &name(), b"header").unwrap();
+        let blocks = BlockFile {
+            file_id: [0xcd; 16],
+            sealed_len: 10,
+        };
+        store.create_blocks(&blocks).unwrap();
+        for (found, right) in in_another_case() {
+            store.disk.rename(&right, &found).unwrap();
+        }
+    }
+
+    #[test]
+    fn names_get_their_case_back() {
+        for disk in [TestDisk::new(), TestDisk::ignoring_case()] {
+            let store = Store::new(disk);
+            put_in_another_case(&store);
+            assert!(store.directories().unwrap().items.is_empty());
+            // From the outside in: a folder first, then what is in it.
+            for (found, right) in in_another_case().iter().rev() {
+                store.restore_name(found, right).unwrap();
+            }
+            assert_eq!(store.directories().unwrap().items, [[0xab; 16]]);
+            assert_eq!(store.entries(&[0xab; 16]).unwrap().items, [name()]);
+            assert_eq!(store.read_entry(&[0xab; 16], &name()).unwrap(), b"header");
+            assert_eq!(store.block_files().unwrap().items, [[0xcd; 16]]);
+            assert_eq!(store.configs().unwrap().items.len(), 1);
+            let others = [store.configs().unwrap().other, store.top().unwrap()];
+            assert_eq!(others.concat(), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn restore_name_survives_a_crash_at_every_step() {
+        let (found, right) = in_another_case().remove(0);
+        let aside = layout::renaming_path(&right);
+        let prepare = |s: &Store<TestDisk>| {
+            s.create_directory(&[0xab; 16]).unwrap();
+            s.put_entry(&[0xab; 16], &name(), b"header").unwrap();
+            s.disk.rename(&right, &found).unwrap();
+        };
+        // As a check and a repair would go on: by what is there.
+        let act = |s: &Store<TestDisk>| {
+            let from = match s.disk.len(&found) {
+                Ok(_) => &found,
+                Err(_) => &aside,
+            };
+            match s.disk.len(&right) {
+                Ok(_) => Ok(()),
+                Err(_) => s.restore_name(from, &right),
+            }
+        };
+        crash_everywhere(prepare, act, |s, _| {
+            let under = |path: &String| s.disk.read(path, 100).is_ok_and(|b| b == b"header");
+            let places = [&found, &aside, &right].map(under);
+            assert_eq!(places.iter().filter(|is_there| **is_there).count(), 1);
+            // A step that was not flushed can be lost; then the next repair
+            // takes it again.
+            if !places[2] {
+                act(s).unwrap();
+                assert!(under(&right));
+            }
+            let listed = s.entries(&[0xab; 16]).unwrap();
+            assert_eq!((listed.items, listed.other), (vec![name()], vec![]));
+        });
+    }
+
+    #[test]
+    fn restore_name_never_replaces() {
+        let store = Store::new(TestDisk::new());
+        let (found, right) = in_another_case().remove(0);
+        store.create_directory(&[0xab; 16]).unwrap();
+        store.put_entry(&[0xab; 16], &name(), b"header").unwrap();
+        store.disk.rename(&right, &found).unwrap();
+        let aside = layout::renaming_path(&right);
+        let exists = |r: io::Result<()>| r.unwrap_err().kind() == ErrorKind::AlreadyExists;
+        // Something is on the way already.
+        store.disk.create(&aside, b"other").unwrap();
+        assert!(exists(store.restore_name(&found, &right)));
+        store.disk.remove_file(&aside).unwrap();
+        // This disk tells the cases apart, so both names can be there.
+        store.disk.create(&right, b"right").unwrap();
+        assert!(exists(store.restore_name(&found, &right)));
+        store.disk.create(&aside, b"other").unwrap();
+        assert!(exists(store.restore_name(&aside, &right)));
+        assert_eq!(store.disk.read(&found, 100).unwrap(), b"header");
+        assert_eq!(store.disk.read(&right, 100).unwrap(), b"right");
+        assert_eq!(store.disk.read(&aside, 100).unwrap(), b"other");
+    }
+
+    #[test]
+    fn restore_name_refuses_unrelated_names() {
+        let store = Store::new(TestDisk::new());
+        let (found, right) = in_another_case().remove(0);
+        store.create_directory(&[0xab; 16]).unwrap();
+        store.put_entry(&[0xab; 16], &name(), b"header").unwrap();
+        store.disk.rename(&right, &found).unwrap();
+        let other = layout::entry_path(&[0xab; 16], &BASE64URL_NOPAD.encode(&[9; 20]));
+        let elsewhere = found.replace("d/ab", "d/ac");
+        let copy = right.replace(".clh", " (1).clh");
+        let pairs = [
+            (&found, &other),
+            (&right, &right),
+            (&elsewhere, &right),
+            (&found, &copy),
+            (&found, &found.to_uppercase()),
+            (&"../x".to_string(), &"../X".to_string()),
+        ];
+        for (found, right) in pairs {
+            let refused = store.restore_name(found, right).unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::InvalidInput, "{found} {right}");
+        }
+        let (folder, file) = found.rsplit_once('/').unwrap();
+        let absent = format!("{folder}/{}", file.to_uppercase());
+        let missing = store.restore_name(&absent, &right);
+        assert_eq!(missing.unwrap_err().kind(), ErrorKind::NotFound);
+        // What is on the way is not deleted as a foreign file.
+        store
+            .disk
+            .rename(&found, &layout::renaming_path(&right))
+            .unwrap();
+        let aside = layout::renaming_path(&right);
+        assert_eq!(store.entries(&[0xab; 16]).unwrap().other, [&*aside]);
+        let refused = store.remove_other(&aside).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn longest_name_passes_through_the_renaming_on_the_real_disk() {
+        let dir = TempDir::new();
+        let store = Store::new(RealDisk::new(dir.path()));
+        let name = BASE64URL_NOPAD.encode(&[0x1b; 187]);
+        let lower = name.to_ascii_lowercase();
+        assert_eq!((name.len(), name == lower), (250, false));
+        store.create_directory(&DIR).unwrap();
+        store.put_entry(&DIR, &name, b"header").unwrap();
+        let right = layout::entry_path(&DIR, &name);
+        let found = layout::entry_path(&DIR, &lower);
+        store.disk.rename(&right, &found).unwrap();
+        assert_eq!(store.entries(&DIR).unwrap().items, [lower]);
+        store.restore_name(&found, &right).unwrap();
+        assert_eq!(store.entries(&DIR).unwrap().items, [&*name]);
+        assert_eq!(store.read_entry(&DIR, &name).unwrap(), b"header");
+        // The second step alone, as after a crash.
+        let aside = layout::renaming_path(&right);
+        store.disk.rename(&right, &aside).unwrap();
+        assert_eq!(store.entries(&DIR).unwrap().other, [&*aside]);
+        store.restore_name(&aside, &right).unwrap();
+        assert_eq!(store.entries(&DIR).unwrap().items, [name]);
     }
 
     #[test]

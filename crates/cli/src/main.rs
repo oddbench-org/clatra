@@ -100,8 +100,9 @@ enum Command {
         #[arg(long)]
         data: bool,
     },
-    /// Tidies up what `check` finds. Whatever would be deleted is asked about
-    /// first, each file on its own.
+    /// Tidies up what `check` finds. Names in another case get their own
+    /// back. Whatever would be deleted is asked about first, each file on
+    /// its own.
     Repair {
         #[command(flatten)]
         open: Opening,
