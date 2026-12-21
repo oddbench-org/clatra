@@ -164,9 +164,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         store.create_directory(&config.vault_id)?;
         let name = ConfigName::new(config.seq, &config.hash());
         store.put_config(&name, &config.encode())?;
-        let signer = signer_fingerprint(&config)?;
-        let mut state = State::create(local.clone(), DeviceState::of(&config))?;
-        state.set_first_signer(&signer);
+        let state = State::create(local.clone(), DeviceState::of(&config))?;
         Storage::start(store, local, state, config, me)
     }
 
@@ -247,9 +245,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
     /// Opens an offered storage and remembers it. Compare the fingerprint
     /// first, see [`Offer::trust`].
     pub fn accept_offer(disk: D, local: L, offer: Offer) -> Result<Storage<D, L>, Error> {
-        let signer = signer_fingerprint(&offer.config)?;
-        let mut state = State::create(local.clone(), DeviceState::of(&offer.config))?;
-        state.set_first_signer(&signer);
+        let state = State::create(local.clone(), DeviceState::of(&offer.config))?;
         Storage::start(Store::new(disk), local, state, offer.config, offer.me)
     }
 
@@ -439,7 +435,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 }
 
 /// The fingerprint of the member who signed a configuration.
-fn signer_fingerprint(config: &Config) -> Result<[u8; FINGERPRINT_LEN], Error> {
+pub(crate) fn signer_fingerprint(config: &Config) -> Result<[u8; FINGERPRINT_LEN], Error> {
     let signer = config.members.iter().find(|m| m.id() == config.signer);
     let signer = signer.ok_or(FormatError::NotAMember)?;
     Ok(fingerprint_bytes(&signer.kem_public, &signer.verifying_key))

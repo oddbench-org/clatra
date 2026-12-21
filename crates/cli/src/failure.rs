@@ -48,6 +48,14 @@ impl Failure {
         self
     }
 
+    /// As [`Failure::with`], if `is_so`.
+    pub fn with_if(self, is_so: bool, more: &str) -> Failure {
+        match is_so {
+            true => self.with(more),
+            false => self,
+        }
+    }
+
     /// The same failure, with what it is about in front.
     pub fn about(mut self, what: &str) -> Failure {
         self.message = format!("{}: {}", crate::names::escape(what), self.message);

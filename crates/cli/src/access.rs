@@ -36,6 +36,31 @@ pub enum Members {
         #[arg(long)]
         words: bool,
     },
+    /// Lists who asks to be invited. Anybody who can write to the folder
+    /// can leave a request, under any name.
+    Requests {
+        #[command(flatten)]
+        open: Opening,
+        /// One object for scripts instead of lines for humans.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Lets somebody in who has asked, by the fingerprint they have sent
+    /// you over another channel. They read everything, also the past.
+    Add(crate::join::Add),
+    /// Removes a request without answering it.
+    Reject {
+        #[command(flatten)]
+        open: Opening,
+        /// The fingerprint of the request, as `members requests` shows it.
+        #[arg(value_name = "FINGERPRINT")]
+        fingerprint: String,
+    },
+    /// Shows your own fingerprint, to send to somebody you have added.
+    Fingerprint {
+        #[command(flatten)]
+        open: Opening,
+    },
     /// Takes access away from members. What they could read before they may
     /// have kept.
     Revoke {
@@ -103,7 +128,7 @@ pub struct Replace {
 
 /// What a try of the new password costs. As it is now, if left out.
 #[derive(Args)]
-struct Cost {
+pub struct Cost {
     /// Memory for each try of the new password, in MiB.
     #[arg(long, value_name = "MIB")]
     argon_memory: Option<u32>,
@@ -114,7 +139,7 @@ struct Cost {
 
 impl Cost {
     /// With a salt of its own: the same password must not give the same key.
-    fn params(&self, slots: &[Slot]) -> Result<Argon2Params, Failure> {
+    pub fn params(&self, slots: &[Slot]) -> Result<Argon2Params, Failure> {
         let now = slots.iter().find_map(|slot| match slot {
             Slot::Password { params, .. } => Some((params.m_kib, params.t)),
             _ => None,
@@ -141,7 +166,7 @@ impl Cost {
     }
 }
 
-fn prints(member: &Member) -> [u8; 20] {
+pub fn prints(member: &Member) -> [u8; 20] {
     fingerprint_bytes(&member.kem_public, &member.verifying_key)
 }
 
@@ -458,7 +483,7 @@ fn kept(now: &[Slot], is_replaced: fn(&Slot) -> bool) -> Vec<Slot> {
 
 /// A failure after a new recovery key was shown at the terminal: the human
 /// has written down a key that opens nothing.
-fn void(error: Error, was_shown: bool, had_one: bool) -> Failure {
+pub fn void(error: Error, was_shown: bool, had_one: bool) -> Failure {
     let failure = Failure::from(error);
     if !was_shown {
         return failure;
@@ -505,7 +530,7 @@ pub fn password(storage: &mut Open, args: &Password) -> Result<(), Failure> {
 
 /// A new recovery key, shown before it is in use if there is a terminal:
 /// then the human has it whatever happens afterwards.
-fn new_recovery(interactive: bool) -> Result<Secret<32>, Failure> {
+pub fn new_recovery(interactive: bool) -> Result<Secret<32>, Failure> {
     let key = Secret::<32>::random();
     if interactive {
         show_recovery(&key)?;
@@ -513,7 +538,7 @@ fn new_recovery(interactive: bool) -> Result<Secret<32>, Failure> {
     Ok(key)
 }
 
-const KEY_LOST: &str = "the recovery key is in place, but could not be written anywhere. Make \
+pub const KEY_LOST: &str = "the recovery key is in place, but could not be written anywhere. Make \
      another one with `recovery-key new`";
 
 pub fn recovery_new(storage: &mut Open, open: &Opening) -> Result<(), Failure> {

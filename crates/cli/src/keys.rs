@@ -194,6 +194,137 @@ pub fn all_remembered(state: &Path) -> Result<Vec<[u8; 16]>, Failure> {
     Ok(ids)
 }
 
+/// Keys of somebody who has asked to be invited and is not a member yet,
+/// or has not finished joining. They are all that opens the storage for
+/// that person until a password is set, so they are kept in the key store
+/// whatever the person thinks of remembering.
+pub struct Pending {
+    pub storage_id: [u8; 16],
+    pub identity: Identity,
+}
+
+const PENDING: &str = "pending";
+
+fn pending_item(member_id: &[u8; 32]) -> String {
+    format!("pending:{}", HEXLOWER.encode(member_id))
+}
+
+/// The note about a request made from this device for the storage in a
+/// folder: the id of the storage and the member id, in hex. `folder` is
+/// the name of the folder, see [`crate::place::folder_key`].
+fn pending_mark(state: &Path, folder: &str) -> PathBuf {
+    state.join(PENDING).join(folder)
+}
+
+/// The id of a storage and of a member.
+type Ids = ([u8; 16], [u8; 32]);
+
+fn pending_ids(state: &Path, folder: &str) -> Result<Option<Ids>, Failure> {
+    let text = match fs::read_to_string(pending_mark(state, folder)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let ids = text.trim().split_once(' ').and_then(|(storage, member)| {
+        let storage = HEXLOWER.decode(storage.as_bytes()).ok()?.try_into().ok()?;
+        let member = HEXLOWER.decode(member.as_bytes()).ok()?.try_into().ok()?;
+        Some((storage, member))
+    });
+    let damaged = || Failure::new("the note about your request in the state directory is damaged");
+    ids.map(Some).ok_or_else(damaged)
+}
+
+/// Keeps the keys of a new request. The note first, as in [`remember`].
+pub fn keep_pending(
+    keys: &dyn KeyStore,
+    state: &Path,
+    folder: &str,
+    pending: &Pending,
+) -> Result<(), Failure> {
+    let member = pending.identity.id();
+    let mark = pending_mark(state, folder);
+    fs::create_dir_all(mark.parent().expect("inside the state directory"))?;
+    let (storage, hex) = (
+        HEXLOWER.encode(&pending.storage_id),
+        HEXLOWER.encode(&member),
+    );
+    fs::write(&mark, format!("{storage} {hex}"))?;
+    let seed = pending.identity.seed();
+    let mut secret = Zeroizing::new(vec![SEED]);
+    secret.extend_from_slice(seed.expose());
+    if let Err(e) = keys.set(&pending_item(&member), &secret) {
+        fs::remove_file(&mark)?;
+        return Err(Failure::new(format!(
+            "the key store of this device cannot be used ({e}). Asking to be invited needs \
+             one: until you have set a password, your new keys are all that opens the storage \
+             for you, and this program keeps them nowhere else. Nothing was asked"
+        )));
+    }
+    Ok(())
+}
+
+/// The request made from this device for the storage in a folder, if
+/// there is one. An error if there is one but its keys cannot be had.
+pub fn pending(
+    keys: &dyn KeyStore,
+    state: &Path,
+    folder: &str,
+) -> Result<Option<Pending>, Failure> {
+    let Some((storage_id, member)) = pending_ids(state, folder)? else {
+        return Ok(None);
+    };
+    let lost = |why: String| {
+        Failure::new(format!(
+            "the keys of your request cannot be had from the key store ({why}). If they are \
+             gone, `join cancel` and ask again"
+        ))
+    };
+    let secret = match keys.get(&pending_item(&member)) {
+        Ok(Some(secret)) => secret,
+        Ok(None) => return Err(lost("they are not there".into())),
+        Err(e) => return Err(lost(e)),
+    };
+    let seed = match secret.split_first() {
+        Some((&SEED, seed)) => <[u8; 96]>::try_from(seed).ok(),
+        _ => None,
+    };
+    let identity = seed.map(|seed| {
+        let seed = Zeroizing::new(seed);
+        Identity::from_seed(&Secret::from_bytes(*seed))
+    });
+    match identity {
+        Some(identity) if identity.id() == member => Ok(Some(Pending {
+            storage_id,
+            identity,
+        })),
+        _ => Err(lost("the item is not what was put there".into())),
+    }
+}
+
+/// Whether a request was made from this device for the storage in a
+/// folder, whatever has become of its keys.
+pub fn is_pending(state: &Path, folder: &str) -> bool {
+    pending_mark(state, folder).exists()
+}
+
+/// Removes the keys of a request and the note. The item first here: the
+/// note is what finds it.
+pub fn drop_pending(keys: &dyn KeyStore, state: &Path, folder: &str) -> Result<(), Failure> {
+    if let Ok(Some((_, member))) = pending_ids(state, folder) {
+        let name = pending_item(&member);
+        keys.remove(&name).map_err(|e| {
+            Failure::new(format!(
+                "the key store of this device cannot be used ({e}): the item '{name}' of the \
+                 service '{SERVICE}' is still there"
+            ))
+        })?;
+    }
+    match fs::remove_file(pending_mark(state, folder)) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// The key store of the platform. It is looked for at each use, so that a
 /// machine without one is only told when it matters.
 pub struct Platform;

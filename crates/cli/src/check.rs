@@ -195,7 +195,7 @@ fn finding_json(finding: &Finding) -> String {
 }
 
 /// A string of JSON.
-fn quote(text: &str) -> String {
+pub fn quote(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
         match c {

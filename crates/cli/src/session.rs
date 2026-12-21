@@ -307,7 +307,7 @@ pub fn list_ids(ids: &BTreeSet<[u8; 16]>) -> String {
 
 /// Lets the human say which of several storages is meant. Nothing in the
 /// folder can tell: whoever can write to it can put another one there.
-fn choose(ids: &BTreeSet<[u8; 16]>) -> Result<[u8; 16], Failure> {
+pub fn choose(ids: &BTreeSet<[u8; 16]>) -> Result<[u8; 16], Failure> {
     eprintln!("The storages here {}.", list_ids(ids));
     let hint = "say which one is meant with --storage-id; whoever shares it with you knows";
     match secret::ask("Type the id of the one you mean:")? {
@@ -321,7 +321,7 @@ fn choose(ids: &BTreeSet<[u8; 16]>) -> Result<[u8; 16], Failure> {
 
 /// Ids of the storages whose configurations are in the folder. Nothing is
 /// verified yet: it only says which local state to use.
-fn storage_ids(path: &Path) -> Result<BTreeSet<[u8; 16]>, Failure> {
+pub fn storage_ids(path: &Path) -> Result<BTreeSet<[u8; 16]>, Failure> {
     let store = Store::new(RealDisk::new(path));
     let names = match store.configs() {
         Ok(listing) => listing.items,

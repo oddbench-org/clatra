@@ -64,6 +64,19 @@ The command line client is being built; desktop clients are planned.
 | `sign-again [--confirm PATH…]` | Finishes a revocation: signs what a former member wrote again, after you have looked at it |
 | `licenses` | Shows the notices of third-party parts |
 
+| `join request`, `join show`, `join cancel`, `join finish` | Ask to be let into a storage of somebody else, and finish once a member has added you |
+| `members requests`, `members add`, `members reject`, `members fingerprint` | See who asks, let them in by their fingerprint, and show your own |
+
+Inviting somebody takes five steps, and two messages outside the folder:
+
+1. Share the folder with them through your provider, as you would share any folder.
+2. They run `clatra join request` and send you the fingerprint it prints, through a messenger or in person.
+3. You run `clatra members add` and paste that fingerprint; then you send them yours, which the command prints.
+4. They run `clatra join finish`, paste your fingerprint, and set their own password and recovery key.
+5. Nobody ever answers "yes" to a fingerprint on the screen: each side pastes what the other has sent, so the provider cannot put itself in between.
+
+Somebody whose access was taken away, or who has lost both the password and the recovery key, asks the same way from their own device with `clatra join request --again`: they get new keys, and the device keeps what it knows about the storage. Revoke the old fingerprint if the keys were lost.
+
 `clatra help COMMAND` explains each of them. Two things to know:
 
 - A changed password or recovery key does not close old versions: whoever has the old one and an old copy of the folder still reads that copy. `identity replace` and `members revoke` are for the case that somebody else may know a secret.

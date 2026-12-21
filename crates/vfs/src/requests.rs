@@ -7,9 +7,13 @@
 //! member learns that by comparing the fingerprint over another channel, and
 //! then approves exactly the keys that were compared.
 
-use std::{collections::BTreeSet, io::ErrorKind};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::ErrorKind,
+};
 
 use clatra_core::{
+    config::Config,
     fingerprint::FINGERPRINT_LEN,
     request::{MAX_REQUESTS_SHOWN, REQUEST_STEM_LEN, Request, open_request},
     slots::{Identity, Slot, SlotPayload},
@@ -18,7 +22,10 @@ use clatra_core::{
 use clatra_storage::{Store, disk::Disk};
 use data_encoding::HEXLOWER;
 
-use crate::{Error, Storage, access::configs};
+use crate::{
+    Error, Storage,
+    access::{configs, signer_fingerprint},
+};
 
 /// What a request is to this storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,12 +298,42 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.own_slots().iter().any(is_recipient)
     }
 
+    /// The fingerprint of the member who signed the version of the
+    /// configuration in which these keys became a member, this time: the
+    /// first of the versions without a break up to the current one that
+    /// name them. Each version names the hash of the one before, so nobody
+    /// can change that afterwards.
+    ///
+    /// `None` if they are no member, or if a version is missing from the
+    /// folder before it can be told.
+    pub fn who_added(&self, member_id: &[u8; 32]) -> Result<Option<[u8; FINGERPRINT_LEN]>, Error> {
+        let has = |config: &Config| config.members.iter().any(|m| m.id() == *member_id);
+        if !has(&self.config) {
+            return Ok(None);
+        }
+        let available = configs(self.changes.store())?;
+        let by_hash: BTreeMap<_, _> = available.iter().map(|c| (c.hash(), c)).collect();
+        let mut first = &self.config;
+        // Without a version before, it is whoever made the storage.
+        while let Some(before) = first.prev_hash {
+            match by_hash.get(&before) {
+                Some(before) if has(before) => first = before,
+                Some(_) => break,
+                None => return Ok(None),
+            }
+        }
+        signer_fingerprint(first).map(Some)
+    }
+
     /// The last step of joining, after the first opening with the identity.
     /// `signer` is the fingerprint of the one who invited, as the person has
-    /// compared it over another channel: `SignerNotCompared` unless it is
-    /// that of the member who signed the configuration this device began
-    /// with. Otherwise the person would put a password on a storage that
-    /// anybody could have made for their public keys.
+    /// it from them over another channel: `SignerNotCompared` unless it is
+    /// that of the member who added these keys, see [`Storage::who_added`],
+    /// or if the folder does not show who that was. Otherwise the person
+    /// would put a password on a storage that anybody could have made for
+    /// their public keys. An earlier membership of the same person does not
+    /// count: whoever added them then may be gone, or may be the reason
+    /// they are back with new keys.
     ///
     /// `slots` returns the person's own ways to open the storage, a password
     /// and perhaps a recovery key, which take the place of the one made by
@@ -312,7 +349,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     ) -> Result<bool, Error> {
         let is_first = self.is_joining();
         if is_first {
-            if !self.state.is_first_signer(signer) {
+            if self.who_added(&self.own_id())? != Some(*signer) {
                 return Err(Error::SignerNotCompared);
             }
             self.replace_slots(|me| {
@@ -1000,5 +1037,65 @@ mod tests {
         world.disk.fail_read_after(1 + MOST_READ);
         let found = a.requests().unwrap();
         assert_eq!((found.shown.len(), found.hidden), (0, 3001 - MOST_READ));
+    }
+
+    #[test]
+    fn who_added_is_asked_anew_when_somebody_comes_back() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let alice = fingerprint(&world.identity());
+        assert_eq!(a.who_added(&a.own_id()).unwrap(), Some(alice));
+        assert_eq!(a.who_added(&bob.id()).unwrap(), None);
+        // Each has a password of their own: the same one would open the
+        // slot of whoever comes first.
+        for (person, password) in [(&bob, "of bob"), (&carol, "of carol")] {
+            leave_request(&world.disk, &person.identity, None, 5, None).unwrap();
+            a.approve(&person.id(), &fingerprint(&person.identity))
+                .unwrap();
+            let mut joined = accept(&world, person);
+            let own = |me: &SlotPayload| Ok(vec![password_slot(password, me)?]);
+            assert!(joined.finish_joining(&alice, own).unwrap());
+        }
+        a.refresh().unwrap();
+        a.revoke(&[bob.id()]).unwrap();
+        assert_eq!(a.who_added(&carol.id()).unwrap(), Some(alice));
+        drop(a);
+
+        // Bob asks again with new keys, from the device that knows the
+        // storage, and this time Carol lets him in.
+        let again = Identity::generate();
+        let print = fingerprint(&again);
+        leave_request(&world.disk, &again, None, 9, None).unwrap();
+        let key = Key::Password {
+            password: "of carol",
+            keyfile: None,
+            max_memory_kib: u32::MAX,
+            max_attempts: crate::USUAL_ATTEMPTS,
+        };
+        let mut c = Storage::open(&world.disk, &carol.local, &world.id(), &key).unwrap();
+        c.approve(&again.id(), &print).unwrap();
+        let carols = fingerprint(&carol.identity);
+        drop(c);
+        let key = Key::Identity(&again);
+        let mut b = Storage::open(&world.disk, &bob.local, &world.id(), &key).unwrap();
+        assert!(b.is_joining());
+        assert_eq!(b.who_added(&again.id()).unwrap(), Some(carols));
+        // Not Alice, who added him the first time.
+        let refused = b.finish_joining(&alice, |_| panic!("not compared"));
+        assert!(matches!(refused, Err(Error::SignerNotCompared)));
+        let own = |me: &SlotPayload| Ok(vec![password_slot("new", me)?]);
+        assert!(b.finish_joining(&carols, own).unwrap());
+
+        // If the folder does not show who it was, nobody is taken for it.
+        let dave = Person::new();
+        leave_request(&world.disk, &dave.identity, None, 9, None).unwrap();
+        let before = layout::ConfigName::new(b.config().seq, &b.config().hash());
+        b.approve(&dave.id(), &fingerprint(&dave.identity)).unwrap();
+        let mut d = accept(&world, &dave);
+        world.disk.remove_file(&before.path()).unwrap();
+        assert_eq!(d.who_added(&dave.id()).unwrap(), None);
+        let own = |me: &SlotPayload| Ok(vec![password_slot("pw", me)?]);
+        let refused = d.finish_joining(&print, own);
+        assert!(matches!(refused, Err(Error::SignerNotCompared)));
     }
 }
