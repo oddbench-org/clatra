@@ -58,7 +58,7 @@ pub fn fingerprint_words(fingerprint: &[u8; FINGERPRINT_LEN]) -> String {
 }
 
 pub fn parse_fingerprint(text: &str) -> Result<[u8; FINGERPRINT_LEN], FormatError> {
-    let text = text.to_lowercase();
+    let text = text.to_ascii_lowercase();
     let list = list();
     let parts: Vec<&str> = text.split_whitespace().collect();
     if parts.len() == 15 && parts.iter().all(|part| list.contains(part)) {
@@ -78,7 +78,7 @@ pub fn parse_fingerprint(text: &str) -> Result<[u8; FINGERPRINT_LEN], FormatErro
     }
     let joined = parts.concat();
     let characters = joined.strip_prefix("clatra:fp1:").unwrap_or(&joined);
-    let decoded = BASE32_NOPAD.decode(characters.to_uppercase().as_bytes());
+    let decoded = BASE32_NOPAD.decode(characters.to_ascii_uppercase().as_bytes());
     match decoded.map(<[u8; FINGERPRINT_LEN]>::try_from) {
         Ok(Ok(fingerprint)) => Ok(fingerprint),
         _ => Err(FormatError::Malformed),
@@ -106,5 +106,13 @@ mod tests {
         let changed = words.replacen(' ', " zoo ", 1);
         let changed = changed.rsplit_once(' ').expect("fifteen words").0;
         assert_eq!(parse_fingerprint(changed), Err(FormatError::Malformed));
+        // Only the case of ASCII letters is ignored.
+        let groups = "SKSK ".repeat(8);
+        assert!(parse_fingerprint(&groups.to_lowercase()).is_ok());
+        for (letter, other) in [("s", "\u{17f}"), ("k", "\u{212a}")] {
+            let text = groups.to_lowercase().replace(letter, other);
+            assert_ne!(text, groups.to_lowercase());
+            assert_eq!(parse_fingerprint(&text), Err(FormatError::Malformed));
+        }
     }
 }

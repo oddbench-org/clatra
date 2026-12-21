@@ -91,6 +91,25 @@ impl Request {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Request, FormatError> {
+        let request = Request::parse(bytes)?;
+        request.verify()?;
+        Ok(request)
+    }
+
+    fn verify(&self) -> Result<(), FormatError> {
+        let message = cbor::encode(signed(
+            &self.vault_id,
+            &self.verifying_key.encode(),
+            &self.kem_public.encode(),
+            self.created_ms,
+            self.name.as_deref(),
+        ));
+        self.verifying_key
+            .verify("clatra/v1/sign-request", &message, &self.signature)
+    }
+
+    /// Everything but the signature.
+    fn parse(bytes: &[u8]) -> Result<Request, FormatError> {
         if bytes.len() > MAX_REQUEST_LEN {
             return Err(FormatError::TooLarge);
         }
@@ -117,14 +136,6 @@ impl Request {
         if signature.len() != SIGNATURE_LEN {
             return Err(FormatError::Malformed);
         }
-        let message = cbor::encode(signed(
-            &vault_id,
-            &verifying_key,
-            &kem_public,
-            created_ms,
-            name.as_deref(),
-        ));
-        key.verify("clatra/v1/sign-request", &message, &signature)?;
         Ok(Request {
             vault_id,
             verifying_key: key,
@@ -151,12 +162,14 @@ impl Request {
 
 /// Every reason to skip a file found among the requests of a storage.
 pub fn open_request(bytes: &[u8], vault_id: &[u8; 16], stem: &str) -> Result<Request, FormatError> {
-    let request = Request::decode(bytes)?;
+    let request = Request::parse(bytes)?;
+    // The place is checked first: it is cheap, and the signature is not.
     if &request.vault_id != vault_id {
         return Err(FormatError::AuthFailed);
     }
     if request.stem() != stem {
         return Err(FormatError::AuthFailed);
     }
+    request.verify()?;
     Ok(request)
 }

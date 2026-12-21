@@ -4,7 +4,8 @@ description = "Reference implementation of the Clatra storage format, without I/
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license = "Apache-2.0"
+# The word list in `src/words` is under MIT, see the notice beside it.
+license = "Apache-2.0 AND MIT"
 repository.workspace = true
 publish.workspace = true
 

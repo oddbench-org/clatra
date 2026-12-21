@@ -497,6 +497,10 @@ fn invalid_requests() -> Vec<Value> {
     let other_vault: [u8; 16] = fixed("another storage");
     let upper = stem.to_uppercase();
     let other_stem = by_other.stem();
+    // Under the name its keys give, so that only the signature is wrong.
+    let mut mixed = request.clone();
+    mixed.kem_public = by_other.kem_public.clone();
+    let mixed_stem = mixed.stem();
     let whole_id = hex(&request.member_id());
     let files: Vec<(&str, Vec<u8>, [u8; 16], &str)> = vec![
         (
@@ -583,12 +587,7 @@ fn invalid_requests() -> Vec<Value> {
             vault_id,
             &stem,
         ),
-        (
-            "kem-key-of-another",
-            changed(&|r| r.kem_public = by_other.kem_public.clone()),
-            vault_id,
-            &stem,
-        ),
+        ("kem-key-of-another", mixed.encode(), vault_id, &mixed_stem),
         ("signed-as-a-configuration", relabelled, vault_id, &stem),
         // Well-formed, but not for this place.
         ("of-another-storage", canonical.clone(), other_vault, &stem),

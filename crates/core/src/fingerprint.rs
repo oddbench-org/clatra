@@ -14,6 +14,10 @@ pub const FINGERPRINT_LEN: usize = 20;
 /// Eleven bits each: the fingerprint and five bits that catch a wrong word.
 const WORDS: usize = 15;
 
+/// The notice that has to go with every copy of the word list, also with a
+/// program built from this crate.
+pub const WORD_LIST_NOTICE: &str = include_str!("words/LICENSE");
+
 /// The English word list of BIP-39, see `words/LICENSE`. It is sorted, and
 /// no word begins another's first four letters.
 const LIST: &str = include_str!("words/english.txt");
@@ -74,7 +78,9 @@ pub fn fingerprint_words(fingerprint: &[u8; FINGERPRINT_LEN]) -> String {
 /// Reads a fingerprint in any of its forms: the link, the words or the
 /// groups. Case and spaces do not matter.
 pub fn parse_fingerprint(text: &str) -> Result<[u8; FINGERPRINT_LEN], FormatError> {
-    let lower = text.to_lowercase();
+    // Only the case of ASCII: some other letters become ASCII ones when
+    // their case is changed, and text with them is not a fingerprint.
+    let lower = text.to_ascii_lowercase();
     let tokens: Vec<&str> = lower.split_whitespace().collect();
     let indexes: Vec<usize> = tokens
         .iter()
@@ -83,8 +89,8 @@ pub fn parse_fingerprint(text: &str) -> Result<[u8; FINGERPRINT_LEN], FormatErro
     if tokens.len() == WORDS && indexes.len() == WORDS {
         return from_words(&indexes);
     }
-    let joined = tokens.concat().to_uppercase();
-    let prefix = LINK.to_uppercase();
+    let joined = tokens.concat().to_ascii_uppercase();
+    let prefix = LINK.to_ascii_uppercase();
     let characters = joined.strip_prefix(&prefix).unwrap_or(&joined);
     let bytes = BASE32_NOPAD.decode(characters.as_bytes());
     let bytes = bytes.map_err(|_| FormatError::Malformed)?;
@@ -179,6 +185,30 @@ mod tests {
             &words[..14].join(" "),
             &words.join(" ").replace(words[3], "clatra"),
         ];
+        // The long s and the Kelvin sign become ASCII letters when their case
+        // is changed; they are not those letters.
+        let groups = "SKSK ".repeat(8);
+        assert!(
+            parse_fingerprint(&groups).is_ok() && parse_fingerprint(&groups.to_lowercase()).is_ok()
+        );
+        let link = fingerprint_link(&fingerprint).to_lowercase();
+        let mut spoken = (0..=255).map(|b| fingerprint_words(&[b; 20]));
+        let spoken = spoken.find(|w| w.contains('s') && w.contains('k'));
+        let spoken = spoken.expect("some words have both letters");
+        let unicode = [
+            groups.to_lowercase().replace('s', "\u{17f}"),
+            groups.replace('K', "\u{212a}"),
+            spoken.replace('s', "\u{17f}"),
+            spoken.replace('k', "\u{212a}"),
+            link.replace("clatra", "\u{212a}latra"),
+        ];
+        for text in &unicode {
+            assert_eq!(
+                parse_fingerprint(text),
+                Err(FormatError::Malformed),
+                "{text}"
+            );
+        }
         for text in malformed {
             assert_eq!(
                 parse_fingerprint(text),

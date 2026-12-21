@@ -100,6 +100,13 @@ impl Request {
     /// Checks the form and the signature. Whether the request is for this
     /// storage and under its own name, [`open_request`] checks.
     pub fn decode(bytes: &[u8]) -> Result<Request, FormatError> {
+        let request = Request::parse(bytes)?;
+        request.verify()?;
+        Ok(request)
+    }
+
+    /// The form only.
+    fn parse(bytes: &[u8]) -> Result<Request, FormatError> {
         if bytes.len() > MAX_REQUEST_LEN {
             return Err(FormatError::TooLarge);
         }
@@ -121,10 +128,13 @@ impl Request {
         if request.signature.len() != SIGNATURE_LEN {
             return Err(FormatError::Malformed);
         }
-        let message = cbor::encode(request.signed_fields());
-        let key = &request.verifying_key;
-        key.verify(LABEL_SIGN_REQUEST, &message, &request.signature)?;
         Ok(request)
+    }
+
+    fn verify(&self) -> Result<(), FormatError> {
+        let message = cbor::encode(self.signed_fields());
+        let key = &self.verifying_key;
+        key.verify(LABEL_SIGN_REQUEST, &message, &self.signature)
     }
 
     /// The id the one who asks will have as a member.
@@ -148,13 +158,16 @@ impl Request {
 /// request, or not one for this storage, or it was put under the name of
 /// another.
 pub fn open_request(bytes: &[u8], vault_id: &[u8; 16], stem: &str) -> Result<Request, FormatError> {
-    let request = Request::decode(bytes)?;
+    let request = Request::parse(bytes)?;
     // A request left in another storage and copied here was not made for
     // this one. The name is taken from the content: under another name a
-    // file could hide a request or stand in the place of one.
+    // file could hide a request or stand in the place of one. Both before
+    // the signature, which costs much more to check than a stray file is
+    // worth.
     if request.vault_id != *vault_id || request.stem() != stem {
         return Err(FormatError::AuthFailed);
     }
+    request.verify()?;
     Ok(request)
 }
 
@@ -209,6 +222,26 @@ mod tests {
         );
         assert_eq!(
             open(&[7; 16], &HEXLOWER.encode(&request.member_id())),
+            Err(FormatError::AuthFailed)
+        );
+    }
+
+    #[test]
+    fn place_is_checked_before_the_signature() {
+        let mut request = Request::new([7; 16], &identity(1), 5, None).unwrap();
+        let stem = request.stem();
+        request.signature[0] ^= 1;
+        let bytes = request.encode();
+        assert_eq!(
+            open_request(&bytes, &[7; 16], &stem),
+            Err(FormatError::BadSignature)
+        );
+        assert_eq!(
+            open_request(&bytes, &[8; 16], &stem),
+            Err(FormatError::AuthFailed)
+        );
+        assert_eq!(
+            open_request(&bytes, &[7; 16], "other"),
             Err(FormatError::AuthFailed)
         );
     }
