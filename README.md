@@ -37,11 +37,12 @@ Clatra implements no cryptographic primitives of its own: it uses the [RustCrypt
 | `crates/format-ref` | A second, independent implementation of the format, used to check the first. |
 | `crates/storage` | The layout of a storage on disk and crash-safe writing. No keys. |
 | `crates/vfs` | Files and directories of an open storage: reading, writing, access management. |
+| `crates/cli` | `clatra`, the command line client (work in progress): create and open a storage, list, read and write files, import and export folders. |
 | `crates/manifest-sim` | A prototype used to evaluate design options; not part of the product. |
 | `crates/xtask` | Development tasks. |
 | `vectors/v1` | Test vectors for the format. |
 
-Command line and desktop clients are planned.
+The command line client is being built; desktop clients are planned.
 
 ## Building
 
