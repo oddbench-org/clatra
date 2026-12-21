@@ -35,7 +35,7 @@ T = {
   limits='What it does not protect against',
   limit_items=['Malware on a device while your files are unlocked.','Seeing how many files and folders there are: the shape of the tree stays visible.','Seeing file sizes (only approximate ones with padding on) and when files change.','A forgotten password with no recovery key. There is no reset, so create a recovery key at setup.'],
   road='Where it stands',
-  road_items=[('Storage format and core libraries','being built now'),('Command line app','next'),('Desktop apps for Windows, macOS and Linux','planned'),('Apps for iOS and Android','planned')],
+  road_items=[('Storage format and core libraries','being built now'),('Command line app','being built now'),('Desktop apps for Windows, macOS and Linux','planned'),('Apps for iOS and Android','planned')],
   road_note='To hear about the first release, watch the repository on GitHub.',
   footer_licence='Open source. The format and storage libraries are licensed under Apache-2.0, the apps under GPL-3.0.',
   footer_name='<i lang="la">Clatra</i> is Latin for “lattice”: the post-quantum algorithms it uses for sharing are built on lattices.',
@@ -70,7 +70,7 @@ T = {
   limits='От чего Clatra не защищает',
   limit_items=['От вредоносных программ на устройстве, пока файлы открыты.','От подсчёта файлов и папок: структура дерева остаётся видимой.','От наблюдения за размерами файлов (с дополнением — приблизительными) и временем их изменения.','От забытого пароля без ключа восстановления. Сбросить пароль нельзя, поэтому создайте ключ восстановления вместе с хранилищем.'],
   road='На каком этапе проект',
-  road_items=[('Формат хранилища и основные библиотеки','сейчас в работе'),('Утилита командной строки','на очереди'),('Приложения для Windows, macOS и Linux','в планах'),('Приложения для iOS и Android','в планах')],
+  road_items=[('Формат хранилища и основные библиотеки','сейчас в работе'),('Утилита командной строки','сейчас в работе'),('Приложения для Windows, macOS и Linux','в планах'),('Приложения для iOS и Android','в планах')],
   road_note='Чтобы узнать о первом выпуске, следите за репозиторием на GitHub.',
   footer_licence='Открытый код. Библиотеки формата и хранилища распространяются по лицензии Apache-2.0, приложения — по GPL-3.0.',
   footer_name='<i lang="la">Clatra</i> с латыни значит «решётка»: постквантовые алгоритмы, которыми она пользуется для общего доступа, построены на решётках.',
@@ -96,7 +96,7 @@ def page(lang):
     crypto = '\n'.join(f'          <tr><th scope="row">{e(a)}</th><td>{e(b)}</td></tr>' for a, b in t['crypto_rows'])
     limits = '\n'.join(f'        <li>{e(x)}</li>' for x in t['limit_items'])
     now = ' class="now"'
-    road = '\n'.join(f'        <li{now if i == 0 else ""}><span>{e(a)}</span> <em>{e(b)}</em></li>' for i, (a, b) in enumerate(t['road_items']))
+    road = '\n'.join(f'        <li{now if i < 2 else ""}><span>{e(a)}</span> <em>{e(b)}</em></li>' for i, (a, b) in enumerate(t['road_items']))
     ld = {
         "@context": "https://schema.org", "@type": "SoftwareApplication",
         "name": "Clatra", "url": url, "description": t['desc'], "inLanguage": lang,
