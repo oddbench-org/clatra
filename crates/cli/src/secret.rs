@@ -4,7 +4,8 @@
 use std::{
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use clap::Args;
@@ -22,7 +23,9 @@ const MAX_LEN: u64 = 4096;
 /// Where a password comes from if not from the terminal.
 #[derive(Args, Clone, Default)]
 pub struct Source {
-    /// Read the password from the first line of this file.
+    /// Read the password from the first line of this file. On Unix it must
+    /// not be readable or writable by the group or by others (chmod 600); on
+    /// Windows this is not checked.
     #[arg(long, value_name = "FILE", conflicts_with = "password_fd")]
     pub password_file: Option<PathBuf>,
     /// Read the password from the first line of this open file descriptor.
@@ -38,33 +41,14 @@ impl Source {
 
     /// The password. At the terminal it is asked twice if `confirm`.
     pub fn password(&self, prompt: &str, confirm: bool) -> Result<Zeroizing<String>, Failure> {
-        if let Some(path) = &self.password_file {
-            return first_line(File::open(path)?);
-        }
-        if let Some(fd) = self.password_fd {
-            if fd == 0 {
-                return Err(Failure::new(
-                    "the standard input carries file data: give the password on another descriptor",
-                ));
-            }
-            return first_line(open_fd(fd)?);
-        }
-        if !io::stderr().is_terminal() {
-            return Err(Failure::new(
-                "no terminal to ask for the password: give --password-file or --password-fd",
-            ));
-        }
-        loop {
-            let first = Zeroizing::new(rpassword::prompt_password(format!("{prompt}: "))?);
-            if !confirm {
-                return Ok(first);
-            }
-            let again = Zeroizing::new(rpassword::prompt_password("Once more: ")?);
-            if *first == *again {
-                return Ok(first);
-            }
-            eprintln!("They differ; try again.");
-        }
+        let flags = "--password-file or --password-fd";
+        read(
+            self.password_file.as_deref(),
+            self.password_fd,
+            prompt,
+            confirm,
+            flags,
+        )
     }
 
     /// A recovery key, from the same place as a password would come.
@@ -72,6 +56,149 @@ impl Source {
         let text = self.password("Recovery key", false)?;
         parse_recovery(&text).ok_or_else(|| Failure::new("this is not a recovery key"))
     }
+}
+
+/// Where a new password comes from if not from the terminal.
+#[derive(Args, Clone, Default)]
+pub struct NewSource {
+    /// Read the new password from the first line of this file, which is
+    /// checked as --password-file is.
+    #[arg(long, value_name = "FILE", conflicts_with = "new_password_fd")]
+    pub new_password_file: Option<PathBuf>,
+    /// Read the new password from the first line of this open file
+    /// descriptor, another one than that of --password-fd.
+    #[arg(long, value_name = "N")]
+    pub new_password_fd: Option<u32>,
+}
+
+impl NewSource {
+    /// The new password, asked twice at the terminal. `old` is where the
+    /// present one came from.
+    pub fn password(&self, old: &Source) -> Result<Zeroizing<String>, Failure> {
+        // Whether the second reader goes on where the first one stopped
+        // depends on what is behind the descriptor.
+        if self.new_password_fd.is_some() && self.new_password_fd == old.password_fd {
+            return Err(Failure::new(
+                "give the new password on another descriptor than the present one",
+            ));
+        }
+        let flags = "--new-password-file or --new-password-fd";
+        let (file, fd) = (self.new_password_file.as_deref(), self.new_password_fd);
+        read(file, fd, "New password", true, flags)
+    }
+}
+
+fn read(
+    file: Option<&Path>,
+    fd: Option<u32>,
+    prompt: &str,
+    confirm: bool,
+    flags: &str,
+) -> Result<Zeroizing<String>, Failure> {
+    if let Some(path) = file {
+        return first_line(open_private(path)?);
+    }
+    if let Some(fd) = fd {
+        if fd == 0 {
+            return Err(Failure::new(
+                "the standard input carries file data: give the password on another descriptor",
+            ));
+        }
+        return first_line(open_fd(fd)?);
+    }
+    if !io::stderr().is_terminal() {
+        return Err(Failure::new(format!(
+            "no terminal to ask for the password: give {flags}"
+        )));
+    }
+    let ask = |prompt: &str| rpassword::prompt_password(format!("{prompt}: ")).map(Zeroizing::new);
+    let tell = |text: &str| eprintln!("{text}");
+    Ok(typed(ask, tell, prompt, confirm)?)
+}
+
+/// Asks until there is a password, twice the same if `confirm`. An empty
+/// one is never taken: Enter pressed by mistake would otherwise leave a
+/// storage that anybody opens. `ask` reads a line without showing it.
+fn typed(
+    mut ask: impl FnMut(&str) -> io::Result<Zeroizing<String>>,
+    mut tell: impl FnMut(&str),
+    prompt: &str,
+    confirm: bool,
+) -> io::Result<Zeroizing<String>> {
+    loop {
+        let first = ask(prompt)?;
+        if first.is_empty() {
+            tell("A password cannot be empty; try again.");
+            continue;
+        }
+        if !confirm {
+            return Ok(first);
+        }
+        if *first == *ask("Once more")? {
+            return Ok(first);
+        }
+        tell("They differ; try again.");
+    }
+}
+
+/// The directory whose owner is this user, see [`open_private`].
+static OWN: OnceLock<PathBuf> = OnceLock::new();
+
+/// Tells whose files passwords may be read from: those of the owner of
+/// this directory, which is the state directory that this user has made or
+/// was allowed to use.
+pub fn trust_owner_of(dir: &Path) {
+    let _ = OWN.set(dir.to_owned());
+}
+
+/// Opens a file with a password. Other users of the machine must not be
+/// able to read it, nor to put another password there: it has to be a
+/// regular file of this user, closed to everybody else. The file that was
+/// opened is looked at, not the name, behind which another file can be put
+/// meanwhile.
+fn open_private(path: &Path) -> Result<File, Failure> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let no_file = || {
+            Failure::new(format!(
+                "{} is not a regular file, so who can write to it cannot be told. Nothing was \
+                 read from it. For a pipe, give its descriptor with --password-fd",
+                path.display()
+            ))
+        };
+        // By the name first: opening a pipe would wait for a writer.
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(no_file());
+        }
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(no_file());
+        }
+        // The standard library does not tell who this user is. The state
+        // directory is theirs.
+        let own = OWN.get().map(std::fs::metadata).transpose()?;
+        if own.is_some_and(|own| own.uid() != meta.uid()) {
+            return Err(Failure::new(format!(
+                "{} belongs to another user of this machine, who can change it. Nothing was \
+                 read from it",
+                path.display()
+            )));
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err(Failure::new(format!(
+                "{} can be read or changed by other users of this machine (mode {:03o}). \
+                 Nothing was read from it. Close it to them with: chmod 600 {}",
+                path.display(),
+                meta.mode() & 0o777,
+                path.display()
+            )));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    Ok(File::open(path)?)
 }
 
 #[cfg(unix)]
@@ -215,6 +342,45 @@ mod tests {
         let typo = format!("{other}{}", &text[1..]);
         assert!(parse_recovery(&typo).is_none());
         assert!(parse_recovery(&text[..text.len() - 1]).is_none());
+    }
+
+    /// What is typed at the prompts, and what the human is told.
+    fn typing(lines: &[&str], confirm: bool) -> (Option<String>, Vec<String>) {
+        let mut lines = lines.iter();
+        let mut told = Vec::new();
+        let ask = |_: &str| match lines.next() {
+            Some(line) => Ok(Zeroizing::new((*line).to_owned())),
+            None => Err(io::ErrorKind::UnexpectedEof.into()),
+        };
+        let password = typed(
+            ask,
+            |text| told.push(text.to_owned()),
+            "New password",
+            confirm,
+        );
+        (password.ok().map(|p| (*p).clone()), told)
+    }
+
+    #[test]
+    fn empty_password_is_asked_again() {
+        // Enter twice would otherwise be a password, confirmed.
+        let (password, told) = typing(&["", "", "real", "real"], true);
+        assert_eq!(password.as_deref(), Some("real"));
+        assert_eq!(told.len(), 2);
+        assert!(told.iter().all(|text| text.contains("cannot be empty")));
+        assert_eq!(typing(&["", ""], true).0, None);
+        // Also when a storage is opened: an empty one opens nothing.
+        assert_eq!(typing(&["", "real"], false).0.as_deref(), Some("real"));
+        // A short one is the choice of the human, and spaces are a part.
+        assert_eq!(typing(&["a", "a"], true).0.as_deref(), Some("a"));
+        assert_eq!(typing(&[" ", " "], true).0.as_deref(), Some(" "));
+    }
+
+    #[test]
+    fn passwords_that_differ_are_asked_again() {
+        let (password, told) = typing(&["one", "two", "one", "one"], true);
+        assert_eq!(password.as_deref(), Some("one"));
+        assert_eq!(told, ["They differ; try again."]);
     }
 
     #[test]

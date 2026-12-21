@@ -19,7 +19,7 @@ impl Place {
         let root = std::env::temp_dir().join(format!("clatra-hostile-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("password"), "correct horse\n").unwrap();
+        private(&root.join("password"), "correct horse\n");
         Place { root }
     }
 
@@ -65,6 +65,16 @@ impl Place {
 impl Drop for Place {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A file with a password, closed to other users as the program asks.
+fn private(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 }
 

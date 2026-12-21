@@ -272,6 +272,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         me.map_or(&[], |me| &me.slots)
     }
 
+    /// The member id of this person.
+    pub fn own_id(&self) -> [u8; 32] {
+        self.me.identity.id()
+    }
+
     /// Whether this person was approved and has not finished joining: the
     /// storage opens only with the identity that is kept on this device.
     pub fn is_joining(&self) -> bool {
@@ -373,7 +378,7 @@ mod tests {
     /// The first opening of somebody who was approved.
     fn accept<'a>(world: &'a World, person: &'a Person) -> Test<'a> {
         let key = Key::Identity(&person.identity);
-        let mut offers = Storage::<_, &TestDisk>::offers(&world.disk, &key).unwrap();
+        let mut offers = Storage::<_, &TestDisk>::offers(&world.disk, &key, None).unwrap();
         Storage::accept_offer(&world.disk, &person.local, offers.remove(0)).unwrap()
     }
 
@@ -406,7 +411,7 @@ mod tests {
         );
         // It gives no access yet.
         let key = Key::Identity(&bob.identity);
-        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &key);
+        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &key, None);
         assert!(matches!(offers.err(), Some(Error::WrongKey)));
 
         let found = a.requests().unwrap();

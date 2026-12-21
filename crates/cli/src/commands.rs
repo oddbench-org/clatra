@@ -121,20 +121,29 @@ pub fn create(state: &Path, args: &Create) -> Result<(), Failure> {
     if let Some(key) = &recovery
         && !interactive
     {
-        let text = secret::format_recovery(key);
-        if writeln!(io::stdout(), "{}", *text)
-            .and_then(|()| io::stdout().flush())
-            .is_err()
-        {
-            // The storage is made, so the key must not be lost; but the error
-            // output is often a log. Only the terminal itself, if there is one.
-            let shown = Zeroizing::new(format!("The output failed. Recovery key:\n{}\n", *text));
-            if !secret::tell(&shown)? {
-                return Err(Failure::new(
-                    "the storage is made, but its recovery key could not be written. \
-                     Delete the folder and make it again, or open it and replace the slots",
-                ));
-            }
+        print_recovery(
+            key,
+            "the storage is made, but its recovery key could not be written. \
+             Delete the folder and make it again, or make another key with `recovery-key new`",
+        )?;
+    }
+    Ok(())
+}
+
+/// Gives a recovery key to the script that asked for it, on the standard
+/// output, after what it is for has succeeded. `lost` says what to do if it
+/// could not be written anywhere.
+pub fn print_recovery(key: &Secret<32>, lost: &str) -> Result<(), Failure> {
+    let text = secret::format_recovery(key);
+    if writeln!(io::stdout(), "{}", *text)
+        .and_then(|()| io::stdout().flush())
+        .is_err()
+    {
+        // The key is in use, so it must not be lost; but the error output
+        // is often a log. Only the terminal itself, if there is one.
+        let shown = Zeroizing::new(format!("The output failed. Recovery key:\n{}\n", *text));
+        if !secret::tell(&shown)? {
+            return Err(Failure::new(lost));
         }
     }
     Ok(())
@@ -142,7 +151,7 @@ pub fn create(state: &Path, args: &Create) -> Result<(), Failure> {
 
 /// At a terminal the key goes only there, and the human types a part of it
 /// back. Without one it is the output, for the script that asked for it.
-fn show_recovery(key: &Secret<32>) -> Result<(), Failure> {
+pub fn show_recovery(key: &Secret<32>) -> Result<(), Failure> {
     let text = secret::format_recovery(key);
     let last = text.rsplit(' ').next().expect("groups").to_owned();
     loop {
@@ -168,11 +177,13 @@ pub fn status(storage: &mut Open) -> Result<(), Failure> {
     println!("storage  {}", HEXLOWER.encode(&config.vault_id));
     println!("version  {}, key epoch {}", config.seq, config.epoch);
     println!("members  {}", config.members.len());
+    let me = storage.own_id();
     for member in &config.members {
-        println!(
-            "  {}",
-            fingerprint(&member.kem_public, &member.verifying_key)
-        );
+        let print = fingerprint(&member.kem_public, &member.verifying_key);
+        match member.id() == me {
+            true => println!("  {print}  (you)"),
+            false => println!("  {print}"),
+        }
     }
     Ok(())
 }

@@ -2,6 +2,7 @@
 //! and prints; everything else is in `clatra-vfs`.
 #![forbid(unsafe_code)]
 
+mod access;
 mod check;
 mod commands;
 mod failure;
@@ -113,6 +114,34 @@ enum Command {
         #[arg(long, value_name = "KIND", value_delimiter = ',')]
         yes: Vec<String>,
     },
+    /// Who can open the storage.
+    Members {
+        #[command(subcommand)]
+        command: access::Members,
+    },
+    /// Changes your password. A recovery key stays as it is.
+    Password(access::Password),
+    /// Makes or removes your recovery key.
+    RecoveryKey {
+        #[command(subcommand)]
+        command: access::RecoveryKey,
+    },
+    /// Your own keys.
+    Identity {
+        #[command(subcommand)]
+        command: access::Identity,
+    },
+    /// After a revocation: signs the entries of former members again that
+    /// this device knew before, and lists the others, which a human has to
+    /// look at.
+    SignAgain {
+        #[command(flatten)]
+        open: Opening,
+        /// Entries you have looked at and accept, by their paths inside the
+        /// storage.
+        #[arg(long, value_name = "PATH", num_args = 1..)]
+        confirm: Vec<String>,
+    },
     /// Copies a local directory tree into the storage.
     Import(tree::Import),
     /// Copies a directory tree of the storage to a new local directory.
@@ -137,6 +166,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
         return Ok(());
     }
     let state = place::state_dir(cli.state_dir)?;
+    secret::trust_owner_of(&state);
     match cli.command {
         Command::Licenses => unreachable!("handled above"),
         Command::Create(args) => commands::create(&state, &args),
@@ -151,6 +181,33 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Mv { open, from, to } => commands::mv(&mut open.storage(&state)?, &from, &to),
         Command::Check { open, json, data } => check::check(&mut open.storage(&state)?, json, data),
         Command::Repair { open, yes } => check::repair(&mut open.storage(&state)?, &yes),
+        Command::Members { command } => match command {
+            access::Members::List { open, json, words } => {
+                access::list(&open.storage(&state)?, json, words)
+            }
+            access::Members::Revoke {
+                open,
+                fingerprints,
+                yes,
+            } => access::revoke(&mut open.storage(&state)?, &fingerprints, yes),
+        },
+        Command::Password(args) => access::password(&mut args.open.storage(&state)?, &args),
+        Command::RecoveryKey { command } => match command {
+            access::RecoveryKey::New { open } => {
+                access::recovery_new(&mut open.storage(&state)?, &open)
+            }
+            access::RecoveryKey::Remove { open } => {
+                access::recovery_remove(&mut open.storage(&state)?)
+            }
+        },
+        Command::Identity { command } => match command {
+            access::Identity::Replace(args) => {
+                access::replace(&mut args.open.storage(&state)?, &args)
+            }
+        },
+        Command::SignAgain { open, confirm } => {
+            access::sign_again(&mut open.storage(&state)?, &confirm)
+        }
         Command::Import(args) => tree::import(&mut args.open.storage(&state)?, &args),
         Command::Export(args) => tree::export(&mut args.open.storage(&state)?, &args),
     }

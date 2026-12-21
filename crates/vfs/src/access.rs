@@ -176,7 +176,9 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         let store = Store::new(disk);
         let mut state = State::open(local.clone(), id)?;
         let is_current = |c: &Config| c.hash() == state.device().config_hash;
-        let available = configs(&store)?;
+        let mut available = configs(&store)?;
+        // The key is for this storage, whatever else is in the folder.
+        available.retain(|config| config.vault_id == *id);
         let current = available.iter().find(|c| is_current(c)).cloned();
         let config = current.ok_or(Error::ConfigMissing)?;
         let identity = match unlock([&config], key) {
@@ -206,8 +208,15 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
     /// What can be opened here on a device without a state. Usually one offer;
     /// more if somebody has put another configuration there or a part of the
     /// history is missing.
-    pub fn offers(disk: D, key: &Key) -> Result<Vec<Offer>, Error> {
+    ///
+    /// With `storage`, only that storage is looked at: the key is not tried
+    /// on what somebody else has put into the folder.
+    pub fn offers(disk: D, key: &Key, storage: Option<&[u8; 16]>) -> Result<Vec<Offer>, Error> {
         let mut found = configs(&Store::new(disk))?;
+        found.retain(|config| storage.is_none_or(|id| config.vault_id == *id));
+        if found.is_empty() {
+            return Err(Error::NoStorage);
+        }
         // With a new password the newest one is right.
         found.sort_by_key(|c| std::cmp::Reverse(c.seq));
         let identity = unlock(&found, key)?;
@@ -659,7 +668,8 @@ mod tests {
         local: &'a TestDisk,
         identity: &Identity,
     ) -> Result<Test<'a>, Error> {
-        let mut offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(identity))?;
+        let mut offers =
+            Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(identity), None)?;
         assert_eq!(offers.len(), 1);
         Storage::accept_offer(&world.disk, local, offers.remove(0))
     }
@@ -701,7 +711,7 @@ mod tests {
     fn nothing_is_made_up_when_something_is_missing() {
         let world = World::new();
         let key = Identity::generate();
-        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key));
+        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key), None);
         assert!(matches!(offers.err(), Some(Error::NoStorage)));
         let s = world.create();
         let config = s.config().clone();
@@ -712,7 +722,7 @@ mod tests {
         drop(s);
         let again = Storage::create(&world.disk, &world.local, SUITE, false, |_| Ok(vec![]));
         assert!(matches!(again.err(), Some(Error::StorageExists)));
-        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key));
+        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key), None);
         assert!(matches!(offers.err(), Some(Error::WrongKey)));
 
         let name = ConfigName::new(0, &config.hash());
@@ -749,7 +759,8 @@ mod tests {
         let world = World::new();
         let s = world.create();
         let (alice, bob) = (world.identity(), Identity::generate());
-        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&alice)).unwrap();
+        let offers =
+            Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&alice), None).unwrap();
         assert_eq!(*offers[0].trust(), Trust::SignedBySelf);
 
         publish(
@@ -763,7 +774,8 @@ mod tests {
             &world.disk,
             &add_member(&fake.config, &fake.me, member(&bob, &fake.me.root)).unwrap(),
         );
-        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&bob)).unwrap();
+        let offers =
+            Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&bob), None).unwrap();
         assert_eq!(offers.len(), 2);
         for offer in &offers {
             let signer = if *offer.storage_id() == world.id() {
@@ -1045,7 +1057,7 @@ mod tests {
         }
         let next = replace_slots(&fake.config, &fake.me, vec![other_salt, other_root]).unwrap();
         publish(&disk, &next);
-        let offers = Storage::<_, &TestDisk>::offers(&disk, &password("secret")).unwrap();
+        let offers = Storage::<_, &TestDisk>::offers(&disk, &password("secret"), None).unwrap();
         assert_eq!(offers.len(), 1);
         assert_eq!(*offers[0].storage_id(), s.config.vault_id);
     }
@@ -1074,13 +1086,13 @@ mod tests {
             max_attempts,
         };
         let offers =
-            |max| Storage::<_, &TestDisk>::offers(&disk, &limited("secret", max)).map(drop);
+            |max| Storage::<_, &TestDisk>::offers(&disk, &limited("secret", max), None).map(drop);
         // Expensive ones come last, though the configuration is newer.
         let slots = (2..9).map(|salt| copy(salt, Argon2Params::MAX_T)).collect();
         let next = replace_slots(&s.config, &s.me, slots).unwrap();
         publish(&disk, &next);
         offers(2).unwrap();
-        let wrong = Storage::<_, &TestDisk>::offers(&disk, &limited("other", 2));
+        let wrong = Storage::<_, &TestDisk>::offers(&disk, &limited("other", 2), None);
         assert!(matches!(wrong.err(), Some(Error::TooManySlots)));
         // As cheap as the real one; with more time it is found.
         let slots = (2..6).map(|salt| copy(salt, Argon2Params::MIN_T)).collect();
@@ -1104,7 +1116,7 @@ mod tests {
         let (disk, local, second) = (TestDisk::new(), TestDisk::new(), TestDisk::new());
         let mut s = with_password(&disk, &local);
         let id = s.config.vault_id;
-        let offer = Storage::<_, &TestDisk>::offers(&disk, &password("secret"))
+        let offer = Storage::<_, &TestDisk>::offers(&disk, &password("secret"), None)
             .unwrap()
             .remove(0);
         drop(Storage::accept_offer(&disk, &second, offer).unwrap());

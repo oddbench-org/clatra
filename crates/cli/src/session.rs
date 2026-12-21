@@ -10,6 +10,7 @@ use std::{
 use clap::Args;
 use clatra_core::{
     config::{Config, Trust},
+    fingerprint::{FINGERPRINT_LEN, parse_fingerprint},
     slots::fingerprint,
 };
 use clatra_storage::{Outcome, Store, disk::RealDisk};
@@ -41,15 +42,33 @@ pub struct Opening {
     #[arg(long, value_name = "MIB", default_value_t = 1024)]
     pub max_memory: u32,
     /// On a device that does not know the storage yet: the fingerprint of the
-    /// member who signed it, compared with them over another channel.
+    /// member who signed it, compared with them over another channel. As
+    /// the link, the fifteen words or the eight groups, in quotes.
     #[arg(long, value_name = "FINGERPRINT")]
     pub signer: Option<String>,
+    /// The id of the storage that is meant, if the folder holds more than
+    /// one: somebody who can write there may have added another.
+    #[arg(long, value_name = "ID")]
+    pub storage_id: Option<String>,
 }
 
 impl Opening {
     pub fn storage(&self, state: &Path) -> Result<Open, Failure> {
         place::prepare(state, &self.storage)?;
-        let ids = storage_ids(&self.storage)?;
+        let signer = self.signer.as_deref().map(parse_signer).transpose()?;
+        let mut ids = storage_ids(&self.storage)?;
+        if let Some(given) = &self.storage_id {
+            let id = parse_id(given)?;
+            if !ids.contains(&id) {
+                return Err(Failure::new(format!(
+                    "storage {} is not in this folder; here {}",
+                    HEXLOWER.encode(&id),
+                    list_ids(&ids)
+                )));
+            }
+            ids = BTreeSet::from([id]);
+        }
+        let ids_here = ids.clone();
         let (bound, binding) = place::bound(state, &self.storage)?;
         let known: Vec<_> = match bound {
             Some(id) if ids.contains(&id) => vec![id],
@@ -95,12 +114,15 @@ impl Opening {
         let local = RealDisk::new(state);
         let mut storage = match known.as_slice() {
             [id] => Storage::open(disk, local, id, &key)?,
-            [] => self.first_opening(disk, local, &key)?,
+            // Without a known one, only what --storage-id allows is offered.
+            [] => self.first_opening(disk, local, &key, signer, &ids_here)?,
             _ => {
-                return Err(Failure::new(
-                    "this device knows several storages in this folder: somebody may have put \
-                     another one here",
-                ));
+                eprintln!(
+                    "This device knows several storages in this folder; somebody may have put \
+                     another one here."
+                );
+                let id = choose(&known.iter().copied().collect())?;
+                Storage::open(disk, local, &id, &key)?
             }
         };
         place::bind(state, &self.storage, &storage.config().vault_id)?;
@@ -108,8 +130,21 @@ impl Opening {
         Ok(storage)
     }
 
-    fn first_opening(&self, disk: RealDisk, local: RealDisk, key: &Key) -> Result<Open, Failure> {
-        let mut offers = Open::offers(RealDisk::new(&self.storage), key)?;
+    fn first_opening(
+        &self,
+        disk: RealDisk,
+        local: RealDisk,
+        key: &Key,
+        signer: Option<Fingerprint>,
+        allowed: &BTreeSet<[u8; 16]>,
+    ) -> Result<Open, Failure> {
+        // The key is tried only on the storage that is meant, if that is
+        // known: another one in the folder could be made to keep it busy.
+        let only = match allowed.len() {
+            1 => allowed.first(),
+            _ => None,
+        };
+        let mut offers = Open::offers(RealDisk::new(&self.storage), key, only)?;
         if offers.len() > 1 {
             eprintln!(
                 "warning: {} storages here open with this key; somebody may have put one here",
@@ -117,55 +152,103 @@ impl Opening {
             );
         }
         // One made by this very key first, then the one whose signer was given.
-        let is_given = |offer: &Offer| match (offer.trust(), &self.signer) {
-            (Trust::CompareFingerprint(signer), Some(given)) => compact(signer) == compact(given),
+        let is_given = |offer: &Offer| match (offer.trust(), signer) {
+            (Trust::CompareFingerprint(by), Some(given)) => parse_fingerprint(by) == Ok(given),
             _ => false,
         };
         let chosen = offers
             .iter()
             .position(|o| matches!(o.trust(), Trust::SignedBySelf))
-            .or_else(|| offers.iter().position(is_given))
-            .unwrap_or(0);
+            .or_else(|| offers.iter().position(is_given));
+        let chosen = match chosen {
+            Some(chosen) => chosen,
+            None if offers.len() == 1 => 0,
+            // Which one is meant is for the human to say.
+            None => {
+                let ids = offers.iter().map(|offer| *offer.storage_id()).collect();
+                let id = choose(&ids)?;
+                let of_id = |offer: &Offer| *offer.storage_id() == id;
+                offers.iter().position(of_id).expect("one of them")
+            }
+        };
         let offer = offers.swap_remove(chosen);
         let id = HEXLOWER.encode(offer.storage_id());
         eprintln!(
             "This device opens storage {id} in {} for the first time.",
             self.storage.display()
         );
-        if let Trust::CompareFingerprint(signer) = offer.trust() {
-            self.confirm_signer(signer)?;
+        if let Trust::CompareFingerprint(by) = offer.trust() {
+            confirm_signer(by, signer)?;
         }
         Ok(Open::accept_offer(disk, local, offer)?)
     }
+}
 
-    /// Anybody can make a storage that opens with a public key, so whoever
-    /// signed it has to be known.
-    fn confirm_signer(&self, signer: &str) -> Result<(), Failure> {
-        let same = |given: &str| compact(given) == compact(signer);
-        if let Some(given) = &self.signer {
-            return match same(given) {
-                true => Ok(()),
-                false => Err(Failure::new(format!(
-                    "the storage is signed by {signer}, not by the member given"
-                ))),
-            };
-        }
-        eprintln!("It was signed by somebody else, with the fingerprint\n  {signer}");
-        eprintln!("Compare it with theirs over another channel, by phone or in person.");
-        let typed = secret::ask("Type their fingerprint to go on:")?;
-        match typed {
-            Some(typed) if same(&typed) => Ok(()),
-            Some(_) => Err(Failure::new("the fingerprints differ; nothing was opened")),
-            None => Err(Failure::new(format!(
-                "the storage is signed by {signer}: compare it, then give it with --signer"
+type Fingerprint = [u8; FINGERPRINT_LEN];
+
+/// Anybody can make a storage that opens with a public key, so whoever
+/// signed it has to be known. `signer` is their fingerprint in groups.
+fn confirm_signer(signer: &str, given: Option<Fingerprint>) -> Result<(), Failure> {
+    let same = |given: Fingerprint| parse_fingerprint(signer) == Ok(given);
+    if let Some(given) = given {
+        return match same(given) {
+            true => Ok(()),
+            false => Err(Failure::new(format!(
+                "the storage is signed by {signer}, not by the member given"
             ))),
-        }
+        };
+    }
+    eprintln!("It was signed by somebody else, with the fingerprint\n  {signer}");
+    eprintln!("Compare it with theirs over another channel, by phone or in person.");
+    let typed = secret::ask("Type their fingerprint to go on:")?;
+    match typed.as_deref().map(parse_fingerprint) {
+        Some(Ok(typed)) if same(typed) => Ok(()),
+        Some(_) => Err(Failure::new("the fingerprints differ; nothing was opened")),
+        None => Err(Failure::new(format!(
+            "the storage is signed by {signer}: compare it, then give it with --signer"
+        ))),
     }
 }
 
-fn compact(fingerprint: &str) -> String {
-    let chars = fingerprint.chars().filter(|c| !c.is_whitespace());
-    chars.map(|c| c.to_ascii_uppercase()).collect()
+/// A fingerprint as a human gives it: the link, the words or the groups.
+pub fn parse_signer(text: &str) -> Result<Fingerprint, Failure> {
+    parse_fingerprint(text).map_err(|_| {
+        Failure::new(format!(
+            "'{}' is not a fingerprint: give the link, the fifteen words or the eight groups, \
+             in quotes if there are spaces",
+            escape(text)
+        ))
+    })
+}
+
+fn parse_id(text: &str) -> Result<[u8; 16], Failure> {
+    let bytes = HEXLOWER
+        .decode(text.trim().to_ascii_lowercase().as_bytes())
+        .ok();
+    let id = bytes.and_then(|bytes| <[u8; 16]>::try_from(bytes).ok());
+    id.ok_or_else(|| Failure::new("the id of a storage is 32 hexadecimal digits"))
+}
+
+pub fn list_ids(ids: &BTreeSet<[u8; 16]>) -> String {
+    let ids: Vec<_> = ids.iter().map(|id| HEXLOWER.encode(id)).collect();
+    match ids.as_slice() {
+        [id] => format!("is {id}"),
+        ids => format!("are {}", ids.join(", ")),
+    }
+}
+
+/// Lets the human say which of several storages is meant. Nothing in the
+/// folder can tell: whoever can write to it can put another one there.
+fn choose(ids: &BTreeSet<[u8; 16]>) -> Result<[u8; 16], Failure> {
+    eprintln!("The storages here {}.", list_ids(ids));
+    let hint = "say which one is meant with --storage-id; whoever shares it with you knows";
+    match secret::ask("Type the id of the one you mean:")? {
+        None => Err(Failure::new(hint)),
+        Some(typed) => match parse_id(&typed) {
+            Ok(id) if ids.contains(&id) => Ok(id),
+            _ => Err(Failure::new("that is none of them; nothing was opened")),
+        },
+    }
 }
 
 /// Ids of the storages whose configurations are in the folder. Nothing is

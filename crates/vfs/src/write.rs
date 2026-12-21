@@ -686,7 +686,7 @@ mod tests {
 
     fn second<'a>(world: &'a World, local: &'a TestDisk) -> Test<'a> {
         let key = world.identity();
-        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key));
+        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key), None);
         Storage::accept_offer(&world.disk, local, offers.unwrap().remove(0)).unwrap()
     }
 

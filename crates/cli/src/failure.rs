@@ -4,6 +4,7 @@ use std::{fmt, io};
 
 use clatra_core::types::FormatError;
 use clatra_vfs::Error;
+use data_encoding::HEXLOWER;
 
 /// Exit codes. 2 is a mistake in the command line, as `clap` reports it.
 pub const GENERAL: u8 = 1;
@@ -36,6 +37,22 @@ impl Failure {
     pub fn code(&self) -> u8 {
         self.code
     }
+
+    pub fn set_code(&mut self, code: u8) {
+        self.code = code;
+    }
+
+    /// The same failure, with something to know after it.
+    pub fn with(mut self, more: &str) -> Failure {
+        self.message = format!("{}. {more}", self.message);
+        self
+    }
+
+    /// The same failure, with what it is about in front.
+    pub fn about(mut self, what: &str) -> Failure {
+        self.message = format!("{}: {}", crate::names::escape(what), self.message);
+        self
+    }
 }
 
 impl fmt::Display for Failure {
@@ -56,6 +73,18 @@ impl From<Error> for Failure {
             Error::TooMuchMemory { needed_kib } => format!(
                 "{error}: a password slot needs {} MiB; allow it with --max-memory if you expect that",
                 needed_kib.div_ceil(1024)
+            ),
+            Error::MixedStorages(ids) => {
+                let ids: Vec<_> = ids.iter().map(|id| HEXLOWER.encode(id)).collect();
+                format!(
+                    "{error}: {}. Somebody who can write to the folder may have put one there. \
+                     Say which one is meant with --storage-id; whoever shares it with you knows",
+                    ids.join(", ")
+                )
+            }
+            Error::MembersChanged => format!(
+                "{error}; nothing was done. Look at `members list` and repeat if it is as you \
+                 expect"
             ),
             Error::TooManySlots => {
                 format!("{error}: somebody may have added them to keep this device busy")
