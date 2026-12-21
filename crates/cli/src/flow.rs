@@ -159,7 +159,8 @@ impl World {
 
     /// Bob asks; his fingerprint, as he would send it.
     fn bob_asks(&self) -> [u8; 20] {
-        self.bob_joining(&["join", "request", "--name", "Bob"])
+        // The code is only shown; it changes nothing else.
+        self.bob_joining(&["join", "request", "--name", "Bob", "--qr=invert"])
             .unwrap();
         print_of(&self.pending())
     }

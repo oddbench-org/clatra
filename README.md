@@ -37,20 +37,22 @@ Clatra implements no cryptographic primitives of its own: it uses the [RustCrypt
 | `crates/format-ref` | A second, independent implementation of the format, used to check the first. |
 | `crates/storage` | The layout of a storage on disk and crash-safe writing. No keys. |
 | `crates/vfs` | Files and directories of an open storage: reading, writing, access management. |
-| `crates/cli` | `clatra`, the command line client (work in progress): create and open a storage, list, read and write files, import and export folders. |
+| `crates/cli` | `clatra`, the command line client: files and folders, members and invitations, checking and repairing. |
 | `crates/manifest-sim` | A prototype used to evaluate design options; not part of the product. |
 | `crates/xtask` | Development tasks. |
 | `vectors/v1` | Test vectors for the format. |
 
-The command line client is being built; desktop clients are planned.
+Desktop and mobile clients are planned.
 
 ## Command line
 
-`clatra` works on a storage in a folder given with `--storage DIR`. The password is asked at the terminal, or read with `--password-file` or `--password-fd`; it is never an argument.
+`clatra` works on a storage in a folder given with `--storage DIR`. What the device knows about it is kept in a state directory, `--state-dir` or `CLATRA_STATE_DIR`.
+
+The password is asked every time, at the terminal, or read with `--password-file` or `--password-fd`; it is never an argument. Nothing is kept on the device unless you run `remember`, and commands that change who has access ask for the password even then. Every command for members is in this program, with no licence check.
 
 | Command | What it does |
 | --- | --- |
-| `create` | Makes a new storage, with a password and a recovery key |
+| `create` | Makes a new storage with a password and, unless you decline, a recovery key |
 | `status [--full]` | Shows the id of the storage, its version, its members and a fork that waits. With `--full` it reads every directory and counts what is under old keys or left in a branch |
 | `ls`, `cat`, `put`, `mkdir`, `rm`, `mv` | Work on single files and directories |
 | `import`, `export` | Copy a directory tree in or out |
@@ -59,17 +61,16 @@ The command line client is being built; desktop clients are planned.
 | `members revoke FINGERPRINT…` | Takes access away, then signs the files of the revoked member again |
 | `password` | Changes your password and keeps your recovery key |
 | `recovery-key new`, `recovery-key remove` | Makes a new recovery key, or removes it |
-| `remember`, `forget` | Keeps your keys in the key store of the device, so that the storage opens there without the password, or removes them. Off unless you ask; guarded by the login session only |
+| `remember`, `forget` | Keeps your keys in the key store of the device, so that the storage opens there without the password, or removes them. Guarded by the login session only |
 | `identity replace` | Makes new keys for you, if somebody may know your password |
 | `sign-again [--confirm PATH…]` | Finishes a revocation: signs what a former member wrote again, after you have looked at it |
-| `licenses` | Shows the notices of third-party parts |
-
 | `join request`, `join show`, `join cancel`, `join finish` | Ask to be let into a storage of somebody else, and finish once a member has added you |
-| `members requests`, `members add`, `members reject`, `members fingerprint` | See who asks, let them in by their fingerprint, and show your own |
+| `members requests`, `members add`, `members reject`, `members fingerprint` | See who asks, let them in by their fingerprint, and show your own. `--qr` on `join request` and `members fingerprint` also shows the fingerprint as a QR code |
 | `fork show`, `fork changes`, `fork choose`, `fork merge`, `fork adopt`, `fork clean` | When two members changed the access at the same time: look at the branches, choose one, and take over what was done in the other |
 | `reencrypt [PATH]` | After a revocation: encrypts again what is still under keys the former member knows. It can be interrupted and repeated |
+| `licenses` | Shows the notices of third-party parts |
 
-Inviting somebody takes five steps, and two messages outside the folder:
+Inviting somebody goes through the folder itself, and takes two messages outside it:
 
 1. Share the folder with them through your provider, as you would share any folder.
 2. They run `clatra join request` and send you the fingerprint it prints, through a messenger or in person.

@@ -13,6 +13,7 @@ mod join;
 mod keys;
 mod names;
 mod place;
+mod qr;
 mod secret;
 mod session;
 mod tree;
@@ -245,8 +246,8 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             access::Members::Reject { open, fingerprint } => {
                 join::reject(&mut open.storage_by_secret(&state)?, &fingerprint)
             }
-            access::Members::Fingerprint { open } => {
-                join::fingerprint(&open.storage(&state, keys)?)
+            access::Members::Fingerprint { open, qr } => {
+                join::fingerprint(&open.storage(&state, keys)?, qr)
             }
             access::Members::Revoke {
                 open,
@@ -260,12 +261,14 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
                 name,
                 storage_id,
                 again,
+                qr,
             } => join::request(
                 &state,
                 &folder,
                 name.as_deref(),
                 storage_id.as_deref(),
                 again,
+                qr,
                 keys,
             ),
             join::Join::Show { folder } => join::show(&state, &folder, keys),

@@ -20,6 +20,7 @@ use crate::{
     keys::{self, KeyStore},
     names::escape,
     place,
+    qr::Qr,
     secret::{self, NewSource},
     session::{Open, Opening, parse_id, parse_signer},
 };
@@ -61,6 +62,12 @@ pub enum Members {
     Fingerprint {
         #[command(flatten)]
         open: Opening,
+        /// Also shows the link as a QR code, for a phone to read off the
+        /// screen. Blocks are drawn for a terminal with light text on a
+        /// dark background; `--qr=invert` is for a light one.
+        #[arg(long, value_name = "HOW", num_args = 0..=1, require_equals = true,
+              default_missing_value = "plain", value_enum)]
+        qr: Option<Qr>,
     },
     /// Takes access away from members. What they could read before they may
     /// have kept.
