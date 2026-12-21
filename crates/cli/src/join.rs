@@ -35,6 +35,7 @@ use crate::{
     keys::{self, KeyStore, Pending},
     names::escape,
     place,
+    qr::{self, Qr},
     secret::{self, NewSource},
     session::{Open, choose, list_ids, parse_id, parse_signer, report, storage_ids},
 };
@@ -71,6 +72,12 @@ pub enum Join {
         /// device knows about the storage is kept.
         #[arg(long)]
         again: bool,
+        /// Also shows the link as a QR code, for a phone to read off the
+        /// screen. Blocks are drawn for a terminal with light text on a
+        /// dark background; `--qr=invert` is for a light one.
+        #[arg(long, value_name = "HOW", num_args = 0..=1, require_equals = true,
+              default_missing_value = "plain", value_enum)]
+        qr: Option<Qr>,
     },
     /// Shows your request and whether a member has answered it.
     Show {
@@ -136,6 +143,7 @@ pub fn request(
     name: Option<&str>,
     storage_id: Option<&str>,
     again: bool,
+    qr: Option<Qr>,
     keys: &dyn KeyStore,
 ) -> Result<(), Failure> {
     place::prepare(state, &folder.storage)?;
@@ -214,7 +222,11 @@ pub fn request(
          from theirs. Any of these forms will do:",
         HEXLOWER.encode(&storage_id)
     );
-    tell_print(&print_of(&pending.identity));
+    let print = print_of(&pending.identity);
+    tell_print(&print);
+    if let Some(qr) = qr {
+        qr::print(&print, qr)?;
+    }
     eprintln!(
         "The member adds you with `clatra members add` and sends you their own fingerprint. \
          Then run `clatra join finish`. Until then your keys are in the key store of this \
@@ -661,7 +673,7 @@ pub fn add(storage: &mut Open, args: &Add) -> Result<(), Failure> {
         "Now send them your fingerprint, over the same channel: they need it to finish, and \
          it is how they know that it was you who added them."
     );
-    fingerprint(storage)
+    fingerprint(storage, None)
 }
 
 /// Somebody is a member already. To finish they need the fingerprint of
@@ -676,7 +688,7 @@ fn answered(storage: &Open, print: &Fingerprint, member: &[u8; 32]) -> Result<()
     match storage.who_added(member)? {
         Some(by) if own.is_some_and(|own| prints(own) == by) => {
             eprintln!("It was you who added them. To finish they need your fingerprint:");
-            fingerprint(storage)
+            fingerprint(storage, None)
         }
         Some(by) => {
             eprintln!(
@@ -706,12 +718,16 @@ pub fn reject(storage: &mut Open, given: &str) -> Result<(), Failure> {
 }
 
 /// One's own fingerprint, to send to somebody who is joining.
-pub fn fingerprint(storage: &Open) -> Result<(), Failure> {
+pub fn fingerprint(storage: &Open, qr: Option<Qr>) -> Result<(), Failure> {
     let me = storage.own_id();
     let me = storage.config().members.iter().find(|m| m.id() == me);
     let me = me.ok_or_else(|| Failure::new("you are not a member"))?;
-    tell_print(&prints(me));
-    Ok(())
+    let print = prints(me);
+    tell_print(&print);
+    match qr {
+        Some(qr) => qr::print(&print, qr),
+        None => Ok(()),
+    }
 }
 
 /// A time of a request, in UTC to the minute.
