@@ -582,7 +582,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
     }
 
-    fn blocks_of(&self, item: &Item) -> Result<Option<BlockFile>, Error> {
+    pub(crate) fn blocks_of(&self, item: &Item) -> Result<Option<BlockFile>, Error> {
         let h = &item.entry.header;
         Ok((h.kind == EntryKind::File).then_some(BlockFile {
             file_id: h.file_id,
@@ -631,7 +631,7 @@ pub(crate) fn new_item(
 }
 
 /// Length of all sealed blocks of a content stream.
-fn stored_len(blocks: &BlockFile, plain_len: u64) -> u64 {
+pub(crate) fn stored_len(blocks: &BlockFile, plain_len: u64) -> u64 {
     let overhead = u64::from(blocks.sealed_len) - BLOCK_SIZE as u64;
     plain_len + plain_len.div_ceil(BLOCK_SIZE as u64) * overhead
 }
