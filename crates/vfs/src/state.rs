@@ -3,6 +3,7 @@
 //! Without it an old version cannot be told from a current one. So a state that
 //! is lost or damaged is an error, and only a human may decide to start anew.
 
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fmt,
@@ -12,6 +13,7 @@ use std::{
 use clatra_core::{
     config::DeviceState,
     entry::{EntryFile, EntryMeta},
+    fingerprint::FINGERPRINT_LEN,
     memory::{Alarm, EntryMemory},
 };
 use clatra_storage::{
@@ -68,8 +70,8 @@ pub struct State<L> {
     log: Log<L>,
     device: DeviceState,
     is_device_changed: bool,
-    /// Hashes of the configurations this device has made, and those of them
-    /// that are not saved yet.
+    /// Hashes of the configurations this device has made, and marks, see
+    /// [`mark`]; and those of them that are not saved yet.
     published: BTreeSet<[u8; 32]>,
     new_published: BTreeSet<[u8; 32]>,
     memory: EntryMemory,
@@ -255,12 +257,47 @@ impl<L: Disk> State<L> {
         self.published.contains(config_hash)
     }
 
+    /// Remembers that somebody was a member. The folder can stop showing
+    /// the version of the configuration that says so.
+    pub fn add_member(&mut self, member_id: &[u8; 32]) {
+        self.add_published(mark(MEMBER, member_id));
+    }
+
+    pub fn has_member(&self, member_id: &[u8; 32]) -> bool {
+        self.published.contains(&mark(MEMBER, member_id))
+    }
+
+    /// Remembers the fingerprint of the member who signed the configuration
+    /// with which this device began, the one a human had to compare.
+    pub fn set_first_signer(&mut self, fingerprint: &[u8; FINGERPRINT_LEN]) {
+        self.add_published(mark(FIRST_SIGNER, fingerprint));
+    }
+
+    pub fn is_first_signer(&self, fingerprint: &[u8; FINGERPRINT_LEN]) -> bool {
+        self.published.contains(&mark(FIRST_SIGNER, fingerprint))
+    }
+
     /// Call for every signed entry before its header is stored: after a crash
     /// its version will not be used for something else.
     pub fn reserve(&mut self, entry: &EntryFile) -> Result<(), Error> {
         self.memory.reserve(entry);
         self.save()
     }
+}
+
+const MEMBER: &str = "a member seen";
+const FIRST_SIGNER: &str = "the first signer";
+
+/// What this device remembers about a member, by id or fingerprint, as a hash that is kept among
+/// those of the configurations made here: a hash of something else than a
+/// configuration never equals one of those, and the records stay as they
+/// were.
+fn mark(what: &str, of: &[u8]) -> [u8; 32] {
+    let hash = Sha256::new()
+        .chain_update("clatra local state: ")
+        .chain_update(what)
+        .chain_update(of);
+    hash.finalize().into()
 }
 
 fn lock(disk: &impl Disk, dir: &str) -> Result<Lock, Error> {

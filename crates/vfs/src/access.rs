@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, io::ErrorKind};
 use clatra_core::{
     config::{Config, DeviceState, Member, Trust, advance, create_vault},
     entry::open_entry,
+    fingerprint::{FINGERPRINT_LEN, fingerprint_bytes},
     header::VerifyingKey,
     history::{Fork, Update, choose_branch, find_update},
     slots::{
@@ -114,6 +115,9 @@ pub struct Storage<D, L> {
     behind: Option<Behind>,
     /// Everybody who was a member before, some still are.
     pub(crate) former: BTreeMap<[u8; 32], Former>,
+    /// Whether every version of the configuration back to the first is here.
+    /// If not, the folder does not say who else was a member.
+    pub(crate) is_history_whole: bool,
     /// Versions of the branches this device has left that it can open, see
     /// [`crate::Why::OtherBranch`].
     pub(crate) branches: Vec<(Config, SlotPayload)>,
@@ -160,7 +164,9 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         store.create_directory(&config.vault_id)?;
         let name = ConfigName::new(config.seq, &config.hash());
         store.put_config(&name, &config.encode())?;
-        let state = State::create(local.clone(), DeviceState::of(&config))?;
+        let signer = signer_fingerprint(&config)?;
+        let mut state = State::create(local.clone(), DeviceState::of(&config))?;
+        state.set_first_signer(&signer);
         Storage::start(store, local, state, config, me)
     }
 
@@ -232,7 +238,9 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
     /// Opens an offered storage and remembers it. Compare the fingerprint
     /// first, see [`Offer::trust`].
     pub fn accept_offer(disk: D, local: L, offer: Offer) -> Result<Storage<D, L>, Error> {
-        let state = State::create(local.clone(), DeviceState::of(&offer.config))?;
+        let signer = signer_fingerprint(&offer.config)?;
+        let mut state = State::create(local.clone(), DeviceState::of(&offer.config))?;
+        state.set_first_signer(&signer);
         Storage::start(Store::new(disk), local, state, offer.config, offer.me)
     }
 
@@ -257,6 +265,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             fork: None,
             behind: None,
             former: BTreeMap::new(),
+            is_history_whole: false,
             branches: Vec::new(),
             notices: Vec::new(),
             searched: Default::default(),
@@ -353,7 +362,14 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }));
         }
         self.behind = behind;
-        self.former = former_members(&self.config, &available);
+        (self.former, self.is_history_whole) = former_members(&self.config, &available);
+        // Whoever can write to the folder can take old versions away, and
+        // with them the trace of somebody whose access was taken away.
+        let current = self.config.members.iter().map(|m| m.id());
+        for id in current.chain(self.former.keys().copied()) {
+            self.state.add_member(&id);
+        }
+        self.state.save()?;
         self.branches = self.open_branches(&available);
         Ok(())
     }
@@ -413,6 +429,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 }
 
+/// The fingerprint of the member who signed a configuration.
+fn signer_fingerprint(config: &Config) -> Result<[u8; FINGERPRINT_LEN], Error> {
+    let signer = config.members.iter().find(|m| m.id() == config.signer);
+    let signer = signer.ok_or(FormatError::NotAMember)?;
+    Ok(fingerprint_bytes(&signer.kem_public, &signer.verifying_key))
+}
+
 /// All configurations whose content fits their names; others are not ours.
 pub(crate) fn configs<D: Disk>(store: &Store<D>) -> Result<Vec<Config>, Error> {
     let found = store.configs().map_err(|e| match e.kind() {
@@ -440,7 +463,9 @@ pub(crate) fn configs<D: Disk>(store: &Store<D>) -> Result<Vec<Config>, Error> {
 
 /// Goes back through the history. Each version names the hash of the one
 /// before, so nobody can add anything to it.
-fn former_members(current: &Config, available: &[Config]) -> BTreeMap<[u8; 32], Former> {
+///
+/// Also says whether it got back to the first version.
+fn former_members(current: &Config, available: &[Config]) -> (BTreeMap<[u8; 32], Former>, bool) {
     let by_hash: BTreeMap<_, _> = available.iter().map(|c| (c.hash(), c)).collect();
     let mut former = BTreeMap::new();
     let mut config = current;
@@ -456,7 +481,7 @@ fn former_members(current: &Config, available: &[Config]) -> BTreeMap<[u8; 32], 
         }
         config = previous;
     }
-    former
+    (former, config.prev_hash.is_none())
 }
 
 fn members_notice(before: &Config, after: &Config) -> Option<Notice> {

@@ -49,11 +49,14 @@ pub enum Error {
     /// [`crate::Notice::Members`]. Decide again with the new list.
     MembersChanged,
     /// The keys of this request belonged to a member whose access was taken
-    /// away. See [`crate::Storage::approve_former`].
+    /// away, or may have. See [`crate::Storage::approve_with_care`].
     WasMember,
-    /// Configurations of more than one storage are in the folder, so there
-    /// is no telling which one a request would be for.
-    MixedStorages,
+    /// Configurations of more than one storage are in the folder, with
+    /// these ids. A human has to say which one is meant.
+    MixedStorages(Vec<[u8; 16]>),
+    /// The fingerprint is not that of the member who signed the
+    /// configuration this device began with.
+    SignerNotCompared,
     /// Written in a branch of the configuration that this device has left,
     /// see [`crate::Storage::adopt`].
     OtherBranch,
@@ -109,7 +112,10 @@ impl fmt::Display for Error {
             Error::Unsettled => "another change of the access has to be settled first",
             Error::MembersChanged => "the members have changed meanwhile",
             Error::WasMember => "these keys belonged to a member whose access was taken away",
-            Error::MixedStorages => "configurations of more than one storage are here",
+            Error::MixedStorages(_) => "configurations of more than one storage are here",
+            Error::SignerNotCompared => {
+                "the fingerprint is not that of the member who signed the configuration"
+            }
             Error::SignedByRevoked => "signed by somebody whose access was revoked",
             Error::OtherBranch => "written in a branch of the configuration that was left",
             Error::NotFound => "not found",

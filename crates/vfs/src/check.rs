@@ -134,10 +134,13 @@ pub enum Kind {
     /// A request whose keys belong to a member by now. It is not needed any
     /// more.
     AnsweredRequest,
+    /// A request in a form that a newer program writes. This one cannot
+    /// read it.
+    NewerRequest,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 27] = [
+    pub const ALL: [Kind; 28] = [
         Kind::Tmp,
         Kind::Foreign,
         Kind::WrongCase,
@@ -165,6 +168,7 @@ impl Kind {
         Kind::Kept,
         Kind::PendingRequest,
         Kind::AnsweredRequest,
+        Kind::NewerRequest,
     ];
 
     /// For scripts and for the command line.
@@ -197,6 +201,7 @@ impl Kind {
             Kind::Kept => "kept",
             Kind::PendingRequest => "pending-request",
             Kind::AnsweredRequest => "answered-request",
+            Kind::NewerRequest => "newer-request",
         }
     }
 
@@ -223,6 +228,7 @@ impl Kind {
             Kind::Unreadable,
             Kind::Unfinished,
             Kind::PendingRequest,
+            Kind::NewerRequest,
         ];
         notes.contains(&self)
     }
@@ -804,6 +810,18 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let hash = Some(Sha256::digest(&bytes).into());
         let request = match open_request(&bytes, &self.config.vault_id, &stem) {
             Ok(request) => request,
+            Err(clatra_core::FormatError::UnknownVersion(version)) => {
+                let detail = format!("a request of version {version}, which a newer program reads");
+                scan.add(Kind::NewerRequest, None, path, detail);
+                return Ok(());
+            }
+            // It can be a request of which only a part has arrived.
+            Err(clatra_core::FormatError::Malformed) => {
+                let detail = "has the name of a request, but not the form of one; it may still \
+                              be arriving";
+                scan.add(Kind::Foreign, None, path, detail.into());
+                return Ok(());
+            }
             Err(e) => {
                 let detail =
                     format!("has the name of a request, but is none for this storage: {e}");
@@ -827,6 +845,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 let detail = format!(
                     "a former member asks again, with the keys {fingerprint}; the request \
                      may be an old one that was put back"
+                );
+                scan.add(Kind::PendingRequest, None, path, detail);
+            }
+            Asks::Unknown => {
+                let detail = format!(
+                    "somebody asks to be invited, with the keys {fingerprint}; it may be a \
+                     former member, since not every version of the configuration is here"
                 );
                 scan.add(Kind::PendingRequest, None, path, detail);
             }
