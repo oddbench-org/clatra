@@ -1,0 +1,456 @@
+//! Commands on single entries.
+
+use std::{
+    fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use clap::{Args, ValueEnum};
+use clatra_core::{
+    entry::EntryMeta,
+    slots::{Argon2Params, fingerprint, seal_password_slot, seal_recovery_slot},
+    types::{Secret, Suite},
+};
+use clatra_storage::disk::RealDisk;
+use clatra_vfs::{Dir, Error, Item, Storage, Why};
+use data_encoding::HEXLOWER;
+use zeroize::Zeroizing;
+
+use crate::{
+    failure::Failure,
+    names::escape,
+    place,
+    secret::{self, Source},
+    session::{Open, report},
+};
+
+/// Read and written at a time.
+pub const CHUNK: usize = 1 << 20;
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Cipher {
+    /// AES-256-GCM, fast with hardware support.
+    Aes,
+    /// XChaCha20-Poly1305, fast without it.
+    Xchacha,
+}
+
+#[derive(Args)]
+pub struct Create {
+    /// The folder for the storage; made if it is missing.
+    #[arg(short = 's', long, value_name = "DIR")]
+    storage: PathBuf,
+    #[command(flatten)]
+    source: Source,
+    #[arg(long, value_enum, default_value = "aes")]
+    cipher: Cipher,
+    /// Pads files, so that their sizes tell less.
+    #[arg(long)]
+    padding: bool,
+    /// Memory for each try of the password, in MiB: more slows down guessing.
+    #[arg(long, value_name = "MIB", default_value_t = 256)]
+    argon_memory: u32,
+    /// Passes over that memory.
+    #[arg(long, value_name = "N", default_value_t = 3)]
+    argon_passes: u32,
+    /// Make a recovery key too. At a terminal this is the default.
+    #[arg(long, conflicts_with = "no_recovery_key")]
+    recovery_key: bool,
+    /// Make no recovery key: a forgotten password then loses everything.
+    #[arg(long)]
+    no_recovery_key: bool,
+}
+
+pub fn create(state: &Path, args: &Create) -> Result<(), Failure> {
+    place::prepare(state, &args.storage)?;
+    let interactive = args.source.is_interactive();
+    let with_recovery = match (args.recovery_key, args.no_recovery_key) {
+        (true, _) => true,
+        (_, true) => false,
+        _ if interactive => true,
+        _ => {
+            return Err(Failure::new(
+                "without a terminal, choose --recovery-key or --no-recovery-key",
+            ));
+        }
+    };
+    let params = Argon2Params {
+        m_kib: args.argon_memory.saturating_mul(1024),
+        t: args.argon_passes,
+        p: 1,
+        salt: *Secret::<16>::random().expose(),
+    };
+    params.validate().map_err(|e| {
+        Failure::new(format!(
+            "{e:?}: memory is {} to {} MiB, passes {} to {}",
+            Argon2Params::MIN_M_KIB / 1024,
+            Argon2Params::MAX_M_KIB / 1024,
+            Argon2Params::MIN_T,
+            Argon2Params::MAX_T
+        ))
+    })?;
+    let password = args.source.password("New password", true)?;
+    let recovery = with_recovery.then(Secret::<32>::random);
+    if let Some(key) = &recovery
+        && interactive
+    {
+        show_recovery(key)?;
+    }
+    let suite = match args.cipher {
+        Cipher::Aes => Suite::Aes256Gcm,
+        Cipher::Xchacha => Suite::XChaCha20Poly1305,
+    };
+    fs::create_dir_all(&args.storage)?;
+    let disk = RealDisk::new(&args.storage);
+    let local = RealDisk::new(state);
+    let mut storage = Storage::create(disk, local, suite, args.padding, |me| {
+        let mut slots = vec![seal_password_slot(suite, &password, None, params, me)?];
+        if let Some(key) = &recovery {
+            slots.push(seal_recovery_slot(suite, key, me));
+        }
+        Ok(slots)
+    })?;
+    place::bind(state, &args.storage, &storage.config().vault_id)?;
+    report(&mut storage);
+    let id = HEXLOWER.encode(&storage.config().vault_id);
+    eprintln!("Made storage {id} in {}.", args.storage.display());
+    // Only now: the key of a storage that was not made is of no use.
+    if let Some(key) = &recovery
+        && !interactive
+    {
+        let text = secret::format_recovery(key);
+        if writeln!(io::stdout(), "{}", *text)
+            .and_then(|()| io::stdout().flush())
+            .is_err()
+        {
+            // The storage is made, so the key must not be lost; but the error
+            // output is often a log. Only the terminal itself, if there is one.
+            let shown = Zeroizing::new(format!("The output failed. Recovery key:\n{}\n", *text));
+            if !secret::tell(&shown)? {
+                return Err(Failure::new(
+                    "the storage is made, but its recovery key could not be written. \
+                     Delete the folder and make it again, or open it and replace the slots",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// At a terminal the key goes only there, and the human types a part of it
+/// back. Without one it is the output, for the script that asked for it.
+fn show_recovery(key: &Secret<32>) -> Result<(), Failure> {
+    let text = secret::format_recovery(key);
+    let last = text.rsplit(' ').next().expect("groups").to_owned();
+    loop {
+        let shown = Zeroizing::new(format!(
+            "\nRecovery key, the only way in if the password is forgotten:\n\n  {}\n\n\
+             Write it down and keep it apart from this device. It is not shown again.\n\
+             Type its last group to go on:",
+            *text
+        ));
+        match secret::ask(&shown)? {
+            Some(typed) if typed.eq_ignore_ascii_case(&last) => break,
+            Some(_) => eprintln!("That is not the last group."),
+            None => return Err(Failure::new("no terminal to show the recovery key")),
+        }
+    }
+    // Off the screen and its history, as far as the terminal allows.
+    secret::tell("\x1b[3J\x1b[2J\x1b[H")?;
+    Ok(())
+}
+
+pub fn status(storage: &mut Open) -> Result<(), Failure> {
+    let config = storage.config();
+    println!("storage  {}", HEXLOWER.encode(&config.vault_id));
+    println!("version  {}, key epoch {}", config.seq, config.epoch);
+    println!("members  {}", config.members.len());
+    for member in &config.members {
+        println!(
+            "  {}",
+            fingerprint(&member.kem_public, &member.verifying_key)
+        );
+    }
+    Ok(())
+}
+
+pub fn ls(storage: &mut Open, path: &str, null: bool) -> Result<(), Failure> {
+    let dir = storage.find_dir(path)?;
+    let listing = storage.list(&dir)?;
+    let mut out = io::stdout().lock();
+    for item in &listing.items {
+        if null {
+            out.write_all(item.name.as_bytes())?;
+            out.write_all(b"\0")?;
+            continue;
+        }
+        if item.name.starts_with(UNFINISHED) {
+            eprintln!(
+                "! {}: an interrupted upload; rm removes it",
+                escape(&item.name)
+            );
+            continue;
+        }
+        let name = escape(&item.name);
+        match &item.meta {
+            EntryMeta::File { size, .. } => writeln!(out, "{size:>12}  {name}")?,
+            EntryMeta::Directory { .. } => writeln!(out, "{:>12}  {name}/", "")?,
+            EntryMeta::Symlink { target, .. } => {
+                writeln!(out, "{:>12}  {name} -> {}", "", escape(target))?;
+            }
+        }
+    }
+    for problem in &listing.problems {
+        let name = problem
+            .name
+            .as_deref()
+            .unwrap_or(problem.disk_name.as_str());
+        eprintln!("! {}: {}", escape(name), why_text(&problem.why));
+    }
+    let alarms = listing
+        .problems
+        .iter()
+        .filter(|p| matches!(p.why, Why::Alarm(_)));
+    match alarms.count() {
+        0 => Ok(()),
+        n => Err(Failure::alarm(format!(
+            "{n} entries contradict what this device has seen"
+        ))),
+    }
+}
+
+pub fn why_text(why: &Why) -> String {
+    match why {
+        Why::Alarm(alarm) => format!("ALARM, {}", Error::Alarm(*alarm)),
+        Why::Invalid(e) => format!("damaged, forged or not by a member ({e:?})"),
+        Why::NewerConfig => "written with a configuration that has not arrived yet".into(),
+        Why::FormerMember { is_known: true } => {
+            "signed by a former member before the revocation; sign it again".into()
+        }
+        Why::FormerMember { is_known: false } => {
+            "signed by a former member; a human has to look at it".into()
+        }
+        Why::OtherBranch => "written in a branch of the configuration that was left".into(),
+        Why::Io(e) => format!("cannot be read: {e}"),
+        Why::Foreign => "not a file of the storage, perhaps a copy made by a sync client".into(),
+        Why::NotHere => "the directory itself is not here yet".into(),
+    }
+}
+
+/// The directory a path is in, and its last name.
+pub fn parent(storage: &mut Open, path: &str) -> Result<(Dir, String), Failure> {
+    let path = path.trim_matches('/');
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    if name.is_empty() {
+        return Err(Failure::new("give a path inside the storage"));
+    }
+    Ok((storage.find_dir(dir)?, name.to_owned()))
+}
+
+pub fn cat(storage: &mut Open, path: &str) -> Result<(), Failure> {
+    let (dir, name) = parent(storage, path)?;
+    let item = storage.get(&dir, &name)?;
+    copy_out(storage, &item, &mut io::stdout().lock())
+}
+
+/// The content of a file of the storage.
+pub fn copy_out(storage: &Open, item: &Item, to: &mut impl Write) -> Result<(), Failure> {
+    let content = storage.open_file(item)?;
+    let mut offset = 0;
+    while offset < content.size() {
+        let chunk = Zeroizing::new(storage.read(&content, offset, CHUNK)?);
+        if chunk.is_empty() {
+            return Err(Failure::new("the file ended early"));
+        }
+        to.write_all(&chunk)?;
+        offset += chunk.len() as u64;
+    }
+    Ok(to.flush()?)
+}
+
+pub fn put(storage: &mut Open, path: &str, file: Option<&Path>) -> Result<(), Failure> {
+    let (dir, name) = parent(storage, path)?;
+    match file {
+        Some(file) => {
+            let (mut opened, mtime) = open_regular(file, true)?;
+            put_file(storage, &dir, &name, &mut opened, mtime)
+        }
+        None => put_file(storage, &dir, &name, &mut io::stdin().lock(), now()),
+    }
+}
+
+/// Opens a local file, refusing anything else: a pipe or a device could block
+/// for ever. Links are followed only if `follow`: in a tree one could lead
+/// anywhere, and could have been put in place since it was looked at. Returns
+/// its time too.
+pub fn open_regular(path: &Path, follow: bool) -> Result<(fs::File, i64), Failure> {
+    let seen = match follow {
+        true => fs::metadata(path)?,
+        false => fs::symlink_metadata(path)?,
+    };
+    let file = match seen.is_file() {
+        true => fs::File::open(path)?,
+        false => return Err(Failure::new("not a regular file")),
+    };
+    let opened = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+            return Err(Failure::new("changed while it was opened"));
+        }
+    }
+    if !opened.is_file() {
+        return Err(Failure::new("not a regular file"));
+    }
+    let mtime = opened.modified().map(ms_of).unwrap_or_else(|_| now());
+    Ok((file, mtime))
+}
+
+/// The start of the hidden name of a file being stored in parts. Left behind
+/// only if that was interrupted.
+pub const UNFINISHED: &str = ".clatra-part-";
+
+/// A file is stored in parts of this size, so that memory does not grow with
+/// it.
+const PART: usize = 64 << 20;
+
+/// Stores `from` as file `name`, in place of one that is there. Up to [`PART`]
+/// in one step. A larger file goes to a hidden name part by part, and takes the
+/// place of the old one only when it is whole.
+pub fn put_file(
+    storage: &mut Open,
+    dir: &Dir,
+    name: &str,
+    from: &mut impl Read,
+    mtime_ms: i64,
+) -> Result<(), Failure> {
+    let existing = match storage.get(dir, name) {
+        Ok(item) if matches!(item.meta, EntryMeta::File { .. }) => Some(item),
+        Ok(_) => return Err(Error::NotAFile.into()),
+        Err(Error::NotFound) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut part = Zeroizing::new(Vec::new());
+    if fill(from, &mut part)? {
+        let mut edit = match &existing {
+            Some(item) => storage.edit_file(dir, item)?,
+            None => storage.create_file(dir, name)?,
+        };
+        storage.write(&mut edit, 0, &part)?;
+        storage.resize(&mut edit, part.len() as u64)?;
+        // The space is not known without a system call per platform; a full
+        // disk fails the write, and the previous version stays.
+        storage.commit(&mut edit, mtime_ms, u64::MAX)?;
+        return Ok(());
+    }
+    let hidden = format!(
+        "{UNFINISHED}{}",
+        HEXLOWER.encode(Secret::<8>::random().expose())
+    );
+    let item = match put_in_parts(storage, dir, &hidden, from, part, mtime_ms) {
+        Ok(item) => item,
+        Err(e) => {
+            if let Ok(item) = storage.get(dir, &hidden) {
+                let _ = storage.remove(dir, &item);
+            }
+            return Err(e);
+        }
+    };
+    // In one step: the old file is replaced, never gone first.
+    if let Err(e) = storage.rename(dir, &item, dir, name, mtime_ms) {
+        let _ = storage.remove(dir, &item);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+fn put_in_parts(
+    storage: &mut Open,
+    dir: &Dir,
+    name: &str,
+    from: &mut impl Read,
+    mut part: Zeroizing<Vec<u8>>,
+    mtime_ms: i64,
+) -> Result<Item, Failure> {
+    let mut edit = storage.create_file(dir, name)?;
+    let mut offset = 0u64;
+    loop {
+        storage.write(&mut edit, offset, &part)?;
+        offset += part.len() as u64;
+        let ended = fill(from, &mut part)?;
+        if ended && part.is_empty() {
+            return Ok(storage.commit(&mut edit, mtime_ms, u64::MAX)?);
+        }
+        storage.commit(&mut edit, mtime_ms, u64::MAX)?;
+    }
+}
+
+/// Reads up to [`PART`] bytes into `into`, in place of what was there.
+/// Returns whether the input ended: a full part says nothing yet.
+fn fill(from: &mut impl Read, into: &mut Zeroizing<Vec<u8>>) -> Result<bool, Failure> {
+    into.clear();
+    into.resize(PART, 0);
+    let mut len = 0;
+    let ended = loop {
+        if len == PART {
+            break false;
+        }
+        match from.read(&mut into[len..]) {
+            Ok(0) => break true,
+            Ok(read) => len += read,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    };
+    into.truncate(len);
+    Ok(ended)
+}
+
+pub fn mkdir(storage: &mut Open, path: &str) -> Result<(), Failure> {
+    let (dir, name) = parent(storage, path)?;
+    storage.create_dir(&dir, &name, now())?;
+    Ok(())
+}
+
+pub fn rm(storage: &mut Open, path: &str) -> Result<(), Failure> {
+    let (dir, name) = parent(storage, path)?;
+    let item = storage.get(&dir, &name)?;
+    storage.remove(&dir, &item)?;
+    Ok(())
+}
+
+pub fn mv(storage: &mut Open, from: &str, to: &str) -> Result<(), Failure> {
+    let (from_dir, name) = parent(storage, from)?;
+    let item = storage.get(&from_dir, &name)?;
+    let (to_dir, to_name) = match storage.find_dir(to) {
+        Ok(dir) => (dir, name),
+        Err(Error::NotFound | Error::NotADirectory) => parent(storage, to)?,
+        Err(e) => return Err(e.into()),
+    };
+    storage.rename(&from_dir, &item, &to_dir, &to_name, now())?;
+    Ok(())
+}
+
+pub fn now() -> i64 {
+    ms_of(SystemTime::now())
+}
+
+pub fn ms_of(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_millis()).unwrap_or(i64::MAX),
+        Err(before) => -i64::try_from(before.duration().as_millis()).unwrap_or(i64::MAX),
+    }
+}
+
+/// `None` for a time this system cannot represent.
+pub fn system_time(ms: i64) -> Option<SystemTime> {
+    let duration = std::time::Duration::from_millis(ms.unsigned_abs());
+    if ms >= 0 {
+        UNIX_EPOCH.checked_add(duration)
+    } else {
+        UNIX_EPOCH.checked_sub(duration)
+    }
+}
