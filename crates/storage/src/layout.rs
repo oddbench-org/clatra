@@ -142,6 +142,11 @@ pub fn is_renaming(name: &str) -> bool {
 }
 
 /// Whether a file system that ignores case takes the two paths for one.
+/// Whether a file system that ignores case takes the two names for one.
+pub fn are_one_name(a: &str, b: &str) -> bool {
+    fold(a) == fold(b)
+}
+
 pub fn differ_only_in_case(a: &str, b: &str) -> bool {
     let all = |path: &str| path.split('/').map(fold).collect::<Vec<_>>();
     a != b && all(a) == all(b)

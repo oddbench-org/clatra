@@ -235,7 +235,9 @@ impl<D: Disk> Store<D> {
     /// The way leads through that other name, flushed at each step: a rename
     /// that changes only case can be nothing at all to a file system or a
     /// sync client. Nothing is ever replaced: `AlreadyExists` if there is
-    /// something under the right name too, or under the name on the way.
+    /// something else under the right name or under the name on the way, in
+    /// whatever case. Where case is ignored, a rename onto a name replaces
+    /// what has it in another case.
     ///
     /// Between looking and renaming a sync client can put a file under the
     /// right name; file systems do not let the two be one action.
@@ -250,12 +252,11 @@ impl<D: Disk> Store<D> {
         // The names as they are: where case is ignored, asking for one name
         // finds the other.
         let nodes = self.disk.list(dir)?;
-        let has = |path: &str| nodes.iter().any(|(name, _)| name == last(path));
-        if has(right) || (has(&aside) && !is_on_the_way) {
-            return Err(ErrorKind::AlreadyExists.into());
-        }
-        if !has(found) {
+        if !nodes.iter().any(|(name, _)| name == last(found)) {
             return Err(ErrorKind::NotFound.into());
+        }
+        if in_the_way(&nodes, found, right).is_some() {
+            return Err(ErrorKind::AlreadyExists.into());
         }
         if !is_on_the_way {
             self.disk.rename(found, &aside)?;
@@ -263,6 +264,15 @@ impl<D: Disk> Store<D> {
         }
         self.disk.rename(&aside, right)?;
         self.disk.sync_dir(dir)
+    }
+
+    /// What keeps `found` from getting the name `right`, see
+    /// [`Store::restore_name`]: the name of another file or folder there
+    /// that a file system could take for the right one or for the one on the
+    /// way.
+    pub fn in_the_way(&self, found: &str, right: &str) -> io::Result<Option<String>> {
+        let nodes = self.disk.list(parent(right))?;
+        Ok(in_the_way(&nodes, found, right))
     }
 
     /// What the listing of the folder `dir` reports as `other`.
@@ -391,6 +401,16 @@ fn entry_path(dir_id: &[u8; 16], name: &str) -> io::Result<String> {
         return Err(io::Error::new(ErrorKind::InvalidInput, "invalid name"));
     }
     Ok(layout::entry_path(dir_id, name))
+}
+
+fn in_the_way(nodes: &[(String, NodeKind)], found: &str, right: &str) -> Option<String> {
+    let aside = layout::renaming_path(right);
+    let names = nodes.iter().map(|(name, _)| name);
+    let mut others = names.filter(|name| *name != last(found));
+    let is_taken = |name: &&String| {
+        layout::are_one_name(name, last(right)) || layout::are_one_name(name, last(&aside))
+    };
+    others.find(is_taken).cloned()
 }
 
 fn last(path: &str) -> &str {
@@ -777,6 +797,45 @@ mod tests {
         assert_eq!(store.disk.read(&found, 100).unwrap(), b"header");
         assert_eq!(store.disk.read(&right, 100).unwrap(), b"right");
         assert_eq!(store.disk.read(&aside, 100).unwrap(), b"other");
+    }
+
+    #[test]
+    fn restore_name_never_replaces_a_name_in_another_case() {
+        // Here a rename onto a name replaces what has it in another case.
+        let store = Store::new(TestDisk::ignoring_case());
+        let blocks = BlockFile {
+            file_id: [0xcd; 16],
+            sealed_len: 10,
+        };
+        store.create_blocks(&blocks).unwrap();
+        let right = layout::blocks_path(&[0xcd; 16]);
+        let aside = layout::renaming_path(&right);
+        let upper = |path: &str| {
+            let (dir, name) = path.rsplit_once('/').unwrap();
+            format!("{dir}/{}", name.to_uppercase())
+        };
+        let exists = |r: io::Result<()>| r.unwrap_err().kind() == ErrorKind::AlreadyExists;
+        // On the way, and the right name came back in another case.
+        store.disk.rename(&right, &aside).unwrap();
+        store.disk.create(&upper(&right), b"newer").unwrap();
+        assert_eq!(
+            store.in_the_way(&aside, &right).unwrap(),
+            Some(last(&upper(&right)).into())
+        );
+        assert!(exists(store.restore_name(&aside, &right)));
+        assert_eq!(store.disk.read(&upper(&right), 10).unwrap(), b"newer");
+        assert_eq!(store.disk.list(parent(&right)).unwrap().len(), 2);
+        // In another case, and something has the name on the way in another.
+        store.disk.remove_file(&aside).unwrap();
+        store.disk.create(&upper(&aside), b"other").unwrap();
+        assert!(exists(store.restore_name(&upper(&right), &right)));
+        assert_eq!(store.disk.read(&upper(&aside), 10).unwrap(), b"other");
+        assert_eq!(store.disk.read(&upper(&right), 10).unwrap(), b"newer");
+        // Alone it goes.
+        store.disk.remove_file(&upper(&aside)).unwrap();
+        assert_eq!(store.in_the_way(&upper(&right), &right).unwrap(), None);
+        store.restore_name(&upper(&right), &right).unwrap();
+        assert_eq!(store.block_files().unwrap().items, [[0xcd; 16]]);
     }
 
     #[test]
