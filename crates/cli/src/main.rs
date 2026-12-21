@@ -238,11 +238,13 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
                 folder,
                 name,
                 storage_id,
+                again,
             } => join::request(
                 &state,
                 &folder,
                 name.as_deref(),
                 storage_id.as_deref(),
+                again,
                 keys,
             ),
             join::Join::Show { folder } => join::show(&state, &folder, keys),

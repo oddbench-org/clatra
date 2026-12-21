@@ -483,7 +483,7 @@ fn kept(now: &[Slot], is_replaced: fn(&Slot) -> bool) -> Vec<Slot> {
 
 /// A failure after a new recovery key was shown at the terminal: the human
 /// has written down a key that opens nothing.
-fn void(error: Error, was_shown: bool, had_one: bool) -> Failure {
+pub fn void(error: Error, was_shown: bool, had_one: bool) -> Failure {
     let failure = Failure::from(error);
     if !was_shown {
         return failure;

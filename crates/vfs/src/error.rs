@@ -54,8 +54,8 @@ pub enum Error {
     /// Configurations of more than one storage are in the folder, with
     /// these ids. A human has to say which one is meant.
     MixedStorages(Vec<[u8; 16]>),
-    /// The fingerprint is not that of the member who signed the
-    /// configuration this device began with.
+    /// The fingerprint is not that of the member who added these keys, or
+    /// the folder does not show who that was.
     SignerNotCompared,
     /// Written in a branch of the configuration that this device has left,
     /// see [`crate::Storage::adopt`].
@@ -114,7 +114,7 @@ impl fmt::Display for Error {
             Error::WasMember => "these keys belonged to a member whose access was taken away",
             Error::MixedStorages(_) => "configurations of more than one storage are here",
             Error::SignerNotCompared => {
-                "the fingerprint is not that of the member who signed the configuration"
+                "the fingerprint is not that of the member who added these keys"
             }
             Error::SignedByRevoked => "signed by somebody whose access was revoked",
             Error::OtherBranch => "written in a branch of the configuration that was left",

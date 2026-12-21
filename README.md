@@ -75,6 +75,8 @@ Inviting somebody takes five steps, and two messages outside the folder:
 4. They run `clatra join finish`, paste your fingerprint, and set their own password and recovery key.
 5. Nobody ever answers "yes" to a fingerprint on the screen: each side pastes what the other has sent, so the provider cannot put itself in between.
 
+Somebody whose access was taken away, or who has lost both the password and the recovery key, asks the same way from their own device with `clatra join request --again`: they get new keys, and the device keeps what it knows about the storage. Revoke the old fingerprint if the keys were lost.
+
 `clatra help COMMAND` explains each of them. Two things to know:
 
 - A changed password or recovery key does not close old versions: whoever has the old one and an old copy of the folder still reads that copy. `identity replace` and `members revoke` are for the case that somebody else may know a secret.

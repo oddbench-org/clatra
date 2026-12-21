@@ -13,7 +13,6 @@ use std::{
 use clatra_core::{
     config::DeviceState,
     entry::{EntryFile, EntryMeta},
-    fingerprint::FINGERPRINT_LEN,
     memory::{Alarm, EntryMemory},
 };
 use clatra_storage::{
@@ -266,17 +265,6 @@ impl<L: Disk> State<L> {
     pub fn has_member(&self, member_id: &[u8; 32]) -> bool {
         self.published.contains(&mark(MEMBER, member_id))
     }
-
-    /// Remembers the fingerprint of the member who signed the configuration
-    /// with which this device began, the one a human had to compare.
-    pub fn set_first_signer(&mut self, fingerprint: &[u8; FINGERPRINT_LEN]) {
-        self.add_published(mark(FIRST_SIGNER, fingerprint));
-    }
-
-    pub fn is_first_signer(&self, fingerprint: &[u8; FINGERPRINT_LEN]) -> bool {
-        self.published.contains(&mark(FIRST_SIGNER, fingerprint))
-    }
-
     /// Call for every signed entry before its header is stored: after a crash
     /// its version will not be used for something else.
     pub fn reserve(&mut self, entry: &EntryFile) -> Result<(), Error> {
@@ -286,9 +274,8 @@ impl<L: Disk> State<L> {
 }
 
 const MEMBER: &str = "a member seen";
-const FIRST_SIGNER: &str = "the first signer";
 
-/// What this device remembers about a member, by id or fingerprint, as a hash that is kept among
+/// What this device remembers about a member, as a hash that is kept among
 /// those of the configurations made here: a hash of something else than a
 /// configuration never equals one of those, and the records stay as they
 /// were.

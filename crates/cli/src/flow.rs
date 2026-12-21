@@ -488,3 +488,103 @@ fn storage_that_is_asked_can_be_named() {
         .unwrap();
     assert_eq!(world.members(), 2);
 }
+
+#[test]
+fn revoked_member_can_ask_again_from_their_device() {
+    let world = World::new();
+    let bob = world.bob_asks();
+    let link = fingerprint_link(&bob);
+    world.alice(&["members", "add", &link]).unwrap();
+    let alice = fingerprint_link(&world.alice_print(Some(&bob)));
+    world.finish(&alice, &["--no-recovery-key"]).unwrap();
+    world.bob(&["mkdir", "seen before"]).unwrap();
+    // Alice sees it, so that it is signed again when he is revoked.
+    world.alice(&["ls"]).unwrap();
+    world.alice(&["members", "revoke", &link, "--yes"]).unwrap();
+    assert!(world.bob(&["ls"]).is_err());
+
+    // Bob and Alice make up, and he asks again: with new keys, and saying
+    // that he knows this device has been here before.
+    let refused = world.bob_joining(&["join", "request", "--name", "Bob"]);
+    assert!(refused.unwrap_err().to_string().contains("--again"));
+    assert!(!world.is_pending());
+    world
+        .bob_joining(&["join", "request", "--name", "Bob", "--again"])
+        .unwrap();
+    let again = print_of(&world.pending());
+    assert_ne!(again, bob);
+    // Not added yet.
+    let early = world.finish(&alice, &["--no-recovery-key"]);
+    assert!(
+        early
+            .unwrap_err()
+            .to_string()
+            .contains("no member has added you")
+    );
+    // New keys are a new request, not that of a former member.
+    world
+        .alice(&["members", "add", &fingerprint_link(&again)])
+        .unwrap();
+    assert_eq!(world.members(), 2);
+    // Who added him is asked anew, and it is not himself, then or now.
+    for wrong in [&bob, &again] {
+        let refused = world.finish(&fingerprint_link(wrong), &["--no-recovery-key"]);
+        assert_eq!(code(refused), Some(ALARM));
+    }
+    world.secret("bob password", "a new one for Bob");
+    world.finish(&alice, &["--no-recovery-key"]).unwrap();
+    assert!(!world.is_pending());
+    // What the device knew about the storage is still there.
+    world.bob(&["rm", "seen before"]).unwrap();
+    assert_eq!(
+        fs::read_dir(world.root.join("bob/folders"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn member_who_lost_the_password_can_ask_again() {
+    let world = World::new();
+    let bob = world.bob_asks();
+    world
+        .alice(&["members", "add", &fingerprint_link(&bob)])
+        .unwrap();
+    let alice = fingerprint_link(&world.alice_print(Some(&bob)));
+    world.finish(&alice, &["--no-recovery-key"]).unwrap();
+    // The password is gone, and there was no recovery key.
+    world
+        .bob_joining(&["join", "request", "--name", "Bob", "--again"])
+        .unwrap();
+    let again = print_of(&world.pending());
+    world
+        .alice(&["members", "add", &fingerprint_link(&again)])
+        .unwrap();
+    world.secret("bob password", "remembered this time");
+    world.finish(&alice, &["--no-recovery-key"]).unwrap();
+    world.bob(&["ls"]).unwrap();
+    // The lost keys are still a member until somebody revokes them.
+    assert_eq!(world.members(), 3);
+    world
+        .alice(&["members", "revoke", &fingerprint_link(&bob), "--yes"])
+        .unwrap();
+    world.bob(&["ls"]).unwrap();
+    assert_eq!(world.members(), 2);
+}
+
+#[test]
+fn keys_are_remembered_when_joining_if_asked() {
+    let world = World::new();
+    let bob = world.bob_asks();
+    world
+        .alice(&["members", "add", &fingerprint_link(&bob)])
+        .unwrap();
+    let alice = fingerprint_link(&world.alice_print(Some(&bob)));
+    world
+        .finish(&alice, &["--no-recovery-key", "--remember"])
+        .unwrap();
+    world.bob(&["ls"]).unwrap();
+    world.run("bob", Some("wrong"), &["ls"]).unwrap();
+    assert!(!world.is_pending());
+}

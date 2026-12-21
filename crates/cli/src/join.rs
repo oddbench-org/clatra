@@ -28,7 +28,7 @@ use clatra_vfs::{
 use data_encoding::HEXLOWER;
 
 use crate::{
-    access::{Cost, KEY_LOST, new_recovery, prints},
+    access::{Cost, KEY_LOST, new_recovery, prints, void},
     check::quote,
     commands::{now, print_recovery},
     failure::{Failure, NOT_FOUND},
@@ -65,6 +65,12 @@ pub enum Join {
         /// than one. Whoever invites you knows it.
         #[arg(long, value_name = "ID")]
         storage_id: Option<String>,
+        /// Ask although this device has opened the storage before: for
+        /// somebody whose access was taken away, or who has lost the
+        /// password and the recovery key. You get new keys; what the
+        /// device knows about the storage is kept.
+        #[arg(long)]
+        again: bool,
     },
     /// Shows your request and whether a member has answered it.
     Show {
@@ -129,6 +135,7 @@ pub fn request(
     folder: &Folder,
     name: Option<&str>,
     storage_id: Option<&str>,
+    again: bool,
     keys: &dyn KeyStore,
 ) -> Result<(), Failure> {
     place::prepare(state, &folder.storage)?;
@@ -139,10 +146,24 @@ pub fn request(
         ));
     }
     let mut ids = storage_ids(&folder.storage)?;
-    if place::bound(state, &folder.storage)?.0.is_some() {
-        return Err(Failure::new(
-            "this device opens the storage in this folder already",
-        ));
+    // A device that knows the storage keeps what it knows: what it has
+    // seen there is how it notices old files that are put back.
+    let bound = place::bound(state, &folder.storage)?.0;
+    if let Some(id) = bound {
+        if !again {
+            return Err(Failure::new(
+                "this device has opened the storage in this folder before. If it cannot any \
+                 more, because your access was taken away or the password and the recovery \
+                 key are lost, ask again with --again: you get new keys",
+            ));
+        }
+        if !ids.contains(&id) {
+            return Err(Failure::new(format!(
+                "this folder held storage {}, but now holds another one; nothing was asked",
+                HEXLOWER.encode(&id)
+            )));
+        }
+        ids = BTreeSet::from([id]);
     }
     if let Some(given) = storage_id {
         let id = parse_id(given)?;
@@ -316,15 +337,14 @@ pub fn finish(state: &Path, args: &Finish, keys: &dyn KeyStore) -> Result<(), Fa
     // After an interruption the device may know the storage already.
     let is_known = state.join(State::<RealDisk>::dir(&id)).exists();
     let mut storage: Open = if is_known {
-        Storage::open(disk(&args.folder), local(), &id, &key)?
+        match Storage::open(disk(&args.folder), local(), &id, &key) {
+            Err(Error::WrongKey | Error::Revoked) => return Err(not_added()),
+            opened => opened?,
+        }
     } else {
         let offers = Storage::<_, RealDisk>::offers(disk(&args.folder), &key, Some(&id));
         let mut offers = match offers {
-            Err(Error::WrongKey) => {
-                return Err(Failure::new(
-                    "no member has added you yet, or their change is not synced: see `join show`",
-                ));
-            }
+            Err(Error::WrongKey) => return Err(not_added()),
             offers => offers?,
         };
         let by = |offer: &clatra_vfs::Offer| match offer.trust() {
@@ -345,15 +365,33 @@ pub fn finish(state: &Path, args: &Finish, keys: &dyn KeyStore) -> Result<(), Fa
     place::bind(state, &args.folder.storage, &id)?;
     report(&mut storage);
 
+    // Who added these keys, this time: not whoever let the person in
+    // before, if they were a member once. Before anything is asked or
+    // shown, so that a key that is shown is a key that will work.
+    let is_joining = storage.is_joining();
+    if is_joining {
+        match storage.who_added(&storage.own_id())? {
+            Some(by) if by == signer => {}
+            Some(_) => return Err(not_the_inviter()),
+            None => {
+                return Err(Failure::new(
+                    "the folder does not show yet who added you: a version of the \
+                     configuration is missing. Wait until it is synced and run `join finish` \
+                     again",
+                ));
+            }
+        }
+    }
     let mut recovery = None;
     let mut password = None;
-    if storage.is_joining() {
+    if is_joining {
         let params = args.cost.params(&[])?;
+        let suite = Suite::from_id(storage.config().suite_id)?;
         let new = args.new.password_alone()?;
         if with_recovery {
             recovery = Some(new_recovery(interactive)?);
         }
-        let suite = Suite::from_id(storage.config().suite_id)?;
+        let was_shown = recovery.is_some() && interactive;
         let slots = |me: &SlotPayload| -> Result<Vec<Slot>, FormatError> {
             let mut slots = vec![seal_password_slot(suite, &new, None, params, me)?];
             if let Some(key) = &recovery {
@@ -362,9 +400,19 @@ pub fn finish(state: &Path, args: &Finish, keys: &dyn KeyStore) -> Result<(), Fa
             Ok(slots)
         };
         match storage.finish_joining(&signer, slots) {
-            Err(Error::SignerNotCompared) => return Err(not_the_inviter()),
-            finished => finished?,
+            Err(Error::SignerNotCompared) => {
+                return Err(not_the_inviter().with_if(was_shown, VOID));
+            }
+            Err(e) => return Err(void(e, was_shown, false)),
+            Ok(_) => {}
         };
+        // At once, as when a storage is made: whatever fails from here
+        // on, the key is in use.
+        if let Some(key) = &recovery
+            && !interactive
+        {
+            print_recovery(key, KEY_LOST)?;
+        }
         password = Some(new);
     } else {
         // The password was set before an interruption, after the
@@ -402,16 +450,19 @@ pub fn finish(state: &Path, args: &Finish, keys: &dyn KeyStore) -> Result<(), Fa
     keys::drop_pending(keys, state, &folder_key)?;
     eprintln!(
         "You are a member of storage {}. It opens with your own password now; nobody else \
-         knows it, and the member who added you cannot reset it.",
+         knows it, and the member who added you cannot reset it. If you were a member before \
+         with keys you have lost, ask a member to revoke your old fingerprint.",
         HEXLOWER.encode(&id)
     );
-    if let Some(key) = &recovery
-        && !interactive
-    {
-        print_recovery(key, KEY_LOST)?;
-    }
     Ok(())
 }
+
+fn not_added() -> Failure {
+    Failure::new("no member has added you yet, or their change is not synced: see `join show`")
+}
+
+const VOID: &str = "THE RECOVERY KEY JUST SHOWN IS VOID: it was not put in place, so do not \
+     keep it";
 
 fn not_the_inviter() -> Failure {
     Failure::alarm(
@@ -552,6 +603,9 @@ pub fn add(storage: &mut Open, args: &Add) -> Result<(), Failure> {
     };
     let asking = asked(storage, &print)?;
     let member = asking.request.member_id();
+    if asking.asks == Asks::Answered {
+        return answered(storage, &print, &member);
+    }
     let with_care = matches!(asking.asks, Asks::FormerMember | Asks::Unknown);
     if with_care {
         eprintln!(
@@ -599,19 +653,48 @@ pub fn add(storage: &mut Open, args: &Add) -> Result<(), Failure> {
         }
         Err(e) => return Err(e.into()),
     }
-    if asking.asks == Asks::Answered {
-        eprintln!("{} is a member already.", fingerprint_groups(&print));
-    } else {
-        eprintln!(
-            "Added {}. They read everything, also what was written before.",
-            fingerprint_groups(&print)
-        );
-    }
+    eprintln!(
+        "Added {}. They read everything, also what was written before.",
+        fingerprint_groups(&print)
+    );
     eprintln!(
         "Now send them your fingerprint, over the same channel: they need it to finish, and \
          it is how they know that it was you who added them."
     );
     fingerprint(storage)
+}
+
+/// Somebody is a member already. To finish they need the fingerprint of
+/// whoever added them, which is not always the one who looks now.
+fn answered(storage: &Open, print: &Fingerprint, member: &[u8; 32]) -> Result<(), Failure> {
+    eprintln!(
+        "{} is a member already; nothing was changed.",
+        fingerprint_groups(print)
+    );
+    let me = storage.own_id();
+    let own = storage.config().members.iter().find(|m| m.id() == me);
+    match storage.who_added(member)? {
+        Some(by) if own.is_some_and(|own| prints(own) == by) => {
+            eprintln!("It was you who added them. To finish they need your fingerprint:");
+            fingerprint(storage)
+        }
+        Some(by) => {
+            eprintln!(
+                "Another member added them, with the fingerprint\n  {}\nTo finish they need \
+                 the fingerprint of that member, from that member: not yours.",
+                fingerprint_groups(&by)
+            );
+            Ok(())
+        }
+        None => {
+            eprintln!(
+                "Who added them cannot be told from the folder now. To finish they need the \
+                 fingerprint of the member who did, from that member: not yours, unless it \
+                 was you."
+            );
+            Ok(())
+        }
+    }
 }
 
 pub fn reject(storage: &mut Open, given: &str) -> Result<(), Failure> {
