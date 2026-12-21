@@ -27,11 +27,11 @@ zeroize = "1.9.2"
 # The key stores of the platforms, for the command line client only. The
 # libraries stay free of them.
 [target.'cfg(target_os = "macos")'.dependencies]
-apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+apple-native-keyring-store = { version = "1.0.3", default-features = false, features = ["keychain"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = { version = "1.1.0", default-features = false }
 
 # With the ciphers written in Rust, never with OpenSSL.
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
-dbus-secret-service-keyring-store = { version = "1.1.0", features = ["crypto-rust"] }
+dbus-secret-service-keyring-store = { version = "1.1.0", default-features = false, features = ["crypto-rust"] }

@@ -117,7 +117,10 @@ enum Command {
     },
     /// Keeps your keys for this storage in the key store of this device,
     /// so that it opens without the password here. They are guarded by
-    /// your login session only, not by a fingerprint or a face.
+    /// your login session only, not by a fingerprint or a face. Changing
+    /// who has access still asks for the password. Deleting the state
+    /// directory does not remove the keys from the key store: run `forget`
+    /// first.
     Remember {
         #[command(flatten)]
         open: Opening,
@@ -206,22 +209,24 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
                 open,
                 fingerprints,
                 yes,
-            } => access::revoke(&mut open.storage(&state, keys)?, &fingerprints, yes),
+            } => access::revoke(&mut open.storage_by_secret(&state)?, &fingerprints, yes),
         },
         Command::Remember { open } => access::remember(&open.storage(&state, keys)?, &state, keys),
         Command::Forget(args) => access::forget(&state, &args, keys),
-        Command::Password(args) => access::password(&mut args.open.storage(&state, keys)?, &args),
+        Command::Password(args) => {
+            access::password(&mut args.open.storage_by_secret(&state)?, &args)
+        }
         Command::RecoveryKey { command } => match command {
             access::RecoveryKey::New { open } => {
-                access::recovery_new(&mut open.storage(&state, keys)?, &open)
+                access::recovery_new(&mut open.storage_by_secret(&state)?, &open)
             }
             access::RecoveryKey::Remove { open } => {
-                access::recovery_remove(&mut open.storage(&state, keys)?)
+                access::recovery_remove(&mut open.storage_by_secret(&state)?)
             }
         },
         Command::Identity { command } => match command {
             access::Identity::Replace(args) => {
-                let storage = &mut args.open.storage(&state, keys)?;
+                let storage = &mut args.open.storage_by_secret(&state)?;
                 access::replace(storage, &args, &state, keys)
             }
         },
@@ -344,8 +349,16 @@ mod tests {
         let device = Device::new();
         device.run("password", &["remember"]).unwrap();
         let (name, secret) = device.item();
-        let id = name.strip_prefix("storage:").unwrap();
+        // By the storage and by the person.
+        let (id, member) = name
+            .strip_prefix("storage:")
+            .unwrap()
+            .split_once(":member:")
+            .unwrap();
         assert!(id.len() == 32 && Path::new(&device.path("state")).join(id).is_dir());
+        let mark = Path::new(&device.path("state")).join("remembered").join(id);
+        assert_eq!(fs::read_to_string(mark).unwrap(), member);
+        assert_eq!(member.len(), 64);
         assert_eq!((secret.len(), secret[0]), (97, 1));
 
         // No password is read: the file does not even have to be there.
@@ -447,6 +460,232 @@ mod tests {
             .unwrap();
         assert_eq!(device.item().1, kept);
         device.run("wrong", &["ls"]).unwrap();
+    }
+
+    /// As the second person at the same login: Bob, with a state directory
+    /// and a password of his own.
+    fn as_bob(device: &Device, args: &[&str]) -> Result<(), Failure> {
+        let (storage, state) = (device.path("storage"), device.path("bob"));
+        let password = device.path("bob password");
+        let mut all = vec![
+            "clatra",
+            args[0],
+            "--storage",
+            &storage,
+            "--state-dir",
+            &state,
+        ];
+        if args[0] != "forget" {
+            all.extend(["--password-file", &password]);
+        }
+        all.extend(&args[1..]);
+        run(Cli::try_parse_from(all).unwrap(), &device.keys)
+    }
+
+    /// Makes Bob a member, through the library: the command line cannot
+    /// invite yet. Returns the member ids of the first person and of Bob.
+    fn add_bob(device: &Device) -> ([u8; 32], [u8; 32]) {
+        use clatra_core::{
+            fingerprint::fingerprint_bytes,
+            slots::{Argon2Params, seal_password_slot},
+            types::Suite,
+        };
+        use clatra_storage::disk::RealDisk;
+        use clatra_vfs::{Key, Storage, USUAL_ATTEMPTS, leave_request};
+
+        let disk = || RealDisk::new(device.path("storage"));
+        let bob = Identity::generate();
+        let print = fingerprint_bytes(&bob.kem.public_key(), &bob.signing.verifying_key());
+        leave_request(disk(), &bob, Some("Bob"), 1, None).unwrap();
+        let state = device.path("state");
+        let id = fs::read_dir(&state).unwrap().find_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let id = data_encoding::HEXLOWER.decode(name.as_bytes()).ok();
+            id.and_then(|id| <[u8; 16]>::try_from(id).ok())
+        });
+        let key = Key::Password {
+            password: "correct horse",
+            keyfile: None,
+            max_memory_kib: 1 << 20,
+            max_attempts: USUAL_ATTEMPTS,
+        };
+        let mut alice = Storage::open(disk(), RealDisk::new(&state), &id.unwrap(), &key).unwrap();
+        alice.approve(&bob.id(), &print).unwrap();
+        let alice_id = alice.own_id();
+        let me = alice.config().members.iter().find(|m| m.id() == alice_id);
+        let me = me.unwrap();
+        let inviter = fingerprint_bytes(&me.kem_public, &me.verifying_key);
+        drop(alice);
+        fs::create_dir_all(device.path("bob")).unwrap();
+        let key = Key::Identity(&bob);
+        let mut offers = Storage::<_, RealDisk>::offers(disk(), &key, None).unwrap();
+        let local = RealDisk::new(device.path("bob"));
+        let mut joined = Storage::accept_offer(disk(), local, offers.remove(0)).unwrap();
+        let suite = Suite::from_id(joined.config().suite_id).unwrap();
+        let params = Argon2Params {
+            m_kib: Argon2Params::MIN_M_KIB,
+            t: Argon2Params::MIN_T,
+            p: 1,
+            salt: [7; 16],
+        };
+        let slots = |me: &_| {
+            Ok(vec![seal_password_slot(
+                suite,
+                "bob's own",
+                None,
+                params,
+                me,
+            )?])
+        };
+        joined.finish_joining(&inviter, slots).unwrap();
+        device.secret("bob password", "bob's own");
+        (alice_id, bob.id())
+    }
+
+    /// Two people share one login and one storage, each with a state
+    /// directory of their own.
+    #[test]
+    fn two_members_on_one_login_do_not_take_each_other_s_keys() {
+        let device = Device::new();
+        let (alice, bob) = add_bob(&device);
+        device.run("password", &["remember"]).unwrap();
+        as_bob(&device, &["remember"]).unwrap();
+        // Each has an item, with the keys of that person.
+        let kept: Vec<(String, [u8; 32])> = {
+            let items = device.keys.items.borrow();
+            let whose = |secret: &Vec<u8>| {
+                let seed: [u8; 96] = secret[1..].try_into().unwrap();
+                Identity::from_seed(&clatra_core::types::Secret::from_bytes(seed)).id()
+            };
+            items
+                .iter()
+                .map(|(name, secret)| (name.clone(), whose(secret)))
+                .collect()
+        };
+        assert_eq!(kept.len(), 2);
+        for (name, id) in &kept {
+            assert!(
+                name.ends_with(&data_encoding::HEXLOWER.encode(id)),
+                "{name}"
+            );
+        }
+        assert!(
+            [alice, bob]
+                .iter()
+                .all(|id| kept.iter().any(|(_, kept)| kept == id))
+        );
+        // Both open without a password, each as themselves.
+        device
+            .run("no such file", &["mkdir", "from alice"])
+            .unwrap();
+        as_bob(&device, &["ls"]).unwrap();
+
+        // Keys of the other one under one's own name are not taken: another
+        // program of the login can write there.
+        let name_of = |id: &[u8; 32]| kept.iter().find(|(_, kept)| kept == id).unwrap().0.clone();
+        let bobs = device.keys.items.borrow()[&name_of(&bob)].clone();
+        let alices = device
+            .keys
+            .items
+            .borrow_mut()
+            .insert(name_of(&alice), bobs)
+            .unwrap();
+        assert_eq!(device.code("wrong", &["ls"]), Some(WRONG_KEY));
+        device.run("password", &["ls"]).unwrap();
+        device
+            .keys
+            .items
+            .borrow_mut()
+            .insert(name_of(&alice), alices);
+
+        // Forgetting in one state directory leaves the other's keys.
+        as_bob(&device, &["forget"]).unwrap();
+        assert_eq!(device.keys.items.borrow().len(), 1);
+        device.run("wrong", &["ls"]).unwrap();
+        assert!(as_bob(&device, &["ls"]).is_ok(), "his password still opens");
+    }
+
+    #[test]
+    fn changing_the_password_asks_for_the_present_one() {
+        let device = Device::new();
+        let (_, bob) = add_bob(&device);
+        device.run("password", &["remember"]).unwrap();
+        device.run("wrong", &["ls"]).unwrap();
+        device.secret("new", "another password");
+        let new = device.path("new");
+        let bob = clatra_core::fingerprint::fingerprint_link(&bob_print(&device, &bob));
+        // Whoever sits down at the device does not have the password.
+        let changes: [&[&str]; 5] = [
+            &["password", "--new-password-file", &new],
+            &["recovery-key", "new"],
+            &["recovery-key", "remove"],
+            &[
+                "identity",
+                "replace",
+                "--new-password-file",
+                &new,
+                "--no-recovery-key",
+            ],
+            &["members", "revoke", &bob, "--yes"],
+        ];
+        for change in changes {
+            assert_eq!(device.code("wrong", change), Some(WRONG_KEY), "{change:?}");
+        }
+        device
+            .run("password", &["members", "revoke", &bob, "--yes"])
+            .unwrap();
+        device
+            .run("password", &["password", "--new-password-file", &new])
+            .unwrap();
+        device.run("new", &["ls", "--no-remembered"]).unwrap();
+    }
+
+    /// The fingerprint of a member, read from the folder.
+    fn bob_print(device: &Device, id: &[u8; 32]) -> [u8; 20] {
+        use clatra_core::{config::Config, fingerprint::fingerprint_bytes};
+        let configs = Path::new(&device.path("storage")).join("config");
+        let found = fs::read_dir(configs).unwrap().find_map(|file| {
+            let config = Config::decode(&fs::read(file.unwrap().path()).unwrap()).unwrap();
+            let member = config.members.iter().find(|m| m.id() == *id)?;
+            Some(fingerprint_bytes(&member.kem_public, &member.verifying_key))
+        });
+        found.unwrap()
+    }
+
+    #[test]
+    fn everything_of_a_state_directory_is_forgotten_at_once() {
+        let device = Device::new();
+        add_bob(&device);
+        device.run("password", &["remember"]).unwrap();
+        as_bob(&device, &["remember"]).unwrap();
+        let state = device.path("state");
+        let all = ["clatra", "forget", "--all", "--state-dir", &state];
+        run(Cli::try_parse_from(all).unwrap(), &device.keys).unwrap();
+        // Of this state directory: Bob's is his.
+        assert_eq!(device.keys.items.borrow().len(), 1);
+        assert!(!device.is_marked());
+        assert_eq!(device.code("wrong", &["ls"]), Some(WRONG_KEY));
+        as_bob(&device, &["ls"]).unwrap();
+        run(Cli::try_parse_from(all).unwrap(), &device.keys).unwrap();
+        // Not together with a storage.
+        let both = ["clatra", "forget", "--all", "--storage", &state];
+        assert!(Cli::try_parse_from(both).is_err());
+    }
+
+    #[test]
+    fn mark_is_there_before_the_item() {
+        let device = Device::new();
+        device.run("password", &["remember"]).unwrap();
+        // As after a crash between the two: the mark alone.
+        device.keys.items.borrow_mut().clear();
+        assert!(device.is_marked());
+        device.run("password", &["ls"]).unwrap();
+        assert_eq!(device.code("wrong", &["ls"]), Some(WRONG_KEY));
+        // A key store that fails leaves the mark as it was: none.
+        device.run("", &["forget"]).unwrap();
+        *device.keys.is_broken.borrow_mut() = true;
+        assert!(device.run("password", &["remember"]).is_err());
+        assert!(!device.is_marked());
     }
 
     /// Touches the login keychain of whoever runs it, so only on request:

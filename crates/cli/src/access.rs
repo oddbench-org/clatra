@@ -353,9 +353,15 @@ pub struct Forget {
         short = 's',
         long,
         value_name = "DIR",
-        required_unless_present = "storage_id"
+        required_unless_present_any = ["storage_id", "all"]
     )]
     storage: Option<PathBuf>,
+    /// Everything this state directory remembers, for every storage. What
+    /// was remembered with a state directory that is deleted since is not
+    /// found: remove the items of the service `clatra` with the tools of
+    /// the system.
+    #[arg(long, conflicts_with_all = ["storage", "storage_id"])]
+    all: bool,
     /// The id of the storage instead, if the folder is gone or this device
     /// has not opened it.
     #[arg(long, value_name = "ID")]
@@ -375,15 +381,51 @@ pub fn remember(storage: &Open, state: &Path, keys: &dyn KeyStore) -> Result<(),
          - Whoever gets them opens the storage until you run `identity replace`; a new \
          password does not shut them out.\n\
          - They are not copied to your other devices.\n\
+         - Changing who has access still asks for the password or the recovery key: \
+         `password`, `recovery-key`, `identity replace`, `members revoke`.\n\
+         - Deleting the state directory does not remove them: run `forget` first.\n\
          `clatra forget` removes them; --no-remembered opens with the password once.",
         HEXLOWER.encode(&id)
     );
     Ok(())
 }
 
+/// All of them are tried, also after one has failed.
+fn forget_all(state: &Path, keys: &dyn KeyStore) -> Result<(), Failure> {
+    let ids = keys::all_remembered(state)?;
+    let mut failed = None;
+    for id in &ids {
+        match keys::forget(keys, state, id) {
+            Ok(_) => eprintln!("Forgotten: storage {}.", HEXLOWER.encode(id)),
+            Err(e) => {
+                eprintln!("storage {}: {e}", HEXLOWER.encode(id));
+                failed = Some(e);
+            }
+        }
+    }
+    if ids.is_empty() {
+        eprintln!("Nothing is remembered with this state directory.");
+    }
+    // The key stores cannot all list their items, so this is not looked
+    // for.
+    eprintln!(
+        "What was remembered with another state directory, or one that was deleted, is not \
+         found this way: look for items of the service 'clatra' with the tools of the system."
+    );
+    match failed {
+        Some(_) => Err(Failure::new(
+            "not everything could be removed from the key store",
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Without opening: who has lost the password should still be able to
 /// take the keys off the device.
 pub fn forget(state: &Path, args: &Forget, keys: &dyn KeyStore) -> Result<(), Failure> {
+    if args.all {
+        return forget_all(state, keys);
+    }
     let id = match (&args.storage_id, &args.storage) {
         (Some(id), _) => parse_id(id)?,
         (None, None) => return Err(Failure::new("give --storage or --storage-id")),

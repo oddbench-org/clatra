@@ -60,6 +60,17 @@ pub struct Opening {
 impl Opening {
     /// With a remembered identity if there is one, see [`keys`].
     pub fn storage(&self, state: &Path, keys: &dyn KeyStore) -> Result<Open, Failure> {
+        self.open(state, Some(keys))
+    }
+
+    /// For what changes who has access: always with the password or the
+    /// recovery key. Otherwise whoever sits down at a device that remembers
+    /// could set a password of their own, or put out the other members.
+    pub fn storage_by_secret(&self, state: &Path) -> Result<Open, Failure> {
+        self.open(state, None)
+    }
+
+    fn open(&self, state: &Path, keys: Option<&dyn KeyStore>) -> Result<Open, Failure> {
         place::prepare(state, &self.storage)?;
         let signer = self.signer.as_deref().map(parse_signer).transpose()?;
         let mut ids = storage_ids(&self.storage)?;
@@ -108,6 +119,7 @@ impl Opening {
         // means that one. Not in a folder the storage was not in before: there
         // the human decides, by giving the password.
         if let [id] = known.as_slice()
+            && let Some(keys) = keys
             && !moved
             && !self.no_remembered
             && !self.recovery

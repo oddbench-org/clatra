@@ -78,6 +78,8 @@ cargo build --workspace
 cargo test --workspace
 ```
 
+On Linux the command line client needs `libdbus-1-dev` and `pkg-config` to build, and the binary links the libdbus of the system: that is how it reaches the key store.
+
 The CI also runs `cargo clippy`, a build with the minimum Rust version, and [`cargo deny`](https://github.com/EmbarkStudios/cargo-deny). `cargo deny` checks licences and advisories, and makes sure that no network crates are pulled in.
 
 ## Security

@@ -32,22 +32,36 @@ pub trait KeyStore {
     fn remove(&self, name: &str) -> Result<(), String>;
 }
 
-fn item(storage_id: &[u8; 16]) -> String {
-    format!("storage:{}", HEXLOWER.encode(storage_id))
+/// One item for each person in each storage: two members can share a login,
+/// each with a state directory of their own, and neither must get or
+/// remove the keys of the other.
+fn item(storage_id: &[u8; 16], member_id: &[u8; 32]) -> String {
+    let (storage, member) = (HEXLOWER.encode(storage_id), HEXLOWER.encode(member_id));
+    format!("storage:{storage}:member:{member}")
 }
 
-/// Says that an identity is remembered for a storage, in the state
-/// directory. Without it the key store is not asked at all: most people
-/// never use it, and on a machine without one asking takes time.
+/// Says that an identity is remembered for a storage, and whose: the file
+/// holds the member id. Without it the key store is not asked at all: most
+/// people never use it, and on a machine without one asking takes time.
 fn mark(state: &Path, storage_id: &[u8; 16]) -> PathBuf {
-    state.join("remembered").join(HEXLOWER.encode(storage_id))
+    state.join(MARKS).join(HEXLOWER.encode(storage_id))
+}
+
+const MARKS: &str = "remembered";
+
+/// Whose keys are remembered for a storage. `None` also for a mark that is
+/// not one.
+fn marked(state: &Path, storage_id: &[u8; 16]) -> Option<[u8; 32]> {
+    let text = fs::read(mark(state, storage_id)).ok()?;
+    HEXLOWER.decode(text.trim_ascii()).ok()?.try_into().ok()
 }
 
 pub fn is_remembered(state: &Path, storage_id: &[u8; 16]) -> bool {
     mark(state, storage_id).exists()
 }
 
-/// Keeps the identity for this storage on the device.
+/// Keeps the identity for this storage on the device, in place of another
+/// one of this state directory.
 pub fn remember(
     keys: &dyn KeyStore,
     state: &Path,
@@ -57,15 +71,32 @@ pub fn remember(
     let seed = identity.seed();
     let mut secret = Zeroizing::new(vec![SEED]);
     secret.extend_from_slice(seed.expose());
-    keys.set(&item(storage_id), &secret).map_err(|e| {
-        Failure::new(format!(
+    let member = identity.id();
+    let mark = mark(state, storage_id);
+    let before = fs::read(&mark).ok();
+    // The mark first: after a crash a mark without an item only means
+    // that the password is asked, but an item without a mark would stay in
+    // the key store with nothing that knows about it.
+    fs::create_dir_all(mark.parent().expect("inside the state directory"))?;
+    fs::write(&mark, HEXLOWER.encode(&member))?;
+    if let Err(e) = keys.set(&item(storage_id, &member), &secret) {
+        // As it was.
+        match before {
+            Some(before) => fs::write(&mark, before)?,
+            None => fs::remove_file(&mark)?,
+        }
+        return Err(Failure::new(format!(
             "the key store of this device cannot be used ({e}). Nothing was remembered; the \
              storage opens with the password as before"
-        ))
-    })?;
-    let mark = mark(state, storage_id);
-    fs::create_dir_all(mark.parent().expect("inside the state directory"))?;
-    fs::write(mark, [])?;
+        )));
+    }
+    // Keys that were replaced are of no use to anybody but a thief.
+    let old = before.and_then(|text| HEXLOWER.decode(text.trim_ascii()).ok());
+    if let Some(old) = old.and_then(|old| <[u8; 32]>::try_from(old).ok())
+        && old != member
+    {
+        let _ = keys.remove(&item(storage_id, &old));
+    }
     Ok(())
 }
 
@@ -81,7 +112,10 @@ pub fn remembered(keys: &dyn KeyStore, state: &Path, storage_id: &[u8; 16]) -> R
     if !is_remembered(state, storage_id) {
         return Remembered::Nothing;
     }
-    let secret = match keys.get(&item(storage_id)) {
+    let Some(member) = marked(state, storage_id) else {
+        return Remembered::Unusable("the note about it in the state directory is damaged".into());
+    };
+    let secret = match keys.get(&item(storage_id, &member)) {
         Ok(Some(secret)) => secret,
         Ok(None) => return Remembered::Unusable("it is gone from the key store".into()),
         Err(e) => return Remembered::Unusable(format!("the key store cannot be used: {e}")),
@@ -90,11 +124,16 @@ pub fn remembered(keys: &dyn KeyStore, state: &Path, storage_id: &[u8; 16]) -> R
         Some((&SEED, seed)) => <[u8; 96]>::try_from(seed).ok(),
         _ => None,
     };
-    match seed {
-        Some(seed) => {
-            let seed = Zeroizing::new(seed);
-            Remembered::Identity(Box::new(Identity::from_seed(&Secret::from_bytes(*seed))))
+    let identity = seed.map(|seed| {
+        let seed = Zeroizing::new(seed);
+        Identity::from_seed(&Secret::from_bytes(*seed))
+    });
+    match identity {
+        // Other programs of this user can write to the key store.
+        Some(identity) if identity.id() != member => {
+            Remembered::Unusable("the keys in the key store are those of somebody else".into())
         }
+        Some(identity) => Remembered::Identity(Box::new(identity)),
         None => Remembered::Unusable("the item in the key store is not what was put there".into()),
     }
 }
@@ -104,22 +143,39 @@ pub fn remembered(keys: &dyn KeyStore, state: &Path, storage_id: &[u8; 16]) -> R
 /// error says that the item may still be there.
 pub fn forget(keys: &dyn KeyStore, state: &Path, storage_id: &[u8; 16]) -> Result<bool, Failure> {
     let was = is_remembered(state, storage_id);
-    let removed = keys.remove(&item(storage_id));
+    // Without the mark there is no telling whose item it would be.
+    let name = marked(state, storage_id).map(|member| item(storage_id, &member));
+    let removed = name.as_ref().map_or(Ok(()), |name| keys.remove(name));
     match fs::remove_file(mark(state, storage_id)) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
     match removed {
         Ok(()) => Ok(was),
-        // Never used here, and no key store either: there is nothing.
-        Err(_) if !was => Ok(false),
         Err(e) => Err(Failure::new(format!(
             "the key store of this device cannot be used ({e}). This program will not use the \
              item any more, but it may still be there: remove the item '{}' of the service \
              '{SERVICE}' with the tools of the system",
-            item(storage_id)
+            name.unwrap_or_default()
         ))),
     }
+}
+
+/// The storages for which this state directory remembers something.
+pub fn all_remembered(state: &Path) -> Result<Vec<[u8; 16]>, Failure> {
+    let marks = match fs::read_dir(state.join(MARKS)) {
+        Ok(marks) => marks,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut ids = Vec::new();
+    for mark in marks {
+        let name = mark?.file_name();
+        let id = HEXLOWER.decode(name.as_encoded_bytes()).ok();
+        ids.extend(id.and_then(|id| <[u8; 16]>::try_from(id).ok()));
+    }
+    ids.sort();
+    Ok(ids)
 }
 
 /// The key store of the platform. It is looked for at each use, so that a
