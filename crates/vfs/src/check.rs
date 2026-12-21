@@ -11,17 +11,19 @@ use clatra_core::{
     blocks::BLOCK_SIZE,
     config::Config,
     entry::{EntryFile, EntryKind, EntryMeta, open_entry},
+    fingerprint::fingerprint_groups,
     header::verify_header,
     names::shorten,
+    request::open_request,
 };
 use clatra_storage::{
-    BlockFile, MAX_CONFIG_LEN, MAX_ENTRY_LEN, Outcome,
+    BlockFile, MAX_CONFIG_LEN, MAX_ENTRY_LEN, MAX_REQUEST_LEN, Outcome,
     disk::{Disk, NodeKind},
     layout::{self, ConfigName},
 };
 use sha2::{Digest, Sha256};
 
-use crate::{Dir, Error, Item, Problem, Storage, Why, state::State, write::stored_len};
+use crate::{Asks, Dir, Error, Item, Problem, Storage, Why, state::State, write::stored_len};
 
 /// The start of the hidden name under which a client stores a large file in
 /// parts. One is left only if that was interrupted.
@@ -126,10 +128,19 @@ pub enum Kind {
     UploadPart,
     /// Data of a change that could not be made, see [`Storage::kept`].
     Kept,
+    /// Somebody asks to be invited, see [`Storage::requests`]. It waits for
+    /// a member, and nothing is wrong with it.
+    PendingRequest,
+    /// A request whose keys belong to a member by now. It is not needed any
+    /// more.
+    AnsweredRequest,
+    /// A request in a form that a newer program writes. This one cannot
+    /// read it.
+    NewerRequest,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 25] = [
+    pub const ALL: [Kind; 28] = [
         Kind::Tmp,
         Kind::Foreign,
         Kind::WrongCase,
@@ -155,6 +166,9 @@ impl Kind {
         Kind::BlockMismatch,
         Kind::UploadPart,
         Kind::Kept,
+        Kind::PendingRequest,
+        Kind::AnsweredRequest,
+        Kind::NewerRequest,
     ];
 
     /// For scripts and for the command line.
@@ -185,6 +199,9 @@ impl Kind {
             Kind::BlockMismatch => "block-mismatch",
             Kind::UploadPart => "upload-part",
             Kind::Kept => "kept",
+            Kind::PendingRequest => "pending-request",
+            Kind::AnsweredRequest => "answered-request",
+            Kind::NewerRequest => "newer-request",
         }
     }
 
@@ -210,6 +227,8 @@ impl Kind {
             Kind::NotHere,
             Kind::Unreadable,
             Kind::Unfinished,
+            Kind::PendingRequest,
+            Kind::NewerRequest,
         ];
         notes.contains(&self)
     }
@@ -285,6 +304,12 @@ enum Target {
         dir_id: [u8; 16],
     },
     Kept,
+    /// The file of a request is deleted, if it is still the one that was
+    /// looked at; without a hash, if it is still too long to be read.
+    Request {
+        stem: String,
+        hash: Option<[u8; 32]>,
+    },
 }
 
 #[derive(Debug)]
@@ -486,6 +511,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.others(&mut scan, top);
         let configs = self.changes.store().configs()?;
         self.others(&mut scan, configs.other);
+        let requests = self.changes.store().requests()?;
+        self.others(&mut scan, requests.other);
+        for stem in requests.items {
+            self.check_request(&mut scan, stem)?;
+        }
 
         let mut dirs = vec![(self.root(), String::new())];
         while let Some((dir, path)) = dirs.pop() {
@@ -599,7 +629,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 // Entries in such a folder are not listed, and such a header
                 // is not opened. Blocks hide nothing.
                 let right = layout::renamed_path(&path).unwrap_or(path.to_ascii_lowercase());
-                if named.is_none() && !right.contains(".clb") {
+                let hides = ![".clb", ".clq"].iter().any(|ext| right.contains(ext));
+                if named.is_none() && hides {
                     scan.blind += 1;
                 }
                 if let Some(file_id) = named {
@@ -653,6 +684,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 let config = disk.read(&path, MAX_CONFIG_LEN).ok();
                 let config = config.and_then(|bytes| Config::decode(&bytes).ok());
                 config.is_some_and(|c| ConfigName::new(c.seq, &c.hash()).path() == right)
+            }
+            ["request", file] => {
+                let stem = file.strip_suffix(".clq").expect("it fits the format");
+                let bytes = disk.read(&path, MAX_REQUEST_LEN).unwrap_or_default();
+                open_request(&bytes, &self.config.vault_id, stem).is_ok()
             }
             // By what is in it, itself perhaps in another case.
             ["d" | "b", _] => {
@@ -756,6 +792,71 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
         };
         scan.push(kind, None, path, detail, target);
+    }
+
+    /// A file with the name of a request.
+    fn check_request(&self, scan: &mut Scan, stem: String) -> Result<(), Error> {
+        let path = layout::request_path(&stem);
+        let bytes = match self.changes.store().read_request(&stem) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::FileTooLarge => {
+                let detail = "has the name of a request, but is longer than one can be";
+                let target = Target::Request { stem, hash: None };
+                scan.push(Kind::Foreign, None, path, detail.into(), target);
+                return Ok(());
+            }
+            bytes => bytes?,
+        };
+        let hash = Some(Sha256::digest(&bytes).into());
+        let request = match open_request(&bytes, &self.config.vault_id, &stem) {
+            Ok(request) => request,
+            Err(clatra_core::FormatError::UnknownVersion(version)) => {
+                let detail = format!("a request of version {version}, which a newer program reads");
+                scan.add(Kind::NewerRequest, None, path, detail);
+                return Ok(());
+            }
+            // It can be a request of which only a part has arrived.
+            Err(clatra_core::FormatError::Malformed) => {
+                let detail = "has the name of a request, but not the form of one; it may still \
+                              be arriving";
+                scan.add(Kind::Foreign, None, path, detail.into());
+                return Ok(());
+            }
+            Err(e) => {
+                let detail =
+                    format!("has the name of a request, but is none for this storage: {e}");
+                let target = Target::Request { stem, hash };
+                scan.push(Kind::Foreign, None, path, detail, target);
+                return Ok(());
+            }
+        };
+        let fingerprint = fingerprint_groups(&request.fingerprint());
+        match self.asks(&request.member_id()) {
+            Asks::Answered => {
+                let detail = format!("its keys, {fingerprint}, belong to a member by now");
+                let target = Target::Request { stem, hash };
+                scan.push(Kind::AnsweredRequest, None, path, detail, target);
+            }
+            Asks::Pending => {
+                let detail = format!("somebody asks to be invited, with the keys {fingerprint}");
+                scan.add(Kind::PendingRequest, None, path, detail);
+            }
+            Asks::FormerMember => {
+                let detail = format!(
+                    "a former member asks again, with the keys {fingerprint}; the request \
+                     may be an old one that was put back"
+                );
+                scan.add(Kind::PendingRequest, None, path, detail);
+            }
+            Asks::Unknown => {
+                let detail = format!(
+                    "somebody asks to be invited, with the keys {fingerprint}; it may be a \
+                     former member, since not every version of the configuration is here"
+                );
+                scan.add(Kind::PendingRequest, None, path, detail);
+            }
+        }
+        Ok(())
     }
 
     /// Whether a folder holds an entry that a member has signed for the
@@ -1320,6 +1421,21 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 Ok(self.changes.store().remove_directory(dir_id)?)
             }
             Target::Kept => self.remove_kept(&finding.disk_path),
+            Target::Request { stem, hash } => {
+                let store = self.changes.store();
+                let is_same = match (store.read_request(stem), hash) {
+                    (Ok(bytes), Some(hash)) => *hash == *Sha256::digest(bytes),
+                    (Err(e), None) => e.kind() == ErrorKind::FileTooLarge,
+                    (Err(e), Some(_)) if e.kind() != ErrorKind::FileTooLarge => {
+                        return Err(e.into());
+                    }
+                    _ => false,
+                };
+                match is_same {
+                    true => Ok(store.remove_request(stem)?),
+                    false => Err(changed()),
+                }
+            }
         }
     }
 

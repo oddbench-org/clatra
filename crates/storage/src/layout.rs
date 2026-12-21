@@ -5,9 +5,11 @@ use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 pub(crate) const CONFIGS: &str = "config";
 pub(crate) const DIRECTORIES: &str = "d";
 pub(crate) const BLOCKS: &str = "b";
+pub(crate) const REQUESTS: &str = "request";
 const CONFIG_EXT: &str = ".clc";
 const ENTRY_EXT: &str = ".clh";
 const BLOCKS_EXT: &str = ".clb";
+const REQUEST_EXT: &str = ".clq";
 /// Of a file or folder on its way from a name in another case to its own.
 const RENAMING_EXT: &str = ".clr";
 
@@ -61,6 +63,18 @@ pub fn blocks_path(file_id: &[u8; 16]) -> String {
     id_path(BLOCKS, file_id) + BLOCKS_EXT
 }
 
+/// Where somebody who asks to be invited leaves their request. `stem` is the
+/// first half of their member id in hex.
+pub fn request_path(stem: &str) -> String {
+    format!("{REQUESTS}/{stem}{REQUEST_EXT}")
+}
+
+/// The stem of the name of a request, or `None` if the file cannot be one.
+pub(crate) fn parse_request(file: &str) -> Option<String> {
+    let stem = file.strip_suffix(REQUEST_EXT)?;
+    decode_hex(stem).map(|_| stem.to_string())
+}
+
 /// Name of an entry, or `None` if the file cannot be one: for example a copy
 /// made by a sync client.
 pub(crate) fn parse_entry(file: &str) -> Option<&str> {
@@ -100,8 +114,9 @@ pub fn is_ours_in_another_case(path: &str) -> bool {
 pub fn fits(path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     match parts[..] {
-        [CONFIGS | DIRECTORIES | BLOCKS] => true,
+        [CONFIGS | DIRECTORIES | BLOCKS | REQUESTS] => true,
         [CONFIGS, file] => ConfigName::parse(file).is_some(),
+        [REQUESTS, file] => parse_request(file).is_some(),
         [DIRECTORIES | BLOCKS, first] => parse_id(first, &"0".repeat(30)).is_some(),
         [DIRECTORIES, first, rest] => parse_id(first, rest).is_some(),
         [BLOCKS, first, file] => parse_blocks(first, file).is_some(),
@@ -118,7 +133,7 @@ pub fn fits(path: &str) -> bool {
 /// of the format, so it fits wherever that does, and it says where to go on
 /// after a crash.
 pub fn renaming_path(right: &str) -> String {
-    let exts = [CONFIG_EXT, ENTRY_EXT, BLOCKS_EXT];
+    let exts = [CONFIG_EXT, ENTRY_EXT, BLOCKS_EXT, REQUEST_EXT];
     let stem = exts.iter().find_map(|ext| right.strip_suffix(ext));
     format!("{}{RENAMING_EXT}", stem.unwrap_or(right))
 }
@@ -129,6 +144,7 @@ pub fn renamed_path(path: &str) -> Option<String> {
     let stem = path.strip_suffix(RENAMING_EXT)?;
     let ext = match path.split('/').collect::<Vec<_>>()[..] {
         [CONFIGS, _] => CONFIG_EXT,
+        [REQUESTS, _] => REQUEST_EXT,
         [BLOCKS, _, _] => BLOCKS_EXT,
         [DIRECTORIES, _, _, _] => ENTRY_EXT,
         _ => "",
@@ -326,6 +342,9 @@ mod tests {
         let ours = [
             "D".to_string(),
             "Config".to_string(),
+            "Request".to_string(),
+            format!("request/{rest}AB.clq"),
+            format!("REQUEST/{}ab.CLQ", rest.to_lowercase()),
             "b/AB".to_string(),
             format!("d/ab/{rest}"),
             format!("B/ab/{rest}.CLB"),
@@ -382,6 +401,8 @@ mod tests {
         let paths = [
             "d".to_string(),
             "config".to_string(),
+            "request".to_string(),
+            format!("request/{rest}ab.clq"),
             "b/ab".to_string(),
             format!("d/ab/{rest}"),
             format!("b/ab/{rest}.clb"),

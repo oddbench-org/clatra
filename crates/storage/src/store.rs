@@ -6,12 +6,15 @@ use data_encoding::HEXLOWER;
 
 use crate::{
     disk::{Disk, NodeKind},
-    layout::{self, BLOCKS, CONFIGS, ConfigName, DIRECTORIES},
+    layout::{self, BLOCKS, CONFIGS, ConfigName, DIRECTORIES, REQUESTS},
 };
 
 /// Configurations are read before anything is verified, so a limit keeps a
 /// planted file from filling the memory.
 pub const MAX_CONFIG_LEN: u64 = 16 << 20;
+/// A request is read before anything in it is checked, and anybody who can
+/// write to the folder can leave one.
+pub const MAX_REQUEST_LEN: u64 = 8192;
 
 /// Header of the largest file: 34 bytes for each block of 1 TiB, and the rest.
 pub const MAX_ENTRY_LEN: u64 = (34 << 24) + (64 << 10);
@@ -83,6 +86,42 @@ impl<D: Disk> Store<D> {
 
     pub fn remove_config(&self, name: &ConfigName) -> io::Result<()> {
         self.remove(&name.path())
+    }
+
+    // Requests to be invited.
+
+    /// The stems of the names of requests, see [`layout::request_path`].
+    /// Nothing says yet that the files are what their names say.
+    pub fn requests(&self) -> io::Result<Listing<String>> {
+        match self.listing(REQUESTS, NodeKind::File, layout::parse_request) {
+            // Nobody has asked yet.
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Listing {
+                items: Vec::new(),
+                other: Vec::new(),
+            }),
+            found => found,
+        }
+    }
+
+    /// `FileTooLarge` for more than [`MAX_REQUEST_LEN`] bytes, of which no
+    /// more than that are read.
+    pub fn read_request(&self, stem: &str) -> io::Result<Vec<u8>> {
+        self.disk.read(&request_path(stem)?, MAX_REQUEST_LEN)
+    }
+
+    /// Leaves a request, in place of one under the same name. Whoever does
+    /// this cannot open the storage yet, and may be the first to ask.
+    pub fn put_request(&self, stem: &str, bytes: &[u8]) -> io::Result<()> {
+        let path = request_path(stem)?;
+        if bytes.len() as u64 > MAX_REQUEST_LEN {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        self.make_dirs(REQUESTS)?;
+        self.replace(REQUESTS, &path, bytes)
+    }
+
+    pub fn remove_request(&self, stem: &str) -> io::Result<()> {
+        self.remove(&request_path(stem)?)
     }
 
     // Directories and entries.
@@ -191,7 +230,7 @@ impl<D: Disk> Store<D> {
 
     /// Names in the storage folder itself that the format does not use.
     pub fn top(&self) -> io::Result<Vec<String>> {
-        let ours = [CONFIGS, DIRECTORIES, BLOCKS];
+        let ours = [CONFIGS, DIRECTORIES, BLOCKS, REQUESTS];
         let is_ours = |name: &str| ours.contains(&name).then_some(());
         let found = self.listing("", NodeKind::Directory, is_ours)?;
         // The listing puts the folder before each name, here the empty one.
@@ -281,6 +320,7 @@ impl<D: Disk> Store<D> {
         Ok(match parts[..] {
             [""] => self.top()?,
             [CONFIGS] => self.configs()?.other,
+            [REQUESTS] => self.requests()?.other,
             [DIRECTORIES | BLOCKS] => {
                 let found = self.listing(dir, NodeKind::Directory, first_level)?;
                 found.other
@@ -394,6 +434,14 @@ impl<D: Disk> Store<D> {
 fn first_level(name: &str) -> Option<String> {
     let is_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
     (name.len() == 2 && name.bytes().all(is_hex)).then(|| name.to_string())
+}
+
+fn request_path(stem: &str) -> io::Result<String> {
+    let path = layout::request_path(stem);
+    match layout::fits(&path) {
+        true => Ok(path),
+        false => Err(io::Error::new(ErrorKind::InvalidInput, "invalid name")),
+    }
 }
 
 fn entry_path(dir_id: &[u8; 16], name: &str) -> io::Result<String> {
@@ -645,6 +693,101 @@ mod tests {
             let refused = store.remove_other(path).unwrap_err();
             assert_eq!(refused.kind(), ErrorKind::InvalidInput);
         }
+    }
+
+    #[test]
+    fn requests_are_left_listed_and_removed() {
+        let store = Store::new(TestDisk::new());
+        assert_eq!(store.requests().unwrap().items, [""; 0]);
+        let (stem, other) = ("ab".repeat(16), "0f".repeat(16));
+        store.put_request(&stem, b"first").unwrap();
+        store.put_request(&stem, b"second").unwrap();
+        store
+            .put_request(&other, &[7; MAX_REQUEST_LEN as usize])
+            .unwrap();
+        assert_eq!(
+            store.requests().unwrap().items,
+            [other.clone(), stem.clone()]
+        );
+        assert_eq!(store.read_request(&stem).unwrap(), b"second");
+        assert_eq!(store.top().unwrap(), [""; 0]);
+
+        // Longer than a request can be: not written, and not read.
+        let long = [7; MAX_REQUEST_LEN as usize + 1];
+        let refused = store.put_request(&stem, &long).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::FileTooLarge);
+        store
+            .disk
+            .remove_file(&layout::request_path(&other))
+            .unwrap();
+        store
+            .disk
+            .create(&layout::request_path(&other), &long)
+            .unwrap();
+        let refused = store.read_request(&other).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::FileTooLarge);
+
+        for name in ["../config/x", "AB", &stem.to_uppercase(), &stem[..30], ""] {
+            let results = [
+                store.read_request(name).map(drop),
+                store.put_request(name, b"x"),
+                store.remove_request(name),
+            ];
+            for result in results {
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    ErrorKind::InvalidInput,
+                    "{name}"
+                );
+            }
+        }
+
+        // What is no request by its name is listed apart, and only that is
+        // removed as foreign.
+        let junk = [
+            format!("request/{}.CLQ", stem),
+            "request/notes.txt".to_string(),
+            format!("request/{stem}.clq (1)"),
+        ];
+        for path in &junk {
+            store.disk.create(path, b"x").unwrap();
+        }
+        let mut expected = junk.to_vec();
+        expected.sort();
+        assert_eq!(store.requests().unwrap().other, expected);
+        let refused = store.remove_other(&junk[0]).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidInput);
+        let refused = store
+            .remove_other(&layout::request_path(&stem))
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidInput);
+        store.remove_other(&junk[1]).unwrap();
+        store.remove_other(&junk[2]).unwrap();
+
+        store.remove_request(&stem).unwrap();
+        store.remove_request(&stem).unwrap();
+        assert_eq!(store.requests().unwrap().items, [other]);
+    }
+
+    #[test]
+    fn request_is_the_old_or_the_new_after_a_crash() {
+        let stem = "ab".repeat(16);
+        let prepare = |s: &Store<TestDisk>| s.put_request(&stem, b"old").unwrap();
+        let act = |s: &Store<TestDisk>| s.put_request(&stem, b"new");
+        crash_everywhere(prepare, act, |s, done| {
+            let found = s.read_request(&stem).unwrap();
+            assert!(found == b"new" || (found == b"old" && !done));
+            assert_eq!(s.requests().unwrap().items, [&*stem]);
+        });
+        // The first request of all: the folder is made with it.
+        crash_everywhere(
+            |_| {},
+            act,
+            |s, done| {
+                let found = s.read_request(&stem);
+                assert!(found.is_ok_and(|b| b == b"new") || !done);
+            },
+        );
     }
 
     #[test]
