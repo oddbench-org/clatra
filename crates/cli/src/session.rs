@@ -138,11 +138,13 @@ impl Opening {
         signer: Option<Fingerprint>,
         allowed: &BTreeSet<[u8; 16]>,
     ) -> Result<Open, Failure> {
-        let mut offers = Open::offers(RealDisk::new(&self.storage), key)?;
-        offers.retain(|offer| allowed.contains(offer.storage_id()));
-        if offers.is_empty() {
-            return Err(clatra_vfs::Error::WrongKey.into());
-        }
+        // The key is tried only on the storage that is meant, if that is
+        // known: another one in the folder could be made to keep it busy.
+        let only = match allowed.len() {
+            1 => allowed.first(),
+            _ => None,
+        };
+        let mut offers = Open::offers(RealDisk::new(&self.storage), key, only)?;
         if offers.len() > 1 {
             eprintln!(
                 "warning: {} storages here open with this key; somebody may have put one here",

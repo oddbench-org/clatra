@@ -220,7 +220,10 @@ pub fn revoke(storage: &mut Open, fingerprints: &[String], yes: bool) -> Result<
                 "that is you. To shut out somebody who knows your password, use `identity replace`",
             ));
         }
-        ids.push(member.id());
+        // Named twice, in two forms perhaps.
+        if !ids.contains(&member.id()) {
+            ids.push(member.id());
+        }
     }
     eprintln!(
         "Revoking takes away the access to what is written from now on.\n\
@@ -341,9 +344,25 @@ fn confirm_one(storage: &mut Open, dir: &Dir, name: &str) -> Result<(), Failure>
 
 /// The slots of this person without those of one kind, to give back with a
 /// new one: replacing takes all of them.
-fn kept(storage: &Open, is_replaced: fn(&Slot) -> bool) -> Vec<Slot> {
-    let slots = storage.own_slots().iter();
+fn kept(now: &[Slot], is_replaced: fn(&Slot) -> bool) -> Vec<Slot> {
+    let slots = now.iter();
     slots.filter(|slot| !is_replaced(slot)).cloned().collect()
+}
+
+/// A failure after a new recovery key was shown at the terminal: the human
+/// has written down a key that opens nothing.
+fn void(error: Error, was_shown: bool, had_one: bool) -> Failure {
+    let failure = Failure::from(error);
+    if !was_shown {
+        return failure;
+    }
+    let old = match had_one {
+        true => "The old recovery key still works",
+        false => "There is no recovery key, as before",
+    };
+    failure.with(&format!(
+        "THE RECOVERY KEY JUST SHOWN IS VOID: it was not put in place, so do not keep it. {old}"
+    ))
 }
 
 fn is_password(slot: &Slot) -> bool {
@@ -362,8 +381,8 @@ pub fn password(storage: &mut Open, args: &Password) -> Result<(), Failure> {
     let params = args.cost.params(storage.own_slots())?;
     let new = args.new.password(&args.open.source)?;
     let suite = suite(storage)?;
-    let mut slots = kept(storage, is_password);
-    storage.replace_slots(|me| {
+    storage.change_slots(|me, now| {
+        let mut slots = kept(now, is_password);
         slots.push(seal_password_slot(suite, &new, None, params, me)?);
         Ok(slots)
     })?;
@@ -387,14 +406,16 @@ const KEY_LOST: &str = "the recovery key is in place, but could not be written a
 
 pub fn recovery_new(storage: &mut Open, open: &Opening) -> Result<(), Failure> {
     let interactive = open.source.is_interactive();
-    let had_one = storage.own_slots().iter().any(is_recovery);
     let key = new_recovery(interactive)?;
     let suite = suite(storage)?;
-    let mut slots = kept(storage, is_recovery);
-    storage.replace_slots(|me| {
+    let mut had_one = false;
+    let changed = storage.change_slots(|me, now| {
+        had_one = now.iter().any(is_recovery);
+        let mut slots = kept(now, is_recovery);
         slots.push(seal_recovery_slot(suite, &key, me));
         Ok(slots)
-    })?;
+    });
+    changed.map_err(|e| void(e, interactive, had_one))?;
     eprintln!("The recovery key is in place.");
     if had_one {
         eprintln!("The old recovery key {OLD_VERSIONS}");
@@ -407,16 +428,27 @@ pub fn recovery_new(storage: &mut Open, open: &Opening) -> Result<(), Failure> {
 }
 
 pub fn recovery_remove(storage: &mut Open) -> Result<(), Failure> {
-    if !storage.own_slots().iter().any(is_recovery) {
-        return Err(Failure::new("there is no recovery key"));
+    // Decided on what is there once the storage is up to date; the reason
+    // for stopping cannot go through the error of the format.
+    let mut refusal = None;
+    let removed = storage.change_slots(|_, now| {
+        let slots = kept(now, is_recovery);
+        if slots.len() == now.len() {
+            refusal = Some("there is no recovery key");
+        } else if slots.is_empty() {
+            refusal = Some(
+                "nothing else opens the storage for you: set a password first, with `password`",
+            );
+        }
+        match refusal {
+            Some(_) => Err(FormatError::InvalidSuccessor),
+            None => Ok(slots),
+        }
+    });
+    if let Some(refusal) = refusal {
+        return Err(Failure::new(refusal));
     }
-    let slots = kept(storage, is_recovery);
-    if slots.is_empty() {
-        return Err(Failure::new(
-            "nothing else opens the storage for you: set a password first, with `password`",
-        ));
-    }
-    storage.replace_slots(|_| Ok(slots))?;
+    removed?;
     eprintln!("The recovery key is removed. A forgotten password now loses everything.");
     eprintln!("The old recovery key {OLD_VERSIONS}");
     Ok(())
@@ -424,10 +456,11 @@ pub fn recovery_remove(storage: &mut Open) -> Result<(), Failure> {
 
 pub fn replace(storage: &mut Open, args: &Replace) -> Result<(), Failure> {
     let interactive = args.open.source.is_interactive();
+    let had_recovery = storage.own_slots().iter().any(is_recovery);
     let with_recovery = match (args.recovery_key, args.no_recovery_key) {
         (true, _) => true,
         (_, true) => false,
-        _ => storage.own_slots().iter().any(is_recovery),
+        _ => had_recovery,
     };
     let params = args.cost.params(storage.own_slots())?;
     let new = args.new.password(&args.open.source)?;
@@ -479,7 +512,7 @@ pub fn replace(storage: &mut Open, args: &Replace) -> Result<(), Failure> {
                  fingerprint with `members revoke`"
             )));
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(void(e, interactive && recovery.is_some(), had_recovery)),
     }
     eprintln!(
         "Whoever knew the old password could also have added members: look at `members list` \

@@ -5,6 +5,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use clap::Args;
@@ -110,31 +111,82 @@ fn read(
             "no terminal to ask for the password: give {flags}"
         )));
     }
+    let ask = |prompt: &str| rpassword::prompt_password(format!("{prompt}: ")).map(Zeroizing::new);
+    let tell = |text: &str| eprintln!("{text}");
+    Ok(typed(ask, tell, prompt, confirm)?)
+}
+
+/// Asks until there is a password, twice the same if `confirm`. An empty
+/// one is never taken: Enter pressed by mistake would otherwise leave a
+/// storage that anybody opens. `ask` reads a line without showing it.
+fn typed(
+    mut ask: impl FnMut(&str) -> io::Result<Zeroizing<String>>,
+    mut tell: impl FnMut(&str),
+    prompt: &str,
+    confirm: bool,
+) -> io::Result<Zeroizing<String>> {
     loop {
-        let first = Zeroizing::new(rpassword::prompt_password(format!("{prompt}: "))?);
+        let first = ask(prompt)?;
+        if first.is_empty() {
+            tell("A password cannot be empty; try again.");
+            continue;
+        }
         if !confirm {
             return Ok(first);
         }
-        let again = Zeroizing::new(rpassword::prompt_password("Once more: ")?);
-        if *first == *again {
+        if *first == *ask("Once more")? {
             return Ok(first);
         }
-        eprintln!("They differ; try again.");
+        tell("They differ; try again.");
     }
 }
 
+/// The directory whose owner is this user, see [`open_private`].
+static OWN: OnceLock<PathBuf> = OnceLock::new();
+
+/// Tells whose files passwords may be read from: those of the owner of
+/// this directory, which is the state directory that this user has made or
+/// was allowed to use.
+pub fn trust_owner_of(dir: &Path) {
+    let _ = OWN.set(dir.to_owned());
+}
+
 /// Opens a file with a password. Other users of the machine must not be
-/// able to read it, nor to put another password there. The file that was
+/// able to read it, nor to put another password there: it has to be a
+/// regular file of this user, closed to everybody else. The file that was
 /// opened is looked at, not the name, behind which another file can be put
-/// meanwhile. Something that is no regular file, a pipe made by a shell for
-/// example, has no such mode.
+/// meanwhile.
 fn open_private(path: &Path) -> Result<File, Failure> {
-    let file = File::open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let no_file = || {
+            Failure::new(format!(
+                "{} is not a regular file, so who can write to it cannot be told. Nothing was \
+                 read from it. For a pipe, give its descriptor with --password-fd",
+                path.display()
+            ))
+        };
+        // By the name first: opening a pipe would wait for a writer.
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(no_file());
+        }
+        let file = File::open(path)?;
         let meta = file.metadata()?;
-        if meta.is_file() && meta.mode() & 0o077 != 0 {
+        if !meta.is_file() {
+            return Err(no_file());
+        }
+        // The standard library does not tell who this user is. The state
+        // directory is theirs.
+        let own = OWN.get().map(std::fs::metadata).transpose()?;
+        if own.is_some_and(|own| own.uid() != meta.uid()) {
+            return Err(Failure::new(format!(
+                "{} belongs to another user of this machine, who can change it. Nothing was \
+                 read from it",
+                path.display()
+            )));
+        }
+        if meta.mode() & 0o077 != 0 {
             return Err(Failure::new(format!(
                 "{} can be read or changed by other users of this machine (mode {:03o}). \
                  Nothing was read from it. Close it to them with: chmod 600 {}",
@@ -143,8 +195,10 @@ fn open_private(path: &Path) -> Result<File, Failure> {
                 path.display()
             )));
         }
+        Ok(file)
     }
-    Ok(file)
+    #[cfg(not(unix))]
+    Ok(File::open(path)?)
 }
 
 #[cfg(unix)]
@@ -288,6 +342,45 @@ mod tests {
         let typo = format!("{other}{}", &text[1..]);
         assert!(parse_recovery(&typo).is_none());
         assert!(parse_recovery(&text[..text.len() - 1]).is_none());
+    }
+
+    /// What is typed at the prompts, and what the human is told.
+    fn typing(lines: &[&str], confirm: bool) -> (Option<String>, Vec<String>) {
+        let mut lines = lines.iter();
+        let mut told = Vec::new();
+        let ask = |_: &str| match lines.next() {
+            Some(line) => Ok(Zeroizing::new((*line).to_owned())),
+            None => Err(io::ErrorKind::UnexpectedEof.into()),
+        };
+        let password = typed(
+            ask,
+            |text| told.push(text.to_owned()),
+            "New password",
+            confirm,
+        );
+        (password.ok().map(|p| (*p).clone()), told)
+    }
+
+    #[test]
+    fn empty_password_is_asked_again() {
+        // Enter twice would otherwise be a password, confirmed.
+        let (password, told) = typing(&["", "", "real", "real"], true);
+        assert_eq!(password.as_deref(), Some("real"));
+        assert_eq!(told.len(), 2);
+        assert!(told.iter().all(|text| text.contains("cannot be empty")));
+        assert_eq!(typing(&["", ""], true).0, None);
+        // Also when a storage is opened: an empty one opens nothing.
+        assert_eq!(typing(&["", "real"], false).0.as_deref(), Some("real"));
+        // A short one is the choice of the human, and spaces are a part.
+        assert_eq!(typing(&["a", "a"], true).0.as_deref(), Some("a"));
+        assert_eq!(typing(&[" ", " "], true).0.as_deref(), Some(" "));
+    }
+
+    #[test]
+    fn passwords_that_differ_are_asked_again() {
+        let (password, told) = typing(&["one", "two", "one", "one"], true);
+        assert_eq!(password.as_deref(), Some("one"));
+        assert_eq!(told, ["They differ; try again."]);
     }
 
     #[test]

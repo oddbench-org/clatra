@@ -166,6 +166,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
         return Ok(());
     }
     let state = place::state_dir(cli.state_dir)?;
+    secret::trust_owner_of(&state);
     match cli.command {
         Command::Licenses => unreachable!("handled above"),
         Command::Create(args) => commands::create(&state, &args),

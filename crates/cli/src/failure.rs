@@ -42,6 +42,12 @@ impl Failure {
         self.code = code;
     }
 
+    /// The same failure, with something to know after it.
+    pub fn with(mut self, more: &str) -> Failure {
+        self.message = format!("{}. {more}", self.message);
+        self
+    }
+
     /// The same failure, with what it is about in front.
     pub fn about(mut self, what: &str) -> Failure {
         self.message = format!("{}: {}", crate::names::escape(what), self.message);

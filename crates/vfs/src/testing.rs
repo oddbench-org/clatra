@@ -181,7 +181,7 @@ impl Person {
     pub fn join<'a>(&'a self, world: &'a World, by: &mut Test<'_>) -> Test<'a> {
         self.add(by).unwrap();
         let key = Key::Identity(&self.identity);
-        let mut offers = Storage::<_, &TestDisk>::offers(&world.disk, &key).unwrap();
+        let mut offers = Storage::<_, &TestDisk>::offers(&world.disk, &key, None).unwrap();
         Storage::accept_offer(&world.disk, &self.local, offers.remove(0)).unwrap()
     }
 

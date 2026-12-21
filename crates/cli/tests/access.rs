@@ -126,7 +126,8 @@ impl Place {
         drop(alice);
 
         fs::create_dir_all(self.path("bob")).unwrap();
-        let mut offers = Storage::<_, RealDisk>::offers(disk(), &Key::Identity(&bob)).unwrap();
+        let mut offers =
+            Storage::<_, RealDisk>::offers(disk(), &Key::Identity(&bob), None).unwrap();
         let local = RealDisk::new(self.path("bob"));
         let mut joined = Storage::accept_offer(disk(), local, offers.remove(0)).unwrap();
         let suite = Suite::from_id(joined.config().suite_id).unwrap();
@@ -518,4 +519,75 @@ fn storage_that_is_meant_can_be_named() {
         &["ls", "--storage-id", &strange],
     );
     assert_eq!(refused(out).0, 3);
+}
+
+#[test]
+fn member_named_twice_is_revoked_once() {
+    let place = Place::new();
+    place.create();
+    let (_, bob) = place.add_bob();
+    let (groups, link) = (fingerprint_groups(&bob), fingerprint_link(&bob));
+    let out = place.run(&["members", "revoke", &groups, &link, "--yes"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("Revoked 1 member."));
+}
+
+#[test]
+fn revoked_member_revokes_nobody() {
+    let place = Place::new();
+    place.create();
+    let (alice, bob) = place.add_bob();
+    ok(place.run(&["members", "revoke", &fingerprint_link(&bob), "--yes"]));
+    let args = ["members", "revoke", &fingerprint_link(&alice), "--yes"];
+    refused(place.run_as("bob", "bob password", &args));
+    let list = ok(place.run(&["members", "list"]));
+    assert!(list.contains("(you)"), "{list}");
+    ok(place.run(&["ls"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn password_pipe_open_to_others_is_refused() {
+    let place = Place::new();
+    place.create();
+    let fifo = place.path("fifo");
+    let made = Command::new("mkfifo")
+        .args(["-m", "666"])
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    // Nobody writes to it: the program must not wait for somebody to.
+    let (_, said) = refused(place.run_as("state", "fifo", &["status"]));
+    assert!(
+        said.contains("not a regular file") && said.contains("--password-fd"),
+        "{said}"
+    );
+}
+
+#[test]
+fn key_is_tried_only_on_the_storage_that_is_meant() {
+    let (place, other) = (Place::new(), Place::new());
+    place.create();
+    other.create();
+    let id_of = |place: &Place| {
+        let status = ok(place.run(&["status"]));
+        let line = status.lines().next().unwrap();
+        line.rsplit(' ').next().unwrap().to_owned()
+    };
+    let (id, strange) = (id_of(&place), id_of(&other));
+    place.put("state", "password", "x", "mine");
+    // Another storage that opens with the same password is put there.
+    for file in fs::read_dir(other.path("storage").join("config")).unwrap() {
+        let file = file.unwrap();
+        let to = place.path("storage").join("config").join(file.file_name());
+        fs::copy(file.path(), to).unwrap();
+    }
+    let args = ["cat", "x", "--storage-id", &id];
+    assert_eq!(ok(place.run_as("new device", "password", &args)), "mine");
+    // The device that knows the storage needs no id.
+    assert_eq!(ok(place.run(&["cat", "x"])), "mine");
+    let args = ["status", "--storage-id", &strange];
+    let status = ok(place.run_as("third device", "password", &args));
+    assert!(status.contains(&strange), "{status}");
 }

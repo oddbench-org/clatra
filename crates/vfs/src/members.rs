@@ -45,8 +45,19 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         &mut self,
         slots: impl FnOnce(&SlotPayload) -> Result<Vec<Slot>, FormatError>,
     ) -> Result<(), Error> {
+        self.change_slots(|me, _| slots(me))
+    }
+
+    /// As [`Storage::replace_slots`], to change one way and keep the others:
+    /// `slots` also gets the ways there are now, read after the storage was
+    /// brought up to date. Read earlier, they could put back what another
+    /// device has replaced meanwhile, a recovery key for example.
+    pub fn change_slots(
+        &mut self,
+        slots: impl FnOnce(&SlotPayload, &[Slot]) -> Result<Vec<Slot>, FormatError>,
+    ) -> Result<(), Error> {
         self.settle()?;
-        let slots = slots(&self.me)?;
+        let slots = slots(&self.me, self.own_slots())?;
         self.publish(&replace_slots(&self.config, &self.me, slots)?)
     }
 
@@ -566,7 +577,7 @@ mod tests {
     fn second_device<'a>(world: &'a World, local: &'a TestDisk) -> Test<'a> {
         let key = world.identity();
         let key = Key::Identity(&key);
-        let mut offers = Storage::<_, &TestDisk>::offers(&world.disk, &key).unwrap();
+        let mut offers = Storage::<_, &TestDisk>::offers(&world.disk, &key, None).unwrap();
         Storage::accept_offer(&world.disk, local, offers.remove(0)).unwrap()
     }
 
