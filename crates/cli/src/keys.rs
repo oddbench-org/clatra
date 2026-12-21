@@ -95,7 +95,13 @@ pub fn remember(
     if let Some(old) = old.and_then(|old| <[u8; 32]>::try_from(old).ok())
         && old != member
     {
-        let _ = keys.remove(&item(storage_id, &old));
+        let name = item(storage_id, &old);
+        if let Err(e) = keys.remove(&name) {
+            eprintln!(
+                "warning: the replaced keys could not be removed from the key store ({e}): \
+                 remove the item '{name}' of the service '{SERVICE}' with the tools of the system"
+            );
+        }
     }
     Ok(())
 }
@@ -145,6 +151,16 @@ pub fn forget(keys: &dyn KeyStore, state: &Path, storage_id: &[u8; 16]) -> Resul
     let was = is_remembered(state, storage_id);
     // Without the mark there is no telling whose item it would be.
     let name = marked(state, storage_id).map(|member| item(storage_id, &member));
+    if was && name.is_none() {
+        // A mark that cannot be read names no item: never report that as
+        // forgotten.
+        let _ = fs::remove_file(mark(state, storage_id));
+        return Err(Failure::new(format!(
+            "it is not known which item of the key store this device used. Remove the items of \
+             the service '{SERVICE}' named 'storage:{}:member:…' with the tools of the system",
+            HEXLOWER.encode(storage_id)
+        )));
+    }
     let removed = name.as_ref().map_or(Ok(()), |name| keys.remove(name));
     match fs::remove_file(mark(state, storage_id)) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
