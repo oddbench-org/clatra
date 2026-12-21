@@ -14,7 +14,7 @@ mod testing;
 mod write;
 
 pub use access::{Key, Notice, Offer, Storage, USUAL_ATTEMPTS};
-pub use branches::OldEntries;
+pub use branches::{LeftVersions, OldEntries};
 pub use check::{Finding, Fix, Kind, Report, UNFINISHED};
 pub use error::Error;
 pub use members::SignedAgain;

@@ -223,7 +223,8 @@ fn text(bytes: &[u8]) -> String {
 
 /// What a command that has to succeed prints, on both outputs.
 fn said(out: Output) -> String {
-    assert!(out.status.success(), "{}", text(&out.stderr));
+    let both = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(out.status.success(), "{both}");
     format!("{}{}", text(&out.stdout), text(&out.stderr))
 }
 
@@ -317,8 +318,14 @@ fn fork_is_shown_chosen_merged_taken_over_and_cleaned() {
     let (_, why) = refused(place.run("alice", &["fork", "clean", "--yes"]));
     assert!(why.contains("fork choose"), "{why}");
 
-    // Alice stays where she is, which nobody has to confirm. Bob follows.
-    let chosen = said(place.run("alice", &["fork", "choose", &hers]));
+    // Alice stays where she is. That keeps Dave, whom Bob has removed, so
+    // it is asked even so. Bob follows.
+    let (_, why) = refused(place.run("alice", &["fork", "choose", &hers]));
+    assert!(
+        why.contains("REMOVED IN ANOTHER BRANCH") && why.contains("--yes"),
+        "{why}"
+    );
+    let chosen = said(place.run("alice", &["fork", "choose", &hers, "--yes"]));
     assert!(chosen.contains("leaves the other one"), "{chosen}");
     let moved = said(place.run("bob", &["fork", "choose", &hers, "--yes"]));
     assert!(
@@ -341,7 +348,10 @@ fn fork_is_shown_chosen_merged_taken_over_and_cleaned() {
         left.contains("\n  by bob\n") && left.contains("\n  dir\n"),
         "{left}"
     );
-    assert!(ok(place.run("alice", &["status"])).contains("2 written in a branch that was left"));
+    assert!(
+        ok(place.run("alice", &["status", "--full"]))
+            .contains("2 written in a branch that was left")
+    );
     let (_, why) = refused(place.run("alice", &["cat", "by bob"]));
     assert!(why.contains("branch"), "{why}");
     let (_, why) = refused(place.run("alice", &["fork", "clean", "--yes"]));
@@ -380,13 +390,13 @@ fn fork_is_shown_chosen_merged_taken_over_and_cleaned() {
     assert_eq!(place.cat("bob", "shared"), b"from before");
 
     // What was there before the fork is still under the first keys.
-    let status = ok(place.run("alice", &["status"]));
+    let status = ok(place.run("alice", &["status", "--full"]));
     assert!(
         status.contains("1 entry is") && status.contains("clatra reencrypt"),
         "{status}"
     );
     said(place.run("alice", &["reencrypt"]));
-    assert!(!ok(place.run("alice", &["status"])).contains("reencrypt"));
+    assert!(!ok(place.run("alice", &["status", "--full"])).contains("reencrypt"));
     assert_eq!(place.cat("bob", "shared"), b"from before");
 }
 
@@ -434,7 +444,7 @@ fn after_a_revocation_the_files_are_encrypted_again_out_of_reach() {
         done.contains("Nothing here is under keys of an earlier epoch"),
         "{done}"
     );
-    assert!(!ok(place.run("alice", &["status"])).contains("reencrypt"));
+    assert!(!ok(place.run("alice", &["status", "--full"])).contains("reencrypt"));
     assert_eq!(place.cat("alice", "plan"), b"not for Bob any more");
     assert_eq!(place.cat("alice", "dir/inner"), b"neither");
     assert!(place.cat("alice", "big") == big);
@@ -468,7 +478,7 @@ fn encrypting_again_goes_on_after_an_interruption() {
     assert_eq!(code, 1);
     assert!(why.contains("Encrypted 2 entries again"), "{why}");
     assert!(why.contains("1 entry was not encrypted again"), "{why}");
-    assert!(ok(place.run("alice", &["status"])).contains("1 entry is"));
+    assert!(ok(place.run("alice", &["status", "--full"])).contains("1 entry is"));
 
     fs::write(&blocks[0], &whole).unwrap();
     let done = said(place.run("alice", &["reencrypt"]));
@@ -476,11 +486,169 @@ fn encrypting_again_goes_on_after_an_interruption() {
         done.contains("[1/1]") && done.contains("Encrypted 1 entry again"),
         "{done}"
     );
-    assert!(!ok(place.run("alice", &["status"])).contains("reencrypt"));
+    assert!(!ok(place.run("alice", &["status", "--full"])).contains("reencrypt"));
     for name in ["one", "two", "three"] {
         assert_eq!(
             place.cat("alice", name),
             format!("content of {name}").as_bytes()
         );
     }
+}
+
+#[test]
+fn staying_on_a_branch_that_drops_a_removal_is_asked() {
+    let place = Place::new();
+    place.add("bob");
+    let carol = fingerprint_link(&place.add("carol"));
+    let dave = fingerprint_link(&place.add("dave"));
+    ok(place.run("bob", &["ls"]));
+    // Alice removes Carol; Bob, who has not got that yet, removes Dave.
+    let by_alice = place.unsynced(|| {
+        ok(place.run("alice", &["members", "revoke", &carol, "--yes"]));
+    });
+    ok(place.run("bob", &["members", "revoke", &dave, "--yes"]));
+    place.sync(by_alice);
+    let shown = ok(place.run("bob", &["fork", "show"]));
+    let own = branch_with(&shown, "this device is on it; you signed in it");
+    // His own branch, but it keeps Carol, whom Alice has removed: not
+    // without being asked.
+    let (_, why) = refused(place.run("bob", &["fork", "choose", &own]));
+    assert!(why.contains("nothing was chosen"), "{why}");
+    assert!(ok(place.run("bob", &["status"])).contains("2 branches wait"));
+    let chosen = said(place.run("bob", &["fork", "choose", &own, "--yes"]));
+    assert!(
+        chosen.contains("removes") && chosen.contains("REMOVED IN ANOTHER BRANCH"),
+        "{chosen}"
+    );
+}
+
+const OWN: &str = "this device is on it; you signed in it";
+
+#[test]
+fn a_later_fork_does_not_open_the_way_past_the_removed_member() {
+    let place = Place::new();
+    place.add("bob");
+    let carol = fingerprint_link(&place.add("carol"));
+    let dave = fingerprint_link(&place.add("dave"));
+    let erin = fingerprint_link(&place.add("erin"));
+    ok(place.run("bob", &["ls"]));
+    let by_alice = place.unsynced(|| {
+        ok(place.run("alice", &["members", "revoke", &dave, "--yes"]));
+    });
+    ok(place.run("bob", &["members", "revoke", &carol, "--yes"]));
+    place.put("bob", "not for carol", b"written after she was removed");
+    place.sync(by_alice);
+    let hers = branch_with(&ok(place.run("alice", &["fork", "show"])), OWN);
+    said(place.run("alice", &["fork", "choose", &hers, "--yes"]));
+    said(place.run("bob", &["fork", "choose", &hers, "--yes"]));
+    let (_, why) = refused(place.run("alice", &["fork", "adopt"]));
+    assert!(why.contains("--although-removed"), "{why}");
+
+    // A second fork, about something else.
+    let by_alice = place.unsynced(|| {
+        ok(place.run("alice", &["members", "revoke", &erin, "--yes"]));
+    });
+    ok(place.run("bob", &["members", "revoke", &erin, "--yes"]));
+    place.sync(by_alice);
+    let shown = ok(place.run("alice", &["fork", "show"]));
+    let hers = branch_with(&shown, OWN);
+    said(place.run("alice", &["fork", "choose", &hers, "--yes"]));
+
+    // What the first fork left open is still open.
+    let left = ok(place.run("alice", &["fork", "changes"]));
+    assert!(
+        left.contains("removed  ") && left.contains("not for carol"),
+        "{left}"
+    );
+    let (_, why) = refused(place.run("alice", &["fork", "adopt"]));
+    assert!(why.contains("--although-removed"), "{why}");
+    // Carol does not read it meanwhile, but only because her device has
+    // not chosen in the fork and stays on the version before it: that
+    // says nothing about her keys.
+    let (_, why) = refused(place.run("carol", &["cat", "not for carol"]));
+    assert!(
+        why.contains("a newer configuration is not here yet"),
+        "{why}"
+    );
+    said(place.run("alice", &["fork", "merge", "--remove", &carol, "--yes"]));
+    said(place.run("alice", &["fork", "adopt"]));
+    assert_eq!(
+        place.cat("alice", "not for carol"),
+        b"written after she was removed"
+    );
+    assert_eq!(
+        ok(place.run("alice", &["members", "list"]))
+            .matches("link")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn another_device_reads_a_large_file_encrypted_again() {
+    let place = Place::new();
+    place.add("bob");
+    let carol = fingerprint_link(&place.add("carol"));
+    let big: Vec<u8> = (0..(64 << 20) + 4097u32).map(|i| (i % 251) as u8).collect();
+    place.put("alice", "big", &big);
+    place.put("alice", "small", b"small");
+    ok(place.run("bob", &["ls"]));
+    assert!(place.cat("bob", "big") == big);
+    ok(place.run("alice", &["members", "revoke", &carol, "--yes"]));
+    said(place.run("alice", &["reencrypt"]));
+    ok(place.run("bob", &["ls"]));
+    assert!(place.cat("bob", "big") == big);
+    ok(place.run("bob", &["check"]));
+}
+
+#[test]
+fn killed_while_copying_a_large_file() {
+    let place = Place::new();
+    let bob = fingerprint_link(&place.add("bob"));
+    let big: Vec<u8> = (0..(64 << 20) + 4097u32).map(|i| (i % 251) as u8).collect();
+    place.put("alice", "big", &big);
+    ok(place.run("alice", &["members", "revoke", &bob, "--yes"]));
+    let size = |p: &Place| -> u64 {
+        files_in(&p.path("storage").join("b"))
+            .iter()
+            .map(|f| fs::metadata(f).unwrap().len())
+            .sum()
+    };
+    let before = size(&place);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
+    command
+        .arg("reencrypt")
+        .arg("--storage")
+        .arg(place.path("storage"));
+    command
+        .arg("--password-file")
+        .arg(place.path("alice password"));
+    command.arg("--state-dir").arg(place.path("alice"));
+    command.env_remove("CLATRA_STATE_DIR").stdin(Stdio::null());
+    command.stderr(Stdio::null());
+    let mut child = command.spawn().unwrap();
+    while size(&place) < before + (40 << 20) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(child.try_wait().unwrap().is_none(), "finished too early");
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // The file is as it was, and what the copy left has a name.
+    assert!(place.cat("alice", "big") == big);
+    assert!(ok(place.run("alice", &["status", "--full"])).contains("1 entry is"));
+    let left = place.run("alice", &["ls"]);
+    assert!(
+        text(&left.stderr).contains("an interrupted upload"),
+        "{}",
+        text(&left.stderr)
+    );
+    said(place.run("alice", &["reencrypt"]));
+    assert!(place.cat("alice", "big") == big);
+    assert_eq!(ok(place.run("alice", &["ls", "-0"])), "big\0");
+    said(place.run("alice", &["check"]));
+    let after = size(&place);
+    assert!(
+        after < before + (8 << 20),
+        "the half copy stays: {before} -> {after}"
+    );
 }

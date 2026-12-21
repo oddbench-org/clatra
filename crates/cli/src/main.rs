@@ -47,6 +47,11 @@ enum Command {
     Status {
         #[command(flatten)]
         open: Opening,
+        /// Also count what is under keys of an earlier epoch and what was
+        /// written in a branch that was left. Every directory is read for
+        /// that, which takes a while on a large storage.
+        #[arg(long)]
+        full: bool,
     },
     /// Lists a directory of the storage.
     Ls {
@@ -209,7 +214,7 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
     match cli.command {
         Command::Licenses => unreachable!("handled above"),
         Command::Create(args) => commands::create(&state, &args),
-        Command::Status { open } => commands::status(&mut open.storage(&state, keys)?),
+        Command::Status { open, full } => commands::status(&mut open.storage(&state, keys)?, full),
         Command::Ls { open, path, null } => {
             commands::ls(&mut open.storage(&state, keys)?, &path, null)
         }
@@ -297,14 +302,20 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             // What decides about the access of others is never done with
             // remembered keys, and neither is what rewrites the storage.
             fork::Fork::Choose { open, branch, yes } => {
-                fork::choose(&mut open.storage_by_secret(&state)?, &branch, yes)
+                let consent = fork::Consent::of(&open, yes);
+                fork::choose(&mut open.storage_by_secret(&state)?, &branch, consent)
             }
             fork::Fork::Merge {
                 open,
                 remove,
                 admit,
+                admit_disputed,
                 yes,
-            } => fork::merge(&mut open.storage_by_secret(&state)?, &remove, &admit, yes),
+            } => {
+                let consent = fork::Consent::of(&open, yes);
+                let storage = &mut open.storage_by_secret(&state)?;
+                fork::merge(storage, &remove, &admit, admit_disputed, consent)
+            }
             fork::Fork::Adopt {
                 open,
                 paths,
@@ -315,7 +326,8 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
                 although_removed,
             ),
             fork::Fork::Clean { open, yes } => {
-                fork::clean(&mut open.storage_by_secret(&state)?, yes)
+                let consent = fork::Consent::of(&open, yes);
+                fork::clean(&mut open.storage_by_secret(&state)?, consent)
             }
         },
         Command::Reencrypt { open, path } => {

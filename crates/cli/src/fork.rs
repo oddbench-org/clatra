@@ -10,10 +10,10 @@ use clatra_core::{
     entry::EntryMeta,
     fingerprint::fingerprint_groups,
     history::{Branch, Change, Fork as Waiting},
-    types::Secret,
 };
 use clatra_vfs::{Dir, Error, Item, OldEntries, Problem, UNFINISHED};
 use data_encoding::HEXLOWER;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -23,7 +23,7 @@ use crate::{
     failure::{Failure, NOT_FOUND},
     names::escape,
     secret,
-    session::{Open, Opening, parse_signer},
+    session::{Open, Opening, member, parse_signer},
 };
 
 #[derive(Subcommand)]
@@ -76,6 +76,10 @@ pub enum Fork {
         /// too.
         #[arg(long, value_name = "FINGERPRINT")]
         admit: Vec<String>,
+        /// Needed besides to admit somebody whose addition is disputed:
+        /// a version in the fork removes them or whoever added them.
+        #[arg(long)]
+        admit_disputed: bool,
         /// Do not ask.
         #[arg(long)]
         yes: bool,
@@ -332,44 +336,24 @@ pub fn show(storage: &Open, json: bool) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Paths of the directories, by their ids: as shown, and as typed.
-fn directories(storage: &mut Open) -> Result<BTreeMap<[u8; 16], (String, String)>, Failure> {
-    let mut found = BTreeMap::new();
-    let mut open = vec![(storage.root(), String::new(), String::new())];
-    while let Some((dir, shown, typed)) = open.pop() {
-        if found.contains_key(dir.id()) {
-            continue;
-        }
-        let listing = storage.list(&dir)?;
-        for item in &listing.items {
-            if let Ok(inner) = storage.enter(&dir, item) {
-                let shown = format!("{shown}{}/", escape(&item.name));
-                open.push((inner, shown, format!("{typed}{}/", item.name)));
-            }
-        }
-        found.insert(*dir.id(), (shown, typed));
-    }
-    Ok(found)
-}
-
-/// Where something is, as shown and as typed.
-struct Paths(BTreeMap<[u8; 16], (String, String)>);
+/// Where something is: the paths of the directories that were read, by
+/// their ids, as [`OldEntries::paths`] gives them.
+struct Paths(BTreeMap<[u8; 16], String>);
 
 impl Paths {
-    fn of(storage: &mut Open) -> Result<Paths, Failure> {
-        Ok(Paths(directories(storage)?))
+    fn typed(&self, dir: &Dir, name: &str) -> String {
+        let parent = self.0.get(dir.id()).map(String::as_str);
+        format!("{}{name}", parent.unwrap_or("?/"))
     }
 
     fn shown(&self, dir: &Dir, name: &str) -> String {
-        let parent = self.0.get(dir.id()).map(|(shown, _)| shown.as_str());
-        format!("{}{}", parent.unwrap_or("?/"), escape(name))
+        escape(&self.typed(dir, name))
     }
 
     /// Whether it is one of the paths given, or below one. All if none is
     /// given.
     fn is_chosen(&self, dir: &Dir, name: &str, chosen: &[String]) -> bool {
-        let parent = self.0.get(dir.id()).map(|(_, typed)| typed.as_str());
-        let path = format!("{}{name}", parent.unwrap_or("?/"));
+        let path = self.typed(dir, name);
         let is_at = |given: &String| {
             let given = given.trim_matches('/');
             let below = path.strip_prefix(given);
@@ -411,12 +395,12 @@ fn change_json(change: &Change, people: &BTreeMap<[u8; 32], &Member>) -> String 
 }
 
 /// What cannot be looked into, if anything.
-fn unread_text(old: &OldEntries) -> Option<String> {
-    (old.unread > 0).then(|| {
+fn unread_text(unread: usize) -> Option<String> {
+    (unread > 0).then(|| {
         format!(
             "{} could not be looked into: directories that do not open, or entries that wait \
              for a decision or for syncing. See `clatra check`.",
-            count(old.unread, "entry", "entries")
+            count(unread, "entry", "entries")
         )
     })
 }
@@ -454,8 +438,8 @@ pub fn changes(storage: &mut Open, branch: Option<&str>, json: bool) -> Result<(
         return Err(no_fork());
     }
     let open = storage.open_changes().map_err(left_damaged)?;
-    let old = storage.old_entries()?;
-    let paths = Paths::of(storage)?;
+    let mut old = storage.old_entries()?;
+    let paths = Paths(std::mem::take(&mut old.paths));
     let changed = open.additions.iter().chain(&open.removals);
     let members = storage.config().members.iter();
     let people: BTreeMap<_, _> = members
@@ -522,7 +506,7 @@ pub fn changes(storage: &mut Open, branch: Option<&str>, json: bool) -> Result<(
             println!("  {path}");
         }
     }
-    if let Some(unread) = unread_text(&old) {
+    if let Some(unread) = unread_text(old.unread) {
         println!("{unread}");
     }
     Ok(())
@@ -538,37 +522,89 @@ fn left_damaged(error: Error) -> Failure {
     }
 }
 
-/// `true` if the human agrees, at the terminal or by `--yes`.
-fn agreed(yes: bool, question: &str, refusal: &str) -> Result<(), Failure> {
-    if yes {
+/// Whether the human agrees: by `--yes`, or at the terminal if the command
+/// is run by a human, which it is not when the password comes from a file.
+/// A script is never asked: a terminal it happens to have is not its reader.
+fn agreed(consent: Consent, question: &str, refusal: &str) -> Result<(), Failure> {
+    if consent.yes {
         return Ok(());
     }
-    match secret::ask(question)? {
+    let typed = match consent.interactive {
+        true => secret::ask(question)?,
+        false => None,
+    };
+    match typed {
         Some(typed) if typed.eq_ignore_ascii_case("yes") => Ok(()),
         Some(_) => Err(Failure::new(refusal)),
-        None => Err(Failure::new(
-            "no terminal to ask: repeat with --yes if this is what you want",
-        )),
+        None => Err(Failure::new(format!(
+            "{refusal}: nobody to ask. Repeat with --yes if this is what you want"
+        ))),
     }
 }
 
-pub fn choose(storage: &mut Open, given: &str, yes: bool) -> Result<(), Failure> {
+/// How a command may get the consent of the human.
+#[derive(Clone, Copy)]
+pub struct Consent {
+    pub yes: bool,
+    pub interactive: bool,
+}
+
+impl Consent {
+    pub fn of(open: &Opening, yes: bool) -> Consent {
+        Consent {
+            yes,
+            interactive: open.source.is_interactive(),
+        }
+    }
+}
+
+/// Members whom another branch removes and this one keeps.
+fn kept_against(fork: &Waiting, index: usize) -> Vec<[u8; 32]> {
+    let here = &fork.branches[index].removed;
+    let others = fork
+        .branches
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != index);
+    let removed: BTreeSet<_> = others
+        .flat_map(|(_, b)| b.removed.iter().copied())
+        .collect();
+    removed
+        .into_iter()
+        .filter(|id| !here.contains(id))
+        .collect()
+}
+
+pub fn choose(storage: &mut Open, given: &str, consent: Consent) -> Result<(), Failure> {
     let me = storage.own_id();
     let fork = storage.fork().cloned().ok_or_else(no_fork)?;
     let index = find_branch(&fork, given)?;
     let is_own = fork.own == Some(index);
     let disputed = is_disputed(&fork, index);
-    print_branch(&fork, index, &me);
+    let kept = kept_against(&fork, index);
+    // All of them, so that what is given up is seen next to what is taken.
+    for other in 0..fork.branches.len() {
+        print_branch(&fork, other, &me);
+    }
     eprintln!(
-        "Taking this branch leaves the other one:\n\
+        "Taking branch {} leaves the other one:\n\
          - Who was added or removed there is not carried over by itself. `clatra fork changes` \
          shows it, and `clatra fork merge` carries over what you name.\n\
          - Files written there do not open until somebody who was a member of both takes them \
          over with `clatra fork adopt`. Nothing is deleted.\n\
          - Every other device shows the fork until it has chosen too. Tell the others the id \
          {}: a device that takes another branch cannot work with yours.",
+        index + 1,
         branch_id(&fork.branches[index])
     );
+    if !kept.is_empty() {
+        eprintln!(
+            "REMOVED IN ANOTHER BRANCH, AND A MEMBER IN THIS ONE: {}. Whoever removed them had \
+             a reason. In this branch they go on reading and writing, until you remove them \
+             too with `clatra fork merge --remove`.",
+            list(&people(&fork), &kept)
+        );
+    }
     if !is_own && fork.own.is_some() {
         eprintln!(
             "This device is on another branch. It goes back to version {} and follows this \
@@ -576,11 +612,11 @@ pub fn choose(storage: &mut Open, given: &str, yes: bool) -> Result<(), Failure>
             fork.ancestor.seq
         );
     }
-    // The own branch, signed by nobody in doubt, is what the device does
-    // anyway. Everything else is a decision about somebody's access.
-    if !is_own || disputed {
+    // Staying where the device is, with nobody's removal undone, is what it
+    // does anyway. Everything else is a decision about somebody's access.
+    if !is_own || disputed || !kept.is_empty() {
         let question = format!("Type yes to take branch {}:", index + 1);
-        agreed(yes, &question, "nothing was chosen")?;
+        agreed(consent, &question, "nothing was chosen")?;
     }
     match storage.choose_branch(index) {
         Err(Error::SignedByRevoked) => {
@@ -603,7 +639,8 @@ pub fn merge(
     storage: &mut Open,
     remove: &[String],
     admit: &[String],
-    yes: bool,
+    admit_disputed: bool,
+    consent: Consent,
 ) -> Result<(), Failure> {
     if storage.fork().is_some() {
         return Err(Failure::new(
@@ -641,6 +678,12 @@ pub fn merge(
              that member or whoever added them, so this may be how somebody revoked gets back \
              in. Ask the others over another channel first."
         );
+        // Not by the yes that covers everything else.
+        if !admit_disputed {
+            return Err(Failure::new(
+                "nothing was changed. If you are sure, repeat with --admit-disputed",
+            ));
+        }
     }
     let left = open.additions.len() + open.removals.len() - remove.len() - admit.len();
     eprintln!(
@@ -652,7 +695,7 @@ pub fn merge(
         count(left, "change", "changes")
     );
     if !remove.is_empty() || !admit.is_empty() {
-        agreed(yes, "Type yes to go on:", "nothing was changed")?;
+        agreed(consent, "Type yes to go on:", "nothing was changed")?;
     }
     match storage.merge_fork(&remove, &admit) {
         Err(Error::NotFound) => {
@@ -694,33 +737,34 @@ pub fn adopt(storage: &mut Open, chosen: &[String], although: bool) -> Result<()
     }
     let mut done = 0usize;
     let mut failed: Vec<(String, Error)> = Vec::new();
-    let mut tried = BTreeSet::new();
-    let mut last;
-    // What is in a directory shows up once the directory is taken over.
-    loop {
-        let old = storage.old_entries()?;
-        let paths = Paths::of(storage)?;
-        let mut todo = Vec::new();
-        for (dir, problem) in &old.other_branch {
-            let name = problem_name(problem);
-            let key = (*dir.id(), problem.disk_name.clone());
-            if paths.is_chosen(dir, name, chosen) && tried.insert(key) {
-                todo.push((dir, problem, paths.shown(dir, name)));
-            }
+    // The tree is read once. What is in a directory shows up when the
+    // directory is taken over, and then only that directory is read.
+    let first = storage.old_entries()?;
+    let mut paths = Paths(first.paths);
+    let (mut outsiders, mut unread) = (first.outsiders.len(), first.unread);
+    let mut todo = first.other_branch;
+    while let Some((dir, problem)) = todo.pop() {
+        let name = problem_name(&problem);
+        if !paths.is_chosen(&dir, name, chosen) {
+            continue;
         }
-        let is_over = todo.is_empty();
-        for (dir, problem, path) in todo {
-            match storage.adopt(dir, problem, u64::MAX) {
-                Ok(_) => {
-                    done += 1;
-                    eprintln!("taken over: {path}");
-                }
-                Err(e) => failed.push((path, e)),
+        let path = paths.shown(&dir, name);
+        let item = match storage.adopt(&dir, &problem, u64::MAX) {
+            Ok(item) => item,
+            Err(e) => {
+                failed.push((path, e));
+                continue;
             }
-        }
-        last = old;
-        if is_over {
-            break;
+        };
+        done += 1;
+        eprintln!("taken over: {path}");
+        if let Ok(inner) = storage.enter(&dir, &item) {
+            let below = format!("{}/", paths.typed(&dir, &item.name));
+            let more = storage.old_entries_in(&inner, &below)?;
+            paths.0.extend(more.paths);
+            outsiders += more.outsiders.len();
+            unread += more.unread;
+            todo.extend(more.other_branch);
         }
     }
     for (path, error) in &failed {
@@ -732,13 +776,13 @@ pub fn adopt(storage: &mut Open, chosen: &[String], although: bool) -> Result<()
              `clatra fork merge`, then run this again."
         );
     }
-    if !last.outsiders.is_empty() {
+    if outsiders > 0 {
         eprintln!(
             "{} written there by somebody who is no member here: see `clatra fork changes`.",
-            count(last.outsiders.len(), "entry was", "entries were")
+            count(outsiders, "entry was", "entries were")
         );
     }
-    if let Some(unread) = unread_text(&last) {
+    if let Some(unread) = unread_text(unread) {
         eprintln!("{unread}");
     }
     match (done, failed.len()) {
@@ -762,7 +806,7 @@ pub fn adopt(storage: &mut Open, chosen: &[String], although: bool) -> Result<()
     Ok(())
 }
 
-pub fn clean(storage: &mut Open, yes: bool) -> Result<(), Failure> {
+pub fn clean(storage: &mut Open, consent: Consent) -> Result<(), Failure> {
     if storage.fork().is_some() {
         return Err(Failure::new(
             "a fork waits for a choice: `clatra fork choose` first. Nothing was deleted",
@@ -803,12 +847,38 @@ pub fn clean(storage: &mut Open, yes: bool) -> Result<(), Failure> {
             count(undecided, "change", "changes")
         );
     }
+    let left = storage.left_versions()?;
+    if left.all == 0 {
+        eprintln!("There is nothing to delete.");
+        return Ok(());
+    }
     eprintln!(
-        "This deletes the versions of the configuration of the branches that were left. A \
-         device that is still on such a branch cannot open the storage afterwards: ask whether \
-         every device has chosen."
+        "This deletes {} of the configuration, of the branches that were left. A device that \
+         is still on such a branch cannot open the storage afterwards: ask whether every \
+         device has chosen.",
+        count(left.all, "version", "versions")
     );
-    agreed(yes, "Type yes to delete them:", "nothing was deleted")?;
+    if left.closed.is_empty() {
+        eprintln!(
+            "Your keys open all of them, so you have seen whatever was written under them: \
+             nothing is left to take over."
+        );
+    } else {
+        eprintln!(
+            "YOUR KEYS DO NOT OPEN {} OF THEM. What others wrote under these you cannot see, \
+             and once they are deleted nobody can take it over:",
+            left.closed.len()
+        );
+        for (seq, signer) in &left.closed {
+            let by = member(storage.config(), signer);
+            eprintln!("  version {seq} signed by {by}");
+        }
+        eprintln!(
+            "Has a member who was in that branch run `clatra fork changes` and `clatra fork \
+             adopt` since? Ask them over another channel before you go on."
+        );
+    }
+    agreed(consent, "Type yes to delete them:", "nothing was deleted")?;
     match storage.remove_left_branches() {
         Err(Error::NotEmpty) => Err(Failure::new(
             "something written in a branch that was left has arrived meanwhile; nothing was \
@@ -859,7 +929,7 @@ pub fn tell_past(storage: &mut Open) -> Result<(), Failure> {
              re-encrypting helps if they did not and can still get at the folder."
         );
     }
-    if let Some(unread) = unread_text(&old) {
+    if let Some(unread) = unread_text(old.unread) {
         eprintln!("{unread}");
     }
     Ok(())
@@ -874,8 +944,8 @@ pub fn reencrypt(storage: &mut Open, path: Option<&str>) -> Result<(), Failure> 
         let (dir, name) = parent(storage, path)?;
         storage.get(&dir, &name)?;
     }
-    let old = storage.old_entries()?;
-    let paths = Paths::of(storage)?;
+    let mut old = storage.old_entries()?;
+    let paths = Paths(std::mem::take(&mut old.paths));
     let is_chosen = |(dir, item): &&(Dir, Item)| paths.is_chosen(dir, &item.name, &chosen);
     let todo: Vec<_> = old.past.iter().filter(is_chosen).collect();
     let size = |item: &Item| match item.meta {
@@ -942,7 +1012,7 @@ pub fn reencrypt(storage: &mut Open, path: Option<&str>) -> Result<(), Failure> 
             count(old.other_branch.len(), "entry was", "entries were")
         );
     }
-    if let Some(unread) = unread_text(&old) {
+    if let Some(unread) = unread_text(old.unread) {
         eprintln!("{unread}");
     }
     match failed {
@@ -955,16 +1025,19 @@ pub fn reencrypt(storage: &mut Open, path: Option<&str>) -> Result<(), Failure> 
 }
 
 /// Copies a large file under the current keys to a hidden name, part by
-/// part, and puts it in the place of the old one only when it is whole: as
+/// part, after removing what an interrupted run has left there, and puts it in the place of the old one only when it is whole: as
 /// `put` stores one. An interruption leaves the old file as it was.
 fn in_parts(storage: &mut Open, dir: &Dir, item: &Item) -> Result<(), Error> {
     let EntryMeta::File { size, mtime_ms } = item.meta else {
         return Err(Error::NotAFile);
     };
-    let hidden = format!(
-        "{UNFINISHED}{}",
-        HEXLOWER.encode(Secret::<8>::random().expose())
-    );
+    // The same name every time, so that a run finds what an interrupted one
+    // has left, and an upload of `put` is never taken for it.
+    let of = Sha256::digest(item.disk_name().as_bytes());
+    let hidden = format!("{UNFINISHED}again-{}", HEXLOWER.encode(&of[..8]));
+    if let Ok(left) = storage.get(dir, &hidden) {
+        storage.remove(dir, &left)?;
+    }
     let copied = copy(storage, dir, item, &hidden, size, mtime_ms);
     let replaced = copied.and_then(|new| {
         // Not over something that another device has written meanwhile.
@@ -992,6 +1065,9 @@ fn copy(
 ) -> Result<Item, Error> {
     let content = storage.open_file(item)?;
     let mut edit = storage.create_file(dir, hidden)?;
+    // Its header first, empty: whatever is stored before the next one then
+    // belongs to a file that has a name, and goes when that is removed.
+    storage.commit(&mut edit, mtime_ms, u64::MAX)?;
     let mut offset = 0;
     loop {
         let end = size.min(offset + PART);

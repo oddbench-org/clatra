@@ -173,7 +173,7 @@ pub fn show_recovery(key: &Secret<32>) -> Result<(), Failure> {
     Ok(())
 }
 
-pub fn status(storage: &mut Open) -> Result<(), Failure> {
+pub fn status(storage: &mut Open, full: bool) -> Result<(), Failure> {
     let config = storage.config();
     println!("storage  {}", HEXLOWER.encode(&config.vault_id));
     println!("version  {}, key epoch {}", config.seq, config.epoch);
@@ -192,7 +192,10 @@ pub fn status(storage: &mut Open) -> Result<(), Failure> {
             fork.branches.len()
         );
     }
-    // The whole tree is read for this: nothing else knows what is old.
+    // The whole tree is read for the rest: nothing else knows what is old.
+    if !full {
+        return Ok(());
+    }
     let old = storage.old_entries()?;
     if let Some(past) = fork::past_text(&old) {
         println!("old keys {past}");
@@ -206,6 +209,9 @@ pub fn status(storage: &mut Open) -> Result<(), Failure> {
             "unread   {} could not be looked into: clatra check",
             old.unread
         );
+    }
+    if old.past.is_empty() && left == 0 && old.unread == 0 {
+        println!("old keys nothing is under keys of an earlier epoch or of a branch that was left");
     }
     Ok(())
 }

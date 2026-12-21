@@ -51,7 +51,7 @@ The command line client is being built; desktop clients are planned.
 | Command | What it does |
 | --- | --- |
 | `create` | Makes a new storage, with a password and a recovery key |
-| `status` | Shows the id of the storage, its version and its members |
+| `status [--full]` | Shows the id of the storage, its version, its members and a fork that waits. With `--full` it reads every directory and counts what is under old keys or left in a branch |
 | `ls`, `cat`, `put`, `mkdir`, `rm`, `mv` | Work on single files and directories |
 | `import`, `export` | Copy a directory tree in or out |
 | `check`, `repair` | Look for what is damaged or left behind, and tidy it up |
@@ -82,7 +82,7 @@ Somebody whose access was taken away, or who has lost both the password and the 
 If two members change who has access at the same moment, for example each removes somebody, the storage has two branches and nobody's program decides between them. `clatra status` says so.
 
 1. `clatra fork show` lists the branches, who signed what in each, and an id for each that is the same on every device.
-2. Talk to the others outside the folder, then run `clatra fork choose ID` on every device, with the same id. Taking a branch that is not the one the device is on asks for confirmation.
+2. Talk to the others outside the folder, then run `clatra fork choose ID` on every device, with the same id. Taking a branch that is not the one the device is on, or one that keeps somebody whom another branch removes, asks for confirmation; a script passes `--yes`.
 3. `clatra fork changes` shows what the other branch did: who was added or removed there, and the paths written there. `clatra fork merge` carries over the changes of access you name and starts a new key epoch.
 4. `clatra fork adopt` takes over the files, and `clatra fork clean` deletes the left versions once nothing is left to take over and every device has chosen.
 

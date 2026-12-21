@@ -36,6 +36,21 @@ pub struct OldEntries {
     pub unread: usize,
     /// Content of the files in `past`, to estimate the time.
     pub bytes: u64,
+    /// The directories that were read, by [`Dir::id`], with their paths from
+    /// the root: names joined by `/`, and one at the end unless it is the
+    /// root.
+    pub paths: BTreeMap<[u8; 16], String>,
+}
+
+/// Versions of the configuration in the branches this device has left.
+#[derive(Debug, Default)]
+pub struct LeftVersions {
+    /// How many there are.
+    pub all: usize,
+    /// Number and signer of those that the keys of this person do not open.
+    /// What was written under them is not shown by [`Storage::old_entries`]:
+    /// only somebody who was a member there can take it over.
+    pub closed: Vec<(u64, [u8; 32])>,
 }
 
 impl<D: Disk, L: Disk> Storage<D, L> {
@@ -67,13 +82,22 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.refresh()
     }
 
-    /// Changes of access made in a branch this device has left that the
+    /// Changes of access made in the branches this device has left that the
     /// configuration now does not have: who was added or removed there, and by
     /// whom. Show them to a human, who decides with [`Storage::merge_fork`].
-    /// Nothing once the versions of that branch are removed.
+    /// Every branch left counts, not only the latest, as long as its versions
+    /// are in the storage: nothing once they are removed.
+    ///
+    /// Somebody who was removed on the way to the current version is not
+    /// listed as added: that was decided here.
     pub fn open_changes(&self) -> Result<OpenChanges, Error> {
         match self.left_fork()? {
-            Some(fork) => Ok(open_changes(&fork, &self.config)?),
+            Some(fork) => {
+                let mut open = open_changes(&fork, &self.config)?;
+                let gone = self.removed_since(&fork.ancestor)?;
+                open.additions.retain(|a| !gone.contains(&a.member.id()));
+                Ok(open)
+            }
             None => Ok(OpenChanges {
                 additions: Vec::new(),
                 removals: Vec::new(),
@@ -104,19 +128,26 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// entries of one file in a branch left only the newest is listed: the
     /// others are traces of a move and hide once it is taken over.
     pub fn old_entries(&mut self) -> Result<OldEntries, Error> {
+        let root = self.root();
+        self.old_entries_in(&root, "")
+    }
+
+    /// As [`Storage::old_entries`], for one directory and what is below it:
+    /// after [`Storage::adopt`] has taken over a directory, its content
+    /// shows up there. `path` is that of `dir` as in [`OldEntries::paths`].
+    pub fn old_entries_in(&mut self, dir: &Dir, path: &str) -> Result<OldEntries, Error> {
         let mut found = OldEntries::default();
-        let mut dirs = vec![self.root()];
-        let mut seen = BTreeSet::new();
+        let mut dirs = vec![(dir.clone(), path.to_owned())];
         let mut other = Vec::new();
-        while let Some(dir) = dirs.pop() {
-            if !seen.insert(*dir.id()) {
+        while let Some((dir, path)) = dirs.pop() {
+            if found.paths.contains_key(dir.id()) {
                 continue;
             }
             let listing = self.list(&dir)?;
             for item in listing.items {
                 if item.meta.kind() == EntryKind::Directory {
                     match self.enter(&dir, &item) {
-                        Ok(inner) => dirs.push(inner),
+                        Ok(inner) => dirs.push((inner, format!("{path}{}/", item.name))),
                         Err(_) => found.unread += 1,
                     }
                 }
@@ -144,6 +175,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     Why::Invalid(_) | Why::Foreign => {}
                 }
             }
+            found.paths.insert(*dir.id(), path);
         }
         // The newest first, then one per file.
         other.sort_by_key(|(key, ..)| key.map(|(id, version)| (id, std::cmp::Reverse(version))));
@@ -264,6 +296,39 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(left.len())
     }
 
+    /// Everybody removed in a version between `ancestor` and the current one.
+    fn removed_since(&self, ancestor: &Config) -> Result<BTreeSet<[u8; 32]>, Error> {
+        let available = configs(self.changes.store())?;
+        let by_hash: BTreeMap<_, _> = available.iter().map(|c| (c.hash(), c)).collect();
+        let first = ancestor.hash();
+        let mut gone = BTreeSet::new();
+        let mut config = &self.config;
+        while config.hash() != first {
+            let Some(before) = config.prev_hash.and_then(|h| by_hash.get(&h).copied()) else {
+                break;
+            };
+            let stay: BTreeSet<_> = config.members.iter().map(|m| m.id()).collect();
+            let ids = before.members.iter().map(|m| m.id());
+            gone.extend(ids.filter(|id| !stay.contains(id)));
+            config = before;
+        }
+        Ok(gone)
+    }
+
+    /// What [`Storage::remove_left_branches`] would delete. Look at
+    /// [`LeftVersions::closed`] first.
+    pub fn left_versions(&self) -> Result<LeftVersions, Error> {
+        let available = configs(self.changes.store())?;
+        let left = left_versions(&self.state.device().rejected, &available);
+        let open = self.open_branches(&available);
+        let open: BTreeSet<_> = open.iter().map(|(config, _)| config.hash()).collect();
+        let closed = left.iter().filter(|c| !open.contains(&c.hash()));
+        Ok(LeftVersions {
+            all: left.len(),
+            closed: closed.map(|c| (c.seq, c.signer)).collect(),
+        })
+    }
+
     /// The file and version of an entry of a branch left.
     fn version_of(&self, dir: &Dir, problem: &Problem) -> Option<([u8; 16], u64)> {
         let store = self.changes.store();
@@ -300,8 +365,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         left.into_iter().filter_map(open).collect()
     }
 
-    /// The fork of the latest branch this device has left, made again from the
-    /// versions in the storage. `ConfigDamaged` if that branch is there, but
+    /// The fork at the earliest branch this device has left and whose versions
+    /// are still in the storage, made again from them. Branches left later
+    /// hang off the own one, so every one of them is in it: a later fork
+    /// about something else must not hide what an earlier one left open. `ConfigDamaged` if that branch is there, but
     /// the fork cannot be made again: nothing must look decided then.
     fn left_fork(&self) -> Result<Option<Fork>, Error> {
         let available = configs(self.changes.store())?;
@@ -317,7 +384,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         let left = rejected.keys().filter_map(|hash| by_hash.get(hash));
         let left = left.filter(|c| c.prev_hash.is_some_and(|h| path.contains(&h)));
-        let Some(first) = left.max_by_key(|c| c.seq) else {
+        let Some(first) = left.min_by_key(|c| c.seq) else {
             return Ok(None);
         };
         let ancestor = first.prev_hash.and_then(|h| by_hash.get(&h));
@@ -976,5 +1043,59 @@ mod tests {
         assert_eq!(a.config().hash(), b1.hash());
         a.open_changes().unwrap();
         a.merge_fork(&[], &[]).unwrap();
+    }
+
+    #[test]
+    fn later_fork_does_not_hide_what_an_earlier_one_left_open() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let (dave, erin) = (Person::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        drop(carol.join(&world, &mut a));
+        drop(dave.join(&world, &mut a));
+        b.refresh().unwrap();
+
+        // Alice removes Dave; Bob removes Carol and writes something.
+        let base = a.config().clone();
+        let (a0, _) = rotate(&base, &a.me, &[dave.id()]).unwrap();
+        let (b0, _) = rotate(&base, &b.me, &[carol.id()]).unwrap();
+        put_config(&world, &b0);
+        b.refresh().unwrap();
+        write(&mut b, &root, "not for carol", b"1");
+        put_config(&world, &a0);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &a0)).unwrap();
+        let removed = |s: &Test<'_>| -> Vec<[u8; 32]> {
+            let open = s.open_changes().unwrap();
+            open.removals.iter().map(|c| c.member.id()).collect()
+        };
+        assert_eq!(removed(&a), [carol.id()]);
+
+        // On her branch Alice lets Erin in and puts her out again, and then
+        // there is a second fork, about nothing.
+        erin.add(&mut a).unwrap();
+        a.revoke(&[erin.id()]).unwrap();
+        b.refresh().unwrap();
+        b.choose_branch(branch_of(&b, &a0)).unwrap();
+        b.refresh().unwrap();
+        let base = a.config().clone();
+        let (a1, _) = rotate(&base, &a.me, &[]).unwrap();
+        let (b1, _) = rotate(&base, &b.me, &[]).unwrap();
+        put_config(&world, &a1);
+        put_config(&world, &b1);
+        a.refresh().unwrap();
+        a.choose_branch(branch_of(&a, &a1)).unwrap();
+
+        // Carol's removal is still to decide, and Erin is no open addition.
+        let open = a.open_changes().unwrap();
+        assert!(open.additions.is_empty(), "{:?}", open.additions);
+        assert_eq!(removed(&a), [carol.id()]);
+        assert_eq!(a.old_entries().unwrap().other_branch.len(), 1);
+        let left = a.left_versions().unwrap();
+        assert_eq!((left.all, left.closed.len()), (2, 0));
+        a.merge_fork(&[carol.id()], &[]).unwrap();
+        assert!(removed(&a).is_empty());
+        assert!(a.config().members.iter().all(|m| m.id() != carol.id()));
     }
 }
