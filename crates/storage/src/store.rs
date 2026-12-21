@@ -186,6 +186,68 @@ impl<D: Disk> Store<D> {
         self.remove(&file.path())
     }
 
+    // What does not belong to the format.
+
+    /// Names in the storage folder itself that the format does not use.
+    pub fn top(&self) -> io::Result<Vec<String>> {
+        let is_ours = |name: &str| {
+            [CONFIGS, DIRECTORIES, BLOCKS]
+                .into_iter()
+                .find(|ours| *ours == name)
+        };
+        let found = self.listing("", NodeKind::Directory, is_ours)?;
+        // The listing puts the folder before each name, here the empty one.
+        let names = found.other.iter().map(|path| path[1..].to_string());
+        Ok(names.collect())
+    }
+
+    /// Deletes a file or an empty folder that the listings report as `other`,
+    /// after a human has decided so. `InvalidInput` for anything that is, or
+    /// has become, a file of the format: that is never deleted this way.
+    pub fn remove_other(&self, path: &str) -> io::Result<()> {
+        let dir = parent(path);
+        if !self.others_in(dir)?.iter().any(|other| other == path) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "not a foreign file",
+            ));
+        }
+        let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+        let nodes = self.disk.list(dir)?;
+        match nodes.iter().find(|(node, _)| node == name) {
+            Some((_, NodeKind::Directory)) => self.disk.remove_dir(path)?,
+            Some(_) => self.disk.remove_file(path)?,
+            None => return Err(ErrorKind::NotFound.into()),
+        }
+        self.sync_parent(path)
+    }
+
+    /// What the listing of the folder `dir` reports as `other`.
+    fn others_in(&self, dir: &str) -> io::Result<Vec<String>> {
+        let parts: Vec<_> = dir.split('/').collect();
+        Ok(match parts[..] {
+            [""] => self.top()?,
+            [CONFIGS] => self.configs()?.other,
+            [DIRECTORIES | BLOCKS] => {
+                let found = self.listing(dir, NodeKind::Directory, first_level)?;
+                found.other
+            }
+            [DIRECTORIES, first] if first_level(first).is_some() => {
+                let parse = |name: &str| layout::parse_id(first, name);
+                self.listing(dir, NodeKind::Directory, parse)?.other
+            }
+            [BLOCKS, first] if first_level(first).is_some() => {
+                let parse = |name: &str| layout::parse_blocks(first, name);
+                self.listing(dir, NodeKind::File, parse)?.other
+            }
+            [DIRECTORIES, first, rest] => match layout::parse_id(first, rest) {
+                Some(dir_id) => self.entries(&dir_id)?.other,
+                None => return Err(ErrorKind::InvalidInput.into()),
+            },
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        })
+    }
+
     // Helpers.
 
     /// Atomic replacement: write aside, flush, rename, flush the name.
@@ -255,11 +317,7 @@ impl<D: Disk> Store<D> {
         wanted: NodeKind,
         parse: impl Fn(&str, &str) -> Option<[u8; 16]>,
     ) -> io::Result<Listing<[u8; 16]>> {
-        let is_first = |name: &str| {
-            let is_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
-            (name.len() == 2 && name.bytes().all(is_hex)).then(|| name.to_string())
-        };
-        let first = match self.listing(base, NodeKind::Directory, is_first) {
+        let first = match self.listing(base, NodeKind::Directory, first_level) {
             // Nothing has been stored yet.
             Err(e) if e.kind() == ErrorKind::NotFound => Listing {
                 items: Vec::new(),
@@ -275,6 +333,12 @@ impl<D: Disk> Store<D> {
         }
         Ok(Listing { items, other })
     }
+}
+
+/// The folder for all ids that start with these two characters.
+fn first_level(name: &str) -> Option<String> {
+    let is_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    (name.len() == 2 && name.bytes().all(is_hex)).then(|| name.to_string())
 }
 
 fn entry_path(dir_id: &[u8; 16], name: &str) -> io::Result<String> {
@@ -491,6 +555,92 @@ mod tests {
         let blocks = store.block_files().unwrap();
         assert_eq!(blocks.items, [FILE.file_id]);
         assert_eq!(blocks.other, ["b/XY", "b/notes.txt"]);
+    }
+
+    #[test]
+    fn top_lists_what_is_not_of_the_format() {
+        let store = Store::new(TestDisk::new());
+        store
+            .put_config(&ConfigName::new(1, &[3; 32]), b"c")
+            .unwrap();
+        store.create_directory(&DIR).unwrap();
+        store.create_blocks(&FILE).unwrap();
+        assert_eq!(store.top().unwrap(), [""; 0]);
+        store.disk.create("notes.txt", b"").unwrap();
+        store.disk.create_dir("D").unwrap();
+        assert_eq!(store.top().unwrap(), ["D", "notes.txt"]);
+    }
+
+    #[test]
+    fn only_foreign_files_are_removed_as_such() {
+        let store = Store::new(TestDisk::new());
+        let config = ConfigName::new(1, &[3; 32]);
+        store.put_config(&config, b"c").unwrap();
+        store.create_directory(&DIR).unwrap();
+        store.put_entry(&DIR, &name(), b"1").unwrap();
+        store.create_blocks(&FILE).unwrap();
+        let dir = layout::directory_path(&DIR);
+        let entry = layout::entry_path(&DIR, &name());
+        let blocks = layout::blocks_path(&FILE.file_id);
+        let (blocks_dir, _) = blocks.rsplit_once('/').unwrap();
+        let ours = [
+            "config",
+            "d",
+            "b",
+            "d/01",
+            blocks_dir,
+            &dir,
+            &entry,
+            &blocks,
+            &config.path(),
+            "",
+            "d/01/x/y/z",
+            "../x",
+            "d/../x",
+            "/x",
+            "/etc/x",
+            "d/01/../../x",
+        ];
+        for path in ours {
+            let result = store.remove_other(path);
+            assert_eq!(
+                result.unwrap_err().kind(),
+                ErrorKind::InvalidInput,
+                "{path}"
+            );
+        }
+        assert_eq!(store.read_entry(&DIR, &name()).unwrap(), b"1");
+        assert_eq!(store.block_files().unwrap().items, [FILE.file_id]);
+
+        let copy = format!("{dir}/{} (1).clh", name());
+        let aside = format!("{dir}/0123456789abcdef.tmp");
+        let foreign = [
+            "notes.txt",
+            "config/1-copy.clc",
+            "d/XY",
+            "d/01/junk",
+            "b/02/junk",
+            &copy,
+            &aside,
+        ];
+        for path in foreign {
+            match path {
+                "d/XY" => store.disk.create_dir(path).unwrap(),
+                _ => store.disk.create(path, b"x").unwrap(),
+            }
+            store.remove_other(path).unwrap();
+        }
+        assert_eq!(store.top().unwrap(), [""; 0]);
+        assert_eq!(store.configs().unwrap().other, [""; 0]);
+        assert_eq!(store.directories().unwrap().other, [""; 0]);
+        assert_eq!(store.block_files().unwrap().other, [""; 0]);
+        assert_eq!(store.entries(&DIR).unwrap().other, [""; 0]);
+        let gone = store.remove_other("notes.txt").unwrap_err();
+        assert_eq!(gone.kind(), ErrorKind::InvalidInput);
+        // Only an empty folder.
+        store.disk.create_dir("d/XY").unwrap();
+        store.disk.create("d/XY/x", b"").unwrap();
+        assert!(store.remove_other("d/XY").is_err());
     }
 
     #[test]
