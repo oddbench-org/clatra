@@ -264,3 +264,15 @@ fn large_file_is_stored_in_parts_and_replaces_the_old_one_whole() {
     ok(place.run_with(&["put", "big"], "state", "password", b"small again"));
     assert_eq!(ok(place.run(&["cat", "big"])), "small again");
 }
+
+#[test]
+fn notices_of_others_come_with_the_program() {
+    let out = Command::new(env!("CARGO_BIN_EXE_clatra"))
+        .arg("licenses")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert!(said.contains("The MIT License (MIT)") && said.contains("Pavol Rusnak"));
+    assert!(said.contains("The above copyright notice and this permission notice"));
+}

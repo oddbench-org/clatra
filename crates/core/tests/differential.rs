@@ -139,3 +139,68 @@ fn core_reads_reference() {
     read_storage!(core, write_storage!(reference, Aes256Gcm));
     read_storage!(core, write_storage!(reference, XChaCha20Poly1305));
 }
+
+/// A request written by one crate, and the fingerprint in each of its forms.
+macro_rules! write_request {
+    ($lib:ident, $name:expr) => {{
+        use $lib::{
+            Secret,
+            fingerprint::{fingerprint_groups, fingerprint_link, fingerprint_words},
+            request::Request,
+            slots::Identity,
+        };
+        let seed: [u8; 96] =
+            std::array::from_fn(|i| i as u8 ^ $name.map_or(0, |n: &str| n.len() as u8));
+        let identity = Identity::from_seed(&Secret::from_bytes(seed));
+        let request = Request::new([5; 16], &identity, 77, $name).unwrap();
+        let print = request.fingerprint();
+        let forms = [
+            fingerprint_groups(&print),
+            fingerprint_link(&print),
+            fingerprint_words(&print),
+        ];
+        (request.encode(), request.stem(), print, forms)
+    }};
+}
+
+macro_rules! read_request {
+    ($lib:ident, $written:expr) => {{
+        use $lib::{fingerprint::parse_fingerprint, request::open_request};
+        let (bytes, stem, print, forms) = $written;
+        let request = open_request(&bytes, &[5; 16], &stem).unwrap();
+        assert_eq!(request.encode(), bytes);
+        assert_eq!(request.fingerprint(), print);
+        for form in forms {
+            assert_eq!(parse_fingerprint(&form), Ok(print), "{form}");
+        }
+        assert!(open_request(&bytes, &[6; 16], &stem).is_err());
+    }};
+}
+
+#[test]
+fn requests_and_fingerprints_agree() {
+    for name in [None, Some("Anna"), Some("имя без проверки")] {
+        let (by_core, by_reference) = (write_request!(core, name), write_request!(reference, name));
+        assert_eq!(by_core, by_reference);
+        read_request!(reference, by_core);
+        read_request!(core, by_reference);
+    }
+    // Every bit of a fingerprint, in words.
+    for i in 0..=255u8 {
+        let print: [u8; 20] =
+            std::array::from_fn(|at| i.wrapping_mul(at as u8 + 1) ^ (at as u8) << 3);
+        let words = core::fingerprint::fingerprint_words(&print);
+        assert_eq!(words, reference::fingerprint::fingerprint_words(&print));
+        assert_eq!(reference::fingerprint::parse_fingerprint(&words), Ok(print));
+        assert_eq!(core::fingerprint::parse_fingerprint(&words), Ok(print));
+        // A wrong word is the same to both.
+        let wrong = words.replacen(' ', " zoo ", 1);
+        let wrong = wrong.rsplit_once(' ').unwrap().0;
+        let read = core::fingerprint::parse_fingerprint(wrong);
+        assert_eq!(
+            read,
+            reference::fingerprint::parse_fingerprint(wrong)
+                .map_err(|_| core::FormatError::Malformed)
+        );
+    }
+}

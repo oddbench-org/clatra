@@ -35,6 +35,8 @@ struct Cli {
 enum Command {
     /// Makes a new storage in an empty folder.
     Create(commands::Create),
+    /// Shows the notices of what this program contains of others.
+    Licenses,
     /// Shows the storage: its id, members, and what waits for a decision.
     Status {
         #[command(flatten)]
@@ -129,8 +131,14 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), Failure> {
+    if matches!(cli.command, Command::Licenses) {
+        // The licence of the word list asks for its notice in every copy.
+        print!("{}", clatra_core::fingerprint::WORD_LIST_NOTICE);
+        return Ok(());
+    }
     let state = place::state_dir(cli.state_dir)?;
     match cli.command {
+        Command::Licenses => unreachable!("handled above"),
         Command::Create(args) => commands::create(&state, &args),
         Command::Status { open } => commands::status(&mut open.storage(&state)?),
         Command::Ls { open, path, null } => commands::ls(&mut open.storage(&state)?, &path, null),

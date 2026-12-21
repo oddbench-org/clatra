@@ -14,9 +14,11 @@ use crate::{
     cbor,
     config::{Config, Member, create_vault_with, encode_slot, rotate_with, verify_successor},
     entry::{EntryFile, EntryKind, EntryMeta, meta_aad, open_entry, padded_len, seal_meta_with},
+    fingerprint::{fingerprint_bytes, fingerprint_link, fingerprint_words},
     header::{FileHeader, leaf_hash, merkle_root, sign_header, wrap_file_key_with},
     keys::{derive_epoch_keys, wrap_key_with},
     names::{SHORTEN_THRESHOLD, encrypt_name, shorten},
+    request::{MAX_REQUEST_LEN, Request, open_request},
     slots::{
         Argon2Params, Identity, Slot, SlotPayload, fingerprint, seal_keyfile_slot_with,
         seal_password_slot_with, seal_recipient_slot_with, seal_recovery_slot_with,
@@ -79,6 +81,7 @@ pub fn generate() -> BTreeMap<&'static str, String> {
         ("header.json", headers()),
         ("slots.json", slots()),
         ("config.json", configs()),
+        ("request.json", requests()),
         ("invalid.json", invalid()),
     ];
     files
@@ -394,8 +397,221 @@ fn slots() -> Vec<Value> {
         json!({
             "kem_public": hex(&kem.encode()), "verifying_key": hex(&vk.encode()),
             "fingerprint": fingerprint(&kem, &vk),
+            "words": fingerprint_words(&fingerprint_bytes(&kem, &vk)),
+            "link": fingerprint_link(&fingerprint_bytes(&kem, &vk)),
         }),
     ));
+    out
+}
+
+/// The identity that asks, and the storage it asks.
+fn asking() -> ([u8; 96], [u8; 16]) {
+    (fixed("identity that asks"), fixed("storage that is asked"))
+}
+
+fn requests() -> Vec<Value> {
+    let (seed, vault_id) = asking();
+    let identity = Identity::from_seed(&Secret::from_bytes(seed));
+    // The longest name: 64 bytes.
+    let long = "щ".repeat(32);
+    let cases = [
+        ("no-name", None, 0),
+        ("name", Some("Anna"), 1_800_000_000_000),
+        ("longest-name", Some(&*long), u64::MAX),
+    ];
+    let mut out = Vec::new();
+    for (label, name, created_ms) in cases {
+        let request = Request::new(vault_id, &identity, created_ms, name).expect("a valid name");
+        let mut inputs = json!({
+            "identity": hex(&seed), "vault_id": hex(&vault_id), "created_ms": created_ms,
+        });
+        if let Some(name) = name {
+            inputs["name_utf8"] = hex(name.as_bytes()).into();
+        }
+        let fingerprint = request.fingerprint();
+        out.push(vector(
+            label,
+            inputs,
+            json!({
+                "request": hex(&request.encode()),
+                "member_id": hex(&request.member_id()),
+                "file_name": format!("{}.clq", request.stem()),
+                "words": fingerprint_words(&fingerprint),
+                "link": fingerprint_link(&fingerprint),
+            }),
+        ));
+    }
+    out
+}
+
+/// Files that are not a request, or not one for this storage and this name.
+fn invalid_requests() -> Vec<Value> {
+    let (seed, vault_id) = asking();
+    let identity = Identity::from_seed(&Secret::from_bytes(seed));
+    let other = Identity::from_seed(&Secret::from_bytes(fixed("another identity that asks")));
+    let request = Request::new(vault_id, &identity, 5, Some("Anna")).expect("a valid name");
+    let by_other = Request::new(vault_id, &other, 5, Some("Anna")).expect("a valid name");
+    let canonical = request.encode();
+    let stem = request.stem();
+
+    // The fields of the array, to build what the encoder refuses to.
+    let fields = |r: &Request| {
+        let value: ciborium::Value =
+            ciborium::from_reader(&r.encode()[..]).expect("it was just encoded");
+        value.into_array().expect("requests are arrays")
+    };
+    let with = |at: usize, value: ciborium::Value| {
+        let mut all = fields(&request);
+        all[at] = value;
+        cbor::encode(all)
+    };
+    let signed_name = |name: &str| {
+        // Signed by the right key, so only the name is wrong.
+        let mut all = fields(&request);
+        all[5] = ciborium::Value::Text(name.into());
+        let message = cbor::encode(all[..6].to_vec());
+        let signature = identity.signing.sign("clatra/v1/sign-request", &message);
+        all[6] = ciborium::Value::Bytes(signature);
+        cbor::encode(all)
+    };
+    let mut trailing = canonical.clone();
+    trailing.push(0);
+    let mut too_long = canonical.clone();
+    too_long.resize(MAX_REQUEST_LEN + 1, 0);
+    let mut flipped = request.clone();
+    *flipped.signature.last_mut().expect("a signature") ^= 1;
+    let mut short = fields(&request);
+    short.remove(5);
+    let mut long = fields(&request);
+    long.push(ciborium::Value::Null);
+    let relabelled = {
+        let message = cbor::encode(fields(&request)[..6].to_vec());
+        let signature = identity.signing.sign("clatra/v1/sign-config", &message);
+        with(6, ciborium::Value::Bytes(signature))
+    };
+    let changed = |change: &dyn Fn(&mut Request)| {
+        let mut changed = request.clone();
+        change(&mut changed);
+        changed.encode()
+    };
+    let other_vault: [u8; 16] = fixed("another storage");
+    let upper = stem.to_uppercase();
+    let other_stem = by_other.stem();
+    // Under the name its keys give, so that only the signature is wrong.
+    let mut mixed = request.clone();
+    mixed.kem_public = by_other.kem_public.clone();
+    let mixed_stem = mixed.stem();
+    let whole_id = hex(&request.member_id());
+    let files: Vec<(&str, Vec<u8>, [u8; 16], &str)> = vec![
+        (
+            "truncated",
+            canonical[..canonical.len() - 1].to_vec(),
+            vault_id,
+            &stem,
+        ),
+        ("trailing-byte", trailing, vault_id, &stem),
+        // The version number in two bytes instead of one.
+        (
+            "long-integer",
+            [&canonical[..1], &[0x18, 0x01], &canonical[2..]].concat(),
+            vault_id,
+            &stem,
+        ),
+        ("too-long", too_long, vault_id, &stem),
+        ("not-an-array", vec![0xa0], vault_id, &stem),
+        ("unknown-version", with(0, 2.into()), vault_id, &stem),
+        ("missing-field", cbor::encode(short), vault_id, &stem),
+        ("extra-field", cbor::encode(long), vault_id, &stem),
+        (
+            "short-vault-id",
+            with(1, ciborium::Value::Bytes(vec![0; 15])),
+            vault_id,
+            &stem,
+        ),
+        (
+            "short-signing-key",
+            with(2, ciborium::Value::Bytes(vec![0; 1983])),
+            vault_id,
+            &stem,
+        ),
+        (
+            "short-kem-key",
+            with(3, ciborium::Value::Bytes(vec![0; 1215])),
+            vault_id,
+            &stem,
+        ),
+        ("negative-time", with(4, (-1).into()), vault_id, &stem),
+        (
+            "name-as-bytes",
+            with(5, ciborium::Value::Bytes(b"Anna".to_vec())),
+            vault_id,
+            &stem,
+        ),
+        ("empty-name", signed_name(""), vault_id, &stem),
+        (
+            "name-of-65-bytes",
+            signed_name(&"a".repeat(65)),
+            vault_id,
+            &stem,
+        ),
+        (
+            "short-signature",
+            with(6, ciborium::Value::Bytes(vec![0; 3372])),
+            vault_id,
+            &stem,
+        ),
+        ("flipped-signature", flipped.encode(), vault_id, &stem),
+        (
+            "changed-name",
+            changed(&|r| r.name = Some("Anne".into())),
+            vault_id,
+            &stem,
+        ),
+        ("removed-name", changed(&|r| r.name = None), vault_id, &stem),
+        (
+            "changed-time",
+            changed(&|r| r.created_ms = 6),
+            vault_id,
+            &stem,
+        ),
+        (
+            "changed-vault",
+            changed(&|r| r.vault_id = other_vault),
+            other_vault,
+            &stem,
+        ),
+        // The keys of one with the proof of another.
+        (
+            "signature-of-another",
+            changed(&|r| r.signature = by_other.signature.clone()),
+            vault_id,
+            &stem,
+        ),
+        ("kem-key-of-another", mixed.encode(), vault_id, &mixed_stem),
+        ("signed-as-a-configuration", relabelled, vault_id, &stem),
+        // Well-formed, but not for this place.
+        ("of-another-storage", canonical.clone(), other_vault, &stem),
+        ("name-of-another", canonical.clone(), vault_id, &other_stem),
+        ("name-in-upper-case", canonical.clone(), vault_id, &upper),
+        (
+            "name-with-the-whole-id",
+            canonical.clone(),
+            vault_id,
+            &whole_id,
+        ),
+    ];
+    let mut out = Vec::new();
+    for (name, bytes, vault_id, stem) in files {
+        let error = open_request(&bytes, &vault_id, stem).expect_err(name);
+        out.push(vector(
+            format!("decode-request-{name}"),
+            json!({
+                "operation": "decode_request", "request": hex(&bytes),
+                "vault_id": hex(&vault_id), "file_name": format!("{stem}.clq"),
+            }),
+            json!({ "error": format!("{error:?}") }),
+        ));
+    }
     out
 }
 
@@ -606,6 +822,7 @@ fn invalid() -> Vec<Value> {
             json!({ "error": format!("{error:?}") }),
         ));
     }
+    out.extend(invalid_requests());
     out
 }
 
