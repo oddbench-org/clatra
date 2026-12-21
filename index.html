@@ -73,11 +73,11 @@
         </div>
         <div>
           <dt>Shares without a server</dt>
-          <dd>Add people by their public keys. Key exchange combines ML-KEM-768 with X25519, so an attacker has to break both, and ML-KEM is designed to withstand quantum computers.</dd>
+          <dd>To invite someone, they leave a request in the shared folder, and you both compare fingerprints, by QR code, by a link sent in a messenger or as 15 words read aloud. Each member has their own password. Key exchange combines ML-KEM-768 with X25519, so an attacker has to break both, and ML-KEM is designed to withstand quantum computers.</dd>
         </div>
         <div>
           <dt>Closes new files to removed members</dt>
-          <dd>Removing a member starts a new key epoch. Whatever is written afterwards is closed to them, and anything they signed is checked again. Files written earlier stay readable to them until they are re-encrypted: the library can do that now, the command line tool is next. Nothing takes back what they have already copied.</dd>
+          <dd>Removing a member starts a new key epoch. Whatever is written afterwards is closed to them, and anything they signed is checked again. Files written earlier stay readable to them until they are re-encrypted, which the command line tool does. Nothing takes back what they have already copied.</dd>
         </div>
         <div>
           <dt>Survives a power cut</dt>
