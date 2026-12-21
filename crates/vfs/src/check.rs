@@ -29,6 +29,9 @@ pub enum Kind {
     /// A file or folder of the format but for the case of its name. Where
     /// the file system ignores case it still serves.
     WrongCase,
+    /// A file that a sync client is still bringing. It can become one of the
+    /// storage.
+    InTransit,
     /// An entry that contradicts what this device has seen.
     Alarm,
     /// An entry that is damaged, forged or not signed by a member.
@@ -70,10 +73,11 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 21] = [
+    pub const ALL: [Kind; 22] = [
         Kind::Tmp,
         Kind::Foreign,
         Kind::WrongCase,
+        Kind::InTransit,
         Kind::Alarm,
         Kind::Invalid,
         Kind::FormerMember,
@@ -100,6 +104,7 @@ impl Kind {
             Kind::Tmp => "tmp",
             Kind::Foreign => "foreign",
             Kind::WrongCase => "wrong-case",
+            Kind::InTransit => "in-transit",
             Kind::Alarm => "alarm",
             Kind::Invalid => "invalid",
             Kind::FormerMember => "former-member",
@@ -126,6 +131,7 @@ impl Kind {
     /// one is not complete.
     pub fn is_note(self) -> bool {
         let notes = [
+            Kind::InTransit,
             Kind::NewerConfig,
             Kind::NotHere,
             Kind::Unreadable,
@@ -223,10 +229,14 @@ struct Scan {
     seen: BTreeSet<[u8; 16]>,
     /// Files that the header of some entry names, also one that is not shown.
     claimed: BTreeSet<[u8; 16]>,
-    /// Files named only by a header that is no entry, such as a copy made by
-    /// a sync client or a temporary file, with its path. It can be all that
-    /// is left of the entry, or be on its way to becoming it.
-    named_aside: BTreeMap<[u8; 16], String>,
+    /// Headers that are no entries, such as a copy made by a sync client or
+    /// a temporary file, with the file each names. One can be all that is
+    /// left of an entry, or be on its way to becoming it.
+    aside: BTreeMap<String, [u8; 16]>,
+    /// Files beside the entries that cannot be parsed as a header. One can be
+    /// a header that has arrived only in part, so no blocks are surely unused
+    /// while it is there.
+    unparsed: u64,
     /// Directories whose entry is there but refused.
     held: BTreeSet<[u8; 16]>,
     /// Places where a directory or a file can be without the check seeing it.
@@ -294,14 +304,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     ///
     /// While syncing goes on, much of what is found is only late.
     pub fn check(&mut self, read_data: bool) -> Result<Report, Error> {
-        let notices = self.notices.len();
         // Entries are judged as in a listing, by those seen before them, but
         // only for the time of the check.
-        self.state.begin_trial();
-        let report = self.look_over(read_data);
-        self.state.end_trial();
-        self.notices.truncate(notices);
-        report
+        Trial::begin(self).storage.look_over(read_data)
     }
 
     fn look_over(&mut self, read_data: bool) -> Result<Report, Error> {
@@ -334,6 +339,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
         let blocks = store.block_files()?;
         self.others(&mut scan, blocks.other);
+        // Now every entry has been seen.
+        for finding in &mut scan.findings {
+            let named = scan.aside.get(&finding.disk_path);
+            if named.is_some_and(|file_id| !scan.claimed.contains(file_id)) {
+                finding.target = Target::None;
+                finding.detail = "no entry under this name, but the only header of a file: \
+                                  deleting it would leave the content without a key"
+                    .into();
+            }
+        }
         for file_id in blocks.items {
             if scan.claimed.contains(&file_id) {
                 continue;
@@ -343,8 +358,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 sealed_len: self.sealed_len()?,
             };
             let len = store.blocks_len(&blocks)?;
-            let (detail, target) = match scan.named_aside.get(&file_id) {
-                Some(path) => {
+            let aside = scan.aside.iter().find(|(_, named)| **named == file_id);
+            let (detail, target) = match aside {
+                Some((path, _)) => {
                     let detail = format!("{len} bytes that only {path} names, which is no entry");
                     (detail, Target::None)
                 }
@@ -358,7 +374,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 path: None,
                 disk_path: layout::blocks_path(&file_id),
                 detail,
-                is_certain: scan.blind == 0 && !scan.named_aside.contains_key(&file_id),
+                is_certain: scan.blind == 0 && scan.unparsed == 0 && aside.is_none(),
                 target,
             });
         }
@@ -386,28 +402,49 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// Paths that the listings of the storage could not place.
     fn others(&self, scan: &mut Scan, paths: Vec<String>) {
         for path in paths {
+            let name = path.rsplit_once('/').map_or(&*path, |(_, name)| name);
+            if layout::is_in_transit(name) {
+                // What it becomes is not known yet: a header, blocks, or
+                // nothing of the storage.
+                scan.blind += 1;
+                let detail = "a sync client is still bringing this file";
+                scan.add(Kind::InTransit, None, path, detail.into());
+                continue;
+            }
             // A header under another name still names its blocks.
             let named = match is_among_entries(&path) {
                 true => self.named_by(&path),
                 false => None,
             };
-            if let Some(file_id) = named {
-                scan.named_aside.insert(file_id, path.clone());
-            }
             if layout::is_ours_in_another_case(&path) {
                 // Entries in such a folder are not listed, and such a header
                 // is not opened.
-                if named.is_none() && !path.to_ascii_lowercase().ends_with(".clb") {
+                if named.is_none() && !path.to_ascii_lowercase().contains(".clb") {
                     scan.blind += 1;
+                }
+                if let Some(file_id) = named {
+                    scan.aside.insert(path.clone(), file_id);
                 }
                 let detail = "of the storage but for the case of its name; where the disk \
                               tells the cases apart it is not found";
                 scan.add(Kind::WrongCase, None, path, detail.into());
                 continue;
             }
-            let (kind, detail) = match is_aside(&path) {
-                true => (Kind::Tmp, "left by an interrupted write"),
-                false => (Kind::Foreign, "not a file of the storage"),
+            match named {
+                Some(file_id) => {
+                    scan.aside.insert(path.clone(), file_id);
+                }
+                None if is_among_entries(&path) => scan.unparsed += 1,
+                None => {}
+            }
+            let (kind, detail) = match (is_aside(&path), layout::fits(&path)) {
+                (true, _) => (Kind::Tmp, "left by an interrupted write"),
+                (_, true) => (
+                    Kind::Foreign,
+                    "has a name of the storage, but is a file where a folder belongs or a \
+                     folder where a file does",
+                ),
+                _ => (Kind::Foreign, "not a file of the storage"),
             };
             scan.push(kind, None, path, detail.into(), Target::Other);
         }
@@ -785,7 +822,20 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         match &finding.target {
             Target::None => Ok(()),
-            Target::Other => Ok(self.changes.store().remove_other(&finding.disk_path)?),
+            Target::Other => {
+                let path = &finding.disk_path;
+                // It may have become the only header of a file since.
+                let named = match is_among_entries(path) {
+                    true => self.named_by(path),
+                    false => None,
+                };
+                if let Some(file_id) = named
+                    && self.claim_on(&file_id, false)? != Some(true)
+                {
+                    return Err(changed());
+                }
+                Ok(self.changes.store().remove_other(path)?)
+            }
             Target::Refused { dir, problem } => self.discard(dir, problem),
             Target::Tail { dir, item } => {
                 let current = self.current(dir, item)?;
@@ -861,17 +911,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(false)
     }
 
-    /// Deletes blocks if still no header names them. Keys are not needed to
-    /// see that, so every folder is asked again, read or not.
-    fn remove_unclaimed(&self, file_id: &[u8; 16], len: u64) -> Result<(), Error> {
+    /// Whether a header names the file: that of an entry, or with `aside`
+    /// also one beside the entries. `None` if it cannot be known, because
+    /// something is not parsed or not listed. Keys are not needed for this,
+    /// so every folder is asked, read before or not.
+    fn claim_on(&self, file_id: &[u8; 16], aside: bool) -> Result<Option<bool>, Error> {
         let store = self.changes.store();
-        let blocks = BlockFile {
-            file_id: *file_id,
-            sealed_len: self.sealed_len()?,
-        };
-        if store.blocks_len(&blocks)? != len || self.has_hidden_folders()? {
-            return Err(changed());
-        }
+        let mut is_known = !self.has_hidden_folders()?;
         for dir_id in store.directories()?.items {
             let found = store.entries(&dir_id)?;
             for name in found.items {
@@ -879,22 +925,59 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     Err(e) if e.kind() == ErrorKind::NotFound => continue,
                     bytes => bytes?,
                 };
-                // One that cannot be read could name them.
-                let entry = EntryFile::decode(&bytes).map_err(|_| changed())?;
-                if entry.header.file_id == *file_id {
-                    return Err(changed());
+                match EntryFile::decode(&bytes) {
+                    Ok(entry) if entry.header.file_id == *file_id => return Ok(Some(true)),
+                    Ok(_) => {}
+                    Err(_) => is_known = false,
                 }
             }
-            // So could a header that is on its way to its name.
-            if found
-                .other
-                .iter()
-                .any(|path| self.named_by(path) == Some(*file_id))
-            {
-                return Err(changed());
+            for path in found.other {
+                match self.named_by(&path) {
+                    Some(named) if named == *file_id && aside => return Ok(Some(true)),
+                    Some(_) => {}
+                    // It can be a header that has arrived only in part.
+                    None => is_known = false,
+                }
             }
         }
+        Ok(is_known.then_some(false))
+    }
+
+    /// Deletes blocks if still no header names them, and none could.
+    fn remove_unclaimed(&self, file_id: &[u8; 16], len: u64) -> Result<(), Error> {
+        let store = self.changes.store();
+        let blocks = BlockFile {
+            file_id: *file_id,
+            sealed_len: self.sealed_len()?,
+        };
+        if store.blocks_len(&blocks)? != len || self.claim_on(file_id, true)? != Some(false) {
+            return Err(changed());
+        }
         Ok(store.remove_blocks(&blocks)?)
+    }
+}
+
+/// A check in progress. However it ends, also in a panic, the device state
+/// leaves the trial: otherwise nothing would be saved from then on, and
+/// nobody would be told.
+struct Trial<'a, D: Disk, L: Disk> {
+    storage: &'a mut Storage<D, L>,
+    notices: usize,
+}
+
+impl<'a, D: Disk, L: Disk> Trial<'a, D, L> {
+    fn begin(storage: &'a mut Storage<D, L>) -> Trial<'a, D, L> {
+        let notices = storage.notices.len();
+        storage.state.begin_trial();
+        Trial { storage, notices }
+    }
+}
+
+impl<D: Disk, L: Disk> Drop for Trial<'_, D, L> {
+    fn drop(&mut self) {
+        self.storage.state.end_trial();
+        // They belong to what was remembered only for the trial.
+        self.storage.notices.truncate(self.notices);
     }
 }
 
@@ -1521,5 +1604,97 @@ mod tests {
         put_dir_at(&s, &dir(3), "e", ids[4], 1);
         let report = s.check(false).unwrap();
         assert_eq!(kinds(&report), [Kind::Cycle]);
+    }
+
+    #[test]
+    fn blocks_of_a_half_arrived_header_are_not_certain_orphans() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let file = save(&mut s, &root, "f", b"data");
+        let blocks = blocks_of(&s, &file);
+        let folder = layout::directory_path(root.id());
+        let from = layout::entry_path(root.id(), file.disk_name());
+        let bytes = world.disk.read(&from, 1 << 20).unwrap();
+        world.disk.remove_file(&from).unwrap();
+        // A sync client has brought half of the header so far.
+        let part = format!("{folder}/.syncthing.{}.clh.tmp", file.disk_name());
+        world.disk.create(&part, &bytes[..bytes.len() / 2]).unwrap();
+        let report = s.check(false).unwrap();
+        let orphan = only(&report, Kind::OrphanBlocks);
+        let fix = orphan.fix();
+        let _ = s.repair(orphan);
+        assert!(
+            s.changes.store().blocks_len(&blocks).is_ok(),
+            "blocks deleted"
+        );
+        assert_eq!(fix, Fix::None);
+    }
+
+    #[test]
+    fn only_header_of_live_blocks_is_not_plain_foreign() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let file = save(&mut s, &root, "f", b"data");
+        let folder = layout::directory_path(root.id());
+        let from = layout::entry_path(root.id(), file.disk_name());
+        let to = format!("{folder}/{} (conflicted copy).clh", file.disk_name());
+        world.disk.rename(&from, &to).unwrap();
+        let report = s.check(false).unwrap();
+        let copy = only(&report, Kind::Foreign);
+        assert!(!copy.detail.contains("not a file of the storage") || copy.fix() == Fix::None);
+    }
+
+    #[test]
+    fn junk_with_a_name_of_the_format_does_not_blind_the_check() {
+        let world = World::new();
+        let mut s = world.create();
+        world.disk.create("d/ab", b"junk").unwrap();
+        world.disk.create("d/.DS_Store", b"x").unwrap();
+        let report = s.check(false).unwrap();
+        assert!(report.is_complete);
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| f.fix() == Fix::None || f.disk_path == "d/ab")
+        );
+    }
+
+    #[test]
+    fn panic_in_a_check_does_not_stop_the_saving() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let trial = Trial::begin(&mut s);
+            trial.storage.notices.push(crate::Notice::StateWasCut);
+            panic!("in the middle of a check");
+        }));
+        assert!(caught.is_err());
+        assert!(s.take_notices().is_empty());
+        let file = save(&mut s, &root, "f", b"data");
+        drop(s);
+        // Another run of the program still knows the file.
+        let s = world.open();
+        let file_id = &file.entry.header.file_id;
+        assert!(s.state.memory().place_of(file_id).is_some());
+    }
+
+    #[test]
+    fn file_in_transit_is_a_note_and_is_kept() {
+        let world = World::new();
+        let mut s = world.create();
+        let orphan = BlockFile {
+            file_id: [9; 16],
+            sealed_len: s.sealed_len().unwrap(),
+        };
+        s.changes.store().create_blocks(&orphan).unwrap();
+        world.disk.create("b/.syncthing.x.clb.tmp", b"x").unwrap();
+        let report = s.check(false).unwrap();
+        assert_eq!(kinds(&report), [Kind::InTransit, Kind::OrphanBlocks]);
+        assert!(!report.is_complete);
+        assert!(report.findings.iter().all(|f| f.fix() == Fix::None));
     }
 }
