@@ -457,6 +457,9 @@ fn asking_needs_a_key_store() {
 fn storage_that_is_asked_can_be_named() {
     let (world, other) = (World::new(), World::new());
     let strange = other.config();
+    // Before the other one is there: afterwards the folder does not say
+    // which is which.
+    let id = world.config().vault_id;
     let name = fs::read_dir(other.root.join("storage/config")).unwrap();
     let name = name.map(|file| file.unwrap().path()).next().unwrap();
     let planted = world
@@ -464,7 +467,6 @@ fn storage_that_is_asked_can_be_named() {
         .join("storage/config")
         .join(name.file_name().unwrap());
     fs::copy(name, planted).unwrap();
-    let id = world.config().vault_id;
     assert_ne!(id, strange.vault_id);
     let id = hex(&id);
     assert!(
