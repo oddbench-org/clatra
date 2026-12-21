@@ -97,7 +97,11 @@ fn fix(name: &str, windows: bool) -> String {
             || c == '\\'
             || (windows && ['<', '>', ':', '"', '|', '?', '*'].contains(&c))
     };
-    let mut fixed: String = name.chars().map(|c| if bad(c) { '_' } else { c }).collect();
+    // Cut first: a cut can end in what Windows does not take.
+    let mut fixed: String = shorten(name, MAX_BYTES)
+        .chars()
+        .map(|c| if bad(c) { '_' } else { c })
+        .collect();
     if windows {
         while fixed.ends_with(['.', ' ']) {
             fixed.pop();
@@ -107,20 +111,21 @@ fn fix(name: &str, windows: bool) -> String {
             fixed.insert(0, '_');
         }
     }
-    shorten(&fixed)
+    fixed
 }
 
-/// A long name cut, keeping a short extension, with room left for a number.
-fn shorten(name: &str) -> String {
-    const ROOM: usize = MAX_BYTES - 16;
-    if name.len() <= MAX_BYTES {
+/// A name of at most `limit` bytes, keeping a short extension. A cut one
+/// leaves room for a number too.
+fn shorten(name: &str, limit: usize) -> String {
+    if name.len() <= limit {
         return name.to_owned();
     }
+    let room = limit.saturating_sub(16);
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e)
         .filter(|e| e.len() <= 16);
-    let mut end = ROOM - ext.map_or(0, |e| e.len() + 1);
+    let mut end = room - ext.map_or(0, |e| e.len() + 1);
     while !name.is_char_boundary(end) {
         end -= 1;
     }
@@ -192,6 +197,8 @@ pub fn local_names(names: &[&str], windows: bool, rename: bool) -> Result<Local,
 
 /// `name (n).ext`
 fn numbered(name: &str, n: u32) -> String {
+    // Room for the number.
+    let name = &shorten(name, MAX_BYTES - 12);
     match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
         _ => format!("{name} ({n})"),
@@ -259,6 +266,13 @@ mod tests {
             cut.len() <= MAX_BYTES - 16 && cut.ends_with(".txt"),
             "{cut}"
         );
+        // Numbered after folding, still within the limit.
+        let (a, b) = ("A".repeat(MAX_BYTES), "a".repeat(MAX_BYTES));
+        let (local, _) = local_names(&[&a, &b], false, true).unwrap();
+        assert!(local.iter().all(|n| n.len() <= MAX_BYTES), "{local:?}");
+        // A cut that ends in a space is fixed for Windows.
+        let spaced = format!("{}{}", "x".repeat(MAX_BYTES - 17), " ".repeat(40));
+        assert_eq!(why_not(&fix(&spaced, true), true), None);
         assert_eq!(why_not(&cut, false), None);
     }
 

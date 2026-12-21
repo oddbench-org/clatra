@@ -120,7 +120,14 @@ pub fn create(state: &Path, args: &Create) -> Result<(), Failure> {
     if let Some(key) = &recovery
         && !interactive
     {
-        println!("{}", *secret::format_recovery(key));
+        let text = secret::format_recovery(key);
+        if writeln!(io::stdout(), "{}", *text)
+            .and_then(|()| io::stdout().flush())
+            .is_err()
+        {
+            // The storage is made: the key must not be lost on the way.
+            eprintln!("The output failed. Recovery key:\n{}", *text);
+        }
     }
     Ok(())
 }
@@ -170,6 +177,13 @@ pub fn ls(storage: &mut Open, path: &str, null: bool) -> Result<(), Failure> {
         if null {
             out.write_all(item.name.as_bytes())?;
             out.write_all(b"\0")?;
+            continue;
+        }
+        if item.name.starts_with(UNFINISHED) {
+            eprintln!(
+                "! {}: an interrupted upload; rm removes it",
+                escape(&item.name)
+            );
             continue;
         }
         let name = escape(&item.name);
@@ -253,7 +267,7 @@ pub fn put(storage: &mut Open, path: &str, file: Option<&Path>) -> Result<(), Fa
     let (dir, name) = parent(storage, path)?;
     match file {
         Some(file) => {
-            let (mut opened, mtime) = open_regular(file)?;
+            let (mut opened, mtime) = open_regular(file, true)?;
             put_file(storage, &dir, &name, &mut opened, mtime)
         }
         None => put_file(storage, &dir, &name, &mut io::stdin().lock(), now()),
@@ -261,10 +275,14 @@ pub fn put(storage: &mut Open, path: &str, file: Option<&Path>) -> Result<(), Fa
 }
 
 /// Opens a local file, refusing anything else: a pipe or a device could block
-/// for ever, and a link could have been put in its place since it was looked
-/// at. Returns its time too.
-pub fn open_regular(path: &Path) -> Result<(fs::File, i64), Failure> {
-    let seen = fs::symlink_metadata(path)?;
+/// for ever. Links are followed only if `follow`: in a tree one could lead
+/// anywhere, and could have been put in place since it was looked at. Returns
+/// its time too.
+pub fn open_regular(path: &Path, follow: bool) -> Result<(fs::File, i64), Failure> {
+    let seen = match follow {
+        true => fs::metadata(path)?,
+        false => fs::symlink_metadata(path)?,
+    };
     let file = match seen.is_file() {
         true => fs::File::open(path)?,
         false => return Err(Failure::new("not a regular file")),
@@ -283,6 +301,10 @@ pub fn open_regular(path: &Path) -> Result<(fs::File, i64), Failure> {
     let mtime = opened.modified().map(ms_of).unwrap_or_else(|_| now());
     Ok((file, mtime))
 }
+
+/// The start of the hidden name of a file being stored in parts. Left behind
+/// only if that was interrupted.
+pub const UNFINISHED: &str = ".clatra-part-";
 
 /// A file is stored in parts of this size, so that memory does not grow with
 /// it.
@@ -318,7 +340,7 @@ pub fn put_file(
         return Ok(());
     }
     let hidden = format!(
-        ".clatra-part-{}",
+        "{UNFINISHED}{}",
         HEXLOWER.encode(Secret::<8>::random().expose())
     );
     let item = match put_in_parts(storage, dir, &hidden, from, part, mtime_ms) {
@@ -330,10 +352,11 @@ pub fn put_file(
             return Err(e);
         }
     };
-    if let Some(old) = existing {
-        storage.remove(dir, &old)?;
+    // In one step: the old file is replaced, never gone first.
+    if let Err(e) = storage.rename(dir, &item, dir, name, mtime_ms) {
+        let _ = storage.remove(dir, &item);
+        return Err(e.into());
     }
-    storage.rename(dir, &item, dir, name, mtime_ms)?;
     Ok(())
 }
 

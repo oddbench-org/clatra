@@ -5,7 +5,7 @@ use std::{
     env,
     fs::{self, DirBuilder, OpenOptions},
     io::{ErrorKind, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use data_encoding::HEXLOWER;
@@ -57,26 +57,27 @@ pub fn prepare(state: &Path, storage: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The real path, also of a part that does not exist yet.
+/// The real path, also of a part that does not exist yet: links are followed
+/// as far as there is something, `..` and `.` are taken as written after that.
 fn resolve(path: &Path) -> Result<PathBuf, Failure> {
-    let path = std::path::absolute(path)?;
-    let mut missing = Vec::new();
-    let mut existing = path.as_path();
-    loop {
-        match fs::canonicalize(existing) {
-            Ok(real) => {
-                return Ok(missing.iter().rev().fold(real, |p, part| p.join(part)));
+    let mut real = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                real.pop();
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                let Some(name) = existing.file_name() else {
-                    return Ok(path);
-                };
-                missing.push(name.to_owned());
-                existing = existing.parent().unwrap_or(Path::new("/"));
+            other => {
+                real.push(other);
+                match fs::canonicalize(&real) {
+                    Ok(resolved) => real = resolved,
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
-            Err(e) => return Err(e.into()),
         }
     }
+    Ok(real)
 }
 
 /// Where the id of the storage in a folder is remembered. Somebody who can
@@ -116,4 +117,22 @@ pub fn bind(state: &Path, storage: &Path, id: &[u8; 16]) -> Result<(), Failure> 
     file.sync_all()?;
     fs::rename(&temporary, &path)?;
     Ok(())
+}
+
+/// Whether storage `id` was seen in another folder than `storage`.
+pub fn is_bound_elsewhere(state: &Path, storage: &Path, id: &[u8; 16]) -> Result<bool, Failure> {
+    let here = binding(state, storage)?;
+    let entries = match fs::read_dir(state.join("folders")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let text = HEXLOWER.encode(id);
+    for entry in entries {
+        let path = entry?.path();
+        if path != here && fs::read_to_string(&path).is_ok_and(|t| t.trim() == text) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

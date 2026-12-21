@@ -10,7 +10,7 @@ use clatra_core::entry::EntryMeta;
 use clatra_vfs::{Dir, Error, Item, Why};
 
 use crate::{
-    commands::{copy_out, ms_of, now, open_regular, put_file, system_time, why_text},
+    commands::{UNFINISHED, copy_out, ms_of, now, open_regular, put_file, system_time, why_text},
     failure::ALARM,
     failure::Failure,
     names::{escape, local_names},
@@ -99,7 +99,7 @@ fn import_one(
         return import_dir(storage, path, &inner, failed);
     }
     if meta.is_file() {
-        let (mut file, mtime) = open_regular(path)?;
+        let (mut file, mtime) = open_regular(path, false)?;
         return put_file(storage, dir, name, &mut file, mtime);
     }
     Err(Failure::new("not a file or a directory; left out"))
@@ -140,7 +140,13 @@ pub fn export(storage: &mut Open, args: &Export) -> Result<(), Failure> {
         )));
     }
     fs::create_dir(&args.to)?;
+    let mut failed_dirs: Vec<PathBuf> = Vec::new();
     for step in &plan.steps {
+        let (Step::Dir(path, _) | Step::File(path, _) | Step::Link(path, _)) = step;
+        if failed_dirs.iter().any(|d| path.starts_with(d)) {
+            plan.unread += 1;
+            continue;
+        }
         let at = |path: &Path| args.to.join(path);
         let result = match step {
             Step::Dir(path, _) => fs::create_dir(at(path)).map_err(Failure::from),
@@ -148,15 +154,14 @@ pub fn export(storage: &mut Open, args: &Export) -> Result<(), Failure> {
             Step::Link(path, target) => make_link(target, &at(path)),
         };
         if let Err(e) = result {
-            let (Step::Dir(path, _) | Step::File(path, _) | Step::Link(path, _)) = step;
             eprintln!("! {}: {e}", shown(path));
             match e.code() {
                 ALARM => plan.alarms += 1,
                 _ => plan.unread += 1,
             }
             // What is in a directory that could not be made is left out too.
-            if matches!(step, Step::Dir(..)) {
-                return Err(Failure::new("the export stopped; what was made is left"));
+            if let Step::Dir(path, _) = step {
+                failed_dirs.push(path.clone());
             }
         }
     }
@@ -228,7 +233,18 @@ impl Plan {
                 _ => self.unread += 1,
             }
         }
-        let names: Vec<&str> = listing.items.iter().map(|i| i.name.as_str()).collect();
+        let mut items = listing.items;
+        items.retain(|item| {
+            let unfinished = item.name.starts_with(UNFINISHED);
+            if unfinished {
+                eprintln!(
+                    "{}: an interrupted upload, left out",
+                    shown(&at.join(&item.name))
+                );
+            }
+            !unfinished
+        });
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
         let local = match local_names(&names, self.windows, self.rename) {
             Ok((local, renamed)) => {
                 for (from, to) in renamed {
@@ -244,7 +260,7 @@ impl Plan {
                 names.iter().map(|n| (*n).to_owned()).collect()
             }
         };
-        for (item, name) in listing.items.iter().zip(local) {
+        for (item, name) in items.iter().zip(local) {
             let path = at.join(name);
             match &item.meta {
                 EntryMeta::Directory { mtime_ms, .. } => {

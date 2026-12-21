@@ -294,3 +294,53 @@ fn refused_state_directory_is_not_left_in_the_storage() {
     assert!(!command.output().unwrap().status.success());
     assert!(!inside.exists());
 }
+
+/// What an interrupted upload leaves is not taken for a file of the human.
+#[test]
+fn interrupted_upload_is_told_apart_and_not_exported() {
+    let place = Place::new();
+    place.create("storage");
+    place.put(".clatra-part-0011223344556677", b"half");
+    place.put("whole", b"1");
+    let out = place.run(&["ls"]);
+    assert_eq!(ok(out), "           1  whole\n");
+    let said = text(&place.run(&["ls"]).stderr);
+    assert!(said.contains("interrupted upload"), "{said}");
+    ok(place.run(&["export", "", place.path("out").to_str().unwrap()]));
+    let names: Vec<_> = fs::read_dir(place.path("out")).unwrap().collect();
+    assert_eq!(names.len(), 1);
+    ok(place.run(&["rm", ".clatra-part-0011223344556677"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn put_follows_a_link_given_by_the_human() {
+    let place = Place::new();
+    place.create("storage");
+    fs::write(place.path("real"), "through a link").unwrap();
+    std::os::unix::fs::symlink(place.path("real"), place.path("link")).unwrap();
+    let link = place.path("link");
+    ok(place.run_in("storage", &["put", "x", link.to_str().unwrap()], b""));
+    assert_eq!(ok(place.run(&["cat", "x"])), "through a link");
+}
+
+#[test]
+fn state_directory_reached_with_dots_is_still_inside() {
+    let place = Place::new();
+    place.create("storage");
+    let sneaky = place.path("missing/../storage/state");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
+    command
+        .arg("ls")
+        .arg("--storage")
+        .arg(place.path("storage"));
+    command.arg("--password-file").arg(place.path("password"));
+    command.arg("--state-dir").arg(&sneaky);
+    let out = command.output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("inside the storage"),
+        "{}",
+        text(&out.stderr)
+    );
+}

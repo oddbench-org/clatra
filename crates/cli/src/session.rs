@@ -81,6 +81,16 @@ impl Opening {
                 max_attempts: USUAL_ATTEMPTS,
             }
         };
+        if bound.is_none()
+            && let [id] = known.as_slice()
+            && place::is_bound_elsewhere(state, &self.storage, id)?
+        {
+            eprintln!(
+                "warning: storage {} was in another folder before. If you did not move or copy \
+                 it, somebody may have put it here",
+                HEXLOWER.encode(id)
+            );
+        }
         let disk = RealDisk::new(&self.storage);
         let local = RealDisk::new(state);
         let mut storage = match known.as_slice() {
