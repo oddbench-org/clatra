@@ -6,12 +6,29 @@ use std::collections::BTreeMap;
 
 use unicode_normalization::UnicodeNormalization;
 
+/// Most file systems take names of up to 255 bytes, Windows 255 UTF-16 units,
+/// which is never more.
+const MAX_BYTES: usize = 255;
+
+/// Characters that change how the text around them looks: they can make a name
+/// read as another one, such as `cod.exe` as `exe.doc`.
+fn is_deceptive(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            // Direction marks, embeddings, overrides and isolates.
+            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            // Line and paragraph separators, the byte order mark, and spaces
+            // and joiners that cannot be seen.
+            | '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{200b}' | '\u{2060}' | '\u{180e}')
+}
+
 /// Printable form: control characters, which could move the cursor or change
-/// the terminal, are shown as escapes.
+/// the terminal, and characters that change the direction of the text are
+/// shown as escapes.
 pub fn escape(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
-        if c.is_control() {
+        if is_deceptive(c) {
             out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
         } else {
             out.push(c);
@@ -26,6 +43,12 @@ pub fn why_not(name: &str, windows: bool) -> Option<&'static str> {
     // The storage already refuses empty names, ".", "..", "/" and NUL.
     if name.chars().any(char::is_control) {
         return Some("has a control character");
+    }
+    if name.chars().any(is_deceptive) {
+        return Some("has a character that changes how the name reads");
+    }
+    if name.len() > MAX_BYTES {
+        return Some("is longer than most disks allow");
     }
     if name.contains('\\') {
         return Some("has a backslash, a separator on Windows");
@@ -70,7 +93,9 @@ fn is_reserved(name: &str) -> bool {
 /// A name that passes [`why_not`].
 fn fix(name: &str, windows: bool) -> String {
     let bad = |c: char| {
-        c.is_control() || c == '\\' || (windows && ['<', '>', ':', '"', '|', '?', '*'].contains(&c))
+        is_deceptive(c)
+            || c == '\\'
+            || (windows && ['<', '>', ':', '"', '|', '?', '*'].contains(&c))
     };
     let mut fixed: String = name.chars().map(|c| if bad(c) { '_' } else { c }).collect();
     if windows {
@@ -82,17 +107,36 @@ fn fix(name: &str, windows: bool) -> String {
             fixed.insert(0, '_');
         }
     }
-    fixed
+    shorten(&fixed)
+}
+
+/// A long name cut, keeping a short extension, with room left for a number.
+fn shorten(name: &str) -> String {
+    const ROOM: usize = MAX_BYTES - 16;
+    if name.len() <= MAX_BYTES {
+        return name.to_owned();
+    }
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e)
+        .filter(|e| e.len() <= 16);
+    let mut end = ROOM - ext.map_or(0, |e| e.len() + 1);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    match ext {
+        Some(ext) => format!("{}.{ext}", &name[..end]),
+        None => name[..end].to_owned(),
+    }
 }
 
 /// Names that a case-insensitive disk, or one that changes the Unicode form,
-/// sees as the same.
+/// sees as the same. Upper case first, then lower: so the long s and s, or the
+/// Kelvin sign and k, come out the same, as case folding has them. Seeing more
+/// names as the same than a disk does only refuses or renames one more.
 fn fold(name: &str) -> String {
-    name.nfc()
-        .collect::<String>()
-        .to_lowercase()
-        .nfc()
-        .collect()
+    let nfc: String = name.nfc().collect();
+    nfc.to_uppercase().to_lowercase().nfc().collect()
 }
 
 /// A name and why it cannot be used.
@@ -207,7 +251,38 @@ mod tests {
     }
 
     #[test]
+    fn long_names_are_refused_or_cut_keeping_the_extension() {
+        let long = format!("{}.txt", "ж".repeat(200));
+        assert!(why_not(&long, false).is_some());
+        let cut = fix(&long, false);
+        assert!(
+            cut.len() <= MAX_BYTES - 16 && cut.ends_with(".txt"),
+            "{cut}"
+        );
+        assert_eq!(why_not(&cut, false), None);
+    }
+
+    #[test]
+    fn names_the_same_after_case_folding_are_found() {
+        let problems = local_names(&["s", "\u{17f}", "\u{212a}", "k"], false, false).unwrap_err();
+        assert_eq!(problems.len(), 2);
+    }
+
+    #[test]
     fn control_characters_are_shown_escaped() {
         assert_eq!(escape("a\u{1b}[2Jb\n"), "a\\u{1b}[2Jb\\u{a}");
+    }
+
+    #[test]
+    fn names_that_read_as_others_are_escaped_and_refused() {
+        let name = "cod\u{202e}cod.exe";
+        assert_eq!(escape(name), "cod\\u{202e}cod.exe");
+        assert!(why_not(name, false).is_some());
+        assert_eq!(fix(name, false), "cod_cod.exe");
+        for c in ['\u{200f}', '\u{2066}', '\u{2029}', '\u{feff}'] {
+            assert!(why_not(&format!("a{c}b"), false).is_some(), "{c:?}");
+        }
+        // Joiners make emoji and some scripts, and change no direction.
+        assert_eq!(why_not("a\u{200d}b", false), None);
     }
 }

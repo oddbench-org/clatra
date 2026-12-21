@@ -42,6 +42,11 @@ impl Source {
             return first_line(File::open(path)?);
         }
         if let Some(fd) = self.password_fd {
+            if fd == 0 {
+                return Err(Failure::new(
+                    "the standard input carries file data: give the password on another descriptor",
+                ));
+            }
             return first_line(open_fd(fd)?);
         }
         if !io::stderr().is_terminal() {
@@ -82,19 +87,25 @@ fn open_fd(_: u32) -> io::Result<File> {
     ))
 }
 
+/// One byte at a time: a buffer would take what follows, and keep a copy.
+#[expect(clippy::unbuffered_bytes, reason = "a buffer would read past the line")]
 fn first_line(from: impl Read) -> Result<Zeroizing<String>, Failure> {
-    let mut line = Zeroizing::new(String::new());
-    BufReader::new(from.take(MAX_LEN)).read_line(&mut line)?;
-    if line.ends_with('\n') {
-        line.pop();
-        if line.ends_with('\r') {
-            line.pop();
+    let mut bytes = Zeroizing::new(Vec::new());
+    for byte in from.take(MAX_LEN).bytes() {
+        match byte? {
+            b'\n' => break,
+            byte => bytes.push(byte),
         }
     }
-    if line.is_empty() {
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    if bytes.is_empty() {
         return Err(Failure::new("the password is empty"));
     }
-    Ok(line)
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| Failure::new("the password is not UTF-8"))?;
+    Ok(Zeroizing::new(text.to_owned()))
 }
 
 /// Asks the human at the terminal, with echo. `None` without a terminal.
@@ -107,6 +118,15 @@ pub fn ask(question: &str) -> Result<Option<String>, Failure> {
     let mut answer = String::new();
     input.read_line(&mut answer)?;
     Ok(Some(answer.trim().to_owned()))
+}
+
+/// Writes to the terminal itself, not to an output that may be a file.
+pub fn tell(text: &str) -> Result<(), Failure> {
+    if let Some((_, mut output)) = terminal() {
+        output.write_all(text.as_bytes())?;
+        output.flush()?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

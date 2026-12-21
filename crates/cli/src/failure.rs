@@ -25,6 +25,14 @@ impl Failure {
         }
     }
 
+    /// Something contradicts what this device has seen.
+    pub fn alarm(message: impl Into<String>) -> Failure {
+        Failure {
+            message: message.into(),
+            code: ALARM,
+        }
+    }
+
     pub fn code(&self) -> u8 {
         self.code
     }

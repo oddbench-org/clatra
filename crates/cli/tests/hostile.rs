@@ -1,0 +1,296 @@
+//! What somebody with write access to the folder, or a careless script, can do.
+
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+struct Place {
+    root: PathBuf,
+}
+
+impl Place {
+    fn new() -> Place {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("clatra-hostile-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("password"), "correct horse\n").unwrap();
+        Place { root }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_in("storage", args, b"")
+    }
+
+    fn run_in(&self, storage: &str, args: &[&str], input: &[u8]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
+        let (name, rest) = args.split_first().unwrap();
+        command.arg(name);
+        command.arg("--storage").arg(self.path(storage));
+        if !rest.contains(&"--password-fd") {
+            command.arg("--password-file").arg(self.path("password"));
+        }
+        command.args(rest);
+        command.arg("--state-dir").arg(self.path("state"));
+        command.env_remove("CLATRA_STATE_DIR");
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn create(&self, storage: &str) {
+        let args = ["create", "--argon-memory", "64", "--no-recovery-key"];
+        ok(self.run_in(storage, &args, b""));
+    }
+
+    fn put(&self, name: &str, content: &[u8]) {
+        ok(self.run_in("storage", &["put", name], content));
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn ok(out: Output) -> String {
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Somebody who can write to the folder of storage A, and reads storage B,
+/// puts B there. The device knows both, so nothing is asked or said, and what
+/// the human stores "in A" is readable by the members of B.
+#[test]
+fn folder_swapped_for_another_known_storage_is_noticed() {
+    let place = Place::new();
+    place.create("storage");
+    place.create("other");
+    place.put("mine.txt", b"1");
+    fs::remove_dir_all(place.path("storage")).unwrap();
+    copy_tree(&place.path("other"), &place.path("storage"));
+    let out = place.run_in("storage", &["put", "secret.txt"], b"for A only");
+    let said = text(&out.stderr);
+    assert!(
+        !out.status.success() || said.contains("warning"),
+        "stored into another storage without a word; stderr: {said:?}"
+    );
+}
+
+/// The same with a storage this device has no state for: the device is taken
+/// for a new one although it has state for this very folder.
+#[test]
+fn folder_swapped_for_an_unknown_storage_is_not_a_first_opening() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("mine.txt", b"1");
+    place.create("other");
+    // The device forgets the other one: it was made on another device.
+    let id = ok(place.run_in("other", &["status"], b""));
+    let id = id
+        .lines()
+        .next()
+        .unwrap()
+        .trim_start_matches("storage")
+        .trim()
+        .to_owned();
+    fs::remove_dir_all(place.path("state").join(&id)).unwrap();
+    fs::remove_dir_all(place.path("storage")).unwrap();
+    copy_tree(&place.path("other"), &place.path("storage"));
+    let out = place.run_in("storage", &["put", "secret.txt"], b"for A only");
+    assert!(
+        !out.status.success(),
+        "a script gets exit 0; stderr: {:?}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn direction_override_in_a_name_is_escaped() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("evil\u{202e}txt.exe", b"1");
+    let listing = ok(place.run(&["ls"]));
+    assert!(!listing.contains('\u{202e}'), "{listing:?}");
+}
+
+/// The decision: export refuses and lists every name the target cannot take.
+#[test]
+fn name_too_long_for_the_disk_is_refused_before_anything_is_exported() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("a.txt", b"1");
+    place.put(&"n".repeat(300), b"2");
+    let out = place.run(&["export", "", place.path("out").to_str().unwrap()]);
+    assert!(!out.status.success());
+    assert!(
+        !place.path("out").exists(),
+        "half a tree was left; stderr: {:?}",
+        text(&out.stderr)
+    );
+}
+
+/// `--rename` is there for names the disk cannot take.
+#[test]
+fn rename_shortens_a_name_too_long_for_the_disk() {
+    let place = Place::new();
+    place.create("storage");
+    place.put(&"n".repeat(300), b"2");
+    let out = place.run(&[
+        "export",
+        "--rename",
+        "",
+        place.path("out").to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+/// APFS and NTFS take the long s for an s; `to_lowercase` does not.
+#[test]
+fn names_equal_after_case_folding_are_found_before_the_export() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("s", b"1");
+    place.put("\u{17f}", b"2");
+    let out = place.run(&["export", "", place.path("out").to_str().unwrap()]);
+    let said = text(&out.stderr);
+    assert!(
+        out.status.success() || said.contains("is the same as"),
+        "stopped half way: {said:?}"
+    );
+}
+
+/// An old header put back is an alarm (exit code 4) for `cat`, but `ls` and
+/// `export` end with 0 and 1.
+#[test]
+fn alarm_in_a_listing_gives_the_exit_code_of_an_alarm() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("x", b"old");
+    copy_tree(&place.path("storage"), &place.path("kept"));
+    place.put("x", b"new");
+    fs::remove_dir_all(place.path("storage")).unwrap();
+    copy_tree(&place.path("kept"), &place.path("storage"));
+    assert_eq!(place.run(&["cat", "x"]).status.code(), Some(4));
+    let ls = place.run(&["ls"]);
+    assert!(text(&ls.stderr).contains("ALARM"));
+    assert_eq!(ls.status.code(), Some(4), "ls");
+    let export = place.run(&["export", "", place.path("out").to_str().unwrap()]);
+    assert_eq!(export.status.code(), Some(4), "export");
+}
+
+fn largest_file(dir: &Path) -> (u64, PathBuf) {
+    let mut best = (0, PathBuf::new());
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let found = if entry.file_type().unwrap().is_dir() {
+            largest_file(&entry.path())
+        } else {
+            (entry.metadata().unwrap().len(), entry.path())
+        };
+        if found.0 > best.0 {
+            best = found;
+        }
+    }
+    best
+}
+
+/// One damaged block: the export stops, does not say at which file, leaves the
+/// first part of it as if it were the file, and the files after it are missing.
+#[test]
+fn damaged_file_does_not_end_the_export_nameless_and_half_written() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("a-big", &vec![7; 300_000]);
+    place.put("b-small", b"fine");
+    let (len, blocks) = largest_file(&place.path("storage").join("b"));
+    let mut bytes = fs::read(&blocks).unwrap();
+    bytes[len as usize - 100] ^= 1;
+    fs::write(&blocks, bytes).unwrap();
+    let out = place.run(&["export", "", place.path("out").to_str().unwrap()]);
+    let said = text(&out.stderr);
+    assert!(!out.status.success());
+    assert!(said.contains("a-big"), "which file? {said:?}");
+    let left = fs::metadata(place.path("out/a-big")).map(|m| m.len()).ok();
+    assert!(left.is_none(), "a cut copy of {left:?} bytes was left");
+    assert!(
+        place.path("out/b-small").exists(),
+        "the readable file is missing"
+    );
+}
+
+/// The password line is read through a buffer, which takes the data after it.
+#[cfg(unix)]
+#[test]
+fn password_from_the_standard_input_does_not_eat_the_data() {
+    let place = Place::new();
+    place.create("storage");
+    let out = place.run_in(
+        "storage",
+        &["put", "x", "--password-fd", "0"],
+        b"correct horse\nthe data",
+    );
+    if out.status.success() {
+        assert_eq!(ok(place.run(&["cat", "x"])), "the data");
+    }
+}
+
+/// The key of a storage that was not made is of no use to the script.
+#[test]
+fn recovery_key_is_not_printed_when_nothing_was_made() {
+    let place = Place::new();
+    place.create("storage");
+    let args = ["create", "--argon-memory", "64", "--recovery-key"];
+    let out = place.run(&args);
+    assert!(!out.status.success());
+    assert_eq!(text(&out.stdout), "");
+}
+
+/// The check comes after the directory was made.
+#[test]
+fn refused_state_directory_is_not_left_in_the_storage() {
+    let place = Place::new();
+    place.create("storage");
+    let inside = place.path("storage/state-here");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
+    command
+        .arg("ls")
+        .arg("--storage")
+        .arg(place.path("storage"));
+    command.arg("--password-file").arg(place.path("password"));
+    command.arg("--state-dir").arg(&inside);
+    assert!(!command.output().unwrap().status.success());
+    assert!(!inside.exists());
+}

@@ -21,8 +21,9 @@ use zeroize::Zeroizing;
 use crate::{
     failure::Failure,
     names::escape,
+    place,
     secret::{self, Source},
-    session::{Open, check_apart, report},
+    session::{Open, report},
 };
 
 /// Read and written at a time.
@@ -63,7 +64,7 @@ pub struct Create {
 }
 
 pub fn create(state: &Path, args: &Create) -> Result<(), Failure> {
-    check_apart(state, &args.storage)?;
+    place::prepare(state, &args.storage)?;
     let interactive = args.source.is_interactive();
     let with_recovery = match (args.recovery_key, args.no_recovery_key) {
         (true, _) => true,
@@ -92,8 +93,10 @@ pub fn create(state: &Path, args: &Create) -> Result<(), Failure> {
     })?;
     let password = args.source.password("New password", true)?;
     let recovery = with_recovery.then(Secret::<32>::random);
-    if let Some(key) = &recovery {
-        show_recovery(key, interactive)?;
+    if let Some(key) = &recovery
+        && interactive
+    {
+        show_recovery(key)?;
     }
     let suite = match args.cipher {
         Cipher::Aes => Suite::Aes256Gcm,
@@ -109,36 +112,39 @@ pub fn create(state: &Path, args: &Create) -> Result<(), Failure> {
         }
         Ok(slots)
     })?;
+    place::bind(state, &args.storage, &storage.config().vault_id)?;
     report(&mut storage);
     let id = HEXLOWER.encode(&storage.config().vault_id);
     eprintln!("Made storage {id} in {}.", args.storage.display());
+    // Only now: the key of a storage that was not made is of no use.
+    if let Some(key) = &recovery
+        && !interactive
+    {
+        println!("{}", *secret::format_recovery(key));
+    }
     Ok(())
 }
 
 /// At a terminal the key goes only there, and the human types a part of it
-/// back. Otherwise it is the output, for the script that asked for it.
-fn show_recovery(key: &Secret<32>, interactive: bool) -> Result<(), Failure> {
+/// back. Without one it is the output, for the script that asked for it.
+fn show_recovery(key: &Secret<32>) -> Result<(), Failure> {
     let text = secret::format_recovery(key);
-    if !interactive {
-        println!("{}", *text);
-        return Ok(());
-    }
     let last = text.rsplit(' ').next().expect("groups").to_owned();
     loop {
-        let shown = format!(
+        let shown = Zeroizing::new(format!(
             "\nRecovery key, the only way in if the password is forgotten:\n\n  {}\n\n\
              Write it down and keep it apart from this device. It is not shown again.\n\
              Type its last group to go on:",
             *text
-        );
+        ));
         match secret::ask(&shown)? {
             Some(typed) if typed.eq_ignore_ascii_case(&last) => break,
             Some(_) => eprintln!("That is not the last group."),
             None => return Err(Failure::new("no terminal to show the recovery key")),
         }
     }
-    // Off the screen, as far as the terminal allows.
-    eprint!("\x1b[2J\x1b[H");
+    // Off the screen and its history, as far as the terminal allows.
+    secret::tell("\x1b[3J\x1b[2J\x1b[H")?;
     Ok(())
 }
 
@@ -182,7 +188,16 @@ pub fn ls(storage: &mut Open, path: &str, null: bool) -> Result<(), Failure> {
             .unwrap_or(problem.disk_name.as_str());
         eprintln!("! {}: {}", escape(name), why_text(&problem.why));
     }
-    Ok(())
+    let alarms = listing
+        .problems
+        .iter()
+        .filter(|p| matches!(p.why, Why::Alarm(_)));
+    match alarms.count() {
+        0 => Ok(()),
+        n => Err(Failure::alarm(format!(
+            "{n} entries contradict what this device has seen"
+        ))),
+    }
 }
 
 pub fn why_text(why: &Why) -> String {
@@ -238,17 +253,44 @@ pub fn put(storage: &mut Open, path: &str, file: Option<&Path>) -> Result<(), Fa
     let (dir, name) = parent(storage, path)?;
     match file {
         Some(file) => {
-            let mtime = fs::metadata(file)?
-                .modified()
-                .map(ms_of)
-                .unwrap_or_else(|_| now());
-            put_file(storage, &dir, &name, &mut fs::File::open(file)?, mtime)
+            let (mut opened, mtime) = open_regular(file)?;
+            put_file(storage, &dir, &name, &mut opened, mtime)
         }
         None => put_file(storage, &dir, &name, &mut io::stdin().lock(), now()),
     }
 }
 
-/// Stores `from` as file `name`, in place of one that is there.
+/// Opens a local file, refusing anything else: a pipe or a device could block
+/// for ever, and a link could have been put in its place since it was looked
+/// at. Returns its time too.
+pub fn open_regular(path: &Path) -> Result<(fs::File, i64), Failure> {
+    let seen = fs::symlink_metadata(path)?;
+    let file = match seen.is_file() {
+        true => fs::File::open(path)?,
+        false => return Err(Failure::new("not a regular file")),
+    };
+    let opened = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+            return Err(Failure::new("changed while it was opened"));
+        }
+    }
+    if !opened.is_file() {
+        return Err(Failure::new("not a regular file"));
+    }
+    let mtime = opened.modified().map(ms_of).unwrap_or_else(|_| now());
+    Ok((file, mtime))
+}
+
+/// A file is stored in parts of this size, so that memory does not grow with
+/// it.
+const PART: usize = 64 << 20;
+
+/// Stores `from` as file `name`, in place of one that is there. Up to [`PART`]
+/// in one step. A larger file goes to a hidden name part by part, and takes the
+/// place of the old one only when it is whole.
 pub fn put_file(
     storage: &mut Open,
     dir: &Dir,
@@ -256,29 +298,85 @@ pub fn put_file(
     from: &mut impl Read,
     mtime_ms: i64,
 ) -> Result<(), Failure> {
-    let mut edit = match storage.get(dir, name) {
-        Ok(item) if matches!(item.meta, EntryMeta::File { .. }) => storage.edit_file(dir, &item)?,
+    let existing = match storage.get(dir, name) {
+        Ok(item) if matches!(item.meta, EntryMeta::File { .. }) => Some(item),
         Ok(_) => return Err(Error::NotAFile.into()),
-        Err(Error::NotFound) => storage.create_file(dir, name)?,
+        Err(Error::NotFound) => None,
         Err(e) => return Err(e.into()),
     };
-    let mut buffer = Zeroizing::new(vec![0; CHUNK]);
+    let mut part = Zeroizing::new(Vec::new());
+    if fill(from, &mut part)? {
+        let mut edit = match &existing {
+            Some(item) => storage.edit_file(dir, item)?,
+            None => storage.create_file(dir, name)?,
+        };
+        storage.write(&mut edit, 0, &part)?;
+        storage.resize(&mut edit, part.len() as u64)?;
+        // The space is not known without a system call per platform; a full
+        // disk fails the write, and the previous version stays.
+        storage.commit(&mut edit, mtime_ms, u64::MAX)?;
+        return Ok(());
+    }
+    let hidden = format!(
+        ".clatra-part-{}",
+        HEXLOWER.encode(Secret::<8>::random().expose())
+    );
+    let item = match put_in_parts(storage, dir, &hidden, from, part, mtime_ms) {
+        Ok(item) => item,
+        Err(e) => {
+            if let Ok(item) = storage.get(dir, &hidden) {
+                let _ = storage.remove(dir, &item);
+            }
+            return Err(e);
+        }
+    };
+    if let Some(old) = existing {
+        storage.remove(dir, &old)?;
+    }
+    storage.rename(dir, &item, dir, name, mtime_ms)?;
+    Ok(())
+}
+
+fn put_in_parts(
+    storage: &mut Open,
+    dir: &Dir,
+    name: &str,
+    from: &mut impl Read,
+    mut part: Zeroizing<Vec<u8>>,
+    mtime_ms: i64,
+) -> Result<Item, Failure> {
+    let mut edit = storage.create_file(dir, name)?;
     let mut offset = 0u64;
     loop {
-        let read = match from.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        };
-        storage.write(&mut edit, offset, &buffer[..read])?;
-        offset += read as u64;
+        storage.write(&mut edit, offset, &part)?;
+        offset += part.len() as u64;
+        let ended = fill(from, &mut part)?;
+        if ended && part.is_empty() {
+            return Ok(storage.commit(&mut edit, mtime_ms, u64::MAX)?);
+        }
+        storage.commit(&mut edit, mtime_ms, u64::MAX)?;
     }
-    storage.resize(&mut edit, offset)?;
-    // The space is not known without a system call per platform; a full disk
-    // fails the write, and the previous version stays.
-    storage.commit(&mut edit, mtime_ms, u64::MAX)?;
-    Ok(())
+}
+
+/// Reads up to [`PART`] bytes into `into`, in place of what was there.
+/// Returns whether the input ended: a full part says nothing yet.
+fn fill(from: &mut impl Read, into: &mut Zeroizing<Vec<u8>>) -> Result<bool, Failure> {
+    into.clear();
+    into.resize(PART, 0);
+    let mut len = 0;
+    let ended = loop {
+        if len == PART {
+            break false;
+        }
+        match from.read(&mut into[len..]) {
+            Ok(0) => break true,
+            Ok(read) => len += read,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    };
+    into.truncate(len);
+    Ok(ended)
 }
 
 pub fn mkdir(storage: &mut Open, path: &str) -> Result<(), Failure> {
@@ -317,11 +415,12 @@ pub fn ms_of(time: SystemTime) -> i64 {
     }
 }
 
-pub fn system_time(ms: i64) -> SystemTime {
+/// `None` for a time this system cannot represent.
+pub fn system_time(ms: i64) -> Option<SystemTime> {
     let duration = std::time::Duration::from_millis(ms.unsigned_abs());
     if ms >= 0 {
-        UNIX_EPOCH + duration
+        UNIX_EPOCH.checked_add(duration)
     } else {
-        UNIX_EPOCH - duration
+        UNIX_EPOCH.checked_sub(duration)
     }
 }

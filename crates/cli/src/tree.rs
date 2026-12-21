@@ -7,10 +7,11 @@ use std::{
 
 use clap::Args;
 use clatra_core::entry::EntryMeta;
-use clatra_vfs::{Dir, Error, Item};
+use clatra_vfs::{Dir, Error, Item, Why};
 
 use crate::{
-    commands::{copy_out, ms_of, now, put_file, system_time, why_text},
+    commands::{copy_out, ms_of, now, open_regular, put_file, system_time, why_text},
+    failure::ALARM,
     failure::Failure,
     names::{escape, local_names},
     session::{Open, Opening},
@@ -64,13 +65,13 @@ fn import_dir(storage: &mut Open, from: &Path, dir: &Dir, failed: &mut u32) -> R
     for entry in entries {
         let path = entry.path();
         let Ok(name) = entry.file_name().into_string() else {
-            eprintln!("! {}: the name is not Unicode", path.display());
+            eprintln!("! {}: the name is not Unicode", shown(&path));
             *failed += 1;
             continue;
         };
         let result = import_one(storage, &path, dir, &name, failed);
         if let Err(e) = result {
-            eprintln!("! {}: {e}", path.display());
+            eprintln!("! {}: {e}", shown(&path));
             *failed += 1;
         }
     }
@@ -98,7 +99,8 @@ fn import_one(
         return import_dir(storage, path, &inner, failed);
     }
     if meta.is_file() {
-        return put_file(storage, dir, name, &mut File::open(path)?, mtime);
+        let (mut file, mtime) = open_regular(path)?;
+        return put_file(storage, dir, name, &mut file, mtime);
     }
     Err(Failure::new("not a file or a directory; left out"))
 }
@@ -114,7 +116,7 @@ pub fn export(storage: &mut Open, args: &Export) -> Result<(), Failure> {
     if fs::symlink_metadata(&args.to).is_ok() {
         return Err(Failure::new(format!(
             "{} exists; export into a new directory",
-            args.to.display()
+            shown(&args.to)
         )));
     }
     let dir = storage.find_dir(&args.from)?;
@@ -122,6 +124,7 @@ pub fn export(storage: &mut Open, args: &Export) -> Result<(), Failure> {
         steps: Vec::new(),
         refused: Vec::new(),
         unread: 0,
+        alarms: 0,
         windows: cfg!(windows) || args.portable,
         rename: args.rename,
         links: args.links,
@@ -129,7 +132,7 @@ pub fn export(storage: &mut Open, args: &Export) -> Result<(), Failure> {
     plan.walk(storage, &dir, PathBuf::new())?;
     if !plan.refused.is_empty() {
         for (path, why) in &plan.refused {
-            eprintln!("! {}: {why}", escape(&path.to_string_lossy()));
+            eprintln!("! {}: {why}", shown(path));
         }
         return Err(Failure::new(format!(
             "{} names cannot be used here; nothing was exported. --rename changes them",
@@ -138,43 +141,74 @@ pub fn export(storage: &mut Open, args: &Export) -> Result<(), Failure> {
     }
     fs::create_dir(&args.to)?;
     for step in &plan.steps {
-        match step {
-            Step::Dir(path, _) => fs::create_dir(args.to.join(path))?,
-            Step::File(path, item) => {
-                // Never into something that is there already, such as a link.
-                let target = args.to.join(path);
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&target)?;
-                copy_out(storage, item, &mut file)?;
-                if let EntryMeta::File { mtime_ms, .. } = item.meta {
-                    file.set_modified(system_time(mtime_ms))?;
-                }
+        let at = |path: &Path| args.to.join(path);
+        let result = match step {
+            Step::Dir(path, _) => fs::create_dir(at(path)).map_err(Failure::from),
+            Step::File(path, item) => export_file(storage, item, &at(path)),
+            Step::Link(path, target) => make_link(target, &at(path)),
+        };
+        if let Err(e) = result {
+            let (Step::Dir(path, _) | Step::File(path, _) | Step::Link(path, _)) = step;
+            eprintln!("! {}: {e}", shown(path));
+            match e.code() {
+                ALARM => plan.alarms += 1,
+                _ => plan.unread += 1,
             }
-            Step::Link(path, target) => make_link(target, &args.to.join(path))?,
+            // What is in a directory that could not be made is left out too.
+            if matches!(step, Step::Dir(..)) {
+                return Err(Failure::new("the export stopped; what was made is left"));
+            }
         }
     }
     // Times of directories last: making what is in them changes them.
     for step in plan.steps.iter().rev() {
         if let Step::Dir(path, mtime) = step
             && let Ok(dir) = File::open(args.to.join(path))
+            && let Some(time) = system_time(*mtime)
         {
-            let _ = dir.set_modified(system_time(*mtime));
+            let _ = dir.set_modified(time);
         }
     }
-    match plan.unread {
-        0 => Ok(()),
-        n => Err(Failure::new(format!(
-            "{n} entries could not be read and were left out"
-        ))),
+    let left = plan.unread + plan.alarms;
+    let message = format!("{left} entries could not be read and were left out");
+    match (plan.alarms, plan.unread) {
+        (0, 0) => Ok(()),
+        (0, _) => Err(Failure::new(message)),
+        _ => Err(Failure::alarm(message)),
     }
+}
+
+/// A file that cannot be read whole is not left behind in part, as if it were
+/// the file.
+fn export_file(storage: &Open, item: &Item, target: &Path) -> Result<(), Failure> {
+    // Never into something that is there already, such as a link.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
+    if let Err(e) = copy_out(storage, item, &mut file) {
+        drop(file);
+        let _ = fs::remove_file(target);
+        return Err(e);
+    }
+    if let EntryMeta::File { mtime_ms, .. } = item.meta
+        && let Some(time) = system_time(mtime_ms)
+    {
+        // A time this system cannot keep is not worth losing the file.
+        let _ = file.set_modified(time);
+    }
+    Ok(())
+}
+
+fn shown(path: &Path) -> String {
+    escape(&path.to_string_lossy())
 }
 
 struct Plan {
     steps: Vec<Step>,
     refused: Vec<(PathBuf, String)>,
     unread: u32,
+    alarms: u32,
     windows: bool,
     rename: bool,
     links: bool,
@@ -188,22 +222,17 @@ impl Plan {
                 .name
                 .as_deref()
                 .unwrap_or(problem.disk_name.as_str());
-            eprintln!(
-                "! {}: {}",
-                escape(&at.join(name).to_string_lossy()),
-                why_text(&problem.why)
-            );
-            self.unread += 1;
+            eprintln!("! {}: {}", shown(&at.join(name)), why_text(&problem.why));
+            match problem.why {
+                Why::Alarm(_) => self.alarms += 1,
+                _ => self.unread += 1,
+            }
         }
         let names: Vec<&str> = listing.items.iter().map(|i| i.name.as_str()).collect();
         let local = match local_names(&names, self.windows, self.rename) {
             Ok((local, renamed)) => {
                 for (from, to) in renamed {
-                    eprintln!(
-                        "{} -> {}",
-                        escape(&at.join(from).to_string_lossy()),
-                        escape(&to)
-                    );
+                    eprintln!("{} -> {}", shown(&at.join(from)), escape(&to));
                 }
                 local
             }
@@ -211,7 +240,8 @@ impl Plan {
                 for (name, why) in problems {
                     self.refused.push((at.join(name), why));
                 }
-                return Ok(());
+                // Further down too, so that all of them are listed at once.
+                names.iter().map(|n| (*n).to_owned()).collect()
             }
         };
         for (item, name) in listing.items.iter().zip(local) {
@@ -224,13 +254,19 @@ impl Plan {
                 }
                 EntryMeta::File { .. } => self.steps.push(Step::File(path, Box::new(item.clone()))),
                 EntryMeta::Symlink { target, .. } if self.links => {
+                    if target.starts_with(['/', '\\'])
+                        || target.split(['/', '\\']).any(|p| p == "..")
+                    {
+                        eprintln!(
+                            "warning: {} leads outside the copy: {}",
+                            shown(&path),
+                            escape(target)
+                        );
+                    }
                     self.steps.push(Step::Link(path, target.clone()));
                 }
                 EntryMeta::Symlink { .. } => {
-                    eprintln!(
-                        "{}: a link, left out (see --links)",
-                        escape(&path.to_string_lossy())
-                    );
+                    eprintln!("{}: a link, left out (see --links)", shown(&path));
                 }
             }
         }
@@ -245,9 +281,6 @@ fn make_link(target: &str, at: &Path) -> Result<(), Failure> {
 
 #[cfg(not(unix))]
 fn make_link(_: &str, at: &Path) -> Result<(), Failure> {
-    eprintln!(
-        "{}: links are not made on this system, left out",
-        at.display()
-    );
+    eprintln!("{}: links are not made on this system, left out", shown(at));
     Ok(())
 }

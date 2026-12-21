@@ -13,7 +13,7 @@ use clatra_core::{
     slots::fingerprint,
 };
 use clatra_storage::{Outcome, Store, disk::RealDisk};
-use clatra_vfs::{Key, Notice, Storage, USUAL_ATTEMPTS, state::State};
+use clatra_vfs::{Key, Notice, Offer, Storage, USUAL_ATTEMPTS, state::State};
 use data_encoding::HEXLOWER;
 
 use crate::{
@@ -48,12 +48,25 @@ pub struct Opening {
 
 impl Opening {
     pub fn storage(&self, state: &Path) -> Result<Open, Failure> {
-        check_apart(state, &self.storage)?;
+        place::prepare(state, &self.storage)?;
         let ids = storage_ids(&self.storage)?;
-        let known: Vec<_> = ids
-            .iter()
-            .filter(|id| state.join(State::<RealDisk>::dir(id)).exists())
-            .collect();
+        let (bound, binding) = place::bound(state, &self.storage)?;
+        let known: Vec<_> = match bound {
+            Some(id) if ids.contains(&id) => vec![id],
+            Some(id) => {
+                return Err(Failure::new(format!(
+                    "this folder held storage {}, but now holds another one. Somebody who can \
+                     write here may have put it in its place. If you replaced it yourself, \
+                     delete {}",
+                    HEXLOWER.encode(&id),
+                    binding.display()
+                )));
+            }
+            None => ids
+                .into_iter()
+                .filter(|id| state.join(State::<RealDisk>::dir(id)).exists())
+                .collect(),
+        };
         let password;
         let recovery;
         let key = if self.recovery {
@@ -75,10 +88,12 @@ impl Opening {
             [] => self.first_opening(disk, local, &key)?,
             _ => {
                 return Err(Failure::new(
-                    "this device knows several storages in this folder: somebody may have put another one here",
+                    "this device knows several storages in this folder: somebody may have put \
+                     another one here",
                 ));
             }
         };
+        place::bind(state, &self.storage, &storage.config().vault_id)?;
         report(&mut storage);
         Ok(storage)
     }
@@ -87,11 +102,21 @@ impl Opening {
         let mut offers = Open::offers(RealDisk::new(&self.storage), key)?;
         if offers.len() > 1 {
             eprintln!(
-                "warning: {} storages here open with this key; taking the most trusted one",
+                "warning: {} storages here open with this key; somebody may have put one here",
                 offers.len()
             );
         }
-        let offer = offers.remove(0);
+        // One made by this very key first, then the one whose signer was given.
+        let is_given = |offer: &Offer| match (offer.trust(), &self.signer) {
+            (Trust::CompareFingerprint(signer), Some(given)) => compact(signer) == compact(given),
+            _ => false,
+        };
+        let chosen = offers
+            .iter()
+            .position(|o| matches!(o.trust(), Trust::SignedBySelf))
+            .or_else(|| offers.iter().position(is_given))
+            .unwrap_or(0);
+        let offer = offers.swap_remove(chosen);
         let id = HEXLOWER.encode(offer.storage_id());
         eprintln!(
             "This device opens storage {id} in {} for the first time.",
@@ -131,17 +156,6 @@ impl Opening {
 fn compact(fingerprint: &str) -> String {
     let chars = fingerprint.chars().filter(|c| !c.is_whitespace());
     chars.map(|c| c.to_ascii_uppercase()).collect()
-}
-
-/// A sync client would copy the state to other devices, and taking an old
-/// state back is what it protects against.
-pub fn check_apart(state: &Path, storage: &Path) -> Result<(), Failure> {
-    if place::is_inside(state, storage) {
-        return Err(Failure::new(
-            "the state of this device must not be inside the storage folder",
-        ));
-    }
-    Ok(())
 }
 
 /// Ids of the storages whose configurations are in the folder. Nothing is

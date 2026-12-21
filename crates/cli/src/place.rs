@@ -1,29 +1,27 @@
-//! Where this device keeps its state about storages.
+//! Where this device keeps its state about storages, and which storage each
+//! folder holds.
 
 use std::{
     env,
-    fs::{self, DirBuilder},
+    fs::{self, DirBuilder, OpenOptions},
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
+
+use data_encoding::HEXLOWER;
+use sha2::{Digest, Sha256};
 
 use crate::failure::Failure;
 
 /// The directory given, or the usual one of the platform. It must not be synced
 /// between devices: on Windows it is the local application data, not the
-/// roaming one. Made if it is missing, readable only by this user.
+/// roaming one. Nothing is made yet, see [`prepare`].
 pub fn state_dir(given: Option<PathBuf>) -> Result<PathBuf, Failure> {
-    let dir = match given {
-        Some(dir) => dir,
-        None => usual().ok_or_else(|| {
-            Failure::new("no place for the state of this device: give --state-dir")
-        })?,
-    };
-    let mut builder = DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&dir)?;
-    Ok(dir)
+    match given {
+        Some(dir) => Ok(dir),
+        None => usual()
+            .ok_or_else(|| Failure::new("no place for the state of this device: give --state-dir")),
+    }
 }
 
 fn usual() -> Option<PathBuf> {
@@ -42,11 +40,80 @@ fn usual() -> Option<PathBuf> {
     data.map(|d| d.join("clatra"))
 }
 
-/// Whether the state lies inside the storage folder: then a sync client would
-/// copy it to other devices, and a rollback could take it back too.
-pub fn is_inside(state: &Path, storage: &Path) -> bool {
-    match (fs::canonicalize(state), fs::canonicalize(storage)) {
-        (Ok(state), Ok(storage)) => state.starts_with(storage),
-        _ => false,
+/// Makes the state directory, readable only by this user, after checking that
+/// it is not inside the storage folder: a sync client would copy it to other
+/// devices, and taking an old state back is what it protects against.
+pub fn prepare(state: &Path, storage: &Path) -> Result<(), Failure> {
+    if resolve(state)?.starts_with(resolve(storage)?) {
+        return Err(Failure::new(
+            "the state of this device must not be inside the storage folder",
+        ));
     }
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(state)?;
+    Ok(())
+}
+
+/// The real path, also of a part that does not exist yet.
+fn resolve(path: &Path) -> Result<PathBuf, Failure> {
+    let path = std::path::absolute(path)?;
+    let mut missing = Vec::new();
+    let mut existing = path.as_path();
+    loop {
+        match fs::canonicalize(existing) {
+            Ok(real) => {
+                return Ok(missing.iter().rev().fold(real, |p, part| p.join(part)));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let Some(name) = existing.file_name() else {
+                    return Ok(path);
+                };
+                missing.push(name.to_owned());
+                existing = existing.parent().unwrap_or(Path::new("/"));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Where the id of the storage in a folder is remembered. Somebody who can
+/// write there could put another storage in its place, one they can read.
+fn binding(state: &Path, storage: &Path) -> Result<PathBuf, Failure> {
+    let real = resolve(storage)?;
+    let hash = Sha256::digest(real.as_os_str().as_encoded_bytes());
+    Ok(state.join("folders").join(HEXLOWER.encode(&hash[..16])))
+}
+
+/// The storage id remembered for this folder, and the file it is in.
+pub fn bound(state: &Path, storage: &Path) -> Result<(Option<[u8; 16]>, PathBuf), Failure> {
+    let path = binding(state, storage)?;
+    let id = match fs::read_to_string(&path) {
+        Ok(text) => {
+            let bytes = HEXLOWER.decode(text.trim().as_bytes()).ok();
+            let id = bytes.and_then(|b| <[u8; 16]>::try_from(b).ok());
+            Some(id.ok_or_else(|| Failure::new(format!("{} is damaged", path.display())))?)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    Ok((id, path))
+}
+
+/// Remembers that this folder holds storage `id`.
+pub fn bind(state: &Path, storage: &Path, id: &[u8; 16]) -> Result<(), Failure> {
+    let path = binding(state, storage)?;
+    fs::create_dir_all(path.parent().expect("in folders"))?;
+    let temporary = path.with_extension("tmp");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&temporary)?;
+    writeln!(file, "{}", HEXLOWER.encode(id))?;
+    file.sync_all()?;
+    fs::rename(&temporary, &path)?;
+    Ok(())
 }

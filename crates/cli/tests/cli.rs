@@ -112,7 +112,9 @@ fn recovery_key_opens_on_a_new_device() {
     let out = place.run_with(&["cat", "x", "--recovery"], "other state", "key", b"");
     assert_eq!(ok(out), "1");
     // The state of that device now knows it.
-    assert_eq!(fs::read_dir(place.path("other state")).unwrap().count(), 1);
+    let known = fs::read_dir(place.path("other state")).unwrap();
+    let known = known.filter(|e| e.as_ref().unwrap().file_name() != "folders");
+    assert_eq!(known.count(), 1);
 }
 
 #[test]
@@ -243,4 +245,22 @@ fn without_a_terminal_the_password_has_to_come_from_somewhere() {
         "{}",
         text(&out.stderr)
     );
+}
+
+#[test]
+fn large_file_is_stored_in_parts_and_replaces_the_old_one_whole() {
+    let place = Place::new();
+    place.create();
+    ok(place.run_with(&["put", "big"], "state", "password", b"old"));
+    let big: Vec<u8> = (0..(64 << 20) + 4097u32).map(|i| (i % 251) as u8).collect();
+    fs::write(place.path("big.bin"), &big).unwrap();
+    let from = place.path("big.bin");
+    ok(place.run(&["put", "big", from.to_str().unwrap()]));
+    let out = place.run(&["cat", "big"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(out.stdout == big, "{} bytes came back", out.stdout.len());
+    // Nothing of the way there is left.
+    assert_eq!(ok(place.run(&["ls", "-0"])), "big\0");
+    ok(place.run_with(&["put", "big"], "state", "password", b"small again"));
+    assert_eq!(ok(place.run(&["cat", "big"])), "small again");
 }
