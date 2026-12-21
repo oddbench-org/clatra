@@ -7,6 +7,7 @@ use clatra_core::{
     config::{Config, DeviceState},
     entry::{EntryFile, EntryMeta},
     memory::EntryMemory,
+    request::Request,
 };
 use data_encoding::HEXLOWER;
 use proptest::{prelude::*, sample::Index};
@@ -23,6 +24,9 @@ fn check(bytes: &[u8]) {
         assert_eq!(v.encode(), bytes);
     }
     if let Ok(v) = DeviceState::decode(bytes) {
+        assert_eq!(v.encode(), bytes);
+    }
+    if let Ok(v) = Request::decode(bytes) {
         assert_eq!(v.encode(), bytes);
     }
 }
@@ -50,7 +54,9 @@ static VALID: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
         .unwrap();
     let mut state = DeviceState::of(&Config::decode(&configs[0]).unwrap());
     state.rejected.insert([1; 32], [[2; 32], [3; 32]].into());
-    [configs, entries, vec![memory.encode(), state.encode()]].concat()
+    let requests = load("request", "request");
+    let others = vec![memory.encode(), state.encode()];
+    [configs, entries, requests, others].concat()
 });
 
 proptest! {
@@ -92,7 +98,8 @@ fn valid_data_is_accepted() {
         let accepted = Config::decode(bytes).is_ok()
             || EntryFile::decode(bytes).is_ok()
             || EntryMemory::decode(bytes).is_ok()
-            || DeviceState::decode(bytes).is_ok();
+            || DeviceState::decode(bytes).is_ok()
+            || Request::decode(bytes).is_ok();
         assert!(accepted);
         check(bytes);
     }

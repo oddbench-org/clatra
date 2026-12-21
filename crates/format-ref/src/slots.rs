@@ -7,7 +7,6 @@
 //! knowing the passwords of the others.
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use data_encoding::BASE32_NOPAD;
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 use x_wing::{Decapsulate, Decapsulator, KeyExport};
@@ -15,6 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     aead::sealed_len,
+    fingerprint::{fingerprint_bytes, fingerprint_groups},
     header::{SigningKey, VerifyingKey},
     keys::{hkdf_sha512, unwrap_secret, wrap_key_with},
     types::{Entropy, FormatError, Secret, Suite, fill_random},
@@ -25,7 +25,6 @@ const LABEL_RECOVERY: &str = "clatra/v1/slot-recovery";
 const LABEL_KEYFILE: &str = "clatra/v1/slot-keyfile";
 const LABEL_ROOT: &str = "clatra/v1/slot-root";
 const LABEL_MEMBER: &str = "clatra/v1/member";
-const LABEL_FINGERPRINT: &str = "clatra/v1/fingerprint";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Argon2Params {
@@ -340,14 +339,7 @@ pub fn member_id(vk: &VerifyingKey, kem: &KemPublicKey) -> [u8; 32] {
 
 /// Eight groups of four base32 characters (160 bits) for comparison by people.
 pub fn fingerprint(kem: &KemPublicKey, vk: &VerifyingKey) -> String {
-    let hash = Sha256::new()
-        .chain_update(LABEL_FINGERPRINT)
-        .chain_update(kem.encode())
-        .chain_update(vk.encode())
-        .finalize();
-    let text = BASE32_NOPAD.encode(&hash[..20]);
-    let groups: Vec<&str> = (0..8).map(|i| &text[i * 4..i * 4 + 4]).collect();
-    groups.join(" ")
+    fingerprint_groups(&fingerprint_bytes(kem, vk))
 }
 
 pub(crate) fn seal_root(

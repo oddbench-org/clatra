@@ -7,9 +7,11 @@ use clatra_core::{
     blocks::open_block,
     config::{Config, Trust, verify_successor},
     entry::{EntryFile, EntryKind, EntryMeta, open_entry, open_meta, padded_len},
+    fingerprint::{fingerprint_bytes, fingerprint_link, fingerprint_words, parse_fingerprint},
     header::{VerifyingKey, leaf_hash, merkle_root, unwrap_file_key, verify_header},
     keys::{derive_epoch_keys, unwrap_key},
     names::{decrypt_name, encrypt_name, shorten},
+    request::{Request, open_request},
     slots::{
         Identity, Slot, SlotPayload, fingerprint, open_keyfile_slot, open_password_slot,
         open_recipient_slot, open_recovery_slot,
@@ -55,7 +57,7 @@ fn every_file_is_tested() {
         .collect();
     files.sort();
     let tested = [
-        "blocks", "config", "header", "invalid", "keys", "names", "slots",
+        "blocks", "config", "header", "invalid", "keys", "names", "request", "slots",
     ];
     assert_eq!(files, tested.map(|f| format!("{f}.json")));
 }
@@ -200,6 +202,14 @@ fn slots() {
             let vk = identity.signing.verifying_key();
             let kem = identity.kem.public_key();
             assert_eq!(*expected, fingerprint(&kem, &vk));
+            let print = fingerprint_bytes(&kem, &vk);
+            assert_eq!(e["words"], fingerprint_words(&print));
+            assert_eq!(e["link"], fingerprint_link(&print));
+            for form in ["fingerprint", "words", "link"] {
+                let text = e[form].as_str().unwrap();
+                assert_eq!(parse_fingerprint(text), Ok(print), "{form}");
+                assert_eq!(parse_fingerprint(&text.to_lowercase()), Ok(print));
+            }
             assert_eq!(vk.encode(), hex(&e["verifying_key"]));
             assert_eq!(kem.encode(), hex(&e["kem_public"]));
             continue;
@@ -245,6 +255,34 @@ fn configs() {
 }
 
 #[test]
+fn requests() {
+    for v in vectors("request") {
+        let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
+        let vault_id = array(&i["vault_id"]);
+        let file_name = e["file_name"].as_str().unwrap();
+        let stem = file_name.strip_suffix(".clq").unwrap();
+        let request = open_request(&hex(&e["request"]), &vault_id, stem).unwrap();
+        assert_eq!(request.encode(), hex(&e["request"]), "{name}");
+        assert_eq!(request.member_id(), array(&e["member_id"]), "{name}");
+        assert_eq!(request.created_ms, i["created_ms"].as_u64().unwrap());
+        let asked = i
+            .get("name_utf8")
+            .map(|n| String::from_utf8(hex(n)).unwrap());
+        assert_eq!(request.name, asked, "{name}");
+        let fingerprint = request.fingerprint();
+        assert_eq!(e["words"], fingerprint_words(&fingerprint));
+        assert_eq!(e["link"], fingerprint_link(&fingerprint));
+
+        // The one who asks writes the same bytes.
+        let identity = Identity::from_seed(&Secret::from_bytes(array(&i["identity"])));
+        let asked = asked.as_deref();
+        let made = Request::new(vault_id, &identity, request.created_ms, asked).unwrap();
+        assert_eq!(made, request, "{name}");
+        assert_eq!(identity.id(), request.member_id());
+    }
+}
+
+#[test]
 fn invalid() {
     for v in vectors("invalid") {
         let i = &v["inputs"];
@@ -258,6 +296,16 @@ fn invalid() {
                 &array(&i["dir_id"]),
                 i["disk_name"].as_str().unwrap(),
                 &hex(&i["file"]),
+            )
+            .map(drop),
+            "decode_request" => open_request(
+                &hex(&i["request"]),
+                &array(&i["vault_id"]),
+                i["file_name"]
+                    .as_str()
+                    .unwrap()
+                    .strip_suffix(".clq")
+                    .unwrap(),
             )
             .map(drop),
             "verify_successor" => {

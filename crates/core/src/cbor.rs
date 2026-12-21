@@ -61,6 +61,14 @@ impl Fields {
         }
     }
 
+    pub(crate) fn optional_text(&mut self) -> Result<Option<String>, FormatError> {
+        match self.next()? {
+            Value::Null => Ok(None),
+            Value::Text(text) => Ok(Some(text)),
+            _ => Err(FormatError::Malformed),
+        }
+    }
+
     pub(crate) fn optional_array<const N: usize>(
         &mut self,
     ) -> Result<Option<[u8; N]>, FormatError> {
