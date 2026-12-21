@@ -7,6 +7,7 @@ mod check;
 mod error;
 mod members;
 mod read;
+mod requests;
 pub mod state;
 #[cfg(test)]
 mod testing;
@@ -18,4 +19,5 @@ pub use check::{Finding, Fix, Kind, Report, UNFINISHED};
 pub use error::Error;
 pub use members::SignedAgain;
 pub use read::{Content, Dir, Item, Listing, Problem, Why};
+pub use requests::{Asking, Asks, Requests, leave_request, own_request, withdraw_request};
 pub use write::Edit;

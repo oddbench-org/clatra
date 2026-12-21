@@ -14,4 +14,4 @@ pub mod testing;
 pub use change::{Changes, Outcome, Place, Signed, Update, Via};
 pub use journal::Error;
 pub use log::{Log, Records};
-pub use store::{BlockFile, Listing, MAX_CONFIG_LEN, MAX_ENTRY_LEN, Store};
+pub use store::{BlockFile, Listing, MAX_CONFIG_LEN, MAX_ENTRY_LEN, MAX_REQUEST_LEN, Store};

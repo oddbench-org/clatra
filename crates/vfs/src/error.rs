@@ -48,6 +48,12 @@ pub enum Error {
     /// Members were added or removed since the configuration was looked at, see
     /// [`crate::Notice::Members`]. Decide again with the new list.
     MembersChanged,
+    /// The keys of this request belonged to a member whose access was taken
+    /// away. See [`crate::Storage::approve_former`].
+    WasMember,
+    /// Configurations of more than one storage are in the folder, so there
+    /// is no telling which one a request would be for.
+    MixedStorages,
     /// Written in a branch of the configuration that this device has left,
     /// see [`crate::Storage::adopt`].
     OtherBranch,
@@ -102,6 +108,8 @@ impl fmt::Display for Error {
             Error::FormerMember => "signed by a former member",
             Error::Unsettled => "another change of the access has to be settled first",
             Error::MembersChanged => "the members have changed meanwhile",
+            Error::WasMember => "these keys belonged to a member whose access was taken away",
+            Error::MixedStorages => "configurations of more than one storage are here",
             Error::SignedByRevoked => "signed by somebody whose access was revoked",
             Error::OtherBranch => "written in a branch of the configuration that was left",
             Error::NotFound => "not found",

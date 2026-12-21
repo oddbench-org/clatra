@@ -248,6 +248,9 @@ mod tests {
             code(&[Kind::NotHere, Kind::NewerConfig, Kind::Unreadable]),
             Ok(())
         );
+        // Somebody waiting for an answer is nothing wrong.
+        assert_eq!(code(&[Kind::PendingRequest]), Ok(()));
+        assert_eq!(code(&[Kind::AnsweredRequest]), Err(1));
         assert_eq!(code(&[Kind::NotHere, Kind::Foreign]), Err(1));
         assert_eq!(code(&[Kind::Foreign, Kind::Alarm]), Err(4));
     }
