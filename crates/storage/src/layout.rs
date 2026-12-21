@@ -78,6 +78,68 @@ pub(crate) fn parse_blocks(first: &str, file: &str) -> Option<[u8; 16]> {
     parse_id(first, file.strip_suffix(BLOCKS_EXT)?)
 }
 
+/// Whether a path that the listings call `other` would be a path of the
+/// format if upper and lower case were the same. Where the file system
+/// ignores case such a file still serves under its true name, so it must
+/// never be taken for a foreign one.
+///
+/// The name of an entry is base64url, where case carries data: there only
+/// the extension is compared without case.
+pub fn is_ours_in_another_case(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let parts: Vec<_> = lower.split('/').collect();
+    match parts[..] {
+        [CONFIGS | DIRECTORIES | BLOCKS] => true,
+        [CONFIGS, file] => ConfigName::parse(file).is_some(),
+        [DIRECTORIES | BLOCKS, first] => parse_id(first, &"0".repeat(30)).is_some(),
+        [DIRECTORIES, first, rest] => parse_id(first, rest).is_some(),
+        [BLOCKS, first, file] => parse_blocks(first, file).is_some(),
+        [DIRECTORIES, first, rest, file] => {
+            let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+            let stem = name.get(..name.len().saturating_sub(ENTRY_EXT.len()));
+            parse_id(first, rest).is_some()
+                && file.ends_with(ENTRY_EXT)
+                && stem.is_some_and(is_name)
+        }
+        _ => false,
+    }
+}
+
+/// Files and folders that sync clients and operating systems keep in a folder
+/// they look after. In the folder of the storage itself they are expected,
+/// and deleting one can stop the syncing.
+pub fn is_of_a_sync_client(name: &str) -> bool {
+    const NAMES: [&str; 22] = [
+        ".stfolder",
+        ".stignore",
+        ".stversions",
+        ".ds_store",
+        ".localized",
+        ".fseventsd",
+        ".spotlight-v100",
+        ".trashes",
+        ".temporaryitems",
+        "desktop.ini",
+        "thumbs.db",
+        "icon\r",
+        "$recycle.bin",
+        "system volume information",
+        ".dropbox",
+        ".dropbox.attr",
+        ".dropbox.cache",
+        ".sync",
+        ".nextcloudsync.log",
+        ".owncloudsync.log",
+        ".tmp.drivedownload",
+        ".tmp.driveupload",
+    ];
+    let lower = name.to_ascii_lowercase();
+    NAMES.contains(&&*lower)
+        || ["._", ".sync_", ".syncthing.", ".~lock."]
+            .iter()
+            .any(|start| lower.starts_with(start))
+}
+
 fn id_path(base: &str, id: &[u8; 16]) -> String {
     let hex = HEXLOWER.encode(id);
     let (first, rest) = hex.split_at(2);
@@ -122,6 +184,58 @@ mod tests {
         assert_eq!(parse_blocks("ab", &rest), None);
         assert_eq!(parse_id("a", &format!("b{rest}")), None);
         assert_eq!(parse_id("AB", &rest), None);
+    }
+
+    #[test]
+    fn paths_in_another_case_are_told_from_foreign_ones() {
+        let rest = "AB".repeat(15);
+        let name = BASE64URL_NOPAD.encode(&[7; 17]);
+        let ours = [
+            "D".to_string(),
+            "Config".to_string(),
+            "b/AB".to_string(),
+            format!("d/ab/{rest}"),
+            format!("B/ab/{rest}.CLB"),
+            format!("b/ab/{rest}.clb"),
+            format!("config/3-{}.CLC", "EF".repeat(16)),
+            format!("d/ab/{}/{name}.CLH", rest.to_lowercase()),
+            format!("d/AB/{rest}/{name}.clh"),
+        ];
+        for path in ours {
+            assert!(is_ours_in_another_case(&path), "{path}");
+        }
+        let foreign = [
+            "notes.txt".to_string(),
+            "d/xy".to_string(),
+            "d/ab/junk".to_string(),
+            format!("b/ab/{rest}.clb.tmp"),
+            format!("b/ab/{rest}/x"),
+            "config/03-ab.clc".to_string(),
+            format!("d/ab/{rest}/{name} (1).clh"),
+            format!("d/ab/{rest}/0123456789abcdef.tmp"),
+            format!("d/ab/{rest}/.clh"),
+            String::new(),
+        ];
+        for path in foreign {
+            assert!(!is_ours_in_another_case(&path), "{path}");
+        }
+    }
+
+    #[test]
+    fn files_of_sync_clients_are_known() {
+        for name in [
+            ".stfolder",
+            ".DS_Store",
+            "Desktop.ini",
+            "Icon\r",
+            "._notes",
+            ".sync_a1.db",
+        ] {
+            assert!(is_of_a_sync_client(name), "{name:?}");
+        }
+        for name in ["notes.txt", "d", ".hidden", "sync"] {
+            assert!(!is_of_a_sync_client(name), "{name:?}");
+        }
     }
 
     #[test]

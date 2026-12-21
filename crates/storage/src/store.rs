@@ -188,14 +188,17 @@ impl<D: Disk> Store<D> {
 
     // What does not belong to the format.
 
-    /// Names in the storage folder itself that the format does not use.
+    /// Names in the storage folder itself that neither the format uses nor a
+    /// sync client or the system is known to keep there.
     pub fn top(&self) -> io::Result<Vec<String>> {
         let is_ours = |name: &str| {
-            [CONFIGS, DIRECTORIES, BLOCKS]
-                .into_iter()
-                .find(|ours| *ours == name)
+            let ours = [CONFIGS, DIRECTORIES, BLOCKS];
+            (ours.contains(&name) || layout::is_of_a_sync_client(name)).then_some(())
         };
-        let found = self.listing("", NodeKind::Directory, is_ours)?;
+        let mut found = self.listing("", NodeKind::Directory, is_ours)?;
+        // Their kind does not matter: some are files.
+        let is_kept = |path: &String| layout::is_of_a_sync_client(&path[1..]);
+        found.other.retain(|path| !is_kept(path));
         // The listing puts the folder before each name, here the empty one.
         let names = found.other.iter().map(|path| path[1..].to_string());
         Ok(names.collect())
@@ -203,10 +206,13 @@ impl<D: Disk> Store<D> {
 
     /// Deletes a file or an empty folder that the listings report as `other`,
     /// after a human has decided so. `InvalidInput` for anything that is, or
-    /// has become, a file of the format: that is never deleted this way.
+    /// has become, a file of the format, also one whose name differs from the
+    /// format only in case, and for what sync clients keep in the storage
+    /// folder: none of that is ever deleted this way.
     pub fn remove_other(&self, path: &str) -> io::Result<()> {
         let dir = parent(path);
-        if !self.others_in(dir)?.iter().any(|other| other == path) {
+        let is_listed = self.others_in(dir)?.iter().any(|other| other == path);
+        if !is_listed || layout::is_ours_in_another_case(path) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "not a foreign file",
@@ -568,7 +574,51 @@ mod tests {
         assert_eq!(store.top().unwrap(), [""; 0]);
         store.disk.create("notes.txt", b"").unwrap();
         store.disk.create_dir("D").unwrap();
+        store.disk.create_dir(".stfolder").unwrap();
+        store.disk.create(".DS_Store", b"").unwrap();
         assert_eq!(store.top().unwrap(), ["D", "notes.txt"]);
+        // What a sync client needs is never deleted as foreign.
+        for path in [".stfolder", ".DS_Store"] {
+            let refused = store.remove_other(path).unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn names_in_another_case_are_not_removed_as_foreign() {
+        let store = Store::new(TestDisk::new());
+        store.create_directory(&DIR).unwrap();
+        store.create_blocks(&FILE).unwrap();
+        let hex = "AB".repeat(15);
+        let dir = layout::directory_path(&DIR);
+        let entry = format!("{dir}/{}.CLH", name());
+        let paths = [
+            "B".to_string(),
+            "d/AB".to_string(),
+            format!("d/01/{hex}"),
+            format!("b/02/{hex}.CLB"),
+            format!("b/02/{hex}.clb"),
+            entry,
+        ];
+        store.disk.create_dir("config").unwrap();
+        for path in &paths {
+            match path.contains('.') {
+                true => store.disk.create(path, b"x").unwrap(),
+                false => store.disk.create_dir(path).unwrap(),
+            }
+        }
+        let mut other = store.top().unwrap();
+        other.extend(store.directories().unwrap().other);
+        other.extend(store.block_files().unwrap().other);
+        other.extend(store.entries(&DIR).unwrap().other);
+        other.sort();
+        let mut expected = paths.to_vec();
+        expected.sort();
+        assert_eq!(other, expected);
+        for path in &paths {
+            let refused = store.remove_other(path).unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::InvalidInput, "{path}");
+        }
     }
 
     #[test]
