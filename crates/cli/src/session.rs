@@ -1,0 +1,245 @@
+//! Opening a storage, also on a device that does not know it yet, and what to
+//! tell the human afterwards.
+
+use std::{
+    collections::BTreeSet,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+use clap::Args;
+use clatra_core::{
+    config::{Config, Trust},
+    slots::fingerprint,
+};
+use clatra_storage::{Outcome, Store, disk::RealDisk};
+use clatra_vfs::{Key, Notice, Storage, USUAL_ATTEMPTS, state::State};
+use data_encoding::HEXLOWER;
+
+use crate::{
+    failure::Failure,
+    names::escape,
+    place,
+    secret::{self, Source},
+};
+
+pub type Open = Storage<RealDisk, RealDisk>;
+
+/// How to open a storage.
+#[derive(Args)]
+pub struct Opening {
+    /// The folder of the storage.
+    #[arg(short = 's', long, value_name = "DIR")]
+    pub storage: PathBuf,
+    #[command(flatten)]
+    pub source: Source,
+    /// Open with the recovery key instead of the password.
+    #[arg(long)]
+    pub recovery: bool,
+    /// Most memory, in MiB, that a password may need. More is refused before
+    /// anything is computed: a forged configuration could ask for any amount.
+    #[arg(long, value_name = "MIB", default_value_t = 1024)]
+    pub max_memory: u32,
+    /// On a device that does not know the storage yet: the fingerprint of the
+    /// member who signed it, compared with them over another channel.
+    #[arg(long, value_name = "FINGERPRINT")]
+    pub signer: Option<String>,
+}
+
+impl Opening {
+    pub fn storage(&self, state: &Path) -> Result<Open, Failure> {
+        check_apart(state, &self.storage)?;
+        let ids = storage_ids(&self.storage)?;
+        let known: Vec<_> = ids
+            .iter()
+            .filter(|id| state.join(State::<RealDisk>::dir(id)).exists())
+            .collect();
+        let password;
+        let recovery;
+        let key = if self.recovery {
+            recovery = self.source.recovery_key()?;
+            Key::Recovery(&recovery)
+        } else {
+            password = self.source.password("Password", false)?;
+            Key::Password {
+                password: &password,
+                keyfile: None,
+                max_memory_kib: self.max_memory.saturating_mul(1024),
+                max_attempts: USUAL_ATTEMPTS,
+            }
+        };
+        let disk = RealDisk::new(&self.storage);
+        let local = RealDisk::new(state);
+        let mut storage = match known.as_slice() {
+            [id] => Storage::open(disk, local, id, &key)?,
+            [] => self.first_opening(disk, local, &key)?,
+            _ => {
+                return Err(Failure::new(
+                    "this device knows several storages in this folder: somebody may have put another one here",
+                ));
+            }
+        };
+        report(&mut storage);
+        Ok(storage)
+    }
+
+    fn first_opening(&self, disk: RealDisk, local: RealDisk, key: &Key) -> Result<Open, Failure> {
+        let mut offers = Open::offers(RealDisk::new(&self.storage), key)?;
+        if offers.len() > 1 {
+            eprintln!(
+                "warning: {} storages here open with this key; taking the most trusted one",
+                offers.len()
+            );
+        }
+        let offer = offers.remove(0);
+        let id = HEXLOWER.encode(offer.storage_id());
+        eprintln!(
+            "This device opens storage {id} in {} for the first time.",
+            self.storage.display()
+        );
+        if let Trust::CompareFingerprint(signer) = offer.trust() {
+            self.confirm_signer(signer)?;
+        }
+        Ok(Open::accept_offer(disk, local, offer)?)
+    }
+
+    /// Anybody can make a storage that opens with a public key, so whoever
+    /// signed it has to be known.
+    fn confirm_signer(&self, signer: &str) -> Result<(), Failure> {
+        let same = |given: &str| compact(given) == compact(signer);
+        if let Some(given) = &self.signer {
+            return match same(given) {
+                true => Ok(()),
+                false => Err(Failure::new(format!(
+                    "the storage is signed by {signer}, not by the member given"
+                ))),
+            };
+        }
+        eprintln!("It was signed by somebody else, with the fingerprint\n  {signer}");
+        eprintln!("Compare it with theirs over another channel, by phone or in person.");
+        let typed = secret::ask("Type their fingerprint to go on:")?;
+        match typed {
+            Some(typed) if same(&typed) => Ok(()),
+            Some(_) => Err(Failure::new("the fingerprints differ; nothing was opened")),
+            None => Err(Failure::new(format!(
+                "the storage is signed by {signer}: compare it, then give it with --signer"
+            ))),
+        }
+    }
+}
+
+fn compact(fingerprint: &str) -> String {
+    let chars = fingerprint.chars().filter(|c| !c.is_whitespace());
+    chars.map(|c| c.to_ascii_uppercase()).collect()
+}
+
+/// A sync client would copy the state to other devices, and taking an old
+/// state back is what it protects against.
+pub fn check_apart(state: &Path, storage: &Path) -> Result<(), Failure> {
+    if place::is_inside(state, storage) {
+        return Err(Failure::new(
+            "the state of this device must not be inside the storage folder",
+        ));
+    }
+    Ok(())
+}
+
+/// Ids of the storages whose configurations are in the folder. Nothing is
+/// verified yet: it only says which local state to use.
+fn storage_ids(path: &Path) -> Result<BTreeSet<[u8; 16]>, Failure> {
+    let store = Store::new(RealDisk::new(path));
+    let names = match store.configs() {
+        Ok(listing) => listing.items,
+        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let read = |name| Config::decode(&store.read_config(name).ok()?).ok();
+    let ids: BTreeSet<_> = names.iter().filter_map(read).map(|c| c.vault_id).collect();
+    if ids.is_empty() {
+        return Err(Failure::new(format!(
+            "there is no storage in {}, or it is not synced yet",
+            path.display()
+        )));
+    }
+    Ok(ids)
+}
+
+/// Tells the human what happened since the last time and what waits.
+pub fn report(storage: &mut Open) {
+    for notice in storage.take_notices() {
+        eprintln!("{}", describe(storage.config(), &notice));
+    }
+    if storage.fork().is_some() {
+        eprintln!(
+            "warning: two members changed the access at the same time; a human has to choose which change to keep"
+        );
+    }
+    if storage.is_behind() {
+        eprintln!("warning: a newer configuration of the storage cannot be used yet");
+    }
+}
+
+fn describe(config: &Config, notice: &Notice) -> String {
+    match notice {
+        Notice::StateWasCut => "warning: the local data about this storage was cut short; \
+             an old file put back may go unnoticed this time"
+            .into(),
+        Notice::MissingHistory => {
+            "a newer configuration is here, but not all versions before it: wait for syncing".into()
+        }
+        Notice::BadConfig { seq } => {
+            format!(
+                "warning: version {seq} of the configuration is damaged or forged and is not used"
+            )
+        }
+        Notice::Members { added, removed, by } => {
+            let list = |ids: &[[u8; 32]]| {
+                let names: Vec<_> = ids.iter().map(|id| member(config, id)).collect();
+                if names.is_empty() {
+                    "nobody".into()
+                } else {
+                    names.join(", ")
+                }
+            };
+            format!(
+                "ACCESS CHANGED by {}: added {}; removed {}. \
+                 If you do not know why, somebody may know a password.",
+                member(config, by),
+                list(added),
+                list(removed)
+            )
+        }
+        Notice::Recovered { outcome, .. } => {
+            format!("an interrupted change: {}", outcome_text(outcome))
+        }
+        Notice::Kept(outcome) => format!("waits for a decision: {}", outcome_text(outcome)),
+        Notice::Reused { name, .. } => format!(
+            "warning: '{}' is older than an entry seen under this name before. \
+             Usually another device did not know about that one; it can also be an old file put back.",
+            escape(name)
+        ),
+        Notice::NotRecovered(error) => {
+            format!("interrupted changes could not be finished now ({error}); they are not lost")
+        }
+    }
+}
+
+fn outcome_text(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Applied { name, .. } => format!("finished ({})", escape(name)),
+        Outcome::Lost { name, path, .. } => format!(
+            "'{}' was changed elsewhere meanwhile; the data of this device is kept in {path}",
+            escape(name)
+        ),
+        Outcome::Damaged { path } => format!("a damaged journal is kept in {path}"),
+    }
+}
+
+/// The fingerprint of a member, or the start of the id of somebody who is no
+/// member any more.
+pub fn member(config: &Config, id: &[u8; 32]) -> String {
+    match config.members.iter().find(|m| m.id() == *id) {
+        Some(m) => fingerprint(&m.kem_public, &m.verifying_key),
+        None => format!("former member {}", &HEXLOWER.encode(id)[..16]),
+    }
+}

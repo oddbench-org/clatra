@@ -1,0 +1,246 @@
+//! The program as a human or a script runs it.
+
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+/// A storage folder, a state directory and a password file of their own.
+struct Place {
+    root: PathBuf,
+}
+
+impl Place {
+    fn new() -> Place {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("clatra-cli-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("password"), "correct horse\n").unwrap();
+        Place { root }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    /// `clatra` with this storage, state and password.
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_with(args, "state", "password", b"")
+    }
+
+    fn run_with(&self, args: &[&str], state: &str, password: &str, input: &[u8]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
+        let (name, rest) = args.split_first().unwrap();
+        command.arg(name);
+        command.arg("--storage").arg(self.path("storage"));
+        command.arg("--password-file").arg(self.path(password));
+        command.args(rest);
+        command.arg("--state-dir").arg(self.path(state));
+        command.env_remove("CLATRA_STATE_DIR");
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn create(&self) -> Output {
+        let out = self.run(&["create", "--argon-memory", "64", "--recovery-key"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        out
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn ok(out: Output) -> String {
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+#[test]
+fn files_go_in_and_come_out_as_they_were() {
+    let place = Place::new();
+    place.create();
+    ok(place.run_with(&["put", "notes.txt"], "state", "password", b"first words"));
+    ok(place.run(&["mkdir", "docs"]));
+    ok(place.run(&["mv", "notes.txt", "docs"]));
+    assert_eq!(ok(place.run(&["cat", "docs/notes.txt"])), "first words");
+    let listing = ok(place.run(&["ls", "docs"]));
+    assert!(listing.contains("11  notes.txt"), "{listing}");
+    ok(place.run_with(&["put", "docs/notes.txt"], "state", "password", b"less"));
+    assert_eq!(ok(place.run(&["cat", "docs/notes.txt"])), "less");
+    ok(place.run(&["rm", "docs/notes.txt"]));
+    ok(place.run(&["rm", "docs"]));
+    assert_eq!(ok(place.run(&["ls"])), "");
+}
+
+#[test]
+fn wrong_password_is_told_apart() {
+    let place = Place::new();
+    place.create();
+    fs::write(place.path("wrong"), "battery staple\n").unwrap();
+    let out = place.run_with(&["ls"], "state", "wrong", b"");
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    let missing = place.run(&["cat", "nothing"]);
+    assert_eq!(missing.status.code(), Some(5));
+}
+
+#[test]
+fn recovery_key_opens_on_a_new_device() {
+    let place = Place::new();
+    let key = ok(place.create());
+    assert_eq!(key.trim().split(' ').count(), 14);
+    ok(place.run_with(&["put", "x"], "state", "password", b"1"));
+    fs::write(place.path("key"), key).unwrap();
+    let out = place.run_with(&["cat", "x", "--recovery"], "other state", "key", b"");
+    assert_eq!(ok(out), "1");
+    // The state of that device now knows it.
+    assert_eq!(fs::read_dir(place.path("other state")).unwrap().count(), 1);
+}
+
+#[test]
+fn a_script_has_to_choose_about_the_recovery_key() {
+    let place = Place::new();
+    let out = place.run(&["create", "--argon-memory", "64"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("--recovery-key"));
+    let out = place.run(&["create", "--argon-memory", "64", "--no-recovery-key"]);
+    assert_eq!(ok(out), "");
+}
+
+#[test]
+fn state_inside_the_storage_is_refused() {
+    let place = Place::new();
+    let out = place.run_with(
+        &["create", "--argon-memory", "64", "--no-recovery-key"],
+        "storage/state",
+        "password",
+        b"",
+    );
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("inside the storage"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn tree_is_exported_as_it_was_imported() {
+    let place = Place::new();
+    place.create();
+    let from = place.path("from");
+    fs::create_dir_all(from.join("inner/deeper")).unwrap();
+    fs::write(from.join("a.txt"), "a").unwrap();
+    fs::write(from.join("inner/deeper/b.bin"), [0u8, 1, 2, 255]).unwrap();
+    ok(place.run(&["import", from.to_str().unwrap(), ""]));
+    let to = place.path("to");
+    ok(place.run(&["export", "", to.to_str().unwrap()]));
+    assert_eq!(fs::read(to.join("a.txt")).unwrap(), b"a");
+    assert_eq!(
+        fs::read(to.join("inner/deeper/b.bin")).unwrap(),
+        [0, 1, 2, 255]
+    );
+    let time = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+    let before = time(&from.join("a.txt"))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let after = time(&to.join("a.txt"))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(before.as_millis(), after.as_millis());
+    // Not into something that is there.
+    let again = place.run(&["export", "", to.to_str().unwrap()]);
+    assert!(!again.status.success());
+}
+
+#[test]
+fn names_this_disk_cannot_take_stop_the_export() {
+    let place = Place::new();
+    place.create();
+    for name in ["Report", "report", "CON", "back\\slash"] {
+        ok(place.run_with(&["put", name], "state", "password", name.as_bytes()));
+    }
+    let to = place.path("to");
+    let out = place.run(&["export", "", to.to_str().unwrap(), "--portable"]);
+    assert!(!out.status.success());
+    let told = text(&out.stderr);
+    for name in ["report", "CON", "back\\slash"] {
+        assert!(told.contains(name), "{told}");
+    }
+    assert!(!to.exists(), "nothing is exported");
+
+    ok(place.run(&["export", "", to.to_str().unwrap(), "--portable", "--rename"]));
+    let mut names: Vec<_> = fs::read_dir(&to)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Report", "_CON", "back_slash", "report (2)"]);
+    assert_eq!(fs::read(to.join("report (2)")).unwrap(), b"report");
+}
+
+#[test]
+fn names_with_control_characters_are_printed_escaped() {
+    let place = Place::new();
+    place.create();
+    ok(place.run_with(&["put", "clear\u{1b}[2J"], "state", "password", b""));
+    let listing = ok(place.run(&["ls"]));
+    assert!(listing.contains("clear\\u{1b}[2J"), "{listing:?}");
+    assert!(!listing.contains('\u{1b}'));
+    let raw = ok(place.run(&["ls", "-0"]));
+    assert_eq!(raw, "clear\u{1b}[2J\0");
+}
+
+#[test]
+fn without_a_terminal_the_password_has_to_come_from_somewhere() {
+    let place = Place::new();
+    let out = Command::new(env!("CARGO_BIN_EXE_clatra"))
+        .args(["ls", "--storage"])
+        .arg(place.path("storage"))
+        .arg("--state-dir")
+        .arg(place.path("state"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    // There is no storage yet: that is found before any password is asked.
+    assert!(
+        text(&out.stderr).contains("no storage"),
+        "{}",
+        text(&out.stderr)
+    );
+    place.create();
+    let out = Command::new(env!("CARGO_BIN_EXE_clatra"))
+        .args(["ls", "--storage"])
+        .arg(place.path("storage"))
+        .arg("--state-dir")
+        .arg(place.path("state"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        text(&out.stderr).contains("--password-file"),
+        "{}",
+        text(&out.stderr)
+    );
+}
