@@ -19,6 +19,7 @@ use data_encoding::HEXLOWER;
 
 use crate::{
     failure::Failure,
+    keys::{self, KeyStore, Remembered},
     names::escape,
     place,
     secret::{self, Source},
@@ -50,10 +51,15 @@ pub struct Opening {
     /// one: somebody who can write there may have added another.
     #[arg(long, value_name = "ID")]
     pub storage_id: Option<String>,
+    /// Do not use what `remember` has kept on this device: open with the
+    /// password.
+    #[arg(long)]
+    pub no_remembered: bool,
 }
 
 impl Opening {
-    pub fn storage(&self, state: &Path) -> Result<Open, Failure> {
+    /// With a remembered identity if there is one, see [`keys`].
+    pub fn storage(&self, state: &Path, keys: &dyn KeyStore) -> Result<Open, Failure> {
         place::prepare(state, &self.storage)?;
         let signer = self.signer.as_deref().map(parse_signer).transpose()?;
         let mut ids = storage_ids(&self.storage)?;
@@ -86,6 +92,17 @@ impl Opening {
                 .filter(|id| state.join(State::<RealDisk>::dir(id)).exists())
                 .collect(),
         };
+        // What the device has kept comes first; who gives a recovery key
+        // means that one.
+        if let [id] = known.as_slice()
+            && !self.no_remembered
+            && !self.recovery
+            && let Some(mut storage) = self.open_remembered(state, keys, id)?
+        {
+            place::bind(state, &self.storage, id)?;
+            report(&mut storage);
+            return Ok(storage);
+        }
         let password;
         let recovery;
         let key = if self.recovery {
@@ -128,6 +145,41 @@ impl Opening {
         place::bind(state, &self.storage, &storage.config().vault_id)?;
         report(&mut storage);
         Ok(storage)
+    }
+
+    /// `None` if nothing is remembered, or if it does not open the storage
+    /// any more: then the password is asked as usual.
+    fn open_remembered(
+        &self,
+        state: &Path,
+        keys: &dyn KeyStore,
+        id: &[u8; 16],
+    ) -> Result<Option<Open>, Failure> {
+        let identity = match keys::remembered(keys, state, id) {
+            Remembered::Nothing => return Ok(None),
+            Remembered::Identity(identity) => identity,
+            Remembered::Unusable(why) => {
+                eprintln!(
+                    "What this device remembered for the storage cannot be used ({why}). \
+                     Opening with the password instead."
+                );
+                return Ok(None);
+            }
+        };
+        let disk = RealDisk::new(&self.storage);
+        match Storage::open(disk, RealDisk::new(state), id, &Key::Identity(&identity)) {
+            Ok(storage) => Ok(Some(storage)),
+            Err(clatra_vfs::Error::WrongKey | clatra_vfs::Error::Revoked) => {
+                eprintln!(
+                    "The keys this device remembered do not open the storage any more, for \
+                     example after `identity replace` on another device. Opening with the \
+                     password instead. Afterwards `clatra forget` removes the old keys, and \
+                     `clatra remember` keeps the new ones."
+                );
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn first_opening(
@@ -221,7 +273,7 @@ pub fn parse_signer(text: &str) -> Result<Fingerprint, Failure> {
     })
 }
 
-fn parse_id(text: &str) -> Result<[u8; 16], Failure> {
+pub fn parse_id(text: &str) -> Result<[u8; 16], Failure> {
     let bytes = HEXLOWER
         .decode(text.trim().to_ascii_lowercase().as_bytes())
         .ok();

@@ -13,6 +13,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup show
+      # The key store of Linux is reached over D-Bus.
+      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
@@ -21,6 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install 1.100 --profile minimal
+      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - run: cargo +1.100 check --workspace --all-targets --locked
   deny:
     runs-on: ubuntu-latest

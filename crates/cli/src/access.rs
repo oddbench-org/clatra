@@ -1,6 +1,8 @@
 //! Who opens the storage and how: the members, and the password, recovery
 //! key and keys of the person at this device.
 
+use std::path::{Path, PathBuf};
+
 use clap::{Args, Subcommand};
 use clatra_core::{
     config::Member,
@@ -14,9 +16,11 @@ use data_encoding::HEXLOWER;
 use crate::{
     commands::{parent, print_recovery, show_recovery, why_text},
     failure::{Failure, NOT_FOUND},
+    keys::{self, KeyStore},
     names::escape,
+    place,
     secret::{self, NewSource},
-    session::{Open, Opening, parse_signer},
+    session::{Open, Opening, parse_id, parse_signer},
 };
 
 #[derive(Subcommand)]
@@ -342,6 +346,67 @@ fn confirm_one(storage: &mut Open, dir: &Dir, name: &str) -> Result<(), Failure>
     }
 }
 
+#[derive(Args)]
+pub struct Forget {
+    /// The folder of the storage.
+    #[arg(
+        short = 's',
+        long,
+        value_name = "DIR",
+        required_unless_present = "storage_id"
+    )]
+    storage: Option<PathBuf>,
+    /// The id of the storage instead, if the folder is gone or this device
+    /// has not opened it.
+    #[arg(long, value_name = "ID")]
+    storage_id: Option<String>,
+}
+
+pub fn remember(storage: &Open, state: &Path, keys: &dyn KeyStore) -> Result<(), Failure> {
+    let id = storage.config().vault_id;
+    keys::remember(keys, state, &id, &storage.own_identity())?;
+    eprintln!(
+        "This device now opens storage {} without the password.\n\
+         - The keys are in the key store of this device, guarded by your login session only. \
+         This program cannot ask for Touch ID, Face ID or Windows Hello; the signed \
+         applications will.\n\
+         - On Linux and Windows every program that runs as you can read them without \
+         asking. On macOS the keychain usually asks before another program reads them.\n\
+         - Whoever gets them opens the storage until you run `identity replace`; a new \
+         password does not shut them out.\n\
+         - They are not copied to your other devices.\n\
+         `clatra forget` removes them; --no-remembered opens with the password once.",
+        HEXLOWER.encode(&id)
+    );
+    Ok(())
+}
+
+/// Without opening: who has lost the password should still be able to
+/// take the keys off the device.
+pub fn forget(state: &Path, args: &Forget, keys: &dyn KeyStore) -> Result<(), Failure> {
+    let id = match (&args.storage_id, &args.storage) {
+        (Some(id), _) => parse_id(id)?,
+        (None, None) => return Err(Failure::new("give --storage or --storage-id")),
+        (None, Some(storage)) => place::bound(state, storage)?.0.ok_or_else(|| {
+            Failure::new(
+                "this device has not opened a storage in this folder: give its id with \
+                 --storage-id",
+            )
+        })?,
+    };
+    match keys::forget(keys, state, &id)? {
+        true => eprintln!(
+            "Forgotten: storage {} asks for the password again.",
+            HEXLOWER.encode(&id)
+        ),
+        false => eprintln!(
+            "Nothing was remembered for storage {}.",
+            HEXLOWER.encode(&id)
+        ),
+    }
+    Ok(())
+}
+
 /// The slots of this person without those of one kind, to give back with a
 /// new one: replacing takes all of them.
 fn kept(now: &[Slot], is_replaced: fn(&Slot) -> bool) -> Vec<Slot> {
@@ -387,6 +452,11 @@ pub fn password(storage: &mut Open, args: &Password) -> Result<(), Failure> {
         Ok(slots)
     })?;
     eprintln!("The password is changed. A recovery key works as before.");
+    eprintln!(
+        "Devices on which you ran `remember` open the storage as before, without any \
+         password: what they keep does not depend on it. That stays so until `identity \
+         replace`."
+    );
     eprintln!("The old password {OLD_VERSIONS}");
     Ok(())
 }
@@ -454,7 +524,12 @@ pub fn recovery_remove(storage: &mut Open) -> Result<(), Failure> {
     Ok(())
 }
 
-pub fn replace(storage: &mut Open, args: &Replace) -> Result<(), Failure> {
+pub fn replace(
+    storage: &mut Open,
+    args: &Replace,
+    state: &Path,
+    keys: &dyn KeyStore,
+) -> Result<(), Failure> {
     let interactive = args.open.source.is_interactive();
     let had_recovery = storage.own_slots().iter().any(is_recovery);
     let with_recovery = match (args.recovery_key, args.no_recovery_key) {
@@ -495,6 +570,19 @@ pub fn replace(storage: &mut Open, args: &Replace) -> Result<(), Failure> {
              you, with your old fingerprint\n  {old_print}\nTell the other members your new \
              fingerprint: they see that somebody was added and somebody removed."
         );
+        eprintln!(
+            "Devices on which you ran `remember` kept the old keys, which stop opening the \
+             storage once they are revoked: there it asks for the new password, and \
+             `remember` keeps the new keys."
+        );
+        // On this device the new keys take the place of the old ones.
+        let id = storage.config().vault_id;
+        if keys::is_remembered(state, &id) {
+            match keys::remember(keys, state, &id, &storage.own_identity()) {
+                Ok(()) => eprintln!("This device remembers the new keys now."),
+                Err(e) => eprintln!("warning: this device still remembers the old keys: {e}"),
+            }
+        }
         // Also if the rest has failed: the new password is in use already.
         if let Some(key) = &recovery
             && !interactive

@@ -59,6 +59,7 @@ The command line client is being built; desktop clients are planned.
 | `members revoke FINGERPRINT…` | Takes access away, then signs the files of the revoked member again |
 | `password` | Changes your password and keeps your recovery key |
 | `recovery-key new`, `recovery-key remove` | Makes a new recovery key, or removes it |
+| `remember`, `forget` | Keeps your keys in the key store of the device, so that the storage opens there without the password, or removes them. Off unless you ask; guarded by the login session only |
 | `identity replace` | Makes new keys for you, if somebody may know your password |
 | `sign-again [--confirm PATH…]` | Finishes a revocation: signs what a former member wrote again, after you have looked at it |
 | `licenses` | Shows the notices of third-party parts |
