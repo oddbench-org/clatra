@@ -6,6 +6,9 @@ mod access;
 mod check;
 mod commands;
 mod failure;
+#[cfg(test)]
+mod flow;
+mod join;
 mod keys;
 mod names;
 mod place;
@@ -128,6 +131,12 @@ enum Command {
     /// Removes what `remember` has kept for the storage in this folder. It
     /// needs no password.
     Forget(access::Forget),
+    /// Getting into a storage of somebody else: ask, and finish once a
+    /// member has added you.
+    Join {
+        #[command(subcommand)]
+        command: join::Join,
+    },
     /// Who can open the storage.
     Members {
         #[command(subcommand)]
@@ -205,11 +214,40 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             access::Members::List { open, json, words } => {
                 access::list(&open.storage(&state, keys)?, json, words)
             }
+            access::Members::Requests { open, json } => {
+                join::requests(&open.storage(&state, keys)?, json)
+            }
+            // What lets somebody in is never done with remembered keys.
+            access::Members::Add(args) => {
+                join::add(&mut args.open.storage_by_secret(&state)?, &args)
+            }
+            access::Members::Reject { open, fingerprint } => {
+                join::reject(&mut open.storage_by_secret(&state)?, &fingerprint)
+            }
+            access::Members::Fingerprint { open } => {
+                join::fingerprint(&open.storage(&state, keys)?)
+            }
             access::Members::Revoke {
                 open,
                 fingerprints,
                 yes,
             } => access::revoke(&mut open.storage_by_secret(&state)?, &fingerprints, yes),
+        },
+        Command::Join { command } => match command {
+            join::Join::Request {
+                folder,
+                name,
+                storage_id,
+            } => join::request(
+                &state,
+                &folder,
+                name.as_deref(),
+                storage_id.as_deref(),
+                keys,
+            ),
+            join::Join::Show { folder } => join::show(&state, &folder, keys),
+            join::Join::Cancel { folder } => join::cancel(&state, &folder, keys),
+            join::Join::Finish(args) => join::finish(&state, &args, keys),
         },
         Command::Remember { open } => access::remember(&open.storage(&state, keys)?, &state, keys),
         Command::Forget(args) => access::forget(&state, &args, keys),
