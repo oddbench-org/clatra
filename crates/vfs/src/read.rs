@@ -26,7 +26,8 @@ pub struct Dir {
 }
 
 impl Dir {
-    pub(crate) fn id(&self) -> &[u8; 16] {
+    /// Of the directory itself. The same one is never found at two paths.
+    pub fn id(&self) -> &[u8; 16] {
         self.ids.last().expect("at least the root")
     }
 }

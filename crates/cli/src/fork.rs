@@ -1,0 +1,1013 @@
+//! Two changes of the access at the same time, and what is left to do after
+//! one of them was chosen or a member was revoked: entries that are not
+//! encrypted for the current epoch.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use clap::Subcommand;
+use clatra_core::{
+    config::{Config, Member},
+    entry::EntryMeta,
+    fingerprint::fingerprint_groups,
+    history::{Branch, Change, Fork as Waiting},
+    types::Secret,
+};
+use clatra_vfs::{Dir, Error, Item, OldEntries, Problem, UNFINISHED};
+use data_encoding::HEXLOWER;
+use zeroize::Zeroizing;
+
+use crate::{
+    access::{prints, sign_known},
+    check::quote,
+    commands::{CHUNK, parent},
+    failure::{Failure, NOT_FOUND},
+    names::escape,
+    secret,
+    session::{Open, Opening, parse_signer},
+};
+
+#[derive(Subcommand)]
+pub enum Fork {
+    /// Shows the branches that wait for a choice: who signed what in each,
+    /// which one this device is on, and which one you made yourself.
+    Show {
+        #[command(flatten)]
+        open: Opening,
+        /// One object for scripts instead of lines for humans.
+        #[arg(long)]
+        json: bool,
+    },
+    /// While a choice waits: what one branch changes, version by version.
+    /// After a choice: what the branch that was left has changed about the
+    /// access, and the paths of what was written there.
+    Changes {
+        #[command(flatten)]
+        open: Opening,
+        /// A branch as `fork show` names it, by number or by id.
+        branch: Option<String>,
+        /// One object for scripts instead of lines for humans.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Takes one branch and leaves the others. Every device has to choose,
+    /// and all should choose the same.
+    Choose {
+        #[command(flatten)]
+        open: Opening,
+        /// The branch as `fork show` names it, by number or by id. Numbers
+        /// differ from device to device, ids do not.
+        branch: String,
+        /// Do not ask, also if it is not the branch this device is on or if
+        /// another branch removes whoever signed it.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Starts a new key epoch after a branch was left, and carries over the
+    /// changes of access made there that you name. Needed before files of
+    /// that branch can be taken over if it had started an epoch of its own.
+    Merge {
+        #[command(flatten)]
+        open: Opening,
+        /// A member whom the branch that was left has removed, to remove
+        /// here too.
+        #[arg(long, value_name = "FINGERPRINT")]
+        remove: Vec<String>,
+        /// A member whom the branch that was left has added, to add here
+        /// too.
+        #[arg(long, value_name = "FINGERPRINT")]
+        admit: Vec<String>,
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Takes over what was written in a branch that was left: encrypts it
+    /// for the current epoch. Everything, or only the paths given and what
+    /// is below them.
+    Adopt {
+        #[command(flatten)]
+        open: Opening,
+        /// Paths inside the storage.
+        paths: Vec<String>,
+        /// Take over although the branch that was left has removed
+        /// somebody who is still a member here: they will read it.
+        #[arg(long)]
+        although_removed: bool,
+    },
+    /// Deletes the versions of the configuration of the branches that were
+    /// left, once nothing written there is left to take over.
+    Clean {
+        #[command(flatten)]
+        open: Opening,
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+/// The first digits of the hash of the first version of a branch: the same
+/// on every device, unlike its number.
+fn branch_id(branch: &Branch) -> String {
+    HEXLOWER.encode(&branch.configs[0].hash()[..4])
+}
+
+/// Everybody who is a member anywhere in the fork.
+fn people(fork: &Waiting) -> BTreeMap<[u8; 32], &Member> {
+    let versions = fork.branches.iter().flat_map(|b| &b.configs);
+    let versions = versions.chain([&fork.ancestor]);
+    let members = versions.flat_map(|c| &c.members);
+    members.map(|m| (m.id(), m)).collect()
+}
+
+fn name_of(people: &BTreeMap<[u8; 32], &Member>, id: &[u8; 32]) -> String {
+    match people.get(id) {
+        Some(member) => fingerprint_groups(&prints(member)),
+        None => format!("somebody unknown, {}", &HEXLOWER.encode(id)[..16]),
+    }
+}
+
+/// One version of a branch, and what it changes against the one before.
+struct Step<'a> {
+    config: &'a Config,
+    added: Vec<[u8; 32]>,
+    removed: Vec<[u8; 32]>,
+    new_epoch: bool,
+    is_sensitive: bool,
+}
+
+fn steps<'a>(fork: &'a Waiting, branch: &'a Branch) -> Vec<Step<'a>> {
+    let mut seen = BTreeMap::from([(fork.ancestor.hash(), &fork.ancestor)]);
+    let mut steps = Vec::new();
+    // Predecessors come before successors.
+    for config in &branch.configs {
+        seen.insert(config.hash(), config);
+        let Some(parent) = config.prev_hash.and_then(|h| seen.get(&h).copied()) else {
+            continue;
+        };
+        let ids = |c: &Config| c.members.iter().map(Member::id).collect::<BTreeSet<_>>();
+        let (before, after) = (ids(parent), ids(config));
+        steps.push(Step {
+            config,
+            added: after.difference(&before).copied().collect(),
+            removed: before.difference(&after).copied().collect(),
+            new_epoch: config.epoch != parent.epoch,
+            is_sensitive: branch.sensitive.contains(&config.hash()),
+        });
+    }
+    steps
+}
+
+/// Whether somebody who signed in this branch is removed in another one.
+/// Such a branch may be the attempt of a revoked member to stay.
+fn is_disputed(fork: &Waiting, index: usize) -> bool {
+    let others = fork
+        .branches
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != index);
+    let removed: BTreeSet<_> = others.flat_map(|(_, b)| &b.removed).collect();
+    let mut signers = fork.branches[index].configs.iter().map(|c| &c.signer);
+    signers.any(|s| removed.contains(s))
+}
+
+fn is_mine(branch: &Branch, me: &[u8; 32]) -> bool {
+    branch.configs.iter().any(|c| c.signer == *me)
+}
+
+fn no_fork() -> Failure {
+    let mut failure = Failure::new(
+        "no fork waits for a choice. What is left of a branch that was left before is shown \
+         by `fork changes`",
+    );
+    failure.set_code(NOT_FOUND);
+    failure
+}
+
+/// A branch by its number here, or by the start of its id.
+fn find_branch(fork: &Waiting, given: &str) -> Result<usize, Failure> {
+    let given = given.trim().to_ascii_lowercase();
+    let count = fork.branches.len();
+    if let Ok(number) = given.parse::<usize>()
+        && (1..=count).contains(&number)
+    {
+        return Ok(number - 1);
+    }
+    let by_id = |b: &Branch| given.len() >= 4 && branch_id(b).starts_with(&given);
+    let mut found = (0..count).filter(|i| by_id(&fork.branches[*i]));
+    match (found.next(), found.next()) {
+        (Some(index), None) => Ok(index),
+        _ => {
+            let mut failure = Failure::new(format!(
+                "'{}' is none of the {count} branches; see `fork show`",
+                escape(&given)
+            ));
+            failure.set_code(NOT_FOUND);
+            Err(failure)
+        }
+    }
+}
+
+fn list(people: &BTreeMap<[u8; 32], &Member>, ids: &[[u8; 32]]) -> String {
+    let names: Vec<_> = ids.iter().map(|id| name_of(people, id)).collect();
+    names.join(", ")
+}
+
+fn print_branch(fork: &Waiting, index: usize, me: &[u8; 32]) {
+    let people = people(fork);
+    let branch = &fork.branches[index];
+    let mut marks = Vec::new();
+    if fork.own == Some(index) {
+        marks.push("this device is on it");
+    }
+    if is_mine(branch, me) {
+        marks.push("you signed in it");
+    }
+    let marks = match marks.is_empty() {
+        true => String::new(),
+        false => format!("  ({})", marks.join("; ")),
+    };
+    println!("branch {}, id {}{marks}", index + 1, branch_id(branch));
+    for step in steps(fork, branch) {
+        let mut does = Vec::new();
+        if !step.removed.is_empty() {
+            does.push(format!("removes {}", list(&people, &step.removed)));
+        }
+        if !step.added.is_empty() {
+            does.push(format!("adds {}", list(&people, &step.added)));
+        }
+        if step.new_epoch {
+            does.push(format!("starts key epoch {}", step.config.epoch));
+        }
+        if does.is_empty() {
+            does.push(match step.is_sensitive {
+                true => "changes how another member opens the storage".into(),
+                false => "changes how its signer opens the storage".into(),
+            });
+        }
+        println!(
+            "  version {} signed by {}: {}",
+            step.config.seq,
+            name_of(&people, &step.config.signer),
+            does.join("; ")
+        );
+    }
+    if is_disputed(fork, index) {
+        println!(
+            "  ! Somebody who signed here is removed in another branch. Taking this one undoes \
+             that removal: it may be how a revoked member tries to stay."
+        );
+    }
+}
+
+fn branch_json(fork: &Waiting, index: usize, me: &[u8; 32]) -> String {
+    let people = people(fork);
+    let branch = &fork.branches[index];
+    let names = |ids: &[[u8; 32]]| {
+        let names: Vec<_> = ids.iter().map(|id| quote(&name_of(&people, id))).collect();
+        names.join(",")
+    };
+    let versions: Vec<_> = steps(fork, branch)
+        .iter()
+        .map(|step| {
+            format!(
+                "{{\"version\":{},\"signer\":{},\"epoch\":{},\"adds\":[{}],\"removes\":[{}],\
+                 \"sensitive\":{}}}",
+                step.config.seq,
+                quote(&name_of(&people, &step.config.signer)),
+                step.config.epoch,
+                names(&step.added),
+                names(&step.removed),
+                step.is_sensitive
+            )
+        })
+        .collect();
+    format!(
+        "{{\"number\":{},\"id\":\"{}\",\"device_is_on_it\":{},\"signed_by_you\":{},\
+         \"signer_removed_elsewhere\":{},\"versions\":[{}]}}",
+        index + 1,
+        branch_id(branch),
+        fork.own == Some(index),
+        is_mine(branch, me),
+        is_disputed(fork, index),
+        versions.join(",")
+    )
+}
+
+pub fn show(storage: &Open, json: bool) -> Result<(), Failure> {
+    let me = storage.own_id();
+    let id = HEXLOWER.encode(&storage.config().vault_id);
+    let Some(fork) = storage.fork() else {
+        match json {
+            true => println!("{{\"storage\":\"{id}\",\"fork\":null}}"),
+            false => println!(
+                "No fork waits for a choice. What is left of a branch that was left before is \
+                 shown by `clatra fork changes`."
+            ),
+        }
+        return Ok(());
+    };
+    let count = fork.branches.len();
+    if json {
+        let branches: Vec<_> = (0..count).map(|i| branch_json(fork, i, &me)).collect();
+        println!(
+            "{{\"storage\":\"{id}\",\"fork\":{{\"after_version\":{},\"branches\":[{}]}}}}",
+            fork.ancestor.seq,
+            branches.join(",")
+        );
+        return Ok(());
+    }
+    println!(
+        "After version {} the access was changed in {count} ways at the same time. Until one \
+         branch is chosen, this device uses the storage as in version {}.",
+        fork.ancestor.seq,
+        storage.config().seq
+    );
+    for index in 0..count {
+        print_branch(fork, index, &me);
+    }
+    println!(
+        "The format records no time for a version, only its number. Ask the signers what they \
+         meant, over another channel than the folder; then `clatra fork choose`, with the same \
+         id on every device."
+    );
+    Ok(())
+}
+
+/// Paths of the directories, by their ids: as shown, and as typed.
+fn directories(storage: &mut Open) -> Result<BTreeMap<[u8; 16], (String, String)>, Failure> {
+    let mut found = BTreeMap::new();
+    let mut open = vec![(storage.root(), String::new(), String::new())];
+    while let Some((dir, shown, typed)) = open.pop() {
+        if found.contains_key(dir.id()) {
+            continue;
+        }
+        let listing = storage.list(&dir)?;
+        for item in &listing.items {
+            if let Ok(inner) = storage.enter(&dir, item) {
+                let shown = format!("{shown}{}/", escape(&item.name));
+                open.push((inner, shown, format!("{typed}{}/", item.name)));
+            }
+        }
+        found.insert(*dir.id(), (shown, typed));
+    }
+    Ok(found)
+}
+
+/// Where something is, as shown and as typed.
+struct Paths(BTreeMap<[u8; 16], (String, String)>);
+
+impl Paths {
+    fn of(storage: &mut Open) -> Result<Paths, Failure> {
+        Ok(Paths(directories(storage)?))
+    }
+
+    fn shown(&self, dir: &Dir, name: &str) -> String {
+        let parent = self.0.get(dir.id()).map(|(shown, _)| shown.as_str());
+        format!("{}{}", parent.unwrap_or("?/"), escape(name))
+    }
+
+    /// Whether it is one of the paths given, or below one. All if none is
+    /// given.
+    fn is_chosen(&self, dir: &Dir, name: &str, chosen: &[String]) -> bool {
+        let parent = self.0.get(dir.id()).map(|(_, typed)| typed.as_str());
+        let path = format!("{}{name}", parent.unwrap_or("?/"));
+        let is_at = |given: &String| {
+            let given = given.trim_matches('/');
+            let below = path.strip_prefix(given);
+            given.is_empty() || below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        chosen.is_empty() || chosen.iter().any(is_at)
+    }
+}
+
+fn problem_name(problem: &Problem) -> &str {
+    problem.name.as_deref().unwrap_or(&problem.disk_name)
+}
+
+fn change_text(change: &Change, people: &BTreeMap<[u8; 32], &Member>) -> String {
+    let dispute = match change.disputed {
+        true => "  ! DISPUTED: a version in the fork removes them or whoever did this",
+        false => "",
+    };
+    format!(
+        "{}  by {}{dispute}",
+        fingerprint_groups(&prints(&change.member)),
+        list(people, &change.signers)
+    )
+}
+
+fn change_json(change: &Change, people: &BTreeMap<[u8; 32], &Member>) -> String {
+    let signers: Vec<_> = change
+        .signers
+        .iter()
+        .map(|id| name_of(people, id))
+        .collect();
+    let signers: Vec<_> = signers.iter().map(|name| quote(name)).collect();
+    format!(
+        "{{\"member\":\"{}\",\"by\":[{}],\"disputed\":{}}}",
+        fingerprint_groups(&prints(&change.member)),
+        signers.join(","),
+        change.disputed
+    )
+}
+
+/// What cannot be looked into, if anything.
+fn unread_text(old: &OldEntries) -> Option<String> {
+    (old.unread > 0).then(|| {
+        format!(
+            "{} could not be looked into: directories that do not open, or entries that wait \
+             for a decision or for syncing. See `clatra check`.",
+            count(old.unread, "entry", "entries")
+        )
+    })
+}
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
+    }
+}
+
+pub fn changes(storage: &mut Open, branch: Option<&str>, json: bool) -> Result<(), Failure> {
+    let me = storage.own_id();
+    if let Some(fork) = storage.fork() {
+        let chosen = match branch {
+            Some(given) => vec![find_branch(fork, given)?],
+            None => (0..fork.branches.len()).collect(),
+        };
+        if json {
+            let branches: Vec<_> = chosen.iter().map(|i| branch_json(fork, *i, &me)).collect();
+            println!("{{\"waits\":true,\"branches\":[{}]}}", branches.join(","));
+            return Ok(());
+        }
+        for index in chosen {
+            print_branch(fork, index, &me);
+        }
+        println!(
+            "What was written in a branch can be listed only once it was left: its files do \
+             not open with the keys of another. Choose with `clatra fork choose`, then run this \
+             again."
+        );
+        return Ok(());
+    }
+    if branch.is_some() {
+        return Err(no_fork());
+    }
+    let open = storage.open_changes().map_err(left_damaged)?;
+    let old = storage.old_entries()?;
+    let paths = Paths::of(storage)?;
+    let changed = open.additions.iter().chain(&open.removals);
+    let members = storage.config().members.iter();
+    let people: BTreeMap<_, _> = members
+        .chain(changed.map(|c| &c.member))
+        .map(|m| (m.id(), m))
+        .collect();
+    let path = |(dir, problem): &(Dir, Problem)| paths.shown(dir, problem_name(problem));
+    let mut written: Vec<_> = old.other_branch.iter().map(path).collect();
+    let mut outsiders: Vec<_> = old.outsiders.iter().map(path).collect();
+    written.sort();
+    outsiders.sort();
+    if json {
+        let quoted = |paths: &[String]| {
+            let paths: Vec<_> = paths.iter().map(|p| quote(p)).collect();
+            paths.join(",")
+        };
+        let changes = |changes: &[Change]| {
+            let changes: Vec<_> = changes.iter().map(|c| change_json(c, &people)).collect();
+            changes.join(",")
+        };
+        println!(
+            "{{\"waits\":false,\"added\":[{}],\"removed\":[{}],\"written\":[{}],\
+             \"written_by_others\":[{}],\"unread\":{}}}",
+            changes(&open.additions),
+            changes(&open.removals),
+            quoted(&written),
+            quoted(&outsiders),
+            old.unread
+        );
+        return Ok(());
+    }
+    let nothing = open.additions.is_empty()
+        && open.removals.is_empty()
+        && written.is_empty()
+        && outsiders.is_empty();
+    if nothing {
+        println!("Nothing is left of a branch that was left.");
+    }
+    if !open.additions.is_empty() || !open.removals.is_empty() {
+        println!("Changes of access made in the branch that was left; they are not in force:");
+        for change in &open.additions {
+            println!("  added    {}", change_text(change, &people));
+        }
+        for change in &open.removals {
+            println!("  removed  {}", change_text(change, &people));
+        }
+        println!(
+            "Carry over what you agree with: `clatra fork merge --admit FINGERPRINT --remove \
+             FINGERPRINT`. Nobody is added or removed without that."
+        );
+    }
+    if !written.is_empty() {
+        println!("Written in the branch that was left; take over with `clatra fork adopt`:");
+        for path in &written {
+            println!("  {path}");
+        }
+    }
+    if !outsiders.is_empty() {
+        println!(
+            "Written there by somebody who is no member here. Admit them with `clatra fork \
+             merge`, or delete it with `rm`:"
+        );
+        for path in &outsiders {
+            println!("  {path}");
+        }
+    }
+    if let Some(unread) = unread_text(&old) {
+        println!("{unread}");
+    }
+    Ok(())
+}
+
+fn left_damaged(error: Error) -> Failure {
+    match error {
+        Error::ConfigDamaged => Failure::from(error).with(
+            "A version of the branch that was left is here, but not what joins it to the one \
+             in use: wait for syncing",
+        ),
+        error => error.into(),
+    }
+}
+
+/// `true` if the human agrees, at the terminal or by `--yes`.
+fn agreed(yes: bool, question: &str, refusal: &str) -> Result<(), Failure> {
+    if yes {
+        return Ok(());
+    }
+    match secret::ask(question)? {
+        Some(typed) if typed.eq_ignore_ascii_case("yes") => Ok(()),
+        Some(_) => Err(Failure::new(refusal)),
+        None => Err(Failure::new(
+            "no terminal to ask: repeat with --yes if this is what you want",
+        )),
+    }
+}
+
+pub fn choose(storage: &mut Open, given: &str, yes: bool) -> Result<(), Failure> {
+    let me = storage.own_id();
+    let fork = storage.fork().cloned().ok_or_else(no_fork)?;
+    let index = find_branch(&fork, given)?;
+    let is_own = fork.own == Some(index);
+    let disputed = is_disputed(&fork, index);
+    print_branch(&fork, index, &me);
+    eprintln!(
+        "Taking this branch leaves the other one:\n\
+         - Who was added or removed there is not carried over by itself. `clatra fork changes` \
+         shows it, and `clatra fork merge` carries over what you name.\n\
+         - Files written there do not open until somebody who was a member of both takes them \
+         over with `clatra fork adopt`. Nothing is deleted.\n\
+         - Every other device shows the fork until it has chosen too. Tell the others the id \
+         {}: a device that takes another branch cannot work with yours.",
+        branch_id(&fork.branches[index])
+    );
+    if !is_own && fork.own.is_some() {
+        eprintln!(
+            "This device is on another branch. It goes back to version {} and follows this \
+             one; what it wrote meanwhile shows up in `clatra fork changes`.",
+            fork.ancestor.seq
+        );
+    }
+    // The own branch, signed by nobody in doubt, is what the device does
+    // anyway. Everything else is a decision about somebody's access.
+    if !is_own || disputed {
+        let question = format!("Type yes to take branch {}:", index + 1);
+        agreed(yes, &question, "nothing was chosen")?;
+    }
+    match storage.choose_branch(index) {
+        Err(Error::SignedByRevoked) => {
+            return Err(Failure::from(Error::SignedByRevoked).with(
+                "Something in that branch is signed by a member whose revocation this device \
+                 has accepted, so it is not taken. Nothing was chosen",
+            ));
+        }
+        chosen => chosen?,
+    }
+    eprintln!(
+        "This device is on branch {} now, at version {}. Next: `clatra fork changes`.",
+        branch_id(&fork.branches[index]),
+        storage.config().seq
+    );
+    Ok(())
+}
+
+pub fn merge(
+    storage: &mut Open,
+    remove: &[String],
+    admit: &[String],
+    yes: bool,
+) -> Result<(), Failure> {
+    if storage.fork().is_some() {
+        return Err(Failure::new(
+            "a fork waits for a choice: `clatra fork choose` first",
+        ));
+    }
+    let open = storage.open_changes().map_err(left_damaged)?;
+    let pick = |given: &[String], among: &[Change], what: &str| {
+        let mut ids = Vec::new();
+        for text in given {
+            let print = parse_signer(text)?;
+            let Some(change) = among.iter().find(|c| prints(&c.member) == print) else {
+                let mut failure = Failure::new(format!(
+                    "{} was not {what} in the branch that was left; see `fork changes`",
+                    fingerprint_groups(&print)
+                ));
+                failure.set_code(NOT_FOUND);
+                return Err(failure);
+            };
+            if !ids.contains(&change.member.id()) {
+                ids.push(change.member.id());
+            }
+        }
+        Ok(ids)
+    };
+    let remove = pick(remove, &open.removals, "removed")?;
+    let admit = pick(admit, &open.additions, "added")?;
+    let is_disputed = |ids: &[[u8; 32]], among: &[Change]| {
+        let mut named = among.iter().filter(|c| ids.contains(&c.member.id()));
+        named.any(|c| c.disputed)
+    };
+    if is_disputed(&admit, &open.additions) {
+        eprintln!(
+            "WARNING: an addition you carry over is disputed. A version in the fork removes \
+             that member or whoever added them, so this may be how somebody revoked gets back \
+             in. Ask the others over another channel first."
+        );
+    }
+    let left = open.additions.len() + open.removals.len() - remove.len() - admit.len();
+    eprintln!(
+        "A new key epoch starts: {} removed, {} added. Whoever is added reads everything, also \
+         what was written before. {} of access made in the branch that was left not carried \
+         over.",
+        count(remove.len(), "member is", "members are"),
+        count(admit.len(), "member is", "members are"),
+        count(left, "change", "changes")
+    );
+    if !remove.is_empty() || !admit.is_empty() {
+        agreed(yes, "Type yes to go on:", "nothing was changed")?;
+    }
+    match storage.merge_fork(&remove, &admit) {
+        Err(Error::NotFound) => {
+            let mut failure = Failure::new("no branch was left: there is nothing to merge");
+            failure.set_code(NOT_FOUND);
+            return Err(failure);
+        }
+        merged => merged?,
+    }
+    eprintln!(
+        "Version {} of the configuration, key epoch {}. Next: `clatra fork adopt` for what was \
+         written in the branch that was left, then `clatra reencrypt`.",
+        storage.config().seq,
+        storage.config().epoch
+    );
+    match remove.is_empty() {
+        true => Ok(()),
+        false => sign_known(storage),
+    }
+}
+
+pub fn adopt(storage: &mut Open, chosen: &[String], although: bool) -> Result<(), Failure> {
+    // Whoever wrote there after removing somebody did not mean them to
+    // read it; here they are still a member.
+    let open = storage.open_changes().map_err(left_damaged)?;
+    if !open.removals.is_empty() && !although {
+        let removed: Vec<_> = open.removals.iter().map(|c| &c.member).collect();
+        let removed: Vec<_> = removed
+            .iter()
+            .map(|m| fingerprint_groups(&prints(m)))
+            .collect();
+        return Err(Failure::new(format!(
+            "the branch that was left has removed {}, who can read everything here. What was \
+             written there may not be meant for them. Remove them here too with `clatra fork \
+             merge --remove`, or take it over as it is with --although-removed. Nothing was \
+             taken over",
+            removed.join(", ")
+        )));
+    }
+    let mut done = 0usize;
+    let mut failed: Vec<(String, Error)> = Vec::new();
+    let mut tried = BTreeSet::new();
+    let mut last;
+    // What is in a directory shows up once the directory is taken over.
+    loop {
+        let old = storage.old_entries()?;
+        let paths = Paths::of(storage)?;
+        let mut todo = Vec::new();
+        for (dir, problem) in &old.other_branch {
+            let name = problem_name(problem);
+            let key = (*dir.id(), problem.disk_name.clone());
+            if paths.is_chosen(dir, name, chosen) && tried.insert(key) {
+                todo.push((dir, problem, paths.shown(dir, name)));
+            }
+        }
+        let is_over = todo.is_empty();
+        for (dir, problem, path) in todo {
+            match storage.adopt(dir, problem, u64::MAX) {
+                Ok(_) => {
+                    done += 1;
+                    eprintln!("taken over: {path}");
+                }
+                Err(e) => failed.push((path, e)),
+            }
+        }
+        last = old;
+        if is_over {
+            break;
+        }
+    }
+    for (path, error) in &failed {
+        eprintln!("! {path}: {error}");
+    }
+    if failed.iter().any(|(_, e)| matches!(e, Error::Unsettled)) {
+        eprintln!(
+            "The branch that was left had started a key epoch of its own. Start one here with \
+             `clatra fork merge`, then run this again."
+        );
+    }
+    if !last.outsiders.is_empty() {
+        eprintln!(
+            "{} written there by somebody who is no member here: see `clatra fork changes`.",
+            count(last.outsiders.len(), "entry was", "entries were")
+        );
+    }
+    if let Some(unread) = unread_text(&last) {
+        eprintln!("{unread}");
+    }
+    match (done, failed.len()) {
+        (0, 0) if chosen.is_empty() => eprintln!("Nothing is left to take over."),
+        (0, 0) => {
+            let mut failure = Failure::new(
+                "nothing written in a branch that was left is at these paths; see `fork changes`",
+            );
+            failure.set_code(NOT_FOUND);
+            return Err(failure);
+        }
+        (done, 0) => eprintln!("Took over {}.", count(done, "entry", "entries")),
+        (done, failed) => {
+            return Err(Failure::new(format!(
+                "took over {}, {} not",
+                count(done, "entry", "entries"),
+                count(failed, "entry was", "entries were")
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn clean(storage: &mut Open, yes: bool) -> Result<(), Failure> {
+    if storage.fork().is_some() {
+        return Err(Failure::new(
+            "a fork waits for a choice: `clatra fork choose` first. Nothing was deleted",
+        ));
+    }
+    let old = storage.old_entries()?;
+    let mut blocks = Vec::new();
+    if !old.other_branch.is_empty() {
+        blocks.push(format!(
+            "{} written there not taken over (`clatra fork adopt`)",
+            count(old.other_branch.len(), "entry", "entries")
+        ));
+    }
+    if !old.outsiders.is_empty() {
+        blocks.push(format!(
+            "{} written there by somebody who is no member here (`clatra fork changes`)",
+            count(old.outsiders.len(), "entry", "entries")
+        ));
+    }
+    if old.unread > 0 {
+        blocks.push(format!(
+            "{} that could not be looked into, so what is in them is not known (`clatra check`)",
+            count(old.unread, "entry", "entries")
+        ));
+    }
+    if !blocks.is_empty() {
+        return Err(Failure::new(format!(
+            "the branches that were left are kept, because of {}. Nothing was deleted",
+            blocks.join("; ")
+        )));
+    }
+    let open = storage.open_changes().map_err(left_damaged)?;
+    let undecided = open.additions.len() + open.removals.len();
+    if undecided > 0 {
+        eprintln!(
+            "{} of access made there not carried over. Afterwards nothing shows them any more: \
+             see `clatra fork changes` first.",
+            count(undecided, "change", "changes")
+        );
+    }
+    eprintln!(
+        "This deletes the versions of the configuration of the branches that were left. A \
+         device that is still on such a branch cannot open the storage afterwards: ask whether \
+         every device has chosen."
+    );
+    agreed(yes, "Type yes to delete them:", "nothing was deleted")?;
+    match storage.remove_left_branches() {
+        Err(Error::NotEmpty) => Err(Failure::new(
+            "something written in a branch that was left has arrived meanwhile; nothing was \
+             deleted. See `clatra fork changes`",
+        )),
+        Err(e) => Err(e.into()),
+        Ok(0) => {
+            eprintln!("There was nothing to delete.");
+            Ok(())
+        }
+        Ok(n) => {
+            eprintln!("Deleted {}.", count(n, "version", "versions"));
+            Ok(())
+        }
+    }
+}
+
+/// A file up to this size is written anew in one step, through the journal
+/// of this device. A larger one would need that much room there.
+const PART: u64 = 64 << 20;
+
+fn megabytes(bytes: u64) -> String {
+    match bytes {
+        0..1_048_576 => format!("{} KiB", bytes.div_ceil(1024)),
+        _ => format!("{} MiB", bytes.div_ceil(1_048_576)),
+    }
+}
+
+/// What a command says about entries under the keys of earlier epochs, if
+/// there are any.
+pub fn past_text(old: &OldEntries) -> Option<String> {
+    (!old.past.is_empty()).then(|| {
+        format!(
+            "{} ({}) under keys of earlier epochs, which former members know: `clatra reencrypt`",
+            count(old.past.len(), "entry is", "entries are"),
+            megabytes(old.bytes)
+        )
+    })
+}
+
+/// After somebody was removed: what they can still read if they get at the
+/// folder.
+pub fn tell_past(storage: &mut Open) -> Result<(), Failure> {
+    let old = storage.old_entries()?;
+    if let Some(past) = past_text(&old) {
+        eprintln!(
+            "{past}. Whoever was removed could read these as a member and may have kept them; \
+             re-encrypting helps if they did not and can still get at the folder."
+        );
+    }
+    if let Some(unread) = unread_text(&old) {
+        eprintln!("{unread}");
+    }
+    Ok(())
+}
+
+pub fn reencrypt(storage: &mut Open, path: Option<&str>) -> Result<(), Failure> {
+    let chosen: Vec<String> = path.map(str::to_owned).into_iter().collect();
+    // A mistyped path must not look like nothing to do.
+    if let Some(path) = path
+        && !path.trim_matches('/').is_empty()
+    {
+        let (dir, name) = parent(storage, path)?;
+        storage.get(&dir, &name)?;
+    }
+    let old = storage.old_entries()?;
+    let paths = Paths::of(storage)?;
+    let is_chosen = |(dir, item): &&(Dir, Item)| paths.is_chosen(dir, &item.name, &chosen);
+    let todo: Vec<_> = old.past.iter().filter(is_chosen).collect();
+    let size = |item: &Item| match item.meta {
+        EntryMeta::File { size, .. } => size,
+        _ => 0,
+    };
+    let total: u64 = todo.iter().map(|(_, item)| size(item)).sum();
+    if todo.is_empty() {
+        eprintln!("Nothing here is under keys of an earlier epoch.");
+    } else {
+        eprintln!(
+            "{} to encrypt again, {}. It can be interrupted and repeated: what is done is not \
+             done twice.",
+            count(todo.len(), "entry", "entries"),
+            megabytes(total)
+        );
+    }
+    let (mut done, mut bytes, mut failed) = (0usize, 0u64, 0usize);
+    for (number, (dir, item)) in todo.iter().enumerate() {
+        let shown = paths.shown(dir, &item.name);
+        // An upload that was interrupted is not worth keeping twice.
+        if item.name.starts_with(UNFINISHED) {
+            eprintln!("! {shown}: an interrupted upload, left as it is; rm removes it");
+            continue;
+        }
+        eprintln!(
+            "[{}/{}] {shown}  ({} of {} done)",
+            number + 1,
+            todo.len(),
+            megabytes(bytes),
+            megabytes(total)
+        );
+        let result = match size(item) > PART {
+            true => in_parts(storage, dir, item),
+            false => storage.reencrypt(dir, item, u64::MAX).map(|_| ()),
+        };
+        match result {
+            Ok(()) => {
+                done += 1;
+                bytes += size(item);
+            }
+            Err(Error::Storage(clatra_storage::Error::Changed)) => {
+                failed += 1;
+                eprintln!(
+                    "! {shown}: changed meanwhile, on this or another device; left for the next run"
+                );
+            }
+            Err(e) => {
+                failed += 1;
+                eprintln!("! {shown}: {e}");
+            }
+        }
+    }
+    if done > 0 {
+        eprintln!(
+            "Encrypted {} again under the keys of epoch {}.",
+            count(done, "entry", "entries"),
+            storage.config().epoch
+        );
+    }
+    if !old.other_branch.is_empty() {
+        eprintln!(
+            "{} written in a branch that was left: see `clatra fork changes`.",
+            count(old.other_branch.len(), "entry was", "entries were")
+        );
+    }
+    if let Some(unread) = unread_text(&old) {
+        eprintln!("{unread}");
+    }
+    match failed {
+        0 => Ok(()),
+        failed => Err(Failure::new(format!(
+            "{} not encrypted again; run it once more",
+            count(failed, "entry was", "entries were")
+        ))),
+    }
+}
+
+/// Copies a large file under the current keys to a hidden name, part by
+/// part, and puts it in the place of the old one only when it is whole: as
+/// `put` stores one. An interruption leaves the old file as it was.
+fn in_parts(storage: &mut Open, dir: &Dir, item: &Item) -> Result<(), Error> {
+    let EntryMeta::File { size, mtime_ms } = item.meta else {
+        return Err(Error::NotAFile);
+    };
+    let hidden = format!(
+        "{UNFINISHED}{}",
+        HEXLOWER.encode(Secret::<8>::random().expose())
+    );
+    let copied = copy(storage, dir, item, &hidden, size, mtime_ms);
+    let replaced = copied.and_then(|new| {
+        // Not over something that another device has written meanwhile.
+        let now = storage.get(dir, &item.name)?;
+        if now.version() != item.version() || now.disk_name() != item.disk_name() {
+            return Err(clatra_storage::Error::Changed.into());
+        }
+        storage.rename(dir, &new, dir, &item.name, mtime_ms)
+    });
+    if replaced.is_err()
+        && let Ok(left) = storage.get(dir, &hidden)
+    {
+        let _ = storage.remove(dir, &left);
+    }
+    replaced.map(|_| ())
+}
+
+fn copy(
+    storage: &mut Open,
+    dir: &Dir,
+    item: &Item,
+    hidden: &str,
+    size: u64,
+    mtime_ms: i64,
+) -> Result<Item, Error> {
+    let content = storage.open_file(item)?;
+    let mut edit = storage.create_file(dir, hidden)?;
+    let mut offset = 0;
+    loop {
+        let end = size.min(offset + PART);
+        while offset < end {
+            let len = usize::try_from(end - offset).map_or(CHUNK, |left| left.min(CHUNK));
+            let chunk = Zeroizing::new(storage.read(&content, offset, len)?);
+            if chunk.is_empty() {
+                return Err(Error::Format(clatra_core::types::FormatError::Truncated));
+            }
+            storage.write(&mut edit, offset, &chunk)?;
+            offset += chunk.len() as u64;
+        }
+        let new = storage.commit(&mut edit, mtime_ms, u64::MAX)?;
+        if offset >= size {
+            return Ok(new);
+        }
+        eprintln!("    {} of {}", megabytes(offset), megabytes(size));
+    }
+}

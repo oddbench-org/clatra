@@ -346,7 +346,8 @@ pub fn report(storage: &mut Open) {
     }
     if storage.fork().is_some() {
         eprintln!(
-            "warning: two members changed the access at the same time; a human has to choose which change to keep"
+            "warning: two members changed the access at the same time; a human has to choose \
+             which change to keep: see `clatra fork show`"
         );
     }
     if storage.is_behind() {

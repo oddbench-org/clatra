@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     failure::Failure,
+    fork,
     names::escape,
     place,
     secret::{self, Source},
@@ -184,6 +185,27 @@ pub fn status(storage: &mut Open) -> Result<(), Failure> {
             true => println!("  {print}  (you)"),
             false => println!("  {print}"),
         }
+    }
+    if let Some(fork) = storage.fork() {
+        println!(
+            "fork     {} branches wait for a choice: clatra fork show",
+            fork.branches.len()
+        );
+    }
+    // The whole tree is read for this: nothing else knows what is old.
+    let old = storage.old_entries()?;
+    if let Some(past) = fork::past_text(&old) {
+        println!("old keys {past}");
+    }
+    let left = old.other_branch.len() + old.outsiders.len();
+    if left > 0 {
+        println!("left     {left} written in a branch that was left: clatra fork changes");
+    }
+    if old.unread > 0 {
+        println!(
+            "unread   {} could not be looked into: clatra check",
+            old.unread
+        );
     }
     Ok(())
 }

@@ -16,6 +16,7 @@ use data_encoding::HEXLOWER;
 use crate::{
     commands::{parent, print_recovery, show_recovery, why_text},
     failure::{Failure, NOT_FOUND},
+    fork,
     keys::{self, KeyStore},
     names::escape,
     place,
@@ -276,7 +277,8 @@ pub fn revoke(storage: &mut Open, fingerprints: &[String], yes: bool) -> Result<
     }
     storage.revoke(&ids)?;
     eprintln!("Revoked {}.", count(ids.len(), "member"));
-    sign_known(storage)
+    sign_known(storage)?;
+    fork::tell_past(storage)
 }
 
 fn count(n: usize, what: &str) -> String {
@@ -289,7 +291,7 @@ fn count(n: usize, what: &str) -> String {
 /// Signs again what this device knew before a revocation, and lists what a
 /// human has to look at. It can be repeated: what is signed is not found
 /// again.
-fn sign_known(storage: &mut Open) -> Result<(), Failure> {
+pub fn sign_known(storage: &mut Open) -> Result<(), Failure> {
     let mut signed = 0;
     let mut left = Vec::new();
     let mut open = vec![(storage.root(), String::new())];
@@ -673,5 +675,6 @@ pub fn replace(
         "Whoever knew the old password could also have added members: look at `members list` \
          and revoke whom you do not know. What they could read before they may have kept."
     );
-    sign_known(storage)
+    sign_known(storage)?;
+    fork::tell_past(storage)
 }
