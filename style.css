@@ -139,3 +139,10 @@ footer p { margin: 0 0 0.6rem; max-width: 44rem; }
 @media (prefers-reduced-motion: no-preference) {
   .views code.turning { color: var(--signal); }
 }
+
+.donate p { max-width: var(--measure); margin: 0 0 1rem; }
+.donate dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 1.5rem; margin: 1.5rem 0 0; }
+.donate dt { font-weight: 700; margin-bottom: 0.5rem; }
+.donate dd { margin: 0; display: flex; flex-direction: column; gap: 0.6rem; }
+.donate img { background: #fff; border: 1px solid var(--grille); }
+.donate code { overflow-wrap: anywhere; user-select: all; font-size: 0.85rem; }

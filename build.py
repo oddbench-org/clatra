@@ -39,6 +39,9 @@ T = {
   road_note='To hear about the first release, watch the repository on GitHub.',
   footer_licence='Open source. The format and storage libraries are licensed under Apache-2.0, the apps under GPL-3.0.',
   footer_name='<i lang="la">Clatra</i> is Latin for “lattice”: the post-quantum algorithms it uses for sharing are built on lattices.',
+  donate='Support the project',
+  donate_text='Clatra has no ads and no tracking. If you would like to help it along, you can donate. Compare an address with the one in the README on GitHub before sending.',
+  donate_eth='USDT or USDC, ERC-20 on Ethereum only',
   trademarks='Dropbox, iCloud Drive, OneDrive, Google Drive, Nextcloud and Syncthing are trademarks of their owners. Clatra is not affiliated with them.',
   lang_label='Language',
  ),
@@ -74,6 +77,9 @@ T = {
   road_note='Чтобы узнать о первом выпуске, следите за репозиторием на GitHub.',
   footer_licence='Открытый код. Библиотеки формата и хранилища распространяются по лицензии Apache-2.0, приложения — по GPL-3.0.',
   footer_name='<i lang="la">Clatra</i> с латыни значит «решётка»: постквантовые алгоритмы, которыми она пользуется для общего доступа, построены на решётках.',
+  donate='Поддержать проект',
+  donate_text='В Clatra нет рекламы и слежки. Если хотите помочь проекту, можно отправить донат. Перед отправкой сверьте адрес с указанным в README на GitHub.',
+  donate_eth='USDT или USDC, ERC-20, только сеть Ethereum',
   trademarks='Dropbox, iCloud Drive, OneDrive, Google Диск, Яндекс Диск, Nextcloud и Syncthing — товарные знаки их владельцев. Clatra с ними не связана.',
   lang_label='Язык',
  ),
@@ -96,6 +102,11 @@ def page(lang):
     crypto = '\n'.join(f'          <tr><th scope="row">{e(a)}</th><td>{e(b)}</td></tr>' for a, b in t['crypto_rows'])
     limits = '\n'.join(f'        <li>{e(x)}</li>' for x in t['limit_items'])
     now = ' class="now"'
+    # The QR files were made once with the `qrcode` package (SVG path, error correction M).
+    wallets = [(t['donate_eth'], '0x0112Ae671493cA16DBE21B71FC9f3Eb173D786f2', 'qr-eth.svg'),
+               ('Bitcoin', 'bc1qedjx3xmrk6qmv8jvqz473asnx0g3amkct2gshd', 'qr-btc.svg'),
+               ('Monero', '894pA3Ddjd3jbrxsqszxiCWi2a4KBPuNs6UDYqfmKcmodDQEJJLGCbKABphz6fHXxaApfVAgekX3N9GKnF3rN7eGTv1RrcM', 'qr-xmr.svg')]
+    donate = '\n'.join(f'        <div><dt>{e(n)}</dt><dd><img src="{up}{q}" width="132" height="132" alt="QR"><code>{a}</code></dd></div>' for n, a, q in wallets)
     road = '\n'.join(f'        <li{now if i < 2 else ""}><span>{e(a)}</span> <em>{e(b)}</em></li>' for i, (a, b) in enumerate(t['road_items']))
     ld = {
         "@context": "https://schema.org", "@type": "SoftwareApplication",
@@ -185,6 +196,14 @@ def page(lang):
 {road}
       </ol>
       <p><a href="{REPO}">{e(t['road_note'])}</a></p>
+    </section>
+    <section class="donate" aria-labelledby="donate">
+      <h2 id="donate">{e(t['donate'])}</h2>
+      <p>{e(t['donate_text'])}</p>
+      <p><a href="https://ko-fi.com/W7W51Y1N6Q">Ko-fi</a></p>
+      <dl>
+{donate}
+      </dl>
     </section>
   </main>
   <footer>
