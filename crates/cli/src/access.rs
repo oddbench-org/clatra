@@ -1,0 +1,489 @@
+//! Who opens the storage and how: the members, and the password, recovery
+//! key and keys of the person at this device.
+
+use clap::{Args, Subcommand};
+use clatra_core::{
+    config::Member,
+    fingerprint::{fingerprint_bytes, fingerprint_groups, fingerprint_link, fingerprint_words},
+    slots::{Argon2Params, Slot, SlotPayload, seal_password_slot, seal_recovery_slot},
+    types::{FormatError, Secret, Suite},
+};
+use clatra_vfs::{Dir, Error, Problem, Why};
+use data_encoding::HEXLOWER;
+
+use crate::{
+    commands::{parent, print_recovery, show_recovery, why_text},
+    failure::{Failure, NOT_FOUND},
+    names::escape,
+    secret::{self, NewSource},
+    session::{Open, Opening, parse_signer},
+};
+
+#[derive(Subcommand)]
+pub enum Members {
+    /// Lists who can open the storage, by the fingerprints of their keys.
+    List {
+        #[command(flatten)]
+        open: Opening,
+        /// One object for scripts instead of lines for humans.
+        #[arg(long)]
+        json: bool,
+        /// Also each fingerprint as fifteen words, to read aloud.
+        #[arg(long)]
+        words: bool,
+    },
+    /// Takes access away from members. What they could read before they may
+    /// have kept.
+    Revoke {
+        #[command(flatten)]
+        open: Opening,
+        /// Fingerprints as `members list` shows them: the link, the words
+        /// or the groups, each in quotes.
+        #[arg(required = true, value_name = "FINGERPRINT")]
+        fingerprints: Vec<String>,
+        /// Do not ask before it is done.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum RecoveryKey {
+    /// Makes a recovery key, in place of the one there is. It is shown
+    /// once, at the terminal; without one it is the output.
+    New {
+        #[command(flatten)]
+        open: Opening,
+    },
+    /// Removes the recovery key: a forgotten password then loses
+    /// everything.
+    Remove {
+        #[command(flatten)]
+        open: Opening,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum Identity {
+    /// Makes new keys for you and revokes your old ones, if somebody may
+    /// know your password or recovery key. It takes a new password; your
+    /// other devices have to be opened with it afterwards.
+    Replace(Replace),
+}
+
+#[derive(Args)]
+pub struct Password {
+    #[command(flatten)]
+    pub open: Opening,
+    #[command(flatten)]
+    new: NewSource,
+    #[command(flatten)]
+    cost: Cost,
+}
+
+#[derive(Args)]
+pub struct Replace {
+    #[command(flatten)]
+    pub open: Opening,
+    #[command(flatten)]
+    new: NewSource,
+    #[command(flatten)]
+    cost: Cost,
+    /// Make a recovery key too. The default if there is one now.
+    #[arg(long, conflicts_with = "no_recovery_key")]
+    recovery_key: bool,
+    /// Make no recovery key. The one there is stops working in any case.
+    #[arg(long)]
+    no_recovery_key: bool,
+}
+
+/// What a try of the new password costs. As it is now, if left out.
+#[derive(Args)]
+struct Cost {
+    /// Memory for each try of the new password, in MiB.
+    #[arg(long, value_name = "MIB")]
+    argon_memory: Option<u32>,
+    /// Passes over that memory.
+    #[arg(long, value_name = "N")]
+    argon_passes: Option<u32>,
+}
+
+impl Cost {
+    /// With a salt of its own: the same password must not give the same key.
+    fn params(&self, slots: &[Slot]) -> Result<Argon2Params, Failure> {
+        let now = slots.iter().find_map(|slot| match slot {
+            Slot::Password { params, .. } => Some((params.m_kib, params.t)),
+            _ => None,
+        });
+        let (m_kib, t) = now.unwrap_or((256 * 1024, 3));
+        let params = Argon2Params {
+            m_kib: self
+                .argon_memory
+                .map_or(m_kib, |mib| mib.saturating_mul(1024)),
+            t: self.argon_passes.unwrap_or(t),
+            p: 1,
+            salt: *Secret::<16>::random().expose(),
+        };
+        params.validate().map_err(|e| {
+            Failure::new(format!(
+                "{e:?}: memory is {} to {} MiB, passes {} to {}",
+                Argon2Params::MIN_M_KIB / 1024,
+                Argon2Params::MAX_M_KIB / 1024,
+                Argon2Params::MIN_T,
+                Argon2Params::MAX_T
+            ))
+        })?;
+        Ok(params)
+    }
+}
+
+fn prints(member: &Member) -> [u8; 20] {
+    fingerprint_bytes(&member.kem_public, &member.verifying_key)
+}
+
+fn slot_kind(slot: &Slot) -> &'static str {
+    match slot {
+        Slot::Password { .. } => "password",
+        Slot::Recovery { .. } => "recovery key",
+        Slot::Keyfile { .. } => "key file",
+        Slot::Recipient { .. } => "keys on a device",
+    }
+}
+
+fn suite(storage: &Open) -> Result<Suite, Failure> {
+    Ok(Suite::from_id(storage.config().suite_id)?)
+}
+
+pub fn list(storage: &Open, json: bool, words: bool) -> Result<(), Failure> {
+    let config = storage.config();
+    let me = storage.own_id();
+    if json {
+        // Nothing here needs escaping: digits, letters and spaces of ASCII.
+        let members: Vec<String> = config
+            .members
+            .iter()
+            .map(|member| {
+                let print = prints(member);
+                let kinds: Vec<_> = member.slots.iter().map(slot_kind).collect();
+                format!(
+                    "{{\"fingerprint\":\"{}\",\"link\":\"{}\",\"words\":\"{}\",\"you\":{},\
+                     \"opens_with\":[{}]}}",
+                    fingerprint_groups(&print),
+                    fingerprint_link(&print),
+                    fingerprint_words(&print),
+                    member.id() == me,
+                    kinds
+                        .iter()
+                        .map(|k| format!("\"{k}\""))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            })
+            .collect();
+        println!(
+            "{{\"storage\":\"{}\",\"members\":[{}]}}",
+            HEXLOWER.encode(&config.vault_id),
+            members.join(",")
+        );
+        return Ok(());
+    }
+    for member in &config.members {
+        let print = prints(member);
+        let you = if member.id() == me { "  (you)" } else { "" };
+        println!("{}{you}", fingerprint_groups(&print));
+        if words {
+            println!("  words       {}", fingerprint_words(&print));
+        }
+        println!("  link        {}", fingerprint_link(&print));
+        let kinds: Vec<_> = member.slots.iter().map(slot_kind).collect();
+        println!("  opens with  {}", kinds.join(", "));
+    }
+    Ok(())
+}
+
+pub fn revoke(storage: &mut Open, fingerprints: &[String], yes: bool) -> Result<(), Failure> {
+    let me = storage.own_id();
+    let mut ids = Vec::new();
+    for text in fingerprints {
+        let print = parse_signer(text)?;
+        let member = storage.config().members.iter().find(|m| prints(m) == print);
+        let Some(member) = member else {
+            let mut failure = Failure::new(format!(
+                "{} is no member; see `members list`",
+                fingerprint_groups(&print)
+            ));
+            failure.set_code(NOT_FOUND);
+            return Err(failure);
+        };
+        if member.id() == me {
+            return Err(Failure::new(
+                "that is you. To shut out somebody who knows your password, use `identity replace`",
+            ));
+        }
+        ids.push(member.id());
+    }
+    eprintln!(
+        "Revoking takes away the access to what is written from now on.\n\
+         - Whatever they could read until now they may have kept, and a copy of the folder \
+         from before still opens for them.\n\
+         - They still see the names and sizes the provider sees, not the names of files.\n\
+         - Every other member has to receive this change: until a device has it, it goes on \
+         writing for them too.\n\
+         - Files they made are signed again by you now, as far as this device knew them."
+    );
+    if !yes {
+        match secret::ask("Type yes to revoke:")? {
+            Some(typed) if typed.eq_ignore_ascii_case("yes") => {}
+            Some(_) => return Err(Failure::new("nothing was revoked")),
+            None => {
+                return Err(Failure::new(
+                    "no terminal to ask: repeat with --yes if this is what you want",
+                ));
+            }
+        }
+    }
+    storage.revoke(&ids)?;
+    eprintln!("Revoked {}.", count(ids.len(), "member"));
+    sign_known(storage)
+}
+
+fn count(n: usize, what: &str) -> String {
+    match n {
+        1 => format!("1 {what}"),
+        n => format!("{n} {what}s"),
+    }
+}
+
+/// Signs again what this device knew before a revocation, and lists what a
+/// human has to look at. It can be repeated: what is signed is not found
+/// again.
+fn sign_known(storage: &mut Open) -> Result<(), Failure> {
+    let mut signed = 0;
+    let mut left = Vec::new();
+    let mut open = vec![(storage.root(), String::new())];
+    while let Some((dir, path)) = open.pop() {
+        let mut listing = storage.list(&dir)?;
+        let before = signed;
+        for problem in &listing.problems {
+            match problem.why {
+                Why::FormerMember { is_known: true } => {
+                    storage.sign_again(&dir, problem)?;
+                    signed += 1;
+                }
+                Why::FormerMember { is_known: false } => {
+                    left.push(format!("{path}{}", escape(shown_name(problem))));
+                }
+                _ => {}
+            }
+        }
+        if signed != before {
+            listing = storage.list(&dir)?;
+        }
+        for item in &listing.items {
+            match storage.enter(&dir, item) {
+                Ok(inner) => open.push((inner, format!("{path}{}/", escape(&item.name)))),
+                Err(Error::NotADirectory) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    match signed {
+        0 => {}
+        1 => eprintln!("Signed 1 entry again."),
+        n => eprintln!("Signed {n} entries again."),
+    }
+    if !left.is_empty() {
+        left.sort();
+        eprintln!(
+            "These are signed by a former member, and this device has not seen them before the \
+             revocation. A former member can still make such files, so look at each: is it what \
+             you expect there? Then accept it with `sign-again --confirm PATH`, or delete it \
+             with `rm`. What is inside such a directory is not listed yet."
+        );
+        for path in &left {
+            println!("{path}");
+        }
+    }
+    Ok(())
+}
+
+fn shown_name(problem: &Problem) -> &str {
+    problem.name.as_deref().unwrap_or(&problem.disk_name)
+}
+
+pub fn sign_again(storage: &mut Open, confirm: &[String]) -> Result<(), Failure> {
+    for path in confirm {
+        let (dir, name) = parent(storage, path)?;
+        confirm_one(storage, &dir, &name).map_err(|failure| failure.about(path))?;
+    }
+    sign_known(storage)
+}
+
+fn confirm_one(storage: &mut Open, dir: &Dir, name: &str) -> Result<(), Failure> {
+    let listing = storage.list(dir)?;
+    let is_it = |p: &&Problem| p.name.as_deref() == Some(name) || p.disk_name == name;
+    let Some(problem) = listing.problems.iter().find(is_it) else {
+        let mut failure = Failure::new(match listing.items.iter().any(|i| i.name == name) {
+            true => "nothing to sign again: it opens as it is",
+            false => "there is no such entry",
+        });
+        failure.set_code(NOT_FOUND);
+        return Err(failure);
+    };
+    match problem.why {
+        Why::FormerMember { .. } => Ok(storage.sign_again(dir, problem)?),
+        _ => Err(Failure::new(format!(
+            "not signed by a former member: {}",
+            why_text(&problem.why)
+        ))),
+    }
+}
+
+/// The slots of this person without those of one kind, to give back with a
+/// new one: replacing takes all of them.
+fn kept(storage: &Open, is_replaced: fn(&Slot) -> bool) -> Vec<Slot> {
+    let slots = storage.own_slots().iter();
+    slots.filter(|slot| !is_replaced(slot)).cloned().collect()
+}
+
+fn is_password(slot: &Slot) -> bool {
+    matches!(slot, Slot::Password { .. })
+}
+
+fn is_recovery(slot: &Slot) -> bool {
+    matches!(slot, Slot::Recovery { .. })
+}
+
+const OLD_VERSIONS: &str = "still opens the versions of the storage from before. Whoever has it \
+     and a copy of the folder from then, or can put old files back, reads what was there then. \
+     If somebody may know it, use `identity replace`.";
+
+pub fn password(storage: &mut Open, args: &Password) -> Result<(), Failure> {
+    let params = args.cost.params(storage.own_slots())?;
+    let new = args.new.password(&args.open.source)?;
+    let suite = suite(storage)?;
+    let mut slots = kept(storage, is_password);
+    storage.replace_slots(|me| {
+        slots.push(seal_password_slot(suite, &new, None, params, me)?);
+        Ok(slots)
+    })?;
+    eprintln!("The password is changed. A recovery key works as before.");
+    eprintln!("The old password {OLD_VERSIONS}");
+    Ok(())
+}
+
+/// A new recovery key, shown before it is in use if there is a terminal:
+/// then the human has it whatever happens afterwards.
+fn new_recovery(interactive: bool) -> Result<Secret<32>, Failure> {
+    let key = Secret::<32>::random();
+    if interactive {
+        show_recovery(&key)?;
+    }
+    Ok(key)
+}
+
+const KEY_LOST: &str = "the recovery key is in place, but could not be written anywhere. Make \
+     another one with `recovery-key new`";
+
+pub fn recovery_new(storage: &mut Open, open: &Opening) -> Result<(), Failure> {
+    let interactive = open.source.is_interactive();
+    let had_one = storage.own_slots().iter().any(is_recovery);
+    let key = new_recovery(interactive)?;
+    let suite = suite(storage)?;
+    let mut slots = kept(storage, is_recovery);
+    storage.replace_slots(|me| {
+        slots.push(seal_recovery_slot(suite, &key, me));
+        Ok(slots)
+    })?;
+    eprintln!("The recovery key is in place.");
+    if had_one {
+        eprintln!("The old recovery key {OLD_VERSIONS}");
+    }
+    // Only now: a key that opens nothing would be kept for nothing.
+    if !interactive {
+        print_recovery(&key, KEY_LOST)?;
+    }
+    Ok(())
+}
+
+pub fn recovery_remove(storage: &mut Open) -> Result<(), Failure> {
+    if !storage.own_slots().iter().any(is_recovery) {
+        return Err(Failure::new("there is no recovery key"));
+    }
+    let slots = kept(storage, is_recovery);
+    if slots.is_empty() {
+        return Err(Failure::new(
+            "nothing else opens the storage for you: set a password first, with `password`",
+        ));
+    }
+    storage.replace_slots(|_| Ok(slots))?;
+    eprintln!("The recovery key is removed. A forgotten password now loses everything.");
+    eprintln!("The old recovery key {OLD_VERSIONS}");
+    Ok(())
+}
+
+pub fn replace(storage: &mut Open, args: &Replace) -> Result<(), Failure> {
+    let interactive = args.open.source.is_interactive();
+    let with_recovery = match (args.recovery_key, args.no_recovery_key) {
+        (true, _) => true,
+        (_, true) => false,
+        _ => storage.own_slots().iter().any(is_recovery),
+    };
+    let params = args.cost.params(storage.own_slots())?;
+    let new = args.new.password(&args.open.source)?;
+    let recovery = match with_recovery {
+        true => Some(new_recovery(interactive)?),
+        false => None,
+    };
+    let suite = suite(storage)?;
+    let old = storage.own_id();
+    let print_of = |storage: &Open, id: [u8; 32]| {
+        let member = storage.config().members.iter().find(|m| m.id() == id);
+        member.map(|m| fingerprint_groups(&prints(m)))
+    };
+    let old_print = print_of(storage, old).unwrap_or_default();
+    let slots = |me: &SlotPayload| -> Result<Vec<Slot>, FormatError> {
+        let mut slots = vec![seal_password_slot(suite, &new, None, params, me)?];
+        if let Some(key) = &recovery {
+            slots.push(seal_recovery_slot(suite, key, me));
+        }
+        Ok(slots)
+    };
+    let replaced = storage.replace_identity(slots);
+    let is_new = storage.own_id() != old;
+    if is_new {
+        let new_print = print_of(storage, storage.own_id()).unwrap_or_default();
+        eprintln!("Your keys are new. Your fingerprint is now\n  {new_print}");
+        // The first version with the new keys is signed with the old ones,
+        // and that is where a device without a state begins.
+        eprintln!(
+            "Only the new password opens the storage from now on; open it with that on your \
+             other devices too. A device that is new asks who signed the storage: that was \
+             you, with your old fingerprint\n  {old_print}\nTell the other members your new \
+             fingerprint: they see that somebody was added and somebody removed."
+        );
+        // Also if the rest has failed: the new password is in use already.
+        if let Some(key) = &recovery
+            && !interactive
+        {
+            print_recovery(key, KEY_LOST)?;
+        }
+    }
+    match replaced {
+        Ok(()) => {}
+        Err(e) if is_new => {
+            let failure = Failure::from(e);
+            return Err(Failure::new(format!(
+                "{failure}. Your new keys are in place, but the old ones are not revoked yet: \
+                 open with the new password, look at `members list` and revoke the old \
+                 fingerprint with `members revoke`"
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    eprintln!(
+        "Whoever knew the old password could also have added members: look at `members list` \
+         and revoke whom you do not know. What they could read before they may have kept."
+    );
+    sign_known(storage)
+}

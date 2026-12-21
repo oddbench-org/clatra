@@ -44,6 +44,30 @@ Clatra implements no cryptographic primitives of its own: it uses the [RustCrypt
 
 The command line client is being built; desktop clients are planned.
 
+## Command line
+
+`clatra` works on a storage in a folder given with `--storage DIR`. The password is asked at the terminal, or read with `--password-file` or `--password-fd`; it is never an argument.
+
+| Command | What it does |
+| --- | --- |
+| `create` | Makes a new storage, with a password and a recovery key |
+| `status` | Shows the id of the storage, its version and its members |
+| `ls`, `cat`, `put`, `mkdir`, `rm`, `mv` | Work on single files and directories |
+| `import`, `export` | Copy a directory tree in or out |
+| `check`, `repair` | Look for what is damaged or left behind, and tidy it up |
+| `members list` | Lists who can open the storage, by fingerprint: as groups, as a link, and as words with `--words` |
+| `members revoke FINGERPRINT…` | Takes access away, then signs the files of the revoked member again |
+| `password` | Changes your password and keeps your recovery key |
+| `recovery-key new`, `recovery-key remove` | Makes a new recovery key, or removes it |
+| `identity replace` | Makes new keys for you, if somebody may know your password |
+| `sign-again [--confirm PATH…]` | Finishes a revocation: signs what a former member wrote again, after you have looked at it |
+| `licenses` | Shows the notices of third-party parts |
+
+`clatra help COMMAND` explains each of them. Two things to know:
+
+- A changed password or recovery key does not close old versions: whoever has the old one and an old copy of the folder still reads that copy. `identity replace` and `members revoke` are for the case that somebody else may know a secret.
+- On Unix a password file must not be readable or writable by other users (`chmod 600`). On Windows this is not checked.
+
 ## Building
 
 Clatra needs Rust 1.100 or newer.

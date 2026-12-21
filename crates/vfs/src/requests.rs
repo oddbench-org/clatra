@@ -272,6 +272,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         me.map_or(&[], |me| &me.slots)
     }
 
+    /// The member id of this person.
+    pub fn own_id(&self) -> [u8; 32] {
+        self.me.identity.id()
+    }
+
     /// Whether this person was approved and has not finished joining: the
     /// storage opens only with the identity that is kept on this device.
     pub fn is_joining(&self) -> bool {

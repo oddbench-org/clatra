@@ -20,7 +20,7 @@ impl Place {
         let root = std::env::temp_dir().join(format!("clatra-cli-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("password"), "correct horse\n").unwrap();
+        private(&root.join("password"), "correct horse\n");
         Place { root }
     }
 
@@ -65,6 +65,16 @@ impl Drop for Place {
     }
 }
 
+/// A file with a password, closed to other users as the program asks.
+fn private(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -95,7 +105,7 @@ fn files_go_in_and_come_out_as_they_were() {
 fn wrong_password_is_told_apart() {
     let place = Place::new();
     place.create();
-    fs::write(place.path("wrong"), "battery staple\n").unwrap();
+    private(&place.path("wrong"), "battery staple\n");
     let out = place.run_with(&["ls"], "state", "wrong", b"");
     assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
     let missing = place.run(&["cat", "nothing"]);
@@ -108,7 +118,7 @@ fn recovery_key_opens_on_a_new_device() {
     let key = ok(place.create());
     assert_eq!(key.trim().split(' ').count(), 14);
     ok(place.run_with(&["put", "x"], "state", "password", b"1"));
-    fs::write(place.path("key"), key).unwrap();
+    private(&place.path("key"), &key);
     let out = place.run_with(&["cat", "x", "--recovery"], "other state", "key", b"");
     assert_eq!(ok(out), "1");
     // The state of that device now knows it.

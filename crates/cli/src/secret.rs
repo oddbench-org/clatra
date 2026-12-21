@@ -4,7 +4,7 @@
 use std::{
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use clap::Args;
@@ -22,7 +22,9 @@ const MAX_LEN: u64 = 4096;
 /// Where a password comes from if not from the terminal.
 #[derive(Args, Clone, Default)]
 pub struct Source {
-    /// Read the password from the first line of this file.
+    /// Read the password from the first line of this file. On Unix it must
+    /// not be readable or writable by the group or by others (chmod 600); on
+    /// Windows this is not checked.
     #[arg(long, value_name = "FILE", conflicts_with = "password_fd")]
     pub password_file: Option<PathBuf>,
     /// Read the password from the first line of this open file descriptor.
@@ -38,33 +40,14 @@ impl Source {
 
     /// The password. At the terminal it is asked twice if `confirm`.
     pub fn password(&self, prompt: &str, confirm: bool) -> Result<Zeroizing<String>, Failure> {
-        if let Some(path) = &self.password_file {
-            return first_line(File::open(path)?);
-        }
-        if let Some(fd) = self.password_fd {
-            if fd == 0 {
-                return Err(Failure::new(
-                    "the standard input carries file data: give the password on another descriptor",
-                ));
-            }
-            return first_line(open_fd(fd)?);
-        }
-        if !io::stderr().is_terminal() {
-            return Err(Failure::new(
-                "no terminal to ask for the password: give --password-file or --password-fd",
-            ));
-        }
-        loop {
-            let first = Zeroizing::new(rpassword::prompt_password(format!("{prompt}: "))?);
-            if !confirm {
-                return Ok(first);
-            }
-            let again = Zeroizing::new(rpassword::prompt_password("Once more: ")?);
-            if *first == *again {
-                return Ok(first);
-            }
-            eprintln!("They differ; try again.");
-        }
+        let flags = "--password-file or --password-fd";
+        read(
+            self.password_file.as_deref(),
+            self.password_fd,
+            prompt,
+            confirm,
+            flags,
+        )
     }
 
     /// A recovery key, from the same place as a password would come.
@@ -72,6 +55,96 @@ impl Source {
         let text = self.password("Recovery key", false)?;
         parse_recovery(&text).ok_or_else(|| Failure::new("this is not a recovery key"))
     }
+}
+
+/// Where a new password comes from if not from the terminal.
+#[derive(Args, Clone, Default)]
+pub struct NewSource {
+    /// Read the new password from the first line of this file, which is
+    /// checked as --password-file is.
+    #[arg(long, value_name = "FILE", conflicts_with = "new_password_fd")]
+    pub new_password_file: Option<PathBuf>,
+    /// Read the new password from the first line of this open file
+    /// descriptor, another one than that of --password-fd.
+    #[arg(long, value_name = "N")]
+    pub new_password_fd: Option<u32>,
+}
+
+impl NewSource {
+    /// The new password, asked twice at the terminal. `old` is where the
+    /// present one came from.
+    pub fn password(&self, old: &Source) -> Result<Zeroizing<String>, Failure> {
+        // Whether the second reader goes on where the first one stopped
+        // depends on what is behind the descriptor.
+        if self.new_password_fd.is_some() && self.new_password_fd == old.password_fd {
+            return Err(Failure::new(
+                "give the new password on another descriptor than the present one",
+            ));
+        }
+        let flags = "--new-password-file or --new-password-fd";
+        let (file, fd) = (self.new_password_file.as_deref(), self.new_password_fd);
+        read(file, fd, "New password", true, flags)
+    }
+}
+
+fn read(
+    file: Option<&Path>,
+    fd: Option<u32>,
+    prompt: &str,
+    confirm: bool,
+    flags: &str,
+) -> Result<Zeroizing<String>, Failure> {
+    if let Some(path) = file {
+        return first_line(open_private(path)?);
+    }
+    if let Some(fd) = fd {
+        if fd == 0 {
+            return Err(Failure::new(
+                "the standard input carries file data: give the password on another descriptor",
+            ));
+        }
+        return first_line(open_fd(fd)?);
+    }
+    if !io::stderr().is_terminal() {
+        return Err(Failure::new(format!(
+            "no terminal to ask for the password: give {flags}"
+        )));
+    }
+    loop {
+        let first = Zeroizing::new(rpassword::prompt_password(format!("{prompt}: "))?);
+        if !confirm {
+            return Ok(first);
+        }
+        let again = Zeroizing::new(rpassword::prompt_password("Once more: ")?);
+        if *first == *again {
+            return Ok(first);
+        }
+        eprintln!("They differ; try again.");
+    }
+}
+
+/// Opens a file with a password. Other users of the machine must not be
+/// able to read it, nor to put another password there. The file that was
+/// opened is looked at, not the name, behind which another file can be put
+/// meanwhile. Something that is no regular file, a pipe made by a shell for
+/// example, has no such mode.
+fn open_private(path: &Path) -> Result<File, Failure> {
+    let file = File::open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        if meta.is_file() && meta.mode() & 0o077 != 0 {
+            return Err(Failure::new(format!(
+                "{} can be read or changed by other users of this machine (mode {:03o}). \
+                 Nothing was read from it. Close it to them with: chmod 600 {}",
+                path.display(),
+                meta.mode() & 0o777,
+                path.display()
+            )));
+        }
+    }
+    Ok(file)
 }
 
 #[cfg(unix)]
