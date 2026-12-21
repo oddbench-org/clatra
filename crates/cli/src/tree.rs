@@ -141,6 +141,9 @@ pub fn export(storage: &mut Open, args: &Export) -> Result<(), Failure> {
     }
     fs::create_dir(&args.to)?;
     let mut failed_dirs: Vec<PathBuf> = Vec::new();
+    // Only directories made here: in place of one that failed there can be a
+    // link, also one made by this export where case does not matter.
+    let mut made = std::collections::BTreeSet::new();
     for step in &plan.steps {
         let (Step::Dir(path, _) | Step::File(path, _) | Step::Link(path, _)) = step;
         if failed_dirs.iter().any(|d| path.starts_with(d)) {
@@ -149,7 +152,13 @@ pub fn export(storage: &mut Open, args: &Export) -> Result<(), Failure> {
         }
         let at = |path: &Path| args.to.join(path);
         let result = match step {
-            Step::Dir(path, _) => fs::create_dir(at(path)).map_err(Failure::from),
+            Step::Dir(path, _) => match fs::create_dir(at(path)) {
+                Ok(()) => {
+                    made.insert(path.clone());
+                    Ok(())
+                }
+                Err(e) => Err(e.into()),
+            },
             Step::File(path, item) => export_file(storage, item, &at(path)),
             Step::Link(path, target) => make_link(target, &at(path)),
         };
@@ -168,6 +177,8 @@ pub fn export(storage: &mut Open, args: &Export) -> Result<(), Failure> {
     // Times of directories last: making what is in them changes them.
     for step in plan.steps.iter().rev() {
         if let Step::Dir(path, mtime) = step
+            && made.contains(path)
+            && fs::symlink_metadata(args.to.join(path)).is_ok_and(|m| m.is_dir())
             && let Ok(dir) = File::open(args.to.join(path))
             && let Some(time) = system_time(*mtime)
         {

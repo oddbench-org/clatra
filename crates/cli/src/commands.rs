@@ -125,8 +125,15 @@ pub fn create(state: &Path, args: &Create) -> Result<(), Failure> {
             .and_then(|()| io::stdout().flush())
             .is_err()
         {
-            // The storage is made: the key must not be lost on the way.
-            eprintln!("The output failed. Recovery key:\n{}", *text);
+            // The storage is made, so the key must not be lost; but the error
+            // output is often a log. Only the terminal itself, if there is one.
+            let shown = Zeroizing::new(format!("The output failed. Recovery key:\n{}\n", *text));
+            if !secret::tell(&shown)? {
+                return Err(Failure::new(
+                    "the storage is made, but its recovery key could not be written. \
+                     Delete the folder and make it again, or open it and replace the slots",
+                ));
+            }
         }
     }
     Ok(())

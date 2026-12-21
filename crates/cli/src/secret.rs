@@ -121,12 +121,14 @@ pub fn ask(question: &str) -> Result<Option<String>, Failure> {
 }
 
 /// Writes to the terminal itself, not to an output that may be a file.
-pub fn tell(text: &str) -> Result<(), Failure> {
-    if let Some((_, mut output)) = terminal() {
-        output.write_all(text.as_bytes())?;
-        output.flush()?;
-    }
-    Ok(())
+/// Returns whether there was a terminal.
+pub fn tell(text: &str) -> Result<bool, Failure> {
+    let Some((_, mut output)) = terminal() else {
+        return Ok(false);
+    };
+    output.write_all(text.as_bytes())?;
+    output.flush()?;
+    Ok(true)
 }
 
 #[cfg(unix)]
