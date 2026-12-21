@@ -77,6 +77,8 @@ pub struct State<L> {
     /// The memory to go back to, see [`State::begin_trial`].
     before_trial: Option<EntryMemory>,
     was_cut: bool,
+    /// See [`State::hold`].
+    is_held: bool,
     _lock: Lock,
 }
 
@@ -109,6 +111,7 @@ impl<L: Disk> State<L> {
             new_published: BTreeSet::new(),
             memory,
             before_trial: None,
+            is_held: false,
             was_cut: false,
             _lock: lock,
         })
@@ -145,6 +148,7 @@ impl<L: Disk> State<L> {
             new_published: BTreeSet::new(),
             memory: EntryMemory::restore(changes).map_err(|_| Error::Damaged)?,
             before_trial: None,
+            is_held: false,
             was_cut: records.is_cut,
             _lock: lock,
         })
@@ -243,6 +247,21 @@ impl<L: Disk> State<L> {
         self.is_device_changed = false;
         self.new_published.clear();
         Ok(())
+    }
+
+    /// From now on [`State::save_soon`] waits for the next [`State::save`].
+    /// For many changes in a row whose result is shown only at the end.
+    pub fn hold(&mut self) {
+        self.is_held = true;
+    }
+
+    /// Saves unless saving is held. Only for what may be lost in a crash
+    /// without an alarm afterwards: entries whose versions were reserved.
+    pub fn save_soon(&mut self) -> Result<(), Error> {
+        match self.is_held {
+            true => Ok(()),
+            false => self.save(),
+        }
     }
 
     /// Remembers that this device has made this configuration.

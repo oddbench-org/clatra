@@ -52,7 +52,11 @@ pub struct Export {
 pub fn import(storage: &mut Open, args: &Import) -> Result<(), Failure> {
     let dir = storage.find_dir(&args.to)?;
     let mut failed = 0;
-    import_dir(storage, &args.from, &dir, &mut failed)?;
+    // Saved once at the end, before anything is reported as done.
+    storage.hold_saves();
+    let imported = import_dir(storage, &args.from, &dir, &mut failed);
+    storage.save()?;
+    imported?;
     match failed {
         0 => Ok(()),
         n => Err(Failure::new(format!("{n} entries were not imported"))),
