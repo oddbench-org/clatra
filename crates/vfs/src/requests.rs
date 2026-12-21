@@ -890,10 +890,12 @@ mod tests {
             .iter()
             .map(|f| (&*f.disk_path, f.kind, f.fix()))
             .collect();
-        let expected = [
+        // In the order of their names, and the stem of a request is random.
+        let mut expected = [
             (&*junk, Kind::WrongCase, Fix::None),
             (&*upper, Kind::WrongCase, Fix::Safe),
         ];
+        expected.sort_by_key(|(path, ..)| *path);
         assert_eq!(fixes, expected);
         for finding in &report.findings {
             let _ = a.repair(finding);

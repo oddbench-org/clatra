@@ -8,6 +8,7 @@ mod commands;
 mod failure;
 #[cfg(test)]
 mod flow;
+mod fork;
 mod join;
 mod keys;
 mod names;
@@ -46,6 +47,11 @@ enum Command {
     Status {
         #[command(flatten)]
         open: Opening,
+        /// Also count what is under keys of an earlier epoch and what was
+        /// written in a branch that was left. Every directory is read for
+        /// that, which takes a while on a large storage.
+        #[arg(long)]
+        full: bool,
     },
     /// Lists a directory of the storage.
     Ls {
@@ -165,6 +171,21 @@ enum Command {
         #[arg(long, value_name = "PATH", num_args = 1..)]
         confirm: Vec<String>,
     },
+    /// When two members changed the access at the same time: look at the
+    /// branches, choose one, and take over what was done in the other.
+    Fork {
+        #[command(subcommand)]
+        command: fork::Fork,
+    },
+    /// Encrypts again what is still under the keys of an earlier epoch,
+    /// which a former member knows: everything, or only a path and what is
+    /// below it. It can be interrupted and repeated.
+    Reencrypt {
+        #[command(flatten)]
+        open: Opening,
+        /// Path inside the storage.
+        path: Option<String>,
+    },
     /// Copies a local directory tree into the storage.
     Import(tree::Import),
     /// Copies a directory tree of the storage to a new local directory.
@@ -193,7 +214,7 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
     match cli.command {
         Command::Licenses => unreachable!("handled above"),
         Command::Create(args) => commands::create(&state, &args),
-        Command::Status { open } => commands::status(&mut open.storage(&state, keys)?),
+        Command::Status { open, full } => commands::status(&mut open.storage(&state, keys)?, full),
         Command::Ls { open, path, null } => {
             commands::ls(&mut open.storage(&state, keys)?, &path, null)
         }
@@ -272,6 +293,45 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
         },
         Command::SignAgain { open, confirm } => {
             access::sign_again(&mut open.storage(&state, keys)?, &confirm)
+        }
+        Command::Fork { command } => match command {
+            fork::Fork::Show { open, json } => fork::show(&open.storage(&state, keys)?, json),
+            fork::Fork::Changes { open, branch, json } => {
+                fork::changes(&mut open.storage(&state, keys)?, branch.as_deref(), json)
+            }
+            // What decides about the access of others is never done with
+            // remembered keys, and neither is what rewrites the storage.
+            fork::Fork::Choose { open, branch, yes } => {
+                let consent = fork::Consent::of(&open, yes);
+                fork::choose(&mut open.storage_by_secret(&state)?, &branch, consent)
+            }
+            fork::Fork::Merge {
+                open,
+                remove,
+                admit,
+                admit_disputed,
+                yes,
+            } => {
+                let consent = fork::Consent::of(&open, yes);
+                let storage = &mut open.storage_by_secret(&state)?;
+                fork::merge(storage, &remove, &admit, admit_disputed, consent)
+            }
+            fork::Fork::Adopt {
+                open,
+                paths,
+                although_removed,
+            } => fork::adopt(
+                &mut open.storage_by_secret(&state)?,
+                &paths,
+                although_removed,
+            ),
+            fork::Fork::Clean { open, yes } => {
+                let consent = fork::Consent::of(&open, yes);
+                fork::clean(&mut open.storage_by_secret(&state)?, consent)
+            }
+        },
+        Command::Reencrypt { open, path } => {
+            fork::reencrypt(&mut open.storage_by_secret(&state)?, path.as_deref())
         }
         Command::Import(args) => tree::import(&mut args.open.storage(&state, keys)?, &args),
         Command::Export(args) => tree::export(&mut args.open.storage(&state, keys)?, &args),

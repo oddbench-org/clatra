@@ -51,7 +51,7 @@ The command line client is being built; desktop clients are planned.
 | Command | What it does |
 | --- | --- |
 | `create` | Makes a new storage, with a password and a recovery key |
-| `status` | Shows the id of the storage, its version and its members |
+| `status [--full]` | Shows the id of the storage, its version, its members and a fork that waits. With `--full` it reads every directory and counts what is under old keys or left in a branch |
 | `ls`, `cat`, `put`, `mkdir`, `rm`, `mv` | Work on single files and directories |
 | `import`, `export` | Copy a directory tree in or out |
 | `check`, `repair` | Look for what is damaged or left behind, and tidy it up |
@@ -66,6 +66,8 @@ The command line client is being built; desktop clients are planned.
 
 | `join request`, `join show`, `join cancel`, `join finish` | Ask to be let into a storage of somebody else, and finish once a member has added you |
 | `members requests`, `members add`, `members reject`, `members fingerprint` | See who asks, let them in by their fingerprint, and show your own |
+| `fork show`, `fork changes`, `fork choose`, `fork merge`, `fork adopt`, `fork clean` | When two members changed the access at the same time: look at the branches, choose one, and take over what was done in the other |
+| `reencrypt [PATH]` | After a revocation: encrypts again what is still under keys the former member knows. It can be interrupted and repeated |
 
 Inviting somebody takes five steps, and two messages outside the folder:
 
@@ -76,6 +78,13 @@ Inviting somebody takes five steps, and two messages outside the folder:
 5. Nobody ever answers "yes" to a fingerprint on the screen: each side pastes what the other has sent, so the provider cannot put itself in between.
 
 Somebody whose access was taken away, or who has lost both the password and the recovery key, asks the same way from their own device with `clatra join request --again`: they get new keys, and the device keeps what it knows about the storage. Revoke the old fingerprint if the keys were lost.
+
+If two members change who has access at the same moment, for example each removes somebody, the storage has two branches and nobody's program decides between them. `clatra status` says so.
+
+1. `clatra fork show` lists the branches, who signed what in each, and an id for each that is the same on every device.
+2. Talk to the others outside the folder, then run `clatra fork choose ID` on every device, with the same id. Taking a branch that is not the one the device is on, or one that keeps somebody whom another branch removes, asks for confirmation; a script passes `--yes`.
+3. `clatra fork changes` shows what the other branch did: who was added or removed there, and the paths written there. `clatra fork merge` carries over the changes of access you name and starts a new key epoch.
+4. `clatra fork adopt` takes over the files, and `clatra fork clean` deletes the left versions once nothing is left to take over and every device has chosen.
 
 `clatra help COMMAND` explains each of them. Two things to know:
 
