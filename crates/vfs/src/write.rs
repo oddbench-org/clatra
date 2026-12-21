@@ -439,6 +439,21 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// questions: it was made from what is remembered.
     pub(crate) fn remember(&mut self, entry: &EntryFile, meta: &EntryMeta) -> Result<(), Error> {
         self.state.accept(entry, meta);
+        Ok(self.state.save_soon()?)
+    }
+
+    /// Saves what this device remembers about the entries it writes only at
+    /// [`Storage::save`], not after each of them. Their versions are still
+    /// saved before anything of them is stored, so after a crash they are
+    /// known when they are seen; only a rollback of them in between goes
+    /// unnoticed. Save before showing that they were written.
+    pub fn hold_saves(&mut self) {
+        self.state.hold();
+    }
+
+    /// Saves what this device remembers, see [`Storage::hold_saves`]. Saving
+    /// stays held.
+    pub fn save(&mut self) -> Result<(), Error> {
         Ok(self.state.save()?)
     }
 
@@ -688,6 +703,43 @@ mod tests {
         let key = world.identity();
         let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key), None);
         Storage::accept_offer(&world.disk, local, offers.unwrap().remove(0)).unwrap()
+    }
+
+    #[test]
+    fn held_saves_flush_the_local_state_less_and_lose_nothing() {
+        let local_syncs = |hold: bool| {
+            let world = World::new();
+            let mut s = world.create();
+            let root = s.root();
+            if hold {
+                s.hold_saves();
+            }
+            let before = world.local.syncs();
+            for i in 0..5 {
+                save(&mut s, &root, &format!("f{i}"), b"x").unwrap();
+            }
+            s.save().unwrap();
+            world.local.syncs() - before
+        };
+        let (held, each) = (local_syncs(true), local_syncs(false));
+        assert!(held + 4 <= each, "held {held}, each {each}");
+
+        // A crash before the last save: what was written is known after it.
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        s.hold_saves();
+        for i in 0..3 {
+            save(&mut s, &root, &format!("f{i}"), b"x").unwrap();
+        }
+        drop(s);
+        world.local.restart(1);
+        world.disk.restart(2);
+        let mut s = world.open();
+        let root = s.root();
+        let mut listed = names(&mut s, &root);
+        listed.sort();
+        assert_eq!(listed, ["f0", "f1", "f2"]);
     }
 
     #[test]

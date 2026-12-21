@@ -47,6 +47,8 @@ struct State {
     /// on the usual disks of macOS and Windows. A name keeps the case it was
     /// given.
     ignores_case: bool,
+    /// Flushes asked for, also those that failed.
+    syncs: usize,
 }
 
 type Names = BTreeMap<String, usize>;
@@ -111,6 +113,7 @@ impl TestDisk {
             is_off: false,
             locks: BTreeMap::new(),
             ignores_case: false,
+            syncs: 0,
         }))
     }
 
@@ -124,6 +127,11 @@ impl TestDisk {
     /// Lets `count` changing operations succeed and breaks the next one.
     pub fn fail_after(&self, count: usize, fault: Fault) {
         self.state().fault = Some((count, fault));
+    }
+
+    /// How many flushes of files and directories were asked for.
+    pub fn syncs(&self) -> usize {
+        self.state().syncs
     }
 
     /// Lets `count` reads succeed and fails the next one.
@@ -233,6 +241,7 @@ impl TestDisk {
     }
 
     fn flush(&self, path: &str, find: fn(&State, &str) -> io::Result<usize>) -> io::Result<()> {
+        self.state().syncs += 1;
         let (mut state, is_broken) = self.changing()?;
         let index = find(&state, path)?;
         if !is_broken {
