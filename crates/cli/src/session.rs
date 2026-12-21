@@ -92,9 +92,23 @@ impl Opening {
                 .filter(|id| state.join(State::<RealDisk>::dir(id)).exists())
                 .collect(),
         };
+        let mut moved = false;
+        if bound.is_none()
+            && let [id] = known.as_slice()
+            && place::is_bound_elsewhere(state, &self.storage, id)?
+        {
+            moved = true;
+            eprintln!(
+                "warning: storage {} was in another folder before. If you did not move or copy \
+                 it, somebody may have put it here",
+                HEXLOWER.encode(id)
+            );
+        }
         // What the device has kept comes first; who gives a recovery key
-        // means that one.
+        // means that one. Not in a folder the storage was not in before: there
+        // the human decides, by giving the password.
         if let [id] = known.as_slice()
+            && !moved
             && !self.no_remembered
             && !self.recovery
             && let Some(mut storage) = self.open_remembered(state, keys, id)?
@@ -117,16 +131,6 @@ impl Opening {
                 max_attempts: USUAL_ATTEMPTS,
             }
         };
-        if bound.is_none()
-            && let [id] = known.as_slice()
-            && place::is_bound_elsewhere(state, &self.storage, id)?
-        {
-            eprintln!(
-                "warning: storage {} was in another folder before. If you did not move or copy \
-                 it, somebody may have put it here",
-                HEXLOWER.encode(id)
-            );
-        }
         let disk = RealDisk::new(&self.storage);
         let local = RealDisk::new(state);
         let mut storage = match known.as_slice() {
