@@ -8,6 +8,8 @@ pub(crate) const BLOCKS: &str = "b";
 const CONFIG_EXT: &str = ".clc";
 const ENTRY_EXT: &str = ".clh";
 const BLOCKS_EXT: &str = ".clb";
+/// Of a file or folder on its way from a name in another case to its own.
+const RENAMING_EXT: &str = ".clr";
 
 /// An authentication tag and one character, or a hash for a long name.
 const MIN_NAME_BYTES: usize = 17;
@@ -90,7 +92,7 @@ pub(crate) fn parse_blocks(first: &str, file: &str) -> Option<[u8; 16]> {
 /// `false` for a path that is exactly one of the format: it is in `other`
 /// only because a file is where a folder belongs, or the reverse.
 pub fn is_ours_in_another_case(path: &str) -> bool {
-    !fits(path) && fits(&folded(path))
+    in_right_case(path).is_some()
 }
 
 /// Whether the path has the form of one of the format, as it is written.
@@ -110,16 +112,99 @@ pub fn fits(path: &str) -> bool {
     }
 }
 
+/// The name a path takes on its way to `right`, when only the case of its
+/// name was wrong: a rename that changes nothing but case is not sure to
+/// reach the disk or the other devices. It is as long as the name of a file
+/// of the format, so it fits wherever that does, and it says where to go on
+/// after a crash.
+pub fn renaming_path(right: &str) -> String {
+    let exts = [CONFIG_EXT, ENTRY_EXT, BLOCKS_EXT];
+    let stem = exts.iter().find_map(|ext| right.strip_suffix(ext));
+    format!("{}{RENAMING_EXT}", stem.unwrap_or(right))
+}
+
+/// The path of the format that a path left by an interrupted renaming was on
+/// its way to, see [`renaming_path`]. `None` for any other path.
+pub fn renamed_path(path: &str) -> Option<String> {
+    let stem = path.strip_suffix(RENAMING_EXT)?;
+    let ext = match path.split('/').collect::<Vec<_>>()[..] {
+        [CONFIGS, _] => CONFIG_EXT,
+        [BLOCKS, _, _] => BLOCKS_EXT,
+        [DIRECTORIES, _, _, _] => ENTRY_EXT,
+        _ => "",
+    };
+    Some(format!("{stem}{ext}")).filter(|right| fits(right))
+}
+
+/// Whether a name ends as one that is on its way to its own, in any case.
+pub fn is_renaming(name: &str) -> bool {
+    fold(name).ends_with(RENAMING_EXT)
+}
+
+/// Whether a file system that ignores case takes the two paths for one.
+/// Whether a file system that ignores case takes the two names for one.
+pub fn are_one_name(a: &str, b: &str) -> bool {
+    fold(a) == fold(b)
+}
+
+pub fn differ_only_in_case(a: &str, b: &str) -> bool {
+    let all = |path: &str| path.split('/').map(fold).collect::<Vec<_>>();
+    a != b && all(a) == all(b)
+}
+
+/// A name as a file system that ignores case, and dots and spaces at the
+/// end, could have kept it.
+fn fold(name: &str) -> String {
+    // Upper case first: a letter such as the dotless i becomes one of ours
+    // only on that way.
+    let name = name.trim_end_matches(['.', ' ']);
+    name.to_uppercase().to_lowercase()
+}
+
+/// The path of the format that a path in another case stands for, see
+/// [`is_ours_in_another_case`]. In the name of an entry only the extension is
+/// put right: which letters of the name itself are in the wrong case, only
+/// its header can tell.
+pub fn in_right_case(path: &str) -> Option<String> {
+    let right = folded(path);
+    let is_ours = !fits(path) && (fits(&right) || is_entry_but_for_case(&right));
+    is_ours.then_some(right)
+}
+
+/// Whether the path is that of an entry, if not as it is written, then with
+/// some letters of its name in the other case. Base64url ends in a character
+/// that leaves no bits over, and in another case it may not: such a name is
+/// not one of the format, but was one.
+fn is_entry_but_for_case(path: &str) -> bool {
+    let parts: Vec<_> = path.split('/').collect();
+    let [DIRECTORIES, first, rest, file] = parts[..] else {
+        return false;
+    };
+    let is_letter = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    // As many characters as encode the shortest name, and no count that
+    // encodes no whole bytes.
+    let shortest = (MIN_NAME_BYTES * 4).div_ceil(3);
+    let has_form = |name: &str| {
+        (shortest..=MAX_NAME_LEN).contains(&name.len())
+            && name.len() % 4 != 1
+            && name.bytes().all(is_letter)
+    };
+    parse_id(first, rest).is_some() && file.strip_suffix(ENTRY_EXT).is_some_and(has_form)
+}
+
+/// The id of the directory or the file that a path of the format is for:
+/// the folder of a directory, an entry in it, or a file with blocks.
+pub fn id_of(path: &str) -> Option<[u8; 16]> {
+    match path.split('/').collect::<Vec<_>>()[..] {
+        [DIRECTORIES, first, rest] | [DIRECTORIES, first, rest, _] => parse_id(first, rest),
+        [BLOCKS, first, file] => parse_blocks(first, file),
+        _ => None,
+    }
+}
+
 /// The path as a file system that ignores case could have kept it, but for
 /// the name of an entry.
 fn folded(path: &str) -> String {
-    // Upper case first: a letter such as the dotless i becomes one of ours
-    // only on that way.
-    let fold = |part: &str| {
-        part.trim_end_matches(['.', ' '])
-            .to_uppercase()
-            .to_lowercase()
-    };
     let mut parts: Vec<_> = path.split('/').map(fold).collect();
     let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
     let name = name.trim_end_matches(['.', ' ']);
@@ -128,6 +213,8 @@ fn folded(path: &str) -> String {
         && let Some((stem, ext)) = name.split_at_checked(at)
     {
         parts[3] = format!("{stem}{}", fold(ext));
+    } else if parts.len() == 4 {
+        parts[3] = name.to_string();
     }
     parts.join("/")
 }
@@ -265,8 +352,14 @@ mod tests {
         ] {
             assert!(fits(path) && !is_ours_in_another_case(path), "{path}");
         }
+        // The last character of a name can make it none in another case.
+        let odd = BASE64URL_NOPAD.encode(&[0xf0; 17]).to_ascii_lowercase();
+        assert!(parse_entry(&format!("{odd}.clh")).is_none());
+        let path = format!("d/ab/{lower}/{odd}.clh");
+        assert_eq!(in_right_case(&path), Some(path.clone()));
         let foreign = [
             "notes.txt".to_string(),
+            format!("d/ab/{lower}/short.clh"),
             "d/xy".to_string(),
             "d/ab/junk".to_string(),
             format!("b/ab/{rest}.clb.tmp"),
@@ -280,6 +373,38 @@ mod tests {
         for path in foreign {
             assert!(!is_ours_in_another_case(&path), "{path}");
         }
+    }
+
+    #[test]
+    fn renaming_path_leads_back_to_the_right_one() {
+        let rest = "ab".repeat(15);
+        let name = BASE64URL_NOPAD.encode(&[7; 187]);
+        let paths = [
+            "d".to_string(),
+            "config".to_string(),
+            "b/ab".to_string(),
+            format!("d/ab/{rest}"),
+            format!("b/ab/{rest}.clb"),
+            format!("config/3-{}.clc", "ef".repeat(16)),
+            format!("d/ab/{rest}/{name}.clh"),
+        ];
+        for right in paths {
+            let aside = renaming_path(&right);
+            assert!(aside.ends_with(".clr") && !fits(&aside), "{aside}");
+            assert!(!is_ours_in_another_case(&aside), "{aside}");
+            assert!(aside.len() <= right.len() + 4, "{aside}");
+            assert_eq!(renamed_path(&aside), Some(right));
+        }
+        // The longest name of an entry stays as long as it was.
+        let longest = format!("{name}.clh");
+        assert_eq!(renaming_path(&longest).len(), 254);
+        for path in ["notes.clr", "d/xy.clr", "d/ab/junk.clr", "x/y.clr", "d"] {
+            assert_eq!(renamed_path(path), None, "{path}");
+        }
+        assert!(is_renaming("x.clr") && is_renaming("X.CLR.") && !is_renaming("x.clh"));
+        assert!(differ_only_in_case("d/AB/x.clh", "d/ab/X.clh"));
+        assert!(differ_only_in_case("b/ab/x.clb.", "b/ab/x.clb"));
+        assert!(!differ_only_in_case("d/ab", "d/ab") && !differ_only_in_case("d/ab", "d/ac"));
     }
 
     #[test]

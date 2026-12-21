@@ -118,6 +118,9 @@ pub struct Storage<D, L> {
     /// [`crate::Why::OtherBranch`].
     pub(crate) branches: Vec<(Config, SlotPayload)>,
     pub(crate) notices: Vec<Notice>,
+    /// What the checks have found out about names in another case, so that
+    /// the next one does not look for them again.
+    pub(crate) searched: crate::check::Searched,
     /// There can be changes that only [`Changes::recover`] can finish.
     pub(crate) is_unfinished: bool,
     /// Dropped last: it holds the lock.
@@ -256,6 +259,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             former: BTreeMap::new(),
             branches: Vec::new(),
             notices: Vec::new(),
+            searched: Default::default(),
             is_unfinished: true,
             state,
         };

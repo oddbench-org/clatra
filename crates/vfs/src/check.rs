@@ -9,15 +9,62 @@ use std::{
 
 use clatra_core::{
     blocks::BLOCK_SIZE,
+    config::Config,
     entry::{EntryFile, EntryKind, EntryMeta, open_entry},
+    header::verify_header,
+    names::shorten,
 };
-use clatra_storage::{BlockFile, MAX_ENTRY_LEN, Outcome, disk::Disk, layout};
+use clatra_storage::{
+    BlockFile, MAX_CONFIG_LEN, MAX_ENTRY_LEN, Outcome,
+    disk::{Disk, NodeKind},
+    layout::{self, ConfigName},
+};
+use sha2::{Digest, Sha256};
 
 use crate::{Dir, Error, Item, Problem, Storage, Why, state::State, write::stored_len};
 
 /// The start of the hidden name under which a client stores a large file in
 /// parts. One is left only if that was interrupted.
 pub const UNFINISHED: &str = ".clatra-part-";
+
+/// The true name of an entry is looked for among the ways to write the name
+/// it was found under in another case, if these are at most two to this
+/// power. Each letter doubles them, and each takes a hash: all of them take
+/// a few hundredths of a second, and a storage can hold many such entries.
+const MOST_LETTERS: u32 = 20;
+
+/// How many ways to write names one check tries at most, over all entries.
+/// Anybody who can write to the folder can put copies of signed headers
+/// under many names, and each would cost a search.
+const MOST_TRIED: u64 = 1 << 24;
+
+/// Names in another case that were looked for. What was found depends only
+/// on the name and on the hash in the header, so it holds for later checks
+/// too, and a repair that checks again after each step pays once.
+#[derive(Default)]
+pub(crate) struct Searched {
+    /// By the hash of the name in the header and the name in lower case.
+    found: BTreeMap<([u8; 32], String), Option<String>>,
+    /// Hashes that a search has not found. A header has one name, so its
+    /// copies under other names are not worth another search.
+    missed: BTreeSet<[u8; 32]>,
+    /// How many ways the check under way may still try.
+    left: u64,
+    /// Entries that the check under way has found under their right names,
+    /// by directory and by the hash of the name in the header. A copy of
+    /// such a header under another name has nothing to be looked for.
+    present: BTreeMap<([u8; 16], [u8; 32]), String>,
+}
+
+/// More than this is not kept: the storage decides how many there are.
+const MOST_KEPT: usize = 1 << 12;
+
+const NOT_SEARCHED: &str = "a signed entry of this directory under a name that is not its own; \
+                            its right name was not looked for, because this check has looked \
+                            for too many already or for this header under another name";
+
+const MISNAMED: &str = "a signed entry of this directory under a name that is not its own; \
+                        there are too many ways to write it in another case to find the right one";
 
 /// What a finding is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -29,6 +76,15 @@ pub enum Kind {
     /// A file or folder of the format but for the case of its name. Where
     /// the file system ignores case it still serves.
     WrongCase,
+    /// A file or folder that an interrupted repair has left on the way to
+    /// its own name.
+    HalfRenamed,
+    /// A name in another case beside the right one, which only a file system
+    /// that tells the cases apart can hold.
+    CaseClash,
+    /// A signed entry under a name that is not its own, with too many ways
+    /// to write that name in another case to find the right one.
+    Misnamed,
     /// A file that a sync client is still bringing. It can become one of the
     /// storage.
     InTransit,
@@ -73,10 +129,13 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 22] = [
+    pub const ALL: [Kind; 25] = [
         Kind::Tmp,
         Kind::Foreign,
         Kind::WrongCase,
+        Kind::HalfRenamed,
+        Kind::CaseClash,
+        Kind::Misnamed,
         Kind::InTransit,
         Kind::Alarm,
         Kind::Invalid,
@@ -104,6 +163,9 @@ impl Kind {
             Kind::Tmp => "tmp",
             Kind::Foreign => "foreign",
             Kind::WrongCase => "wrong-case",
+            Kind::HalfRenamed => "half-renamed",
+            Kind::CaseClash => "case-clash",
+            Kind::Misnamed => "misnamed",
             Kind::InTransit => "in-transit",
             Kind::Alarm => "alarm",
             Kind::Invalid => "invalid",
@@ -126,6 +188,18 @@ impl Kind {
         }
     }
 
+    /// Whether it is about a name that differs from the right one only in
+    /// case. These are shown apart from the others.
+    pub fn is_about_case(self) -> bool {
+        let kinds = [
+            Kind::WrongCase,
+            Kind::HalfRenamed,
+            Kind::CaseClash,
+            Kind::Misnamed,
+        ];
+        kinds.contains(&self)
+    }
+
     /// Whether it only says that the check saw less than everything, or that
     /// syncing is not over. Nothing is wrong by that alone, but a report with
     /// one is not complete.
@@ -146,6 +220,9 @@ impl Kind {
 pub enum Fix {
     /// Nothing: a human has to look at it, or time will tell.
     None,
+    /// It gives a name back that is proven to be the right one. Nothing is
+    /// deleted or replaced, so nobody has to be asked.
+    Safe,
     /// It deletes something, so only after a human has agreed.
     Consent,
 }
@@ -168,6 +245,7 @@ impl Finding {
     pub fn fix(&self) -> Fix {
         match self.target {
             Target::None => Fix::None,
+            Target::Rename { .. } => Fix::Safe,
             // What explains it may only be late.
             _ if !self.is_certain => Fix::None,
             _ => Fix::Consent,
@@ -181,6 +259,12 @@ enum Target {
     None,
     /// `disk_path` is deleted.
     Other,
+    /// `disk_path` gets the name `right`. With `hash`, only if the header
+    /// there is still the one that proved it.
+    Rename {
+        right: String,
+        hash: Option<[u8; 32]>,
+    },
     Refused {
         dir: Dir,
         problem: Problem,
@@ -222,6 +306,78 @@ enum Behind {
     Unknown,
 }
 
+/// What the header of an entry says about the name it was found under.
+enum Named {
+    /// It opens under this name, which differs from the one it was found
+    /// under at most in case.
+    Right {
+        name: String,
+        file_id: [u8; 16],
+        /// Of the directory, if it is the entry of one.
+        dir_id: Option<[u8; 16]>,
+    },
+    /// A member has signed it for this directory, but its name was not
+    /// looked for, and this is why.
+    Hidden(EntryKind, &'static str),
+    Unrelated,
+}
+
+impl Searched {
+    /// The way to write `name` in another case whose hash is `hash`, if there
+    /// is one; or why it was not looked for.
+    fn name(&mut self, name: &str, hash: &[u8; 32]) -> Result<Option<String>, &'static str> {
+        let key = (*hash, name.to_ascii_lowercase());
+        if let Some(found) = self.found.get(&key) {
+            return Ok(found.clone());
+        }
+        let letters = name.bytes().filter(u8::is_ascii_alphabetic).count() as u32;
+        if letters > MOST_LETTERS {
+            return Err(MISNAMED);
+        }
+        if self.missed.contains(hash) || self.left < 1 << letters {
+            return Err(NOT_SEARCHED);
+        }
+        self.left -= 1 << letters;
+        let found = in_another_case(name, hash);
+        if found.is_none() {
+            self.missed.insert(*hash);
+        }
+        self.found.insert(key, found.clone());
+        Ok(found)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many ways to write a name this thread has tried.
+    static TRIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The way to write `name` in another case whose hash is `hash`, if there is
+/// one. The name of an entry is base64url, so its case is data, and only the
+/// hash in the header says what it was.
+fn in_another_case(name: &str, hash: &[u8; 32]) -> Option<String> {
+    let lower = name.to_ascii_lowercase().into_bytes();
+    let letters = lower.iter().enumerate();
+    let letters: Vec<_> = letters.filter(|(_, b)| b.is_ascii_lowercase()).collect();
+    assert!(letters.len() <= MOST_LETTERS as usize);
+    #[cfg(test)]
+    TRIED.set(TRIED.get() + (1 << letters.len()));
+    let mut written = lower.clone();
+    for upper in 0..1u32 << letters.len() {
+        for (bit, (at, letter)) in letters.iter().enumerate() {
+            written[*at] = match upper >> bit & 1 {
+                1 => letter.to_ascii_uppercase(),
+                _ => **letter,
+            };
+        }
+        if *Sha256::digest(&written) == *hash {
+            return Some(String::from_utf8(written).expect("ASCII letters were changed"));
+        }
+    }
+    None
+}
+
 #[derive(Default)]
 struct Scan {
     findings: Vec<Finding>,
@@ -237,6 +393,9 @@ struct Scan {
     /// a header that has arrived only in part, so no blocks are surely unused
     /// while it is there.
     unparsed: u64,
+    /// Paths in another case, to be judged when every entry has been seen.
+    cased: Vec<String>,
+    searched: Searched,
     /// Directories whose entry is there but refused.
     held: BTreeSet<[u8; 16]>,
     /// Places where a directory or a file can be without the check seeing it.
@@ -310,7 +469,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     fn look_over(&mut self, read_data: bool) -> Result<Report, Error> {
-        let mut scan = Scan::default();
+        let mut scan = Scan {
+            searched: std::mem::take(&mut self.searched),
+            ..Scan::default()
+        };
+        scan.searched.left = MOST_TRIED;
+        scan.searched.present.clear();
         if self.is_unfinished {
             // Blocks and headers can be halfway between two versions.
             scan.blind += 1;
@@ -340,9 +504,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let blocks = store.block_files()?;
         self.others(&mut scan, blocks.other);
         // Now every entry has been seen.
+        for path in std::mem::take(&mut scan.cased) {
+            self.judge_case(&mut scan, path);
+        }
         for finding in &mut scan.findings {
             let named = scan.aside.get(&finding.disk_path);
-            if named.is_some_and(|file_id| !scan.claimed.contains(file_id)) {
+            let is_deleted = matches!(finding.target, Target::Other);
+            if is_deleted && named.is_some_and(|file_id| !scan.claimed.contains(file_id)) {
                 finding.target = Target::None;
                 finding.detail = "no entry under this name, but the only header of a file: \
                                   deleting it would leave the content without a key"
@@ -393,6 +561,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             };
             scan.push(Kind::Kept, None, path, detail, Target::Kept);
         }
+        if scan.searched.found.len() > MOST_KEPT {
+            scan.searched = Searched::default();
+        }
+        self.searched = std::mem::take(&mut scan.searched);
         Ok(Report {
             findings: scan.findings,
             is_complete: scan.blind == 0,
@@ -416,18 +588,29 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 true => self.named_by(&path),
                 false => None,
             };
-            if layout::is_ours_in_another_case(&path) {
+            if layout::is_renaming(name) && layout::renamed_path(&path).is_none() {
+                // Not deleted either: it ends like one, and the place it would
+                // belong to may be in another case itself.
+                let detail = "ends like a file on its way to its name, but there is no such name";
+                scan.add(Kind::Foreign, None, path, detail.into());
+                continue;
+            }
+            if layout::is_renaming(name) || layout::is_ours_in_another_case(&path) {
                 // Entries in such a folder are not listed, and such a header
-                // is not opened.
-                if named.is_none() && !path.to_ascii_lowercase().contains(".clb") {
+                // is not opened. Blocks hide nothing.
+                let right = layout::renamed_path(&path).unwrap_or(path.to_ascii_lowercase());
+                if named.is_none() && !right.contains(".clb") {
                     scan.blind += 1;
                 }
                 if let Some(file_id) = named {
                     scan.aside.insert(path.clone(), file_id);
                 }
-                let detail = "of the storage but for the case of its name; where the disk \
-                              tells the cases apart it is not found";
-                scan.add(Kind::WrongCase, None, path, detail.into());
+                // An entry says by itself whose it is; for the others every
+                // entry has to be seen first.
+                match is_among_entries(&path) {
+                    true => self.judge_case(scan, path),
+                    false => scan.cased.push(path),
+                }
                 continue;
             }
             match named {
@@ -447,6 +630,203 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 _ => (Kind::Foreign, "not a file of the storage"),
             };
             scan.push(kind, None, path, detail.into(), Target::Other);
+        }
+    }
+
+    /// A path that would be of the format in another case, or that an
+    /// interrupted repair has left on the way to its name: whether it is
+    /// proven to belong to this storage, and so can get its name back. On the
+    /// way is no proof: anybody can give a file such a name.
+    fn judge_case(&self, scan: &mut Scan, path: String) {
+        let disk = self.changes.store().disk();
+        let on_the_way = layout::renamed_path(&path);
+        let kind = match on_the_way {
+            Some(_) => Kind::HalfRenamed,
+            None => Kind::WrongCase,
+        };
+        let Some(mut right) = on_the_way.or_else(|| layout::in_right_case(&path)) else {
+            return;
+        };
+        let mut hash = None;
+        let is_proven = match right.split('/').collect::<Vec<_>>()[..] {
+            ["config", _] => {
+                let config = disk.read(&path, MAX_CONFIG_LEN).ok();
+                let config = config.and_then(|bytes| Config::decode(&bytes).ok());
+                config.is_some_and(|c| ConfigName::new(c.seq, &c.hash()).path() == right)
+            }
+            // By what is in it, itself perhaps in another case.
+            ["d" | "b", _] => {
+                let inside = disk.list(&path).unwrap_or_default();
+                inside.iter().any(|(name, _)| {
+                    let inner = format!("{path}/{name}");
+                    let inner_right = format!("{right}/{name}");
+                    let inner_right = layout::in_right_case(&inner_right).unwrap_or(inner_right);
+                    match layout::id_of(&inner_right) {
+                        Some(id) if right.starts_with("d/") => self.proves_folder(&inner, &id),
+                        Some(id) => scan.claimed.contains(&id),
+                        None => false,
+                    }
+                })
+            }
+            ["d", _, _] => layout::id_of(&right).is_some_and(|id| self.proves_folder(&path, &id)),
+            ["b", _, _] => layout::id_of(&right).is_some_and(|id| scan.claimed.contains(&id)),
+            ["d", _, _, file] => {
+                let dir_id = layout::id_of(&right).expect("it fits the format");
+                let stem = file.strip_suffix(".clh").expect("it fits the format");
+                let bytes = disk.read(&path, MAX_ENTRY_LEN).unwrap_or_default();
+                match self.true_name(&mut scan.searched, &dir_id, stem, &bytes) {
+                    // What is on the way has its right name but for the end.
+                    Named::Right { name, .. } if kind == Kind::HalfRenamed && name != stem => false,
+                    Named::Right {
+                        name,
+                        file_id,
+                        dir_id: held,
+                    } => {
+                        scan.claimed.insert(file_id);
+                        scan.held.extend(held);
+                        right = layout::entry_path(&dir_id, &name);
+                        hash = Some(Sha256::digest(&bytes).into());
+                        true
+                    }
+                    Named::Hidden(entry_kind, detail) => {
+                        if let Ok(entry) = EntryFile::decode(&bytes) {
+                            scan.claimed.insert(entry.header.file_id);
+                        }
+                        if entry_kind == EntryKind::Directory {
+                            scan.blind += 1;
+                        }
+                        scan.add(Kind::Misnamed, None, path, detail.into());
+                        return;
+                    }
+                    Named::Unrelated => false,
+                }
+            }
+            // The folders of the storage itself: nothing in them says whose
+            // they are.
+            _ => false,
+        };
+        if right == path {
+            // Only the form of its name says that it was an entry once, and
+            // its header does not say which.
+            let detail = "its name is that of an entry but for the case of some letters; \
+                          nothing in it proves which entry, so it is left";
+            scan.add(kind, None, path, detail.into());
+            return;
+        }
+        // Where case is ignored, a rename replaces what has the name in
+        // another case, so that is in the way too.
+        match self.changes.store().in_the_way(&path, &right) {
+            Ok(None) => {}
+            Ok(Some(other)) => {
+                let detail = format!(
+                    "would be {right}, but {other} is there too; which of the two is of the \
+                     storage is for a human to say"
+                );
+                scan.add(Kind::CaseClash, None, path, detail);
+                return;
+            }
+            Err(_) => {
+                let detail = format!("would be {right}, but its folder cannot be listed");
+                scan.add(kind, None, path, detail);
+                return;
+            }
+        }
+        let (detail, target) = match (is_proven, kind) {
+            (true, Kind::HalfRenamed) => (
+                format!("a repair was interrupted on the way to {right}"),
+                Target::Rename { right, hash },
+            ),
+            (true, _) => (
+                format!("its name is {right}"),
+                Target::Rename { right, hash },
+            ),
+            (false, Kind::HalfRenamed) => {
+                let detail = format!(
+                    "named as if on the way to {right}; nothing proves that it belongs to this \
+                     storage, so it is left"
+                );
+                (detail, Target::None)
+            }
+            (false, _) => {
+                let detail = format!(
+                    "would be {right} but for the case of its name; nothing proves that it \
+                     belongs to this storage, so it is left"
+                );
+                (detail, Target::None)
+            }
+        };
+        scan.push(kind, None, path, detail, target);
+    }
+
+    /// Whether a folder holds an entry that a member has signed for the
+    /// directory `dir_id`. An empty folder proves nothing.
+    fn proves_folder(&self, folder: &str, dir_id: &[u8; 16]) -> bool {
+        let disk = self.changes.store().disk();
+        let files = disk.list(folder).unwrap_or_default();
+        // Under whatever name: it too can be in another case.
+        files.iter().any(|(file, kind)| {
+            // Or on its way to its name.
+            let lower = file.to_ascii_lowercase();
+            let is_header =
+                *kind == NodeKind::File && (lower.ends_with(".clh") || lower.ends_with(".clr"));
+            let bytes = is_header.then(|| disk.read(&format!("{folder}/{file}"), MAX_ENTRY_LEN));
+            let bytes = bytes.and_then(Result::ok);
+            bytes.is_some_and(|bytes| self.signed_for(dir_id, &bytes).is_some())
+        })
+    }
+
+    /// The entry in these bytes, if a member has signed it for the directory
+    /// `dir_id`. Its name is not looked at.
+    fn signed_for(&self, dir_id: &[u8; 16], bytes: &[u8]) -> Option<EntryFile> {
+        let entry = EntryFile::decode(bytes).ok()?;
+        let h = &entry.header;
+        let signer = self.config.members.iter().find(|m| m.id() == h.signer)?;
+        let key = &signer.verifying_key;
+        let is_signed = verify_header(h, &self.config.vault_id, &entry.signature, key).is_ok();
+        (is_signed && h.parent_dir_id == *dir_id).then_some(entry)
+    }
+
+    /// The name that an entry found under `stem` in the folder of `dir_id`
+    /// has by its own header, if the two differ at most in case.
+    fn true_name(
+        &self,
+        searched: &mut Searched,
+        dir_id: &[u8; 16],
+        stem: &str,
+        bytes: &[u8],
+    ) -> Named {
+        // Before any searching: a member has put it into this directory.
+        let Some(entry) = self.signed_for(dir_id, bytes) else {
+            return Named::Unrelated;
+        };
+        let h = &entry.header;
+        let name = match &entry.long_name {
+            // The header says it.
+            Some(full) => shorten(full, self.config.shorten_threshold),
+            // Only its extension or its folder is in another case.
+            None if *Sha256::digest(stem) == h.enc_name_hash => Some(stem.to_string()),
+            None if searched.present.contains_key(&(*dir_id, h.enc_name_hash)) => {
+                searched.present.get(&(*dir_id, h.enc_name_hash)).cloned()
+            }
+            None => match searched.name(stem, &h.enc_name_hash) {
+                Err(why) => return Named::Hidden(h.kind, why),
+                Ok(name) => name,
+            },
+        };
+        let Some(name) = name.filter(|name| name.eq_ignore_ascii_case(stem)) else {
+            return Named::Unrelated;
+        };
+        let root = &self.me.root;
+        match open_entry(&self.config, root, dir_id, &name, bytes) {
+            Ok((entry, _, meta)) => Named::Right {
+                name,
+                file_id: entry.header.file_id,
+                dir_id: match meta {
+                    EntryMeta::Directory { dir_id, .. } => Some(dir_id),
+                    _ => None,
+                },
+            },
+            Err(_) => Named::Unrelated,
         }
     }
 
@@ -475,6 +855,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
             listing => listing?,
         };
+        for item in &listing.items {
+            let key = (*dir.id(), item.entry.header.enc_name_hash);
+            scan.searched.present.insert(key, item.disk_name.clone());
+        }
         for problem in listing.problems {
             let named = problem.name.as_deref().map(|name| join(path, name));
             let disk_path = layout::entry_path(dir.id(), &problem.disk_name);
@@ -508,6 +892,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 Why::OtherBranch => (Kind::OtherBranch, Error::OtherBranch.to_string()),
                 Why::Io(e) => (Kind::Unreadable, e.to_string()),
             };
+            if matches!(problem.why, Why::Invalid(_)) && self.misnamed(scan, dir, path, &problem)? {
+                continue;
+            }
             let is_signed = !matches!(problem.why, Why::Invalid(_) | Why::Io(_));
             let mut detail = detail;
             let behind = self.look_behind(scan, dir, &problem.disk_name, is_signed);
@@ -560,6 +947,63 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
         }
         Ok(())
+    }
+
+    /// An entry that does not open under the name it was found: whether it is
+    /// one of this directory whose name was changed in case. Then it is
+    /// reported as that, and `true` is returned.
+    fn misnamed(
+        &self,
+        scan: &mut Scan,
+        dir: &Dir,
+        path: &str,
+        problem: &Problem,
+    ) -> Result<bool, Error> {
+        let store = self.changes.store();
+        let Ok(bytes) = store.read_entry(dir.id(), &problem.disk_name) else {
+            return Ok(false);
+        };
+        let disk_path = layout::entry_path(dir.id(), &problem.disk_name);
+        match self.true_name(&mut scan.searched, dir.id(), &problem.disk_name, &bytes) {
+            // Its name is right; something else is wrong with it.
+            Named::Right { name, .. } if name == problem.disk_name => Ok(false),
+            Named::Right {
+                name,
+                file_id,
+                dir_id,
+            } => {
+                scan.claimed.insert(file_id);
+                // Nothing leads into it until it has its name back.
+                scan.held.extend(dir_id);
+                let right = layout::entry_path(dir.id(), &name);
+                let plain = open_entry(&self.config, &self.me.root, dir.id(), &name, &bytes);
+                let named = plain.ok().map(|(_, plain, _)| join(path, &plain));
+                if let Some(other) = store.in_the_way(&disk_path, &right)? {
+                    let detail = format!(
+                        "would be {right}, but {other} is there too; one of the two was put \
+                         there"
+                    );
+                    scan.add(Kind::CaseClash, named, disk_path, detail);
+                    return Ok(true);
+                }
+                let detail = format!("its name is {right}");
+                let hash = Some(Sha256::digest(&bytes).into());
+                let target = Target::Rename { right, hash };
+                scan.push(Kind::WrongCase, named, disk_path, detail, target);
+                Ok(true)
+            }
+            Named::Hidden(kind, detail) => {
+                scan.claimed
+                    .insert(EntryFile::decode(&bytes)?.header.file_id);
+                // Signed, so what it says of itself can be believed.
+                if kind == EntryKind::Directory {
+                    scan.blind += 1;
+                }
+                scan.add(Kind::Misnamed, None, disk_path, detail.into());
+                Ok(true)
+            }
+            Named::Unrelated => Ok(false),
+        }
     }
 
     /// The name and the metadata of an entry, also of one that is refused, as
@@ -731,7 +1175,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     None => scan.blind += 1,
                 }
             }
-            entries.insert(*id, (count, found.other));
+            // Each is a finding of its own: agreeing to remove the folder
+            // says nothing about the files in it. Before any folder is
+            // judged: an entry among them can hold one.
+            let files = found.other.len();
+            self.others(scan, found.other);
+            entries.insert(*id, (count, files));
         }
 
         let mut placed = BTreeSet::new();
@@ -769,11 +1218,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             scan.add(Kind::Cycle, None, folder, detail);
         }
 
-        for (id, (count, foreign)) in entries {
-            // Each is a finding of its own: agreeing to remove the folder
-            // says nothing about the files in it.
-            let files = foreign.len();
-            self.others(scan, foreign);
+        for (id, (count, files)) in entries {
             if parents.contains_key(&id) || scan.held.contains(&id) {
                 continue;
             }
@@ -822,6 +1267,17 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         match &finding.target {
             Target::None => Ok(()),
+            Target::Rename { right, hash } => {
+                let store = self.changes.store();
+                let found = &finding.disk_path;
+                if let Some(hash) = hash {
+                    let bytes = store.disk().read(found, MAX_ENTRY_LEN)?;
+                    if *hash != *Sha256::digest(bytes) {
+                        return Err(changed());
+                    }
+                }
+                Ok(store.restore_name(found, right)?)
+            }
             Target::Other => {
                 let path = &finding.disk_path;
                 // It may have become the only header of a file since.
@@ -1339,6 +1795,47 @@ mod tests {
         assert_eq!(s.changes.store().configs().unwrap().items.len(), 1);
     }
 
+    /// Gives back every name that is proven, from the outside in.
+    fn restore_names(s: &mut Test<'_>) -> Report {
+        for _ in 0..6 {
+            let report = s.check(false).unwrap();
+            let safe = report.findings.iter().filter(|f| f.fix() == Fix::Safe);
+            let safe: Vec<_> = safe.collect();
+            if safe.is_empty() {
+                return report;
+            }
+            for finding in safe {
+                s.repair(finding).unwrap();
+            }
+        }
+        panic!("names are still not right");
+    }
+
+    fn letters(name: &str) -> usize {
+        name.bytes().filter(u8::is_ascii_alphabetic).count()
+    }
+
+    /// A file whose name on the disk is short enough to be looked for.
+    fn save_searchable(s: &mut Test<'_>, dir: &Dir) -> Item {
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"] {
+            let (_, disk_name) = s.disk_name(dir, name).unwrap();
+            let is_mixed = disk_name != disk_name.to_ascii_lowercase();
+            if letters(&disk_name) <= MOST_LETTERS as usize && is_mixed {
+                return save(s, dir, name, b"data");
+            }
+        }
+        panic!("no short name is fit");
+    }
+
+    fn rename_last(world: &World, path: &str, change: impl Fn(&str) -> String) -> String {
+        let (folder, name) = path.rsplit_once('/').unwrap();
+        let changed = format!("{folder}/{}", change(name));
+        if changed != path {
+            world.disk.rename(path, &changed).unwrap();
+        }
+        changed
+    }
+
     #[test]
     fn name_in_another_case_is_never_foreign() {
         let world = World::new();
@@ -1352,9 +1849,281 @@ mod tests {
         // This disk tells the cases apart, so the file misses its blocks.
         assert_eq!(kinds(&report), [Kind::WrongCase, Kind::BlocksMissing]);
         let found = only(&report, Kind::WrongCase);
-        assert_eq!((&*found.disk_path, found.fix()), (&*upper, Fix::None));
+        // An entry names these blocks, so the name is given back unasked.
+        assert_eq!((&*found.disk_path, found.fix()), (&*upper, Fix::Safe));
+        assert_eq!(found.detail, format!("its name is {path}"));
+        s.repair(found).unwrap();
+        assert!(s.check(true).unwrap().findings.is_empty());
+    }
+
+    #[test]
+    fn case_of_each_kind_is_found_and_restored() {
+        for world in [World::new(), World::ignoring_case()] {
+            let mut s = world.create();
+            let root = s.root();
+            let docs = mkdir(&mut s, &root, "docs");
+            let short = save_searchable(&mut s, &root);
+            let long = save(&mut s, &docs, &"n".repeat(200), &[7; 70_000]);
+            // It stays as it is, and shows whose the folder is.
+            save(&mut s, &docs, "kept", b"1");
+            let before = s.check(true).unwrap();
+            assert!(before.findings.is_empty(), "{before:?}");
+
+            let lower = |name: &str| name.to_ascii_lowercase();
+            let upper = |name: &str| name.to_uppercase();
+            let mut changed = vec![
+                rename_last(
+                    &world,
+                    &layout::entry_path(root.id(), short.disk_name()),
+                    lower,
+                ),
+                rename_last(
+                    &world,
+                    &layout::entry_path(docs.id(), long.disk_name()),
+                    lower,
+                ),
+                rename_last(
+                    &world,
+                    &layout::blocks_path(&short.entry.header.file_id),
+                    upper,
+                ),
+            ];
+            let config = s.changes.store().configs().unwrap().items[0].path();
+            changed.push(rename_last(&world, &config, upper));
+            let folder = layout::directory_path(docs.id());
+            let first = folder.rsplit_once('/').unwrap().0.to_string();
+            let own = layout::directory_path(root.id());
+            rename_last(&world, &folder, upper);
+            if !own.starts_with(&first) {
+                rename_last(&world, &first, upper);
+            }
+
+            let report = s.check(false).unwrap();
+            let cased = report.findings.iter().filter(|f| f.kind.is_about_case());
+            let cased: Vec<_> = cased.collect();
+            assert!(cased.len() >= 4, "{report:?}");
+            for finding in cased {
+                assert_eq!((finding.kind, finding.fix()), (Kind::WrongCase, Fix::Safe));
+            }
+            // The name is told where the file still has the form of an
+            // entry, which depends on the last character of its name.
+            let found = report.findings.iter().find(|f| f.disk_path == changed[0]);
+            let told = found.unwrap().path.as_deref();
+            assert!(told.is_none_or(|name| name == short.name), "{told:?}");
+            // Nothing is deleted on the way.
+            let deletable = report.findings.iter().filter(|f| f.fix() == Fix::Consent);
+            assert_eq!(deletable.count(), 0, "{report:?}");
+
+            let after = restore_names(&mut s);
+            assert!(after.findings.is_empty() && after.is_complete, "{after:?}");
+            assert!(s.check(true).unwrap().findings.is_empty());
+            let listing = s.list(&docs).unwrap();
+            let names: Vec<_> = listing.items.iter().map(|item| &*item.name).collect();
+            assert_eq!(names, ["kept", &"n".repeat(200)]);
+            s.get(&root, &short.name).unwrap();
+        }
+    }
+
+    #[test]
+    fn name_too_long_to_look_for_is_only_misnamed() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let file = save(&mut s, &root, "a name with many letters.txt", b"data");
+        assert!(letters(file.disk_name()) > MOST_LETTERS as usize);
+        let path = layout::entry_path(root.id(), file.disk_name());
+        let changed = rename_last(&world, &path, |name| name.to_ascii_lowercase());
+        let report = s.check(false).unwrap();
+        assert_eq!(kinds(&report), [Kind::Misnamed]);
+        let found = only(&report, Kind::Misnamed);
+        assert_eq!((&*found.disk_path, found.fix()), (&*changed, Fix::None));
         assert!(s.repair(found).is_err());
-        assert!(world.disk.len(&upper).is_ok());
+        // Its blocks are named, and it is no file to delete.
+        assert!(world.disk.len(&changed).is_ok());
+    }
+
+    #[test]
+    fn junk_under_a_name_in_another_case_stays_invalid() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let file = save_searchable(&mut s, &root);
+        let other = save(&mut s, &root, "other", b"1");
+        let path = layout::entry_path(root.id(), file.disk_name());
+        let changed = rename_last(&world, &path, |name| name.to_ascii_lowercase());
+        // The header of another entry is no proof for this name.
+        let bytes = other.entry.encode();
+        world.disk.remove_file(&changed).unwrap();
+        world.disk.create(&changed, &bytes).unwrap();
+        let report = s.check(false).unwrap();
+        // Whether the name still has the form of one depends on its last
+        // character.
+        let kind = report.findings[0].kind;
+        assert!(
+            [Kind::Invalid, Kind::WrongCase].contains(&kind),
+            "{report:?}"
+        );
+        assert_eq!(report.findings.len(), 2, "{report:?}");
+        assert_eq!(report.findings[0].fix(), Fix::None);
+        // The header of the file is gone indeed.
+        assert_eq!(report.findings[1].kind, Kind::OrphanBlocks);
+    }
+
+    #[test]
+    fn case_clash_is_not_repaired() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let file = save_searchable(&mut s, &root);
+        let path = layout::entry_path(root.id(), file.disk_name());
+        let blocks = layout::blocks_path(&file.entry.header.file_id);
+        // Only a disk that tells the cases apart holds both.
+        let copies = [
+            path.replace(file.disk_name(), &file.disk_name().to_ascii_lowercase()),
+            blocks.replace(".clb", ".CLB"),
+        ];
+        for (from, to) in [&path, &blocks].into_iter().zip(&copies) {
+            let bytes = world.disk.read(from, 1 << 20).unwrap();
+            world.disk.create(to, &bytes).unwrap();
+        }
+        let report = s.check(false).unwrap();
+        assert_eq!(kinds(&report), [Kind::CaseClash, Kind::CaseClash]);
+        for finding in &report.findings {
+            assert_eq!(finding.fix(), Fix::None);
+            assert!(s.repair(finding).is_err());
+        }
+        for path in copies.iter().chain([&path, &blocks]) {
+            assert!(world.disk.len(path).is_ok(), "{path}");
+        }
+    }
+
+    #[test]
+    fn interrupted_renaming_is_finished() {
+        for world in [World::new(), World::ignoring_case()] {
+            let mut s = world.create();
+            let root = s.root();
+            let docs = mkdir(&mut s, &root, "docs");
+            let file = save(&mut s, &docs, "f", b"data");
+            let entry = layout::entry_path(docs.id(), file.disk_name());
+            let blocks = layout::blocks_path(&file.entry.header.file_id);
+            let folder = layout::directory_path(docs.id());
+            let mut asides = Vec::new();
+            for right in [&entry, &blocks, &folder] {
+                let aside = layout::renaming_path(right);
+                world.disk.rename(right, &aside).unwrap();
+                asides.push(aside);
+            }
+            let report = s.check(false).unwrap();
+            let found = report.findings.iter();
+            let found: Vec<_> = found.filter(|f| f.kind == Kind::HalfRenamed).collect();
+            let found: Vec<_> = found.iter().map(|f| (&f.disk_path, f.fix())).collect();
+            // The folder hides the entry in it, and with it whose the blocks
+            // are.
+            let expected = [(&asides[2], Fix::Safe), (&asides[1], Fix::None)];
+            assert_eq!(found, expected);
+            assert!(!report.is_complete);
+            let deletable = report.findings.iter().filter(|f| f.fix() == Fix::Consent);
+            assert_eq!(deletable.count(), 0, "{report:?}");
+
+            let after = restore_names(&mut s);
+            assert!(after.findings.is_empty() && after.is_complete, "{after:?}");
+            assert!(s.check(true).unwrap().findings.is_empty());
+
+            // Beside the right name it is left, and never deleted.
+            world.disk.create(&asides[1], b"other").unwrap();
+            let report = s.check(false).unwrap();
+            let found = only(&report, Kind::CaseClash);
+            assert_eq!((&found.disk_path, found.fix()), (&asides[1], Fix::None));
+            assert!(s.repair(found).is_err());
+            assert_eq!(world.disk.read(&asides[1], 10).unwrap(), b"other");
+        }
+    }
+
+    #[test]
+    fn empty_folder_in_another_case_is_only_reported() {
+        let world = World::ignoring_case();
+        let mut s = world.create();
+        let root = s.root();
+        let docs = mkdir(&mut s, &root, "docs");
+        let folder = layout::directory_path(docs.id());
+        let changed = rename_last(&world, &folder, |name| name.to_uppercase());
+        let report = s.check(false).unwrap();
+        let found = report.findings.iter().find(|f| f.disk_path == changed);
+        let found = found.unwrap_or_else(|| panic!("{report:?}"));
+        // Nothing in it says whose it is.
+        assert_eq!((found.kind, found.fix()), (Kind::WrongCase, Fix::None));
+        assert!(found.detail.contains(&folder), "{}", found.detail);
+        assert!(report.findings.iter().all(|f| f.fix() == Fix::None));
+    }
+
+    #[test]
+    fn renaming_refuses_a_changed_header() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let file = save_searchable(&mut s, &root);
+        let other = save(&mut s, &root, "other", b"1");
+        let path = layout::entry_path(root.id(), file.disk_name());
+        let changed = rename_last(&world, &path, |name| name.to_ascii_lowercase());
+        let report = s.check(false).unwrap();
+        let found = only(&report, Kind::WrongCase);
+        world.disk.remove_file(&changed).unwrap();
+        world.disk.create(&changed, &other.entry.encode()).unwrap();
+        assert!(is_changed(s.repair(found)));
+        assert!(world.disk.len(&path).is_err());
+    }
+
+    #[test]
+    fn directory_under_a_name_in_another_case_is_not_detached() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let mut made = None;
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"] {
+            let (_, disk_name) = s.disk_name(&root, name).unwrap();
+            let is_mixed = disk_name != disk_name.to_ascii_lowercase();
+            if letters(&disk_name) <= MOST_LETTERS as usize && is_mixed {
+                made = Some((mkdir(&mut s, &root, name), disk_name));
+                break;
+            }
+        }
+        let (dir, disk_name) = made.expect("a short name that is fit");
+        save(&mut s, &dir, "f", b"data");
+        let path = layout::entry_path(root.id(), &disk_name);
+        rename_last(&world, &path, |name| name.to_ascii_lowercase());
+        let report = s.check(false).unwrap();
+        assert_eq!(kinds(&report), [Kind::WrongCase]);
+        let after = restore_names(&mut s);
+        assert!(after.findings.is_empty(), "{after:?}");
+    }
+
+    #[test]
+    fn true_name_is_found_among_the_ways_to_write_it() {
+        let name = "aB3-_dEfGhIjKlMnOpQrStU";
+        assert_eq!(letters(name), MOST_LETTERS as usize);
+        let hash: [u8; 32] = Sha256::digest(name).into();
+        for written in [name.to_ascii_lowercase(), name.to_ascii_uppercase()] {
+            assert_eq!(in_another_case(&written, &hash).as_deref(), Some(name));
+        }
+        let mut searched = Searched {
+            left: MOST_TRIED,
+            ..Searched::default()
+        };
+        assert_eq!(searched.name(name, &[0; 32]), Ok(None));
+        assert_eq!(
+            searched.name("aB3-_dEfGhIjKlMnOpQrStUv", &hash),
+            Err(MISNAMED)
+        );
+        // The same question again costs nothing, and a header that has no
+        // name here is not looked for under another.
+        let tried = TRIED.get();
+        assert_eq!(searched.name(name, &[0; 32]), Ok(None));
+        assert_eq!(searched.name("abc", &[0; 32]), Err(NOT_SEARCHED));
+        searched.left = 7;
+        assert_eq!(searched.name("abc", &[1; 32]), Err(NOT_SEARCHED));
+        assert_eq!(TRIED.get(), tried);
+        assert_eq!(searched.name("ab", &[1; 32]), Ok(None));
+        assert_eq!((TRIED.get(), searched.left), (tried + 4, 3));
     }
 
     #[test]
@@ -1650,7 +2419,13 @@ mod tests {
     fn junk_with_a_name_of_the_format_does_not_blind_the_check() {
         let world = World::new();
         let mut s = world.create();
-        world.disk.create("d/ab", b"junk").unwrap();
+        // Not where the folder of the root is.
+        let own = layout::directory_path(s.root().id());
+        let junk = ["d/ab", "d/cd"]
+            .into_iter()
+            .find(|path| !own.starts_with(path));
+        let junk = junk.expect("one of the two is free");
+        world.disk.create(junk, b"junk").unwrap();
         world.disk.create("d/.DS_Store", b"x").unwrap();
         let report = s.check(false).unwrap();
         assert!(report.is_complete);
@@ -1658,7 +2433,7 @@ mod tests {
             report
                 .findings
                 .iter()
-                .all(|f| f.fix() == Fix::None || f.disk_path == "d/ab")
+                .all(|f| f.fix() == Fix::None || f.disk_path == junk)
         );
     }
 
@@ -1696,5 +2471,148 @@ mod tests {
         assert_eq!(kinds(&report), [Kind::InTransit, Kind::OrphanBlocks]);
         assert!(!report.is_complete);
         assert!(report.findings.iter().all(|f| f.fix() == Fix::None));
+    }
+    #[test]
+    fn half_renamed_never_replaces_a_name_in_another_case() {
+        let world = World::ignoring_case();
+        let mut s = world.create();
+        let root = s.root();
+        let file = save(&mut s, &root, "f", b"data");
+        let right = layout::blocks_path(&file.entry.header.file_id);
+        let aside = layout::renaming_path(&right);
+        let (folder, name) = right.rsplit_once('/').unwrap();
+        // A repair was interrupted after its first step.
+        world.disk.rename(&right, &aside).unwrap();
+        // Then the sync client brought the file again, as another device has
+        // it now.
+        let again = format!("{folder}/{}", name.to_uppercase());
+        world
+            .disk
+            .create(&again, b"newer blocks of another device")
+            .unwrap();
+        assert_eq!(world.disk.list(folder).unwrap().len(), 2);
+        let report = restore_names(&mut s);
+        let clash = report.findings.iter().filter(|f| f.kind == Kind::CaseClash);
+        let clash: Vec<_> = clash.map(|f| (&f.disk_path, f.fix())).collect();
+        assert_eq!(clash, [(&again, Fix::None), (&aside, Fix::None)]);
+        for finding in &report.findings {
+            assert!(finding.fix() != Fix::Safe && s.repair(finding).is_err());
+        }
+        let left = world.disk.list(folder).unwrap();
+        assert_eq!(left.len(), 2, "{left:?}");
+        let newer = world.disk.read(&again, 100).unwrap();
+        assert_eq!(newer, b"newer blocks of another device");
+    }
+
+    #[test]
+    fn file_ending_in_clr_is_not_renamed_without_proof() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let _ = world.disk.create_dir("b");
+        world.disk.create_dir("b/ab").unwrap();
+        let folder = layout::directory_path(root.id());
+        let junk = [
+            format!("b/ab/{}.clr", "cd".repeat(15)),
+            format!("config/7-{}.clr", "ab".repeat(16)),
+            format!("{folder}/{}.clr", "A".repeat(30)),
+            format!("d/0f/{}.clr", "cd".repeat(15)),
+        ];
+        let _ = world.disk.create_dir("d/0f");
+        for path in &junk[..3] {
+            world.disk.create(path, b"not ours").unwrap();
+        }
+        world.disk.create_dir(&junk[3]).unwrap();
+        let report = s.check(false).unwrap();
+        let found = report.findings.iter();
+        let found: Vec<_> = found.filter(|f| f.kind == Kind::HalfRenamed).collect();
+        assert_eq!(found.len(), 4, "{report:?}");
+        for finding in &report.findings {
+            assert_eq!(finding.fix(), Fix::None, "{finding:?}");
+            assert!(s.repair(finding).is_err());
+        }
+        for path in &junk[..3] {
+            assert_eq!(world.disk.read(path, 100).unwrap(), b"not ours");
+        }
+    }
+
+    /// Copies of the header of a file under names that could each be its own
+    /// in another case. Anybody who can write to the folder can do this; no
+    /// key is needed.
+    fn copy_header(world: &World, s: &mut Test<'_>, copies: usize) -> String {
+        let root = s.root();
+        let file = save(s, &root, "f", b"data");
+        let path = layout::entry_path(root.id(), file.disk_name());
+        let bytes = world.disk.read(&path, 1 << 20).unwrap();
+        for i in 0..copies {
+            let name = format!("{}{i:03}", "abcdefghijklmnopqrst");
+            let path = layout::entry_path(root.id(), &name);
+            world.disk.create(&path, &bytes).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn copies_of_one_header_cost_one_search() {
+        let world = World::new();
+        let mut s = world.create();
+        let right = copy_header(&world, &mut s, 8);
+        let tried = TRIED.get();
+        // Beside the entry itself they are plainly not it.
+        let report = s.check(false).unwrap();
+        assert_eq!(TRIED.get(), tried);
+        // Not all of these names have the form of one of an entry.
+        let plain = [Kind::Invalid, Kind::WrongCase];
+        assert!(kinds(&report).iter().all(|kind| plain.contains(kind)));
+        assert!(report.findings.iter().all(|f| f.fix() == Fix::None));
+        assert_eq!(report.findings.len(), 8);
+        // Without it, any of them could be it in another case.
+        world.disk.remove_file(&right).unwrap();
+        let report = s.check(false).unwrap();
+        assert_eq!(TRIED.get() - tried, 1 << MOST_LETTERS);
+        // One was looked for and is not of the format here; the others say
+        // why they were not.
+        let misnamed = report.findings.iter().filter(|f| f.kind == Kind::Misnamed);
+        let misnamed: Vec<_> = misnamed.collect();
+        assert_eq!(misnamed.len(), 7, "{report:?}");
+        assert!(misnamed.iter().all(|f| f.detail == NOT_SEARCHED));
+        assert!(report.findings.iter().all(|f| f.fix() == Fix::None));
+        // The next check, as each round of a repair, looks for nothing.
+        let again = s.check(false).unwrap();
+        assert_eq!(TRIED.get() - tried, 1 << MOST_LETTERS);
+        assert_eq!(kinds(&again), kinds(&report));
+    }
+
+    #[test]
+    fn headers_of_many_files_use_up_the_budget_of_a_check() {
+        let mut searched = Searched {
+            left: MOST_TRIED,
+            ..Searched::default()
+        };
+        // Names without letters cost one try each, so only the count is
+        // checked here, not the time.
+        searched.left = 3;
+        for i in 0..3u8 {
+            assert_eq!(searched.name("123", &[i; 32]), Ok(None));
+        }
+        let tried = TRIED.get();
+        assert_eq!(searched.name("123", &[9; 32]), Err(NOT_SEARCHED));
+        assert_eq!(TRIED.get(), tried);
+    }
+
+    #[test]
+    #[ignore = "measures time, which means something only with --release"]
+    fn copies_of_one_header_do_not_make_the_check_slow() {
+        let world = World::new();
+        let mut s = world.create();
+        let start = std::time::Instant::now();
+        s.check(false).unwrap();
+        let before = start.elapsed();
+        copy_header(&world, &mut s, 8);
+        let start = std::time::Instant::now();
+        s.check(false).unwrap();
+        let after = start.elapsed();
+        let most = before * 50 + std::time::Duration::from_millis(50);
+        assert!(after < most, "{before:?} -> {after:?}");
     }
 }

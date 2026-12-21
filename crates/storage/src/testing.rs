@@ -43,6 +43,10 @@ struct State {
     is_off: bool,
     /// Held as long as the [`Lock`] with the other end exists.
     locks: BTreeMap<String, Weak<()>>,
+    /// Names that differ only in the case of ASCII letters are the same, as
+    /// on the usual disks of macOS and Windows. A name keeps the case it was
+    /// given.
+    ignores_case: bool,
 }
 
 type Names = BTreeMap<String, usize>;
@@ -106,7 +110,15 @@ impl TestDisk {
             read_fault: None,
             is_off: false,
             locks: BTreeMap::new(),
+            ignores_case: false,
         }))
+    }
+
+    /// A disk that takes names in another case for the same name.
+    pub fn ignoring_case() -> TestDisk {
+        let disk = TestDisk::new();
+        disk.state().ignores_case = true;
+        disk
     }
 
     /// Lets `count` changing operations succeed and breaks the next one.
@@ -243,10 +255,20 @@ impl State {
     fn find(&self, path: &str) -> io::Result<usize> {
         let mut index = 0;
         for part in components(path)? {
-            let next = self.names(index)?.get(part);
+            let names = self.names(index)?;
+            let next = names.get(&self.key(index, part));
             index = *next.ok_or(ErrorKind::NotFound)?;
         }
         Ok(index)
+    }
+
+    /// The name under which the directory holds `name`, which can differ in
+    /// case; `name` itself if it holds none.
+    fn key(&self, dir: usize, name: &str) -> String {
+        let names = self.names(dir).ok().filter(|_| self.ignores_case);
+        let mut same = names.into_iter().flat_map(|names| names.keys());
+        let found = same.find(|key| key.eq_ignore_ascii_case(name));
+        found.map_or_else(|| name.to_string(), String::clone)
     }
 
     fn names(&self, index: usize) -> io::Result<&Names> {
@@ -282,7 +304,7 @@ impl State {
 
     fn add(&mut self, path: &str, node: Node) -> io::Result<()> {
         let (dir, name) = self.place(path)?;
-        if self.names(dir)?.contains_key(&name) {
+        if self.names(dir)?.contains_key(&self.key(dir, &name)) {
             return Err(ErrorKind::AlreadyExists.into());
         }
         self.nodes.push(node);
@@ -470,17 +492,23 @@ impl Disk for TestDisk {
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         self.rename_nodes(|state| {
             let node = state.find(from)?;
-            if state.find(to).is_ok_and(|to| state.names(to).is_ok()) {
+            // Not the node itself under its name in another case.
+            if state
+                .find(to)
+                .is_ok_and(|to| to != node && state.names(to).is_ok())
+            {
                 return Err(ErrorKind::IsADirectory.into());
             }
             let ((old_dir, old), (new_dir, new)) = (state.place(from)?, state.place(to)?);
+            let old = state.key(old_dir, &old);
+            // What is replaced can have its name in another case.
+            let replaced = state.key(new_dir, &new);
+            let mut put = vec![(replaced, None), (new, Some(node))];
             if old_dir == new_dir {
-                return Ok(vec![(old_dir, vec![(old, None), (new, Some(node))])]);
+                put.insert(0, (old, None));
+                return Ok(vec![(old_dir, put)]);
             }
-            Ok(vec![
-                (new_dir, vec![(new, Some(node))]),
-                (old_dir, vec![(old, None)]),
-            ])
+            Ok(vec![(new_dir, put), (old_dir, vec![(old, None)])])
         })
     }
 
@@ -488,7 +516,7 @@ impl Disk for TestDisk {
         self.rename_nodes(|state| {
             state.file(path)?;
             let (dir, name) = state.place(path)?;
-            Ok(vec![(dir, vec![(name, None)])])
+            Ok(vec![(dir, vec![(state.key(dir, &name), None)])])
         })
     }
 
@@ -498,7 +526,7 @@ impl Disk for TestDisk {
                 return Err(ErrorKind::DirectoryNotEmpty.into());
             }
             let (dir, name) = state.place(path)?;
-            Ok(vec![(dir, vec![(name, None)])])
+            Ok(vec![(dir, vec![(state.key(dir, &name), None)])])
         })
     }
 

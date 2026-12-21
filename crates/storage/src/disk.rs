@@ -241,9 +241,10 @@ impl Disk for RealDisk {
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let to = self.resolve(to)?;
         fs::rename(self.resolve(from)?, &to)?;
-        if cfg!(windows) {
+        if cfg!(windows) && to.is_file() {
             // `sync_dir` can do nothing there. Flushing the file also flushes
-            // the journal of the file system with the new name.
+            // the journal of the file system with the new name. A folder
+            // cannot be opened for that.
             OpenOptions::new().write(true).open(to)?.sync_all()?;
         }
         Ok(())
