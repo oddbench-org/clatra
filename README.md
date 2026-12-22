@@ -56,7 +56,7 @@ The password is asked every time, at the terminal, or read with `--password-file
 | `status [--full]` | Shows the id of the storage, its version, its members and a fork that waits. With `--full` it reads every directory and counts what is under old keys or left in a branch |
 | `ls`, `cat`, `put`, `mkdir`, `rm`, `mv` | Work on single files and directories |
 | `import`, `export` | Copy a directory tree in or out |
-| `check`, `repair` | Look for what is damaged or left behind, and tidy it up. `repair` deletes only with consent, kind by kind |
+| `check`, `repair` | Look for what is damaged, missing or left behind, and tidy it up. `repair` deletes only with consent, kind by kind, and what may still be arriving only after it has been seen unchanged for 30 days |
 | `alarm show PATH`, `alarm cat PATH`, `alarm accept PATH --id ID` | Look at a file that contradicts what this device has seen, read it, and accept it, without deleting anything |
 | `state reset` | Puts aside what this device knows about a storage, when that is damaged or lost. An older state of the storage is not noticed afterwards, so it asks first |
 | `members list` | Lists who can open the storage, by fingerprint: as groups, as a link, and as words with `--words` |

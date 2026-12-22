@@ -21,9 +21,16 @@ use clatra_storage::{
     disk::{Disk, NodeKind},
     layout::{self, ConfigName},
 };
+use data_encoding::BASE64URL_NOPAD;
 use sha2::{Digest, Sha256};
 
-use crate::{Asks, Dir, Error, Item, Problem, Storage, Why, state::State, write::stored_len};
+use crate::{
+    Asks, Dir, Error, Item, Problem, Storage, Why,
+    copies::{Beside, Budget, ConfigCopy, NotRead, Version, files_in_name},
+    state::State,
+    waiting::{Sight, Waiting, now_ms, sight},
+    write::stored_len,
+};
 
 /// The start of the hidden name under which a client stores a large file in
 /// parts. One is left only if that was interrupted.
@@ -68,13 +75,22 @@ const NOT_SEARCHED: &str = "a signed entry of this directory under a name that i
 const MISNAMED: &str = "a signed entry of this directory under a name that is not its own; \
                         there are too many ways to write it in another case to find the right one";
 
+const TOO_MUCH_TO_READ: &str = "it is too large to be compared without being asked to: check \
+                                again with all data";
+
 /// What a finding is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
     /// A temporary file of an interrupted replacement.
     Tmp,
-    /// Not a file of the format, for example a copy made by a sync client.
+    /// Not a file of the format, and nothing in it says that it was one.
     Foreign,
+    /// A copy that a sync client has put beside a file of the storage: a
+    /// header that a member has signed, blocks, or a version of the
+    /// configuration. When two devices change a file at once, it is what is
+    /// left of one of the two versions. Only a copy of what is there under
+    /// the right name too can be deleted.
+    ConflictCopy,
     /// A file or folder of the format but for the case of its name. Where
     /// the file system ignores case it still serves.
     WrongCase,
@@ -118,6 +134,10 @@ pub enum Kind {
     LeftoverFolder,
     /// Blocks that no entry names.
     OrphanBlocks,
+    /// What this device has seen and not deleted is not here any more, as a
+    /// whole or but for its content. Usually another device has deleted it;
+    /// nothing tells that from a folder that is not given whole.
+    Missing,
     /// Fewer blocks than the file has.
     BlocksMissing,
     /// Something stored after the signed blocks of a file.
@@ -140,9 +160,10 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 28] = [
+    pub const ALL: [Kind; 30] = [
         Kind::Tmp,
         Kind::Foreign,
+        Kind::ConflictCopy,
         Kind::WrongCase,
         Kind::HalfRenamed,
         Kind::CaseClash,
@@ -161,6 +182,7 @@ impl Kind {
         Kind::Unreached,
         Kind::LeftoverFolder,
         Kind::OrphanBlocks,
+        Kind::Missing,
         Kind::BlocksMissing,
         Kind::ExtraBlocks,
         Kind::BlockMismatch,
@@ -176,6 +198,7 @@ impl Kind {
         match self {
             Kind::Tmp => "tmp",
             Kind::Foreign => "foreign",
+            Kind::ConflictCopy => "conflict-copy",
             Kind::WrongCase => "wrong-case",
             Kind::HalfRenamed => "half-renamed",
             Kind::CaseClash => "case-clash",
@@ -194,6 +217,7 @@ impl Kind {
             Kind::Unreached => "unreached",
             Kind::LeftoverFolder => "leftover-folder",
             Kind::OrphanBlocks => "orphan-blocks",
+            Kind::Missing => "missing",
             Kind::BlocksMissing => "blocks-missing",
             Kind::ExtraBlocks => "extra-blocks",
             Kind::BlockMismatch => "block-mismatch",
@@ -217,9 +241,9 @@ impl Kind {
         kinds.contains(&self)
     }
 
-    /// Whether it only says that the check saw less than everything, or that
-    /// syncing is not over. Nothing is wrong by that alone, but a report with
-    /// one is not complete.
+    /// Whether it only says that the check saw less than everything, that
+    /// syncing is not over, or what a human may want to know. Nothing is
+    /// wrong by that alone. See also [`Finding::is_note`].
     pub fn is_note(self) -> bool {
         let notes = [
             Kind::InTransit,
@@ -227,6 +251,7 @@ impl Kind {
             Kind::NotHere,
             Kind::Unreadable,
             Kind::Unfinished,
+            Kind::Missing,
             Kind::PendingRequest,
             Kind::NewerRequest,
         ];
@@ -257,18 +282,50 @@ pub struct Finding {
     pub detail: String,
     /// `false` if something that could not be read may explain it.
     pub is_certain: bool,
+    /// It can be a part of something healthy whose rest is still on its way.
+    /// So [`Storage::repair`] takes it only after it has looked so for a
+    /// month, and this many days are left at least. It takes several looks:
+    /// see the module `waiting`.
+    pub days_left: Option<u64>,
+    /// What is waited for, if anything.
+    awaits: Option<Sight>,
     target: Target,
 }
 
 impl Finding {
+    fn new(kind: Kind, disk_path: String, detail: String, target: Target) -> Finding {
+        Finding {
+            kind,
+            path: None,
+            disk_path,
+            detail,
+            is_certain: true,
+            days_left: None,
+            awaits: None,
+            target,
+        }
+    }
+
     pub fn fix(&self) -> Fix {
         match self.target {
             Target::None => Fix::None,
             Target::Rename { .. } => Fix::Safe,
             // What explains it may only be late.
-            _ if !self.is_certain => Fix::None,
+            _ if !self.is_certain || self.days_left.is_some() => Fix::None,
             _ => Fix::Consent,
         }
+    }
+
+    /// Whether nothing is known to be wrong, see [`Kind::is_note`]: also as
+    /// long as what is missing may still come.
+    pub fn is_note(&self) -> bool {
+        self.kind.is_note() || self.days_left.is_some()
+    }
+
+    /// Whether it can be a part of something healthy that is still arriving.
+    /// That stays so when it is offered: tell the human before asking.
+    pub fn may_be_late(&self) -> bool {
+        self.awaits.is_some()
     }
 }
 
@@ -276,8 +333,12 @@ impl Finding {
 #[derive(Debug)]
 enum Target {
     None,
-    /// `disk_path` is deleted.
-    Other,
+    /// `disk_path` is no part of the storage, and is deleted.
+    Litter,
+    /// `disk_path` is deleted while the storage has the same without it.
+    Copy,
+    /// `disk_path` is deleted if it is still what was waited for.
+    Late(Sight),
     /// `disk_path` gets the name `right`. With `hash`, only if the header
     /// there is still the one that proved it.
     Rename {
@@ -288,13 +349,16 @@ enum Target {
         dir: Dir,
         problem: Problem,
     },
+    /// With the length of all blocks that are there.
     Tail {
         dir: Dir,
         item: Item,
+        stored: u64,
     },
     Upload {
         dir: Dir,
         item: Item,
+        stored: u64,
     },
     Blocks {
         file_id: [u8; 16],
@@ -403,13 +467,22 @@ fn in_another_case(name: &str, hash: &[u8; 32]) -> Option<String> {
     None
 }
 
-#[derive(Default)]
 struct Scan {
+    /// For comparing copies.
+    budget: Budget,
     findings: Vec<Finding>,
     /// Directories the root leads to.
     seen: BTreeSet<[u8; 16]>,
     /// Files that the header of some entry names, also one that is not shown.
     claimed: BTreeSet<[u8; 16]>,
+    /// Files whose blocks have copies beside them, and the headers that name
+    /// each: entries and others.
+    copied: BTreeMap<[u8; 16], Vec<String>>,
+    /// Directories that were read, with their paths by names.
+    listed: BTreeMap<[u8; 16], String>,
+    /// Places of files under which something is that is not shown: directory
+    /// and hash of the encrypted name.
+    refused: BTreeSet<([u8; 16], [u8; 32])>,
     /// Headers that are no entries, such as a copy made by a sync client or
     /// a temporary file, with the file each names. One can be all that is
     /// left of an entry, or be on its way to becoming it.
@@ -423,11 +496,34 @@ struct Scan {
     searched: Searched,
     /// Directories whose entry is there but refused.
     held: BTreeSet<[u8; 16]>,
+    /// Folders that no directory leads to, and those of them without entries.
+    apart: BTreeSet<[u8; 16]>,
+    empty: BTreeSet<[u8; 16]>,
     /// Places where a directory or a file can be without the check seeing it.
     blind: u64,
 }
 
 impl Scan {
+    fn new(budget: Budget, searched: Searched) -> Scan {
+        Scan {
+            budget,
+            searched,
+            findings: Vec::new(),
+            seen: BTreeSet::new(),
+            claimed: BTreeSet::new(),
+            copied: BTreeMap::new(),
+            listed: BTreeMap::new(),
+            refused: BTreeSet::new(),
+            aside: BTreeMap::new(),
+            unparsed: 0,
+            cased: Vec::new(),
+            held: BTreeSet::new(),
+            apart: BTreeSet::new(),
+            empty: BTreeSet::new(),
+            blind: 0,
+        }
+    }
+
     fn add(&mut self, kind: Kind, path: Option<String>, disk_path: String, detail: String) {
         self.push(kind, path, disk_path, detail, Target::None);
     }
@@ -441,20 +537,45 @@ impl Scan {
         target: Target,
     ) {
         self.findings.push(Finding {
-            kind,
             path,
-            disk_path,
-            detail,
-            is_certain: true,
-            target,
+            ..Finding::new(kind, disk_path, detail, target)
         });
+    }
+
+    /// Adds what may be a part of something healthy that is still arriving:
+    /// it is not offered before `sight` has been seen for long enough.
+    fn wait(
+        &mut self,
+        kind: Kind,
+        path: Option<String>,
+        disk_path: String,
+        detail: String,
+        (sight, target): (Sight, Target),
+    ) {
+        self.findings.push(Finding {
+            path,
+            awaits: Some(sight),
+            ..Finding::new(kind, disk_path, detail, target)
+        });
+    }
+
+    /// The header at `path` names this file.
+    fn claim(&mut self, file_id: [u8; 16], path: &str) {
+        self.claimed.insert(file_id);
+        self.note_header(&file_id, path);
+    }
+
+    fn note_header(&mut self, file_id: &[u8; 16], path: &str) {
+        if let Some(headers) = self.copied.get_mut(file_id) {
+            headers.push(path.into());
+        }
     }
 }
 
 /// Whether [`clatra_storage::Store`] could have written this file on the way
 /// to replacing another.
-fn is_aside(path: &str) -> bool {
-    let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+pub(crate) fn is_aside(path: &str) -> bool {
+    let name = last_name(path);
     let is_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
     name.strip_suffix(".tmp")
         .is_some_and(|random| random.len() == 16 && random.bytes().all(is_hex))
@@ -463,6 +584,10 @@ fn is_aside(path: &str) -> bool {
 /// Whether the path is in the folder of some directory, where headers are.
 fn is_among_entries(path: &str) -> bool {
     path.split('/').count() == 4 && path.starts_with("d/")
+}
+
+fn last_name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -483,21 +608,25 @@ fn refused(text: &'static str) -> Error {
 impl<D: Disk, L: Disk> Storage<D, L> {
     /// Reads every directory, so it takes a while; with `read_data` also every
     /// file. Nothing is changed, in the storage or in what this device
-    /// remembers: an entry seen only here is as new to the next listing as it
-    /// was before.
+    /// remembers of entries: one seen only here is as new to the next listing
+    /// as it was before.
     ///
-    /// While syncing goes on, much of what is found is only late.
+    /// While syncing goes on, much of what is found is only late. This device
+    /// writes down since when it has seen what may be late, see
+    /// [`Finding::days_left`]; that is all that a check leaves behind.
     pub fn check(&mut self, read_data: bool) -> Result<Report, Error> {
-        // Entries are judged as in a listing, by those seen before them, but
-        // only for the time of the check.
-        Trial::begin(self).storage.look_over(read_data)
+        self.check_at(read_data, now_ms())
     }
 
-    fn look_over(&mut self, read_data: bool) -> Result<Report, Error> {
-        let mut scan = Scan {
-            searched: std::mem::take(&mut self.searched),
-            ..Scan::default()
-        };
+    pub(crate) fn check_at(&mut self, read_data: bool, now: u64) -> Result<Report, Error> {
+        // Entries are judged as in a listing, by those seen before them, but
+        // only for the time of the check.
+        Trial::begin(self).storage.look_over(read_data, now)
+    }
+
+    fn look_over(&mut self, read_data: bool, now: u64) -> Result<Report, Error> {
+        let searched = std::mem::take(&mut self.searched);
+        let mut scan = Scan::new(Budget::new(read_data), searched);
         scan.searched.left = MOST_TRIED;
         scan.searched.present.clear();
         if self.is_unfinished {
@@ -516,6 +645,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         for stem in requests.items {
             self.check_request(&mut scan, stem)?;
         }
+        // Before the entries, so that a header that comes meanwhile is seen.
+        let blocks = self.changes.store().block_files()?;
+        for path in &blocks.other {
+            let files = files_in_name(path).into_iter();
+            scan.copied
+                .extend(files.map(|file_id| (file_id, Vec::new())));
+        }
 
         let mut dirs = vec![(self.root(), String::new())];
         while let Some((dir, path)) = dirs.pop() {
@@ -530,8 +666,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let mut apart = BTreeSet::from_iter(folders.items);
         apart.retain(|id| !scan.seen.contains(id));
         self.check_apart(&mut scan, apart)?;
-
-        let blocks = store.block_files()?;
         self.others(&mut scan, blocks.other);
         // Now every entry has been seen.
         for path in std::mem::take(&mut scan.cased) {
@@ -539,9 +673,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         for finding in &mut scan.findings {
             let named = scan.aside.get(&finding.disk_path);
-            let is_deleted = matches!(finding.target, Target::Other);
+            let is_deleted = matches!(
+                finding.target,
+                Target::Litter | Target::Copy | Target::Late(_)
+            );
             if is_deleted && named.is_some_and(|file_id| !scan.claimed.contains(file_id)) {
-                finding.target = Target::None;
+                (finding.target, finding.awaits) = (Target::None, None);
                 finding.detail = "no entry under this name, but the only header of a file: \
                                   deleting it would leave the content without a key"
                     .into();
@@ -556,26 +693,23 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 sealed_len: self.sealed_len()?,
             };
             let len = store.blocks_len(&blocks)?;
+            let disk_path = layout::blocks_path(&file_id);
             let aside = scan.aside.iter().find(|(_, named)| **named == file_id);
-            let (detail, target) = match aside {
-                Some((path, _)) => {
-                    let detail = format!("{len} bytes that only {path} names, which is no entry");
-                    (detail, Target::None)
-                }
-                None => {
-                    let detail = format!("{len} bytes that no entry names");
-                    (detail, Target::Blocks { file_id, len })
-                }
-            };
-            scan.findings.push(Finding {
-                kind: Kind::OrphanBlocks,
-                path: None,
-                disk_path: layout::blocks_path(&file_id),
-                detail,
-                is_certain: scan.blind == 0 && scan.unparsed == 0 && aside.is_none(),
-                target,
-            });
+            if let Some((path, _)) = aside {
+                let detail = format!("{len} bytes that only {path} names, which is no entry");
+                scan.findings.push(Finding {
+                    is_certain: false,
+                    ..Finding::new(Kind::OrphanBlocks, disk_path, detail, Target::None)
+                });
+            } else if self.state.memory().place_of(&file_id).is_none() {
+                let detail = format!("{len} bytes that no entry names");
+                let sight = sight("blocks", &[&file_id, &len.to_be_bytes()]);
+                let target = Target::Blocks { file_id, len };
+                scan.wait(Kind::OrphanBlocks, None, disk_path, detail, (sight, target));
+            }
+            // Those of a file this device knows are told with it.
         }
+        self.check_missing(&mut scan)?;
 
         for outcome in self.kept()? {
             let (path, detail) = match outcome {
@@ -595,16 +729,151 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             scan.searched = Searched::default();
         }
         self.searched = std::mem::take(&mut scan.searched);
+        self.count_waiting(&mut scan, now);
         Ok(Report {
             findings: scan.findings,
             is_complete: scan.blind == 0,
         })
     }
 
+    /// Takes down what was seen that may only be half of what is coming, and
+    /// says how long each is still to be left alone.
+    fn count_waiting(&self, scan: &mut Scan, now: u64) {
+        for finding in scan.findings.iter_mut().filter(|f| f.awaits.is_some()) {
+            finding.is_certain = scan.blind == 0;
+            if finding.kind == Kind::OrphanBlocks {
+                finding.is_certain &= scan.unparsed == 0;
+            }
+        }
+        let (local, dir) = self.state.place();
+        let before = Waiting::load(&local, dir);
+        let mut waiting = before.as_ref().cloned().unwrap_or_default();
+        let look = |is_certain| {
+            let found = scan.findings.iter().filter(|f| f.is_certain == is_certain);
+            found.filter_map(|f| f.awaits).collect::<Vec<_>>()
+        };
+        let (sure, unsure) = (look(true), look(false));
+        waiting.look(&sure, &unsure, now);
+        let noted = match before {
+            Ok(before) if before == waiting => Ok(()),
+            Ok(_) => waiting.save(&local, dir),
+            Err(e) => Err(e),
+        };
+        for finding in &mut scan.findings {
+            let Some(sight) = &finding.awaits else {
+                continue;
+            };
+            finding.days_left = waiting.days_left(sight);
+            // The check is still worth having. Without the note the waiting
+            // only takes longer.
+            if let Err(e) = &noted {
+                let text = format!("; since when could not be written down here: {e}");
+                finding.detail.push_str(&text);
+            }
+        }
+    }
+
+    /// Entries that this device knows and has not deleted, and that are not
+    /// in the folder. Nothing in the format is left of a deleted entry, so
+    /// whether another device has deleted it cannot be told; only that
+    /// deleting takes the content too, if it was not interrupted.
+    fn check_missing(&self, scan: &mut Scan) -> Result<(), Error> {
+        let store = self.changes.store();
+        let aside: BTreeSet<_> = scan.aside.values().copied().collect();
+        let is_certain = scan.blind == 0 && scan.unparsed == 0;
+        let mut gone = BTreeMap::<_, (u64, u64)>::new();
+        let mut found = Vec::new();
+        for known in self.state.memory().known() {
+            let place = (known.parent_dir_id, known.enc_name_hash);
+            if scan.claimed.contains(&known.file_id) || aside.contains(&known.file_id) {
+                continue;
+            }
+            let dir = scan.listed.get(&known.parent_dir_id);
+            let of = match dir.map(String::as_str) {
+                None => String::new(),
+                Some("") => " in the top directory".into(),
+                Some(dir) => format!(" in {dir}"),
+            };
+            let blocks = BlockFile {
+                file_id: known.file_id,
+                sealed_len: self.sealed_len()?,
+            };
+            if let Ok(len) = store.blocks_len(&blocks) {
+                let detail = format!(
+                    "{len} bytes of a file{of} that this device knows and has not deleted; its \
+                     header is not here. Either is still on its way, the header or its deletion \
+                     on another device, or somebody has taken the header away"
+                );
+                found.push((layout::blocks_path(&known.file_id), detail));
+                continue;
+            }
+            let folder = known.dir_id.map(|id| layout::directory_path(&id));
+            if let (Some(id), Some(folder)) = (known.dir_id, folder)
+                && scan.apart.contains(&id)
+            {
+                // With entries in it, it is told as a detached one.
+                if scan.empty.contains(&id) {
+                    let detail = format!(
+                        "the empty folder of a directory{of} that this device knows and has not \
+                         deleted; its entry is not here. Either is still on its way, the entry \
+                         or its deletion on another device, or somebody has taken the entry away"
+                    );
+                    found.push((folder, detail));
+                }
+                continue;
+            }
+            // Below a directory that is gone itself, that one says it all.
+            // What stands at its place now is told as what it is.
+            if dir.is_some() && !scan.refused.contains(&place) {
+                let (files, dirs) = gone.entry(known.parent_dir_id).or_default();
+                match known.dir_id {
+                    Some(_) => *dirs += 1,
+                    None => *files += 1,
+                }
+            }
+        }
+        for (dir_id, (files, dirs)) in gone {
+            let count = |n: u64, one: &str, many: &str| match n {
+                0 => None,
+                1 => Some(format!("1 {one}")),
+                n => Some(format!("{n} {many}")),
+            };
+            let what = [
+                count(files, "file or link", "files or links"),
+                count(dirs, "directory", "directories"),
+            ];
+            let what: Vec<_> = what.into_iter().flatten().collect();
+            let detail = format!(
+                "not here any more, though this device knows it and has not deleted it: {}. It \
+                 looks like this after another device has deleted something, and also if the \
+                 folder is not given whole. If nobody has deleted anything, look into the history \
+                 of the sync service",
+                what.join(" and ")
+            );
+            let path = match &*scan.listed[&dir_id] {
+                "" => "/".to_string(),
+                path => path.to_string(),
+            };
+            let folder = layout::directory_path(&dir_id);
+            scan.findings.push(Finding {
+                path: Some(path),
+                is_certain,
+                ..Finding::new(Kind::Missing, folder, detail, Target::None)
+            });
+        }
+        for (path, detail) in found {
+            scan.findings.push(Finding {
+                is_certain,
+                ..Finding::new(Kind::Missing, path, detail, Target::None)
+            });
+        }
+        Ok(())
+    }
+
     /// Paths that the listings of the storage could not place.
     fn others(&self, scan: &mut Scan, paths: Vec<String>) {
         for path in paths {
-            let name = path.rsplit_once('/').map_or(&*path, |(_, name)| name);
+            let name = last_name(&path);
             if layout::is_in_transit(name) {
                 // What it becomes is not known yet: a header, blocks, or
                 // nothing of the storage.
@@ -647,21 +916,199 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             match named {
                 Some(file_id) => {
                     scan.aside.insert(path.clone(), file_id);
+                    scan.note_header(&file_id, &path);
                 }
                 None if is_among_entries(&path) => scan.unparsed += 1,
                 None => {}
             }
-            let (kind, detail) = match (is_aside(&path), layout::fits(&path)) {
-                (true, _) => (Kind::Tmp, "left by an interrupted write"),
-                (_, true) => (
-                    Kind::Foreign,
-                    "has a name of the storage, but is a file where a folder belongs or a \
-                     folder where a file does",
-                ),
-                _ => (Kind::Foreign, "not a file of the storage"),
-            };
-            scan.push(kind, None, path, detail.into(), Target::Other);
+            if layout::fits(&path) {
+                let detail = "has a name of the storage, but is a file where a folder belongs or a \
+                              folder where a file does";
+                scan.push(Kind::Foreign, None, path, detail.into(), Target::Litter);
+                continue;
+            }
+            self.judge_beside(scan, path);
         }
+    }
+
+    /// A file that has no name of the format. In the folders where headers,
+    /// blocks and versions of the configuration are it can be one of them
+    /// that a sync client has put aside, so its content is looked at.
+    fn judge_beside(&self, scan: &mut Scan, path: String) {
+        let (kind, what) = match is_aside(&path) {
+            true => (Kind::Tmp, "left by an interrupted write"),
+            false => (Kind::Foreign, "not a file of the storage"),
+        };
+        let copied = match kind {
+            Kind::Tmp => Kind::Tmp,
+            _ => Kind::ConflictCopy,
+        };
+        let same = |right: &str| format!("the same as {right}, which is there");
+        let detail = match path.split('/').collect::<Vec<_>>()[..] {
+            ["d", _, _, _] => match self.beside(&path, &scan.budget) {
+                Beside::Same(right) => {
+                    return scan.push(copied, None, path, same(&right), Target::Copy);
+                }
+                Beside::Older(right) => {
+                    let detail = format!("{what}, older than {right}, which is there");
+                    return scan.push(kind, None, path, detail, Target::Copy);
+                }
+                Beside::Version(version) => return self.tell_version(scan, path, &version),
+                Beside::Unsigned => {
+                    format!("{what}: a header that nobody has signed who is known here")
+                }
+                Beside::Unparsed => {
+                    format!("{what}, or a copy of a header of which only a part has arrived")
+                }
+            },
+            ["config", _] => match self.config_copy(&path) {
+                ConfigCopy::Same(right) => {
+                    return scan.push(copied, None, path, same(&right), Target::Copy);
+                }
+                ConfigCopy::Only(right) => {
+                    let detail = format!(
+                        "a version of the configuration under a name that is not its own; what \
+                         belongs at {right} is not there"
+                    );
+                    return scan.add(copied, None, path, detail);
+                }
+                ConfigCopy::Unparsed => format!(
+                    "{what}, or a copy of a version of the configuration of which only a part \
+                     has arrived"
+                ),
+            },
+            ["b", first, _] if first.len() == 2 => {
+                let files = files_in_name(&path);
+                if files.is_empty() {
+                    format!("{what}, or blocks under another name")
+                } else {
+                    return self.tell_blocks(scan, path, &files);
+                }
+            }
+            _ => {
+                return scan.push(kind, None, path, what.into(), Target::Litter);
+            }
+        };
+        let sight = self.sight_of(&path);
+        scan.wait(kind, None, path, detail, (sight, Target::Late(sight)));
+    }
+
+    /// A header that a member has signed, beside the entries.
+    fn tell_version(&self, scan: &mut Scan, path: String, version: &Version) {
+        let h = &version.entry.header;
+        let named = version.opened.as_ref().map(|(name, _)| name);
+        let named = named.and_then(|name| {
+            let dir = scan.listed.get(&h.parent_dir_id)?;
+            Some(join(dir, name))
+        });
+        let (kind, why) = match is_aside(&path) {
+            true => (Kind::Tmp, "left by an interrupted write"),
+            false => (
+                Kind::ConflictCopy,
+                "a sync client puts one of two aside when two devices write at once",
+            ),
+        };
+        let mut detail = match &version.in_place {
+            Some(current) if current.header.file_id == h.file_id => format!(
+                "another version of this entry, which a member has signed ({why}): version {}, \
+                 and {} is under the right name",
+                h.version, current.header.version
+            ),
+            Some(_) => {
+                format!("another entry of the same name, which a member has signed ({why})")
+            }
+            None => "an entry that a member has signed, under a name that is not its own; there \
+                     is none under the right one"
+                .into(),
+        };
+        match (h.kind, &version.opened) {
+            (EntryKind::File, _) if version.entry.leaves.is_empty() => {
+                detail.push_str("; it is empty");
+            }
+            (EntryKind::File, _) => {
+                let blocks = self.blocks_that_fit(&version.entry, &scan.budget);
+                detail.push_str(&match blocks {
+                    Ok(Some(blocks)) => format!("; its content is in {blocks}"),
+                    Ok(None) => "; its content is not here, or not all of it".to_string(),
+                    Err(NotRead) => format!("; {TOO_MUCH_TO_READ}"),
+                });
+            }
+            (_, Some((_, EntryMeta::Directory { dir_id, .. }))) => {
+                scan.held.insert(*dir_id);
+                let folder = layout::directory_path(dir_id);
+                detail.push_str(&format!("; a directory is behind it, with {folder}"));
+            }
+            (EntryKind::Directory, _) => {
+                scan.blind += 1;
+                detail.push_str("; a directory is behind it");
+            }
+            (EntryKind::Symlink, _) => {}
+        }
+        scan.add(kind, named, path, detail);
+    }
+
+    /// Whether the path is the one that the header there says.
+    fn is_entry(&self, path: &str) -> bool {
+        let stem = last_name(path).strip_suffix(".clh");
+        let bytes = self.changes.store().disk().read(path, MAX_ENTRY_LEN);
+        let entry = bytes.ok().and_then(|bytes| EntryFile::decode(&bytes).ok());
+        let place = entry.as_ref().zip(stem).zip(layout::id_of(path));
+        place.is_some_and(|((entry, stem), dir_id)| {
+            let threshold = self.config.shorten_threshold;
+            entry.check_place(&dir_id, stem, threshold).is_ok()
+        })
+    }
+
+    /// A file whose name is made of that of the blocks of one of `files`.
+    fn tell_blocks(&self, scan: &mut Scan, path: String, files: &[[u8; 16]]) {
+        match self.compare_blocks(scan, &path, files) {
+            Ok((detail, target)) => scan.push(Kind::ConflictCopy, None, path, detail, target),
+            Err(NotRead) => {
+                let detail = format!("a copy of the content of a file; {TOO_MUCH_TO_READ}");
+                scan.add(Kind::ConflictCopy, None, path, detail);
+            }
+        }
+    }
+
+    fn compare_blocks(
+        &self,
+        scan: &Scan,
+        path: &str,
+        files: &[[u8; 16]],
+    ) -> Result<(String, Target), NotRead> {
+        for file_id in files {
+            let own = layout::blocks_path(file_id);
+            if self.have_same_content(&own, path, &scan.budget)? {
+                let detail = format!("the same as {own}, which is there");
+                return Ok((detail, Target::Copy));
+            }
+        }
+        let headers = files.iter().filter_map(|file_id| scan.copied.get(file_id));
+        let headers: Vec<_> = headers.flatten().collect();
+        let mut fitting = None;
+        for header in &headers {
+            let bytes = self.changes.store().disk().read(header, MAX_ENTRY_LEN);
+            let entry = bytes.ok().and_then(|bytes| EntryFile::decode(&bytes).ok());
+            if let Some(entry) = entry
+                && self.fits(&entry, path, &scan.budget)?
+            {
+                fitting = Some(header);
+                break;
+            }
+        }
+        let detail = match (fitting, headers.first()) {
+            (Some(header), _) if self.is_entry(header) => format!(
+                "the content that the entry {header} signs; what is under the right name is of \
+                 another version"
+            ),
+            (Some(header), _) => format!("the content of the version in {header}"),
+            (None, Some(header)) => format!(
+                "a copy of the content of the file of {header}, of a version whose header is not \
+                 here; or not all of it has arrived"
+            ),
+            (None, None) => "a copy of the content of a file that no header here names".into(),
+        };
+        Ok((detail, Target::None))
     }
 
     /// A path that would be of the format in another case, or that an
@@ -718,7 +1165,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                         file_id,
                         dir_id: held,
                     } => {
-                        scan.claimed.insert(file_id);
+                        scan.claim(file_id, &path);
                         scan.held.extend(held);
                         right = layout::entry_path(&dir_id, &name);
                         hash = Some(Sha256::digest(&bytes).into());
@@ -726,7 +1173,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     }
                     Named::Hidden(entry_kind, detail) => {
                         if let Ok(entry) = EntryFile::decode(&bytes) {
-                            scan.claimed.insert(entry.header.file_id);
+                            scan.claim(entry.header.file_id, &path);
                         }
                         if entry_kind == EntryKind::Directory {
                             scan.blind += 1;
@@ -959,6 +1406,20 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         for item in &listing.items {
             let key = (*dir.id(), item.entry.header.enc_name_hash);
             scan.searched.present.insert(key, item.disk_name.clone());
+            let disk_path = layout::entry_path(dir.id(), &item.disk_name);
+            scan.claim(item.entry.header.file_id, &disk_path);
+        }
+        let is_here = |problem: &Problem| !matches!(problem.why, Why::NotHere);
+        if listing.problems.iter().all(is_here) {
+            scan.listed.insert(*dir.id(), path.into());
+        }
+        for problem in &listing.problems {
+            // A short name is the hash of the whole one.
+            let whole = BASE64URL_NOPAD.decode(problem.disk_name.as_bytes());
+            let whole = whole.ok().and_then(|hash| hash.try_into().ok());
+            let hashes = [Some(Sha256::digest(&problem.disk_name).into()), whole];
+            let places = hashes.into_iter().flatten().map(|hash| (*dir.id(), hash));
+            scan.refused.extend(places);
         }
         for problem in listing.problems {
             let named = problem.name.as_deref().map(|name| join(path, name));
@@ -995,7 +1456,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 Why::OtherBranch => (Kind::OtherBranch, Error::OtherBranch.to_string()),
                 Why::Io(e) => (Kind::Unreadable, e.to_string()),
             };
-            if matches!(problem.why, Why::Invalid(_)) && self.misnamed(scan, dir, path, &problem)? {
+            if matches!(problem.why, Why::Invalid(_))
+                && (self.put_aside(scan, &disk_path, &problem.disk_name)
+                    || self.misnamed(scan, dir, path, &problem)?)
+            {
                 continue;
             }
             let is_signed = !matches!(problem.why, Why::Invalid(_) | Why::Io(_));
@@ -1041,19 +1505,45 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     }
                 },
                 EntryKind::File => {
-                    scan.claimed.insert(item.entry.header.file_id);
-                    self.check_blocks(scan, dir, &item, &item_path, read_data)?;
+                    let stored = self.check_blocks(scan, dir, &item, &item_path, read_data)?;
                     if item.name.starts_with(UNFINISHED) {
-                        let detail = "an interrupted upload of a large file".to_string();
+                        // Another device may be at it right now, and the file
+                        // keeps its id when it gets its name.
+                        let detail = "a part of a large file: it is still being stored, or that \
+                                      was interrupted";
+                        let sight = sight("upload", &[&item.hash, &stored.to_be_bytes()]);
                         let dir = dir.clone();
-                        let target = Target::Upload { dir, item };
-                        scan.push(Kind::UploadPart, Some(item_path), disk_path, detail, target);
+                        let target = Target::Upload { dir, item, stored };
+                        let kind = Kind::UploadPart;
+                        let detail = detail.to_string();
+                        scan.wait(kind, Some(item_path), disk_path, detail, (sight, target));
                     }
                 }
                 EntryKind::Symlink => {}
             }
         }
         Ok(())
+    }
+
+    /// An entry that does not open under the name it was found: whether it is
+    /// a copy that a sync client has put aside. What some of them add to a
+    /// name, such as that of the device, leaves it a name of the format. A
+    /// header under the name of another entry is no such copy: somebody has
+    /// put it there.
+    fn put_aside(&self, scan: &mut Scan, disk_path: &str, disk_name: &str) -> bool {
+        let is_made_of = |stem: &str| disk_name.len() > stem.len() && disk_name.starts_with(stem);
+        match self.beside(disk_path, &scan.budget) {
+            Beside::Same(right) if is_made_of(last_name(&right).trim_end_matches(".clh")) => {
+                let detail = format!("the same as {right}, which is there");
+                scan.add(Kind::ConflictCopy, None, disk_path.into(), detail);
+            }
+            Beside::Version(version) if version.stem.as_deref().is_some_and(is_made_of) => {
+                scan.claim(version.entry.header.file_id, disk_path);
+                self.tell_version(scan, disk_path.into(), &version);
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// An entry that does not open under the name it was found: whether it is
@@ -1079,7 +1569,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 file_id,
                 dir_id,
             } => {
-                scan.claimed.insert(file_id);
+                scan.claim(file_id, &disk_path);
                 // Nothing leads into it until it has its name back.
                 scan.held.extend(dir_id);
                 let right = layout::entry_path(dir.id(), &name);
@@ -1100,8 +1590,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 Ok(true)
             }
             Named::Hidden(kind, detail) => {
-                scan.claimed
-                    .insert(EntryFile::decode(&bytes)?.header.file_id);
+                scan.claim(EntryFile::decode(&bytes)?.header.file_id, &disk_path);
                 // Signed, so what it says of itself can be believed.
                 if kind == EntryKind::Directory {
                     scan.blind += 1;
@@ -1143,7 +1632,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             return Behind::Unknown;
         };
         // Also if it is forged: blocks are deleted only if nothing names them.
-        scan.claimed.insert(entry.header.file_id);
+        let path = layout::entry_path(dir.id(), disk_name);
+        scan.claim(entry.header.file_id, &path);
         match self.open_any(dir, disk_name, &bytes) {
             Some((_, EntryMeta::Directory { dir_id, .. })) => Behind::Folder(dir_id),
             Some(_) => Behind::Plain,
@@ -1159,9 +1649,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         item: &Item,
         path: &str,
         read_data: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let Some(blocks) = self.blocks_of(item)? else {
-            return Ok(());
+            return Ok(0);
         };
         let disk_path = layout::blocks_path(&blocks.file_id);
         let signed = stored_len(&blocks, item.entry.header.plain_len);
@@ -1175,18 +1665,20 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     disk_path,
                     e.to_string(),
                 );
-                return Ok(());
+                return Ok(0);
             }
             Ok(len) => len,
         };
         if stored < signed {
             let detail = format!("{stored} of {signed} bytes are here");
             scan.add(Kind::BlocksMissing, Some(path.into()), disk_path, detail);
-            return Ok(());
+            return Ok(stored);
         }
+        let mut is_ours = true;
         if read_data {
             match self.bad_blocks(item) {
                 Ok(bad) => {
+                    is_ours = bad.is_empty();
                     if let Some(first) = bad.first() {
                         let detail = format!(
                             "{} blocks, the first is block {first}; an alarm if syncing is over",
@@ -1208,21 +1700,29 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 }
             }
         }
-        if stored > signed {
-            let detail = format!("{} bytes after the end of the file", stored - signed);
+        if stored > signed && is_ours {
+            let detail = format!(
+                "{} bytes after the end of the file: left by an interrupted write, or of a newer \
+                 version whose header is not here yet",
+                stored - signed
+            );
+            let sight = sight("tail", &[&item.hash, &stored.to_be_bytes()]);
             let target = Target::Tail {
                 dir: dir.clone(),
                 item: item.clone(),
+                stored,
             };
-            scan.push(
-                Kind::ExtraBlocks,
-                Some(path.into()),
-                disk_path,
-                detail,
-                target,
+            let path = Some(path.into());
+            scan.wait(Kind::ExtraBlocks, path, disk_path, detail, (sight, target));
+        } else if stored > signed {
+            let detail = format!(
+                "{} bytes after the end of the file, and what is before them is not of this \
+                 version either",
+                stored - signed
             );
+            scan.add(Kind::ExtraBlocks, Some(path.into()), disk_path, detail);
         }
-        Ok(())
+        Ok(stored)
     }
 
     /// Reads a whole file; returns the blocks that do not belong to it.
@@ -1244,6 +1744,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// never judged by the memory: nothing says that they are in effect.
     fn check_apart(&self, scan: &mut Scan, apart: BTreeSet<[u8; 16]>) -> Result<(), Error> {
         let store = self.changes.store();
+        scan.apart.clone_from(&apart);
         // The folder in which the entry of a directory is, and its name.
         let mut parents = BTreeMap::new();
         let mut entries = BTreeMap::new();
@@ -1271,7 +1772,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     continue;
                 };
                 // Blocks it names must not look unused, whatever it is.
-                scan.claimed.insert(entry.header.file_id);
+                let path = layout::entry_path(id, disk_name);
+                scan.claim(entry.header.file_id, &path);
                 match self.open_any(&dir, disk_name, &bytes) {
                     Some((name, EntryMeta::Directory { dir_id, .. })) => {
                         if apart.contains(&dir_id) {
@@ -1329,8 +1831,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             if parents.contains_key(&id) || scan.held.contains(&id) {
                 continue;
             }
-            let (kind, detail, target) = match count {
-                0 => {
+            let is_known = self.state.memory().parent_of(&id).is_some();
+            let disk_path = layout::directory_path(&id);
+            if count == 0 {
+                scan.empty.insert(id);
+                // Of a directory this device knows it is told with that.
+                if !is_known {
                     let inside = match files {
                         0 => "an empty folder".to_string(),
                         n => format!("a folder with {n} files that are not of the storage"),
@@ -1339,27 +1845,32 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                         "{inside} that no directory leads to; a new directory that is still \
                          syncing looks the same"
                     );
-                    (Kind::LeftoverFolder, detail, Target::Folder { dir_id: id })
+                    let sight = sight("folder", &[&id]);
+                    let target = Target::Folder { dir_id: id };
+                    let kind = Kind::LeftoverFolder;
+                    scan.wait(kind, None, disk_path, detail, (sight, target));
                 }
-                _ if scan.blind == 0 => {
-                    let detail = format!("{count} entries that no directory leads to");
-                    (Kind::Detached, detail, Target::None)
-                }
-                _ => {
-                    let detail = format!(
+                continue;
+            }
+            let (kind, mut detail) = match scan.blind {
+                0 => (
+                    Kind::Detached,
+                    format!("{count} entries that no directory leads to"),
+                ),
+                _ => (
+                    Kind::Unreached,
+                    format!(
                         "{count} entries that no directory was seen to lead to; its directory \
                          may be behind what could not be read"
-                    );
-                    (Kind::Unreached, detail, Target::None)
-                }
+                    ),
+                ),
             };
+            if is_known {
+                detail.push_str("; this device knows its directory and has not deleted it");
+            }
             scan.findings.push(Finding {
-                kind,
-                path: None,
-                disk_path: layout::directory_path(&id),
-                detail,
                 is_certain: scan.blind == 0,
-                target,
+                ..Finding::new(kind, disk_path, detail, Target::None)
             });
         }
         Ok(())
@@ -1385,8 +1896,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 }
                 Ok(store.restore_name(found, right)?)
             }
-            Target::Other => {
+            target @ (Target::Litter | Target::Copy | Target::Late(_)) => {
                 let path = &finding.disk_path;
+                let is_as_it_was = match target {
+                    Target::Late(sight) => *sight == self.sight_of(path),
+                    Target::Copy => self.is_still_a_copy(path),
+                    _ => true,
+                };
+                if !is_as_it_was {
+                    return Err(changed());
+                }
                 // It may have become the only header of a file since.
                 let named = match is_among_entries(path) {
                     true => self.named_by(path),
@@ -1400,12 +1919,17 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 Ok(self.changes.store().remove_other(path)?)
             }
             Target::Refused { dir, problem } => self.discard(dir, problem),
-            Target::Tail { dir, item } => {
-                let current = self.current(dir, item)?;
+            Target::Tail { dir, item, stored } => {
+                let current = self.current_as_long(dir, item, *stored)?;
+                if !self.bad_blocks(&current)?.is_empty() {
+                    let text = "the blocks before the end are of another version of the file, so \
+                                the end may be a part of that one";
+                    return Err(refused(text));
+                }
                 self.cut_extra(dir, &current)
             }
-            Target::Upload { dir, item } => {
-                let current = self.current(dir, item)?;
+            Target::Upload { dir, item, stored } => {
+                let current = self.current_as_long(dir, item, *stored)?;
                 self.remove(dir, &current)
             }
             Target::Blocks { file_id, len } => self.remove_unclaimed(file_id, *len),
@@ -1421,7 +1945,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 }
                 // Its directory may have arrived since: the folder is made
                 // before the header.
-                if self.is_named(dir_id)? {
+                let known = self
+                    .state
+                    .memory()
+                    .known()
+                    .find(|k| k.dir_id == Some(*dir_id));
+                if self.is_named(dir_id)? || self.is_in_effect(known.map(|k| k.file_id))? {
                     return Err(changed());
                 }
                 Ok(self.changes.store().remove_directory(dir_id)?)
@@ -1452,6 +1981,34 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         match current.hash == item.hash {
             true => Ok(current),
             false => Err(changed()),
+        }
+    }
+
+    /// The same, if as much of its blocks is stored as before: more of them
+    /// come before the header that names them.
+    fn current_as_long(&mut self, dir: &Dir, item: &Item, stored: u64) -> Result<Item, Error> {
+        let current = self.current(dir, item)?;
+        let blocks = self.blocks_of(&current)?.ok_or(Error::NotAFile)?;
+        let len = match self.changes.store().blocks_len(&blocks) {
+            Err(e) if e.kind() == ErrorKind::NotFound => 0,
+            len => len?,
+        };
+        match len == stored {
+            true => Ok(current),
+            false => Err(changed()),
+        }
+    }
+
+    /// Whether a file beside those of the storage is still the same as one of
+    /// them, or older than it.
+    fn is_still_a_copy(&self, path: &str) -> bool {
+        let all = Budget::new(true);
+        let is_same =
+            |file_id| self.have_same_content(&layout::blocks_path(file_id), path, &all) == Ok(true);
+        match path.split('/').next() {
+            Some("d") => matches!(self.beside(path, &all), Beside::Same(_) | Beside::Older(_)),
+            Some("config") => matches!(self.config_copy(path), ConfigCopy::Same(_)),
+            _ => files_in_name(path).iter().any(is_same),
         }
     }
 
@@ -1521,9 +2078,39 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(is_known.then_some(false))
     }
 
+    /// Whether this device knows the entry, and nothing it would accept has
+    /// taken its place. The check has judged by what it saw on its way; none
+    /// of that is remembered.
+    fn is_in_effect(&self, file_id: Option<[u8; 16]>) -> Result<bool, Error> {
+        let memory = self.state.memory();
+        let known = file_id.and_then(|id| Some((id, memory.place_of(&id)?)));
+        let Some((file_id, (dir_id, name_hash))) = known else {
+            return Ok(false);
+        };
+        let dir = Dir { ids: vec![dir_id] };
+        let names = match self.changes.store().entries(&dir_id) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+            names => names?.items,
+        };
+        for name in names {
+            let Ok(Some((entry, _, meta, _))) = self.find(&dir, &name) else {
+                continue;
+            };
+            let h = &entry.header;
+            if h.enc_name_hash == name_hash && h.file_id != file_id {
+                return Ok(memory.check(&entry, &meta).is_err());
+            }
+        }
+        Ok(true)
+    }
+
     /// Deletes blocks if still no header names them, and none could.
     fn remove_unclaimed(&self, file_id: &[u8; 16], len: u64) -> Result<(), Error> {
         let store = self.changes.store();
+        // Seen since, and gone again.
+        if self.is_in_effect(Some(*file_id))? {
+            return Err(changed());
+        }
         let blocks = BlockFile {
             file_id: *file_id,
             sealed_len: self.sealed_len()?,
@@ -1568,6 +2155,7 @@ mod tests {
     use crate::{
         Key,
         testing::{Person, Test, World, put_dir_at, put_dir_with_id},
+        waiting::{MOST_AT_ONCE_MS, PERIOD_MS},
     };
 
     fn save(s: &mut Test<'_>, dir: &Dir, name: &str, content: &[u8]) -> Item {
@@ -1585,6 +2173,14 @@ mod tests {
         let key = world.identity();
         let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key), None);
         Storage::accept_offer(&world.disk, local, offers.unwrap().remove(0)).unwrap()
+    }
+
+    /// What is found when it has looked the same for as long as it takes.
+    fn check_after_waiting(s: &mut Test<'_>) -> Report {
+        let start = now_ms();
+        s.check_at(false, start).unwrap();
+        s.check_at(false, start + MOST_AT_ONCE_MS).unwrap();
+        s.check_at(false, start + PERIOD_MS).unwrap()
     }
 
     fn kinds(report: &Report) -> Vec<Kind> {
@@ -1685,10 +2281,11 @@ mod tests {
         // The blocks of the damaged entry may still be its own: not known.
         assert_eq!(
             kinds(&report),
-            [Kind::Invalid, Kind::Unreached, Kind::OrphanBlocks]
+            [Kind::Invalid, Kind::Unreached, Kind::Missing]
         );
         assert!(!only(&report, Kind::Unreached).is_certain);
-        assert_eq!(only(&report, Kind::OrphanBlocks).fix(), Fix::None);
+        let blocks = only(&report, Kind::Missing);
+        assert_eq!((blocks.fix(), blocks.is_certain), (Fix::None, false));
         assert!(!report.is_complete);
     }
 
@@ -1785,6 +2382,7 @@ mod tests {
         let mut paths: Vec<_> = missing.map(|f| f.path.as_deref().unwrap()).collect();
         paths.sort();
         assert_eq!(paths, ["gone", "short"]);
+        let report = check_after_waiting(&mut s);
         let extra = only(&report, Kind::ExtraBlocks);
         let lost = only(&report, Kind::OrphanBlocks);
         assert_eq!(extra.path.as_deref(), Some("long"));
@@ -1805,17 +2403,20 @@ mod tests {
         let mut s = world.create();
         let root = s.root();
         let file = save(&mut s, &root, "f", b"data");
+        let local = TestDisk::new();
+        let mut t = second(&world, &local);
         let bytes = file.entry.encode();
         let store = s.changes.store();
         store.remove_entry(root.id(), file.disk_name()).unwrap();
-        let report = s.check(false).unwrap();
+        let report = check_after_waiting(&mut t);
         let orphan = only(&report, Kind::OrphanBlocks);
         // The header arrives after its blocks.
         let store = s.changes.store();
         store
             .put_entry(root.id(), file.disk_name(), &bytes)
             .unwrap();
-        assert!(is_changed(s.repair(orphan)));
+        assert_eq!(orphan.fix(), Fix::Consent);
+        assert!(is_changed(t.repair(orphan)));
         assert_eq!(s.changes.store().block_files().unwrap().items.len(), 1);
     }
 
@@ -1830,7 +2431,7 @@ mod tests {
         let copy = format!("{}/notes (1).txt", layout::directory_path(&used));
         world.disk.create(&copy, b"x").unwrap();
 
-        let report = s.check(false).unwrap();
+        let report = check_after_waiting(&mut s);
         let expected = [Kind::Foreign, Kind::LeftoverFolder, Kind::LeftoverFolder];
         assert_eq!(kinds(&report), expected);
         assert_eq!(s.changes.store().directories().unwrap().items.len(), 3);
@@ -1858,7 +2459,7 @@ mod tests {
         let mut s = world.create();
         let root = s.root();
         s.changes.store().create_directory(&[7; 16]).unwrap();
-        let report = s.check(false).unwrap();
+        let report = check_after_waiting(&mut s);
         let file = save(&mut s, &root, "f", b"");
         let bytes = file.entry.encode();
         let store = s.changes.store();
@@ -1907,6 +2508,8 @@ mod tests {
         assert_eq!(upload.path.as_deref(), Some(&*part));
         assert_eq!(only(&report, Kind::Kept).disk_path, journal);
         assert!(report.is_complete);
+        let report = check_after_waiting(&mut s);
+        assert_eq!(kinds(&report), expected);
         for finding in &report.findings {
             assert_eq!(finding.fix(), Fix::Consent, "{finding:?}");
             s.repair(finding).unwrap();
@@ -2088,7 +2691,7 @@ mod tests {
         assert_eq!(report.findings.len(), 2, "{report:?}");
         assert_eq!(report.findings[0].fix(), Fix::None);
         // The header of the file is gone indeed.
-        assert_eq!(report.findings[1].kind, Kind::OrphanBlocks);
+        assert_eq!(report.findings[1].kind, Kind::Missing);
     }
 
     #[test]
@@ -2275,8 +2878,10 @@ mod tests {
         put(&s, &old);
         let report = s.check(false).unwrap();
         s.repair(only(&report, Kind::Alarm)).unwrap();
-        // The blocks stay until a human has seen that nothing names them.
-        assert_eq!(kinds(&s.check(false).unwrap()), [Kind::OrphanBlocks]);
+        // The blocks stay: the version this device saw may still come back.
+        let report = check_after_waiting(&mut s);
+        assert_eq!(kinds(&report), [Kind::Missing]);
+        assert_eq!(report.findings[0].fix(), Fix::None);
     }
 
     #[test]
@@ -2292,7 +2897,7 @@ mod tests {
         let blocks = blocks_of(&t, &long);
         t.changes.store().write_block(&blocks, 1, b"more").unwrap();
         // The first device has never listed them.
-        let report = s.check(false).unwrap();
+        let report = check_after_waiting(&mut s);
         assert_eq!(kinds(&report), [Kind::ExtraBlocks, Kind::UploadPart]);
         for finding in &report.findings {
             s.repair(finding).unwrap();
@@ -2434,9 +3039,9 @@ mod tests {
         let mut s = world.create();
         let root = s.root();
         s.changes.store().create_directory(&[7; 16]).unwrap();
-        let report = s.check(false).unwrap();
+        let report = check_after_waiting(&mut s);
         let leftover = only(&report, Kind::LeftoverFolder);
-        assert!(leftover.is_certain);
+        assert_eq!(leftover.fix(), Fix::Consent);
         put_dir_at(&s, &root, "z", [7; 16], 1);
         let result = s.repair(leftover);
         assert!(is_changed(result));
@@ -2504,6 +3109,8 @@ mod tests {
         let root = s.root();
         let file = save(&mut s, &root, "f", b"data");
         let blocks = blocks_of(&s, &file);
+        let local = TestDisk::new();
+        let mut t = second(&world, &local);
         let folder = layout::directory_path(root.id());
         let from = layout::entry_path(root.id(), file.disk_name());
         let bytes = world.disk.read(&from, 1 << 20).unwrap();
@@ -2511,10 +3118,10 @@ mod tests {
         // A sync client has brought half of the header so far.
         let part = format!("{folder}/.syncthing.{}.clh.tmp", file.disk_name());
         world.disk.create(&part, &bytes[..bytes.len() / 2]).unwrap();
-        let report = s.check(false).unwrap();
+        let report = check_after_waiting(&mut t);
         let orphan = only(&report, Kind::OrphanBlocks);
         let fix = orphan.fix();
-        let _ = s.repair(orphan);
+        let _ = t.repair(orphan);
         assert!(
             s.changes.store().blocks_len(&blocks).is_ok(),
             "blocks deleted"
@@ -2533,8 +3140,8 @@ mod tests {
         let to = format!("{folder}/{} (conflicted copy).clh", file.disk_name());
         world.disk.rename(&from, &to).unwrap();
         let report = s.check(false).unwrap();
-        let copy = only(&report, Kind::Foreign);
-        assert!(!copy.detail.contains("not a file of the storage") || copy.fix() == Fix::None);
+        let copy = only(&report, Kind::ConflictCopy);
+        assert_eq!((copy.path.as_deref(), copy.fix()), (Some("f"), Fix::None));
     }
 
     #[test]

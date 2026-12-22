@@ -126,6 +126,17 @@ struct Record {
     superseded: bool,
 }
 
+/// An entry in effect as far as the device knows, see [`EntryMemory::known`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Known {
+    pub file_id: [u8; 16],
+    /// The directory in which it was seen last.
+    pub parent_dir_id: [u8; 16],
+    pub enc_name_hash: [u8; 32],
+    /// For a directory, the id of its content.
+    pub dir_id: Option<[u8; 16]>,
+}
+
 /// Latest entries seen, by file id.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EntryMemory {
@@ -291,6 +302,20 @@ impl EntryMemory {
     pub fn place_of(&self, file_id: &[u8; 16]) -> Option<([u8; 16], [u8; 32])> {
         let record = self.records.get(file_id).filter(|r| !r.superseded);
         record.map(|r| r.place)
+    }
+
+    /// Every entry that this device has seen and neither deleted itself nor
+    /// seen replaced by another. That one is not in the storage any more says
+    /// nothing about why: nothing is left of an entry that another device has
+    /// deleted, and one that was withheld or has not arrived looks the same.
+    pub fn known(&self) -> impl Iterator<Item = Known> {
+        let records = self.records.iter().filter(|(_, r)| !r.superseded);
+        records.map(|(file_id, r)| Known {
+            file_id: *file_id,
+            parent_dir_id: r.place.0,
+            enc_name_hash: r.place.1,
+            dir_id: r.dir_id,
+        })
     }
 
     /// Whether the header file with this hash is the entry in effect, as far as

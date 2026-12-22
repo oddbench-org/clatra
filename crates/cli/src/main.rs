@@ -124,9 +124,9 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
-    /// Looks over the whole storage for what is damaged, unreachable or left
-    /// behind. Changes nothing, neither in the storage nor in what this device
-    /// remembers of it.
+    /// Looks over the whole storage for what is damaged, unreachable, missing
+    /// or left behind. Changes nothing in the storage. This device only takes
+    /// down since when it has seen what may still be arriving.
     Check {
         #[command(flatten)]
         open: Opening,
@@ -141,7 +141,10 @@ enum Command {
     /// Tidies up what `check` finds. Names in another case get their own
     /// back. Whatever would be deleted is asked about first, each file on
     /// its own. For an alarm that means deleting the version that is in
-    /// the folder, for every device: see `alarm` first.
+    /// the folder, for every device: see `alarm` first. What may still be
+    /// arriving, such as content without a header, is offered only after
+    /// `check` or `repair` has seen it unchanged for 30 days; the time between
+    /// two looks counts for at most 15.
     Repair {
         #[command(flatten)]
         open: Opening,

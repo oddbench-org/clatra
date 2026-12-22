@@ -4,13 +4,17 @@
 mod access;
 mod branches;
 mod check;
+mod copies;
 mod error;
+#[cfg(test)]
+mod late;
 mod members;
 mod read;
 mod requests;
 pub mod state;
 #[cfg(test)]
 mod testing;
+mod waiting;
 mod write;
 
 pub use access::{AfterLeft, Key, Notice, Offer, Storage, USUAL_ATTEMPTS};

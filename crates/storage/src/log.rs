@@ -82,6 +82,11 @@ impl<D: Disk> Log<D> {
         Ok(log)
     }
 
+    /// The disk and the directory of the file.
+    pub fn place(&self) -> (&D, &str) {
+        (&self.disk, &self.dir)
+    }
+
     /// `NotFound` if there is no file.
     pub fn open(disk: D, dir: &str, name: &str) -> Result<(Log<D>, Records), Error> {
         let path = format!("{dir}/{name}");

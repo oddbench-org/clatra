@@ -18,6 +18,10 @@ use clatra_core::{
 use clatra_storage::disk::RealDisk;
 use clatra_vfs::{Key, Storage, USUAL_ATTEMPTS, leave_request};
 
+use waiting::let_a_month_pass;
+
+mod waiting;
+
 const PASSWORD: &str = "correct horse";
 
 /// A storage folder, and a state directory and a password file for each
@@ -607,8 +611,12 @@ fn unseen_entry_of_a_former_member_can_be_rejected() {
     let repaired = text(&out.stdout);
     assert!(repaired.contains("repaired  former-member"), "{repaired}");
     // Its blocks are a finding of their own, as after any deletion by
-    // `repair`.
-    said(place.run("alice", &["repair", "--yes", "orphan-blocks"]));
+    // `repair`: another device can have signed the file again meanwhile.
+    let left = said(place.run("alice", &["repair", "--yes", "orphan-blocks"]));
+    assert!(left.contains("left      orphan-blocks"), "{left}");
+    let_a_month_pass(&place.path("alice"));
+    let gone = said(place.run("alice", &["repair", "--yes", "orphan-blocks"]));
+    assert!(gone.contains("repaired  orphan-blocks"), "{gone}");
     ok(place.run("alice", &["check"]));
     assert_eq!(ok(place.run("alice", &["ls"])).trim(), "16  seen.txt");
     said(place.run("alice", &["fork", "clean", "--yes"]));

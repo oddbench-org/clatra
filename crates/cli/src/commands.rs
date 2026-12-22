@@ -280,7 +280,11 @@ pub fn why_text(why: &Why) -> String {
         }
         Why::OtherBranch => "written in a branch of the configuration that was left".into(),
         Why::Io(e) => format!("cannot be read: {e}"),
-        Why::Foreign => "not a file of the storage, perhaps a copy made by a sync client".into(),
+        Why::Foreign => {
+            "not under the name of an entry: a copy made by a sync client, or no file of the \
+             storage. `clatra check` says which"
+                .into()
+        }
         Why::NotHere => "the directory itself is not here yet".into(),
     }
 }

@@ -8,6 +8,10 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+use waiting::let_a_month_pass;
+
+mod waiting;
+
 struct Place {
     root: PathBuf,
 }
@@ -443,12 +447,11 @@ fn check_gives_one_object_to_scripts() {
     );
     assert!(json.contains("\"disk_path\":\"a \\\"b\\\".txt\""), "{json}");
     assert!(json.contains("\"kind\":\"orphan-blocks\""), "{json}");
-    assert_eq!(
-        json.matches("\"certain\":true,\"repair\":\"consent\"}")
-            .count(),
-        3,
-        "{json}"
-    );
+    let offered = "\"certain\":true,\"note\":false,\"days_left\":null,\"repair\":\"consent\"}";
+    assert_eq!(json.matches(offered).count(), 2, "{json}");
+    // The blocks may only have come before their header.
+    let waiting = "\"certain\":true,\"note\":true,\"days_left\":30,\"repair\":\"none\"}";
+    assert_eq!(json.matches(waiting).count(), 1, "{json}");
 }
 
 #[test]
@@ -457,10 +460,14 @@ fn repair_without_consent_deletes_nothing() {
     place.create("storage");
     place.put("x", b"1");
     let (copy, blocks) = litter(&place);
+    let said = text(&place.run(&["repair"]).stdout);
+    assert!(said.contains("left      orphan-blocks"), "{said}");
+    let_a_month_pass(&place.path("state"));
     let out = place.run(&["repair"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     let said = text(&out.stdout);
     assert_eq!(said.matches("skipped ").count(), 2, "{said}");
+    assert!(said.contains("The file may still be arriving"), "{said}");
     assert!(
         said.contains("--yes foreign") && said.contains("--yes orphan-blocks"),
         "{said}"
@@ -479,12 +486,15 @@ fn repair_deletes_only_the_kinds_agreed_to() {
     place.create("storage");
     place.put("x", b"1");
     let (copy, blocks) = litter(&place);
-    let out = place.run(&["repair", "--yes", "foreign"]);
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
-    assert!(text(&out.stdout).contains("repaired  foreign"));
+    // What is waited for is left without an error.
+    let said = ok(place.run(&["repair", "--yes", "foreign"]));
+    assert!(said.contains("repaired  foreign"), "{said}");
     assert!(!copy.exists() && blocks.exists());
     litter(&place);
     ok(place.run(&["repair", "--yes", "orphan-blocks,foreign"]));
+    assert!(!copy.exists() && blocks.exists());
+    let_a_month_pass(&place.path("state"));
+    ok(place.run(&["repair", "--yes", "orphan-blocks"]));
     assert!(!copy.exists() && !blocks.exists());
     assert_eq!(ok(place.run(&["check"])), "");
     assert_eq!(ok(place.run(&["cat", "x"])), "1");
@@ -586,6 +596,8 @@ fn foreign_in_a_leftover_folder_needs_its_own_consent() {
     fs::create_dir_all(&folder).unwrap();
     let copy = folder.join("thesis (conflicted copy).clh");
     fs::write(&copy, "x").unwrap();
+    ok(place.run(&["check"]));
+    let_a_month_pass(&place.path("state"));
     let out = place.run(&["repair", "--yes", "leftover-folder"]);
     assert!(copy.exists());
     assert_eq!(out.status.code(), Some(1));
@@ -608,4 +620,110 @@ fn sync_client_files_are_not_litter() {
     place.run(&["repair", "--yes", "foreign"]);
     assert!(place.path("storage/.stfolder").exists());
     assert_eq!(out.status.code(), Some(0));
+}
+
+/// The blocks of a new file come to another device before its header. Nothing
+/// is deleted there whatever is agreed to, or it would be gone everywhere.
+#[test]
+fn file_whose_content_comes_first_is_kept() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("known", b"1");
+    let mut before = Vec::new();
+    files_in(&place.path("storage"), &mut before);
+    place.put("thesis", b"years of work");
+    let mut after = Vec::new();
+    files_in(&place.path("storage"), &mut after);
+    let is_header = |path: &PathBuf| path.extension().is_some_and(|ext| ext == "clh");
+    let mut new = after.into_iter().filter(|path| !before.contains(path));
+    let header = new.find(is_header).unwrap();
+    let kept = place.path("header");
+    fs::rename(&header, &kept).unwrap();
+
+    // A device that has never seen the file.
+    fs::remove_dir_all(place.path("state")).unwrap();
+    ok(place.run(&["ls"]));
+    let out = place.run(&["check"]);
+    let said = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{said}{}", text(&out.stderr));
+    assert!(said.starts_with("orphan-blocks "), "{said}");
+    assert!(said.contains("offered for deletion in 30 days"), "{said}");
+    ok(place.run(&["repair", "--yes", "orphan-blocks"]));
+    fs::rename(&kept, &header).unwrap();
+    assert_eq!(ok(place.run(&["cat", "thesis"])), "years of work");
+    assert_eq!(ok(place.run(&["check"])), "");
+
+    // This one knows the file now. A note, and no question ever.
+    fs::rename(&header, &kept).unwrap();
+    let said = ok(place.run(&["repair", "--yes", "orphan-blocks"]));
+    assert!(said.starts_with("left      missing "), "{said}");
+    fs::rename(&kept, &header).unwrap();
+    assert_eq!(ok(place.run(&["cat", "thesis"])), "years of work");
+}
+
+/// What a sync client leaves after a file was changed on two devices: the
+/// other version is there in two halves, and `foreign` does not take them.
+#[test]
+fn both_halves_of_a_conflict_are_told_and_kept() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("report", b"first version");
+    copy_tree(&place.path("storage"), &place.path("base"));
+    place.put("report", b"version of B.");
+    copy_tree(&place.path("storage"), &place.path("other"));
+    fs::remove_dir_all(place.path("storage")).unwrap();
+    copy_tree(&place.path("base"), &place.path("storage"));
+    fs::remove_dir_all(place.path("state")).unwrap();
+    place.put("report", b"version of A.");
+
+    let mut files = Vec::new();
+    files_in(&place.path("other"), &mut files);
+    let mut copies = Vec::new();
+    for file in files {
+        let inner = file.strip_prefix(place.path("other")).unwrap();
+        let ours = place.path("storage").join(inner);
+        let theirs = fs::read(&file).unwrap();
+        if fs::read(&ours).unwrap() != theirs {
+            let ext = inner.extension().unwrap().to_str().unwrap();
+            let copy = ours.with_extension(format!("sync-conflict-20261222-1.{ext}"));
+            fs::write(&copy, theirs).unwrap();
+            copies.push(copy);
+        }
+    }
+    assert_eq!(copies.len(), 2, "{copies:?}");
+    let out = place.run(&["repair", "--yes", "foreign,conflict-copy,tmp"]);
+    let said = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert_eq!(
+        said.matches("left      conflict-copy ").count(),
+        2,
+        "{said}"
+    );
+    assert!(
+        said.contains("conflict-copy   report: another version"),
+        "{said}"
+    );
+    assert!(!said.contains("not a file of the storage"), "{said}");
+    assert!(copies.iter().all(|copy| copy.exists()));
+}
+
+/// Deleted on another device: no error, and no question.
+#[test]
+fn file_deleted_elsewhere_is_told_without_an_error() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("draft", b"1");
+    place.put("kept", b"2");
+    copy_tree(&place.path("state"), &place.path("state-here"));
+    ok(place.run(&["rm", "draft"]));
+    fs::remove_dir_all(place.path("state")).unwrap();
+    fs::rename(place.path("state-here"), place.path("state")).unwrap();
+    let out = place.run(&["check"]);
+    let said = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{said}{}", text(&out.stderr));
+    assert!(said.starts_with("missing         /: "), "{said}");
+    assert!(
+        said.contains(": 1 file or link. It looks like this after"),
+        "{said}"
+    );
 }

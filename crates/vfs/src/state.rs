@@ -179,6 +179,12 @@ impl<L: Disk> State<L> {
         Ok(path)
     }
 
+    /// The local disk and the folder of this storage there, for what is kept
+    /// beside the state.
+    pub(crate) fn place(&self) -> (&L, &str) {
+        self.log.place()
+    }
+
     /// The last change was not written completely. That is usual after a crash;
     /// otherwise it means damage, and the newest sightings may be forgotten.
     pub fn was_cut(&self) -> bool {

@@ -35,7 +35,10 @@ pub fn check(storage: &mut Open, json: bool, data: bool) -> Result<(), Failure> 
         }
     }
     out.flush()?;
-    verdict(report.findings.iter().map(|f| f.kind), report.is_complete)
+    verdict(
+        &report.findings.iter().collect::<Vec<_>>(),
+        report.is_complete,
+    )
 }
 
 /// `interactive` unless the password comes from a file: then nobody is
@@ -74,17 +77,17 @@ pub fn repair(storage: &mut Open, yes: &[String], interactive: bool) -> Result<(
         // A name that could not be given back was told above.
         if finding.fix() != Fix::Consent {
             println!("left      {text}");
-            left.push(finding.kind);
+            left.push(finding);
             continue;
         }
         let is_asked = interactive && !agreed.contains(&finding.kind);
-        if !agreed.contains(&finding.kind) && !(is_asked && ask(&text, finding.kind)?) {
+        if !agreed.contains(&finding.kind) && !(is_asked && ask(&text, finding)?) {
             let name = finding.kind.name();
             println!(
                 "skipped   {text} (to delete it, agree at a terminal or give --yes {name}){}",
-                warning(finding.kind)
+                warning(finding)
             );
-            left.push(finding.kind);
+            left.push(finding);
             continue;
         }
         match storage.repair(finding) {
@@ -94,11 +97,11 @@ pub fn repair(storage: &mut Open, yes: &[String], interactive: bool) -> Result<(
             Ok(()) => println!("repaired  {text}"),
             Err(e) => {
                 eprintln!("! {}: {e}", place(finding));
-                left.push(finding.kind);
+                left.push(finding);
             }
         }
     }
-    verdict(left.into_iter(), report.is_complete)
+    verdict(&left, report.is_complete)
 }
 
 /// The storage folder, a folder for the first characters of an id, the folder
@@ -124,16 +127,37 @@ fn kinds(names: &[String]) -> Result<Vec<Kind>, Failure> {
 }
 
 /// What deleting means where it is not plain from the finding.
-fn warning(kind: Kind) -> &'static str {
-    match kind {
+fn warning(finding: &Finding) -> &'static str {
+    match finding.kind {
         Kind::Alarm => {
             "\n          Deleting removes the version that is in the folder, for every device; \
              the one this device saw is not there to come back. First see `clatra alarm show \
              PATH`: `clatra alarm accept PATH` keeps it instead."
         }
         Kind::FormerMember => {
-            "\n          Deleting rejects what the former member wrote, for every device. If it \
-             is what you expect there, keep it instead with `clatra sign-again --confirm PATH`."
+            "\n          Deleting rejects what the former member wrote, for every device. It can \
+             be from before the revocation and have reached this device only now. If it is what \
+             you expect there, keep it instead with `clatra sign-again --confirm PATH`."
+        }
+        Kind::OrphanBlocks => {
+            "\n          The file may still be arriving: its header can be on a device that was \
+             off all the time. Deleting takes its content from every device."
+        }
+        Kind::ExtraBlocks => {
+            "\n          A newer version of the file may still be arriving: its header can be on \
+             a device that was off all the time. Deleting takes this part from every device."
+        }
+        Kind::UploadPart => {
+            "\n          Another device may still be storing this file. Deleting takes what is \
+             stored so far from every device."
+        }
+        Kind::LeftoverFolder => {
+            "\n          A new directory may still be arriving. Deleting takes its folder from \
+             every device, and without it the directory cannot be used."
+        }
+        _ if finding.may_be_late() => {
+            "\n          It may be a file of the storage that is still arriving. Deleting takes \
+             it from every device."
         }
         _ => "",
     }
@@ -141,25 +165,33 @@ fn warning(kind: Kind) -> &'static str {
 
 /// Asks only a human who is also the one typing the command: a script with a
 /// terminal somewhere behind it must not hang on a question.
-fn ask(text: &str, kind: Kind) -> Result<bool, Failure> {
+fn ask(text: &str, finding: &Finding) -> Result<bool, Failure> {
     if !io::stdin().is_terminal() {
         return Ok(false);
     }
-    let answer = secret::ask(&format!("{text}{}\nDelete it? [y/N]", warning(kind)))?;
+    let answer = secret::ask(&format!("{text}{}\nDelete it? [y/N]", warning(finding)))?;
     Ok(answer.is_some_and(|answer| ["y", "yes"].contains(&&*answer.to_ascii_lowercase())))
 }
 
 /// The exit code says the worst of what is there, or is left. A report that
 /// is not complete is never a clean one: the human is told, also beside the
 /// output for a script.
-fn verdict(kinds: impl Iterator<Item = Kind>, is_complete: bool) -> Result<(), Failure> {
+fn verdict(findings: &[&Finding], is_complete: bool) -> Result<(), Failure> {
+    let kinds = findings.iter().filter(|finding| !finding.is_note());
+    verdict_on(
+        &kinds.map(|finding| finding.kind).collect::<Vec<_>>(),
+        is_complete,
+    )
+}
+
+/// The same for the kinds of what is no note.
+fn verdict_on(kinds: &[Kind], is_complete: bool) -> Result<(), Failure> {
     if !is_complete {
         eprintln!(
             "warning: not everything could be read, so what looks unused or unreachable may \
              only be late, and more may be wrong than is shown. Check again when syncing is over."
         );
     }
-    let kinds: Vec<_> = kinds.filter(|kind| !kind.is_note()).collect();
     let alarms = kinds.iter().filter(|kind| **kind == Kind::Alarm).count();
     match (kinds.len(), alarms) {
         (0, _) if is_complete => Ok(()),
@@ -178,9 +210,13 @@ fn place(finding: &Finding) -> String {
 }
 
 fn line(finding: &Finding) -> String {
-    let doubt = match finding.is_certain {
-        true => "",
-        false => " (not sure: not everything could be read)",
+    let doubt = match (finding.is_certain, finding.days_left) {
+        (false, _) => " (not sure: not everything could be read)".to_string(),
+        (true, Some(1)) => " (may still be arriving; not offered for deletion today)".to_string(),
+        (true, Some(days)) => {
+            format!(" (may still be arriving; offered for deletion in {days} days at the earliest)")
+        }
+        (true, None) => String::new(),
     };
     format!(
         "{:<15} {}: {}{doubt}",
@@ -209,13 +245,16 @@ fn finding_json(finding: &Finding) -> String {
         Fix::Safe => "auto",
         Fix::Consent => "consent",
     };
+    let days_left = finding.days_left.map(|days| days.to_string());
     format!(
         "{{\"kind\":\"{}\",\"path\":{path},\"disk_path\":{},\"detail\":{},\"certain\":{},\
-         \"repair\":\"{repair}\"}}",
+         \"note\":{},\"days_left\":{},\"repair\":\"{repair}\"}}",
         finding.kind.name(),
         quote(&finding.disk_path),
         quote(&finding.detail),
-        finding.is_certain
+        finding.is_certain,
+        finding.is_note(),
+        days_left.as_deref().unwrap_or("null"),
     )
 }
 
@@ -262,7 +301,8 @@ mod tests {
     #[test]
     fn exit_code_is_that_of_the_worst_finding() {
         let of = |kinds: &[Kind], is_complete| {
-            verdict(kinds.iter().copied(), is_complete).map_err(|f| f.code())
+            let kinds = kinds.iter().copied().filter(|kind| !kind.is_note());
+            verdict_on(&kinds.collect::<Vec<_>>(), is_complete).map_err(|f| f.code())
         };
         let code = |kinds: &[Kind]| of(kinds, true);
         assert_eq!(code(&[]), Ok(()));
@@ -275,6 +315,9 @@ mod tests {
         );
         // Somebody waiting for an answer is nothing wrong.
         assert_eq!(code(&[Kind::PendingRequest]), Ok(()));
+        // Nor is what another device has most likely deleted.
+        assert_eq!(code(&[Kind::Missing]), Ok(()));
+        assert_eq!(code(&[Kind::ConflictCopy]), Err(1));
         assert_eq!(code(&[Kind::AnsweredRequest]), Err(1));
         assert_eq!(code(&[Kind::NotHere, Kind::Foreign]), Err(1));
         assert_eq!(code(&[Kind::Foreign, Kind::Alarm]), Err(4));
