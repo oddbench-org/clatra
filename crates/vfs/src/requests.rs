@@ -830,11 +830,13 @@ mod tests {
             (Kind::AnsweredRequest, Fix::Consent)
         );
         // Deleted only when a human has agreed.
-        for path in [&strange, &long, note] {
+        for path in [&strange, &long] {
             assert_eq!(found(path), (Kind::Foreign, Fix::Consent), "{path}");
         }
-        // It may be a request that has only half arrived.
-        assert_eq!(found(&junk), (Kind::Foreign, Fix::None));
+        // It may be a request that has only half arrived, or a copy of one.
+        for path in [&junk, note] {
+            assert_eq!(found(path), (Kind::Foreign, Fix::None), "{path}");
+        }
         let pending_finding = report
             .findings
             .iter()
@@ -849,7 +851,7 @@ mod tests {
         let later = leave_request(&world.disk, &bob.identity, Some("Bob"), 2, None).unwrap();
         for finding in &report.findings {
             let result = a.repair(finding);
-            let is_same = [long.as_str(), note, &strange].contains(&&*finding.disk_path);
+            let is_same = [&long, &strange].contains(&&finding.disk_path);
             assert_eq!(result.is_ok(), is_same, "{finding:?}");
         }
         assert_eq!(
@@ -857,6 +859,7 @@ mod tests {
             Some(later)
         );
 
+        world.disk.remove_file(note).unwrap();
         let report = a.check(false).unwrap();
         let kinds: Vec<_> = report.findings.iter().map(|f| f.kind).collect();
         let expected = [Kind::Foreign, Kind::PendingRequest, Kind::AnsweredRequest];

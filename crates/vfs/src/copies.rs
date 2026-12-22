@@ -6,7 +6,7 @@
 //! be under names that are not of the format. They are recognised by what is
 //! in them.
 
-use std::cell::Cell;
+use std::{cell::Cell, io};
 
 use clatra_core::{
     blocks::sealed_block_len,
@@ -74,12 +74,22 @@ pub(crate) enum Beside {
 /// or was a member.
 pub(crate) struct Version {
     pub entry: EntryFile,
+    pub signer: Signer,
     /// The name of its own that it would have on the disk, if it can be told.
     pub stem: Option<String>,
     /// Its name and its metadata, if a key of this device opens them.
     pub opened: Option<(String, EntryMeta)>,
     /// The entry that has this name now.
     pub in_place: Option<EntryFile>,
+}
+
+/// Who has signed a header.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Signer {
+    Member,
+    /// Their signature says nothing about when: it can be from before they
+    /// lost their access, or from after it.
+    Former,
 }
 
 /// A copy of a version of the configuration.
@@ -114,9 +124,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             return Beside::Unparsed;
         };
         let h = &entry.header;
-        if !self.is_by_somebody_known(&entry) {
+        let Some(signer) = self.signer_of(&entry) else {
             return Beside::Unsigned;
-        }
+        };
         let file = path.rsplit_once('/').map_or(path, |(_, name)| name);
         let stem = self.stem_in(file, &entry);
         let right = stem.as_ref();
@@ -131,7 +141,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if let (true, Some(right), Some(current)) = (is_aside(path), &right, &in_place) {
             let is_older = current.header.file_id == h.file_id
                 && current.header.version > h.version
-                && self.is_by_somebody_known(current);
+                && self.signer_of(current).is_some();
             let own = layout::blocks_path(&h.file_id);
             let is_needed = || -> Result<bool, NotRead> {
                 let Some(fitting) = self.blocks_that_fit(&entry, budget)? else {
@@ -147,20 +157,32 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let opened = opened.and_then(|stem| self.open_copy(&entry, stem, &bytes));
         Beside::Version(Box::new(Version {
             entry,
+            signer,
             stem,
             opened,
             in_place,
         }))
     }
 
-    fn is_by_somebody_known(&self, entry: &EntryFile) -> bool {
+    /// Whoever is or was a member and has signed this header.
+    fn signer_of(&self, entry: &EntryFile) -> Option<Signer> {
         let h = &entry.header;
         let member = self.config.members.iter().find(|m| m.id() == h.signer);
-        let key = member.map(|m| &m.verifying_key);
-        let key = key.or_else(|| self.former.get(&h.signer).map(|f| &f.key));
-        key.is_some_and(|key| {
-            verify_header(h, &self.config.vault_id, &entry.signature, key).is_ok()
-        })
+        let member = member.map(|m| (&m.verifying_key, Signer::Member));
+        let former = self.former.get(&h.signer);
+        let former = former.map(|f| (&f.key, Signer::Former));
+        let (key, signer) = member.or(former)?;
+        let is_signed = verify_header(h, &self.config.vault_id, &entry.signature, key).is_ok();
+        is_signed.then_some(signer)
+    }
+
+    /// Whether this header shows that its file is not missing: somebody known
+    /// here has signed it, and it is not older than what this device has
+    /// seen. Anybody can put a header there that names the file.
+    pub(crate) fn vouches(&self, entry: &EntryFile) -> bool {
+        let known = self.state.memory().known_file(&entry.header.file_id);
+        known.is_none_or(|known| entry.header.version >= known.version)
+            && self.signer_of(entry).is_some()
     }
 
     /// The name of the entry on the disk: from the header, or from the name of
@@ -205,12 +227,24 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         path: &str,
         budget: &Budget,
     ) -> Result<bool, NotRead> {
-        let h = &entry.header;
         let disk = self.changes.store().disk();
+        // An empty file needs no blocks.
+        let len = disk.len(path).unwrap_or(0);
+        self.signs(entry, len, |at, len| disk.read_at(path, at, len), budget)
+    }
+
+    /// The same for `len` bytes that `read` gives.
+    pub(crate) fn signs(
+        &self,
+        entry: &EntryFile,
+        len: u64,
+        read: impl Fn(u64, usize) -> io::Result<Vec<u8>>,
+        budget: &Budget,
+    ) -> Result<bool, NotRead> {
+        let h = &entry.header;
         let overhead = sealed_block_len(h.suite, 0) as u64;
         let signed = h.plain_len + entry.leaves.len() as u64 * overhead;
-        // An empty file needs no blocks.
-        if disk.len(path).unwrap_or(0) != signed {
+        if len != signed {
             return Ok(false);
         }
         let mut offset = 0;
@@ -220,7 +254,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             };
             let len = len + overhead;
             budget.take(len)?;
-            match disk.read_at(path, offset, len as usize) {
+            match read(offset, len as usize) {
                 Ok(block) if leaf_hash(&block) == *leaf => offset += len,
                 _ => return Ok(false),
             }
@@ -303,6 +337,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let limit = match path.split_once('/') {
             Some(("d", _)) => MAX_ENTRY_LEN,
             Some(("config", _)) => MAX_CONFIG_LEN,
+            Some(("request", _)) => clatra_core::request::MAX_REQUEST_LEN as u64,
             _ => 0,
         };
         let content = match limit {

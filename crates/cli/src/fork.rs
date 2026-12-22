@@ -1236,7 +1236,7 @@ pub fn clean(storage: &mut Open, consent: Consent, lock_out: &[String]) -> Resul
 /// of this device. A larger one would need that much room there.
 const PART: u64 = 64 << 20;
 
-fn megabytes(bytes: u64) -> String {
+pub fn megabytes(bytes: u64) -> String {
     match bytes {
         0..1_048_576 => format!("{} KiB", bytes.div_ceil(1024)),
         _ => format!("{} MiB", bytes.div_ceil(1_048_576)),

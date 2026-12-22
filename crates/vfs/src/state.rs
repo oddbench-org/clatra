@@ -290,6 +290,28 @@ impl<L: Disk> State<L> {
     pub fn has_member(&self, member_id: &[u8; 32]) -> bool {
         self.published.contains(&mark(MEMBER, member_id))
     }
+
+    /// Remembers that a human has had a version of this file deleted that
+    /// contradicts the one this device knows. What is known stays: that one
+    /// coming back is no alarm. But that no header is there needs no telling.
+    pub(crate) fn reject(&mut self, file_id: &[u8; 16]) {
+        if let Some(mark) = self.rejection(file_id) {
+            self.add_published(mark);
+        }
+    }
+
+    /// Whether [`State::reject`] was called for the file, and no newer
+    /// version of it was seen since.
+    pub(crate) fn is_rejected(&self, file_id: &[u8; 16]) -> bool {
+        let mark = self.rejection(file_id);
+        mark.is_some_and(|mark| self.published.contains(&mark))
+    }
+
+    fn rejection(&self, file_id: &[u8; 16]) -> Option<[u8; 32]> {
+        let known = self.memory.known_file(file_id)?;
+        Some(mark(REJECTED, &[&file_id[..], &known.hash].concat()))
+    }
+
     /// Call for every signed entry before its header is stored: after a crash
     /// its version will not be used for something else.
     pub fn reserve(&mut self, entry: &EntryFile) -> Result<(), Error> {
@@ -299,9 +321,10 @@ impl<L: Disk> State<L> {
 }
 
 const MEMBER: &str = "a member seen";
+const REJECTED: &str = "another version rejected";
 
-/// What this device remembers about a member, as a hash that is kept among
-/// those of the configurations made here: a hash of something else than a
+/// What this device remembers about a member or a file, as a hash that is
+/// kept among those of the configurations made here: a hash of something else than a
 /// configuration never equals one of those, and the records stay as they
 /// were.
 fn mark(what: &str, of: &[u8]) -> [u8; 32] {

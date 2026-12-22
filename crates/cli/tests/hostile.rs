@@ -37,8 +37,10 @@ impl Place {
 
     fn run_in(&self, storage: &str, args: &[&str], input: &[u8]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
-        let (name, rest) = args.split_first().unwrap();
-        command.arg(name);
+        // `kept` has commands of its own.
+        let names = if args[0] == "kept" { 2 } else { 1 };
+        let (names, rest) = args.split_at(names);
+        command.args(names);
         command.arg("--storage").arg(self.path(storage));
         if !rest.contains(&"--password-fd") {
             command.arg("--password-file").arg(self.path("password"));
@@ -450,7 +452,7 @@ fn check_gives_one_object_to_scripts() {
     let offered = "\"certain\":true,\"note\":false,\"days_left\":null,\"repair\":\"consent\"}";
     assert_eq!(json.matches(offered).count(), 2, "{json}");
     // The blocks may only have come before their header.
-    let waiting = "\"certain\":true,\"note\":true,\"days_left\":30,\"repair\":\"none\"}";
+    let waiting = "\"certain\":true,\"note\":false,\"days_left\":30,\"repair\":\"none\"}";
     assert_eq!(json.matches(waiting).count(), 1, "{json}");
 }
 
@@ -486,12 +488,14 @@ fn repair_deletes_only_the_kinds_agreed_to() {
     place.create("storage");
     place.put("x", b"1");
     let (copy, blocks) = litter(&place);
-    // What is waited for is left without an error.
-    let said = ok(place.run(&["repair", "--yes", "foreign"]));
+    // What is waited for is left, and the exit code says that it is there.
+    let out = place.run(&["repair", "--yes", "foreign"]);
+    assert_eq!(out.status.code(), Some(1));
+    let said = text(&out.stdout);
     assert!(said.contains("repaired  foreign"), "{said}");
     assert!(!copy.exists() && blocks.exists());
     litter(&place);
-    ok(place.run(&["repair", "--yes", "orphan-blocks,foreign"]));
+    place.run(&["repair", "--yes", "orphan-blocks,foreign"]);
     assert!(!copy.exists() && blocks.exists());
     let_a_month_pass(&place.path("state"));
     ok(place.run(&["repair", "--yes", "orphan-blocks"]));
@@ -596,7 +600,7 @@ fn foreign_in_a_leftover_folder_needs_its_own_consent() {
     fs::create_dir_all(&folder).unwrap();
     let copy = folder.join("thesis (conflicted copy).clh");
     fs::write(&copy, "x").unwrap();
-    ok(place.run(&["check"]));
+    place.run(&["check"]);
     let_a_month_pass(&place.path("state"));
     let out = place.run(&["repair", "--yes", "leftover-folder"]);
     assert!(copy.exists());
@@ -645,18 +649,20 @@ fn file_whose_content_comes_first_is_kept() {
     ok(place.run(&["ls"]));
     let out = place.run(&["check"]);
     let said = text(&out.stdout);
-    assert_eq!(out.status.code(), Some(0), "{said}{}", text(&out.stderr));
+    assert_eq!(out.status.code(), Some(1), "{said}{}", text(&out.stderr));
     assert!(said.starts_with("orphan-blocks "), "{said}");
     assert!(said.contains("offered for deletion in 30 days"), "{said}");
-    ok(place.run(&["repair", "--yes", "orphan-blocks"]));
+    place.run(&["repair", "--yes", "orphan-blocks"]);
     fs::rename(&kept, &header).unwrap();
     assert_eq!(ok(place.run(&["cat", "thesis"])), "years of work");
     assert_eq!(ok(place.run(&["check"])), "");
 
-    // This one knows the file now. A note, and no question ever.
+    // This one knows the file now. It says so, and never asks.
     fs::rename(&header, &kept).unwrap();
-    let said = ok(place.run(&["repair", "--yes", "orphan-blocks"]));
-    assert!(said.starts_with("left      missing "), "{said}");
+    let out = place.run(&["repair", "--yes", "orphan-blocks,header-missing"]);
+    let said = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.starts_with("left      header-missing "), "{said}");
     fs::rename(&kept, &header).unwrap();
     assert_eq!(ok(place.run(&["cat", "thesis"])), "years of work");
 }
@@ -726,4 +732,72 @@ fn file_deleted_elsewhere_is_told_without_an_error() {
         said.contains(": 1 file or link. It looks like this after"),
         "{said}"
     );
+}
+
+/// The header was on its way for longer than a month: what was agreed to
+/// meanwhile is not lost.
+#[test]
+fn what_was_deleted_can_be_put_back() {
+    let place = Place::new();
+    place.create("storage");
+    copy_tree(&place.path("state"), &place.path("state-other"));
+    place.put("thesis", b"years of work");
+    fs::remove_dir_all(place.path("state")).unwrap();
+    fs::rename(place.path("state-other"), place.path("state")).unwrap();
+    let mut files = Vec::new();
+    files_in(&place.path("storage"), &mut files);
+    let is = |ext: &str| {
+        let mut found = files.iter().filter(|f| f.extension().unwrap() == ext);
+        found.next().unwrap().clone()
+    };
+    let (header, blocks) = (is("clh"), is("clb"));
+    let late = place.path("header");
+    fs::rename(&header, &late).unwrap();
+    place.run(&["check"]);
+    let_a_month_pass(&place.path("state"));
+    let said = ok(place.run(&["repair", "--yes", "orphan-blocks"]));
+    assert!(!blocks.exists());
+    let (_, id) = said
+        .lines()
+        .next()
+        .unwrap()
+        .rsplit_once("; kept as ")
+        .unwrap();
+    assert!(
+        said.contains("Kept on this device: 1 file, 1 KiB, in "),
+        "{said}"
+    );
+    assert_eq!(ok(place.run(&["check"])), "");
+
+    fs::rename(&late, &header).unwrap();
+    let out = place.run(&["check"]);
+    assert_eq!(out.status.code(), Some(1));
+    let told = text(&out.stdout);
+    assert!(told.starts_with("blocks-missing "), "{told}");
+    assert!(told.contains(&format!("kept here as {id}")), "{told}");
+
+    let list = ok(place.run(&["kept", "list"]));
+    assert!(list.starts_with(id), "{list}");
+    let name = blocks.file_name().unwrap().to_str().unwrap();
+    assert!(list.trim_end().ends_with(name), "{list}");
+    // Nothing is overwritten.
+    fs::write(&blocks, "something else").unwrap();
+    let refused = place.run(&["kept", "restore", id]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(fs::read(&blocks).unwrap(), b"something else");
+    fs::remove_file(&blocks).unwrap();
+    ok(place.run(&["kept", "restore", id]));
+    assert_eq!(ok(place.run(&["cat", "thesis"])), "years of work");
+    assert_eq!(ok(place.run(&["check", "--data"])), "");
+
+    // Emptied only by a human, or with their word.
+    let refused = place.run(&["kept", "empty"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(text(&refused.stderr).contains("1 file, 1 KiB"));
+    assert!(ok(place.run(&["kept", "list"])).starts_with(id));
+    let unknown = place.run(&["kept", "empty", "00000000", "--yes"]);
+    assert_eq!(unknown.status.code(), Some(5));
+    ok(place.run(&["kept", "empty", "--yes"]));
+    assert_eq!(ok(place.run(&["kept", "list"])), "");
+    assert_eq!(place.run(&["kept", "restore", id]).status.code(), Some(5));
 }

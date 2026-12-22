@@ -372,6 +372,11 @@ fn old_version_put_back_is_told_apart_and_can_be_deleted_knowingly() {
         "{gone}"
     );
     assert_eq!(code(&place.run("alice", &["cat", "notes.txt"])), 5);
+    // What was agreed to is not told as missing afterwards.
+    let left = place.run("alice", &["check"]);
+    let left = text(&left.stdout);
+    assert!(left.starts_with("orphan-blocks "), "{left}");
+    assert_eq!(left.lines().count(), 1, "{left}");
 }
 
 /// A device that never saw the file makes one under its name, and the
@@ -612,7 +617,9 @@ fn unseen_entry_of_a_former_member_can_be_rejected() {
     assert!(repaired.contains("repaired  former-member"), "{repaired}");
     // Its blocks are a finding of their own, as after any deletion by
     // `repair`: another device can have signed the file again meanwhile.
-    let left = said(place.run("alice", &["repair", "--yes", "orphan-blocks"]));
+    let out = place.run("alice", &["repair", "--yes", "orphan-blocks"]);
+    assert_eq!(code(&out), 1);
+    let left = text(&out.stdout);
     assert!(left.contains("left      orphan-blocks"), "{left}");
     let_a_month_pass(&place.path("alice"));
     let gone = said(place.run("alice", &["repair", "--yes", "orphan-blocks"]));

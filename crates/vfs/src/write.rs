@@ -366,7 +366,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let store = self.changes.store();
         let bytes = store.read_entry(dir.id(), &problem.disk_name)?;
         let entry = EntryFile::decode(&bytes);
-        let file_id = entry.map_or([0; 16], |e| e.header.file_id);
+        let (file_id, name_hash) = entry.map_or(([0; 16], [0; 32]), |e| {
+            (e.header.file_id, e.header.enc_name_hash)
+        });
         let place = Place {
             dir_id: *dir.id(),
             name: &problem.disk_name,
@@ -375,8 +377,20 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         };
         let removed = self.changes.delete(&place, None);
         let is_gone = matches!(removed, Ok(()) | Err(clatra_storage::Error::Partial(_)));
-        if is_gone && self.state.memory().is_current(&file_id, &hash) {
-            self.state.removed(&file_id);
+        if is_gone {
+            match self.state.memory().is_current(&file_id, &hash) {
+                true => self.state.removed(&file_id),
+                // Only one that stands where the known one was: anybody can
+                // leave a header elsewhere that names this file.
+                false
+                    if matches!(problem.why, crate::Why::Alarm(_))
+                        && self.state.memory().place_of(&file_id)
+                            == Some((*dir.id(), name_hash)) =>
+                {
+                    self.state.reject(&file_id);
+                }
+                false => {}
+            }
             self.state.save()?;
         }
         Ok(removed?)

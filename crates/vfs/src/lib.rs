@@ -6,6 +6,7 @@ mod branches;
 mod check;
 mod copies;
 mod error;
+mod kept;
 #[cfg(test)]
 mod late;
 mod members;
@@ -21,6 +22,7 @@ pub use access::{AfterLeft, Key, Notice, Offer, Storage, USUAL_ATTEMPTS};
 pub use branches::{LeftVersions, OldEntries, OwnChange};
 pub use check::{Finding, Fix, Kind, Report, UNFINISHED};
 pub use error::Error;
+pub use kept::KeptFile;
 pub use members::SignedAgain;
 pub use read::{Content, Dir, Item, Listing, Problem, Refused, Why};
 pub use requests::{

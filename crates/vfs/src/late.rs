@@ -1,7 +1,12 @@
 //! Tests of `check` and `repair` while a sync client is still at work: what
 //! is not here yet, and what it has put aside, must never be deleted.
 
-use clatra_storage::{disk::Disk, layout, testing::TestDisk};
+use clatra_core::entry::EntryFile;
+use clatra_storage::{
+    disk::Disk,
+    layout,
+    testing::{Fault, TestDisk},
+};
 
 use crate::{
     Dir, Error, Finding, Fix, Item, Key, Kind, Report, Storage, UNFINISHED,
@@ -367,7 +372,7 @@ fn deletion_on_another_device_is_a_note() {
         panic!("{report:#?}");
     };
     assert_eq!((gone.kind, gone.fix()), (Kind::Missing, Fix::None));
-    assert!(gone.is_note() && gone.is_certain);
+    assert!(gone.kind.is_note() && gone.is_certain);
     let text = &gone.detail;
     assert!(text.contains(": 1 file or link and 1 directory."), "{text}");
     // The device that has deleted them does not miss them.
@@ -417,7 +422,7 @@ fn unknown_blocks_are_offered_after_a_month() {
         let found = at(&report, &path);
         assert_eq!(found.kind, Kind::OrphanBlocks);
         assert_eq!((found.days_left, found.fix()), (Some(left), Fix::None));
-        assert!(found.is_note() && found.is_certain && report.is_complete);
+        assert!(found.may_be_late() && found.is_certain && report.is_complete);
         assert!(b.repair(found).is_err());
     }
     // Also in another run of the program.
@@ -428,7 +433,8 @@ fn unknown_blocks_are_offered_after_a_month() {
     let report = b.check_at(false, start + 30 * DAY_MS).unwrap();
     let found = at(&report, &path);
     assert_eq!((found.days_left, found.fix()), (None, Fix::Consent));
-    assert!(!found.is_note());
+    // Still, when a human is asked.
+    assert!(found.may_be_late());
     b.repair(found).unwrap();
     assert!(b.check(false).unwrap().findings.is_empty());
 }
@@ -538,7 +544,7 @@ fn end_of_another_version_is_never_cut_off() {
     assert!(
         tails
             .into_iter()
-            .all(|f| f.fix() == Fix::None && !f.is_note())
+            .all(|f| f.fix() == Fix::None && !f.may_be_late())
     );
     assert_eq!(read(&world, &blocks_path(&old)), blocks);
 }
@@ -557,7 +563,7 @@ fn folder_of_a_known_directory_is_missing_its_entry() {
         panic!("{report:#?}");
     };
     assert_eq!(found.disk_path, layout::directory_path(dir.id()));
-    assert_eq!((found.kind, found.fix()), (Kind::Missing, Fix::None));
+    assert_eq!((found.kind, found.fix()), (Kind::HeaderMissing, Fix::None));
 }
 
 #[test]
@@ -587,7 +593,7 @@ fn check_writes_only_what_it_waits_for() {
     assert_eq!(world.disk.list("b").unwrap(), shared);
 
     // The disk is full: the check says what it has found all the same.
-    local.fail_after(0, clatra_storage::testing::Fault::Once);
+    local.fail_after(0, Fault::Once);
     let report = b.check_at(false, now_ms() + DAY_MS).unwrap();
     local.resume();
     let found = at(&report, &path);
@@ -614,7 +620,6 @@ fn copies_say_what_they_are() {
         *text,
         format!("the content of the version in {}", copies[0])
     );
-    assert!(!header.is_note());
 
     // Each half of ours is under the other name.
     let path = blocks_path(&ours);
@@ -673,9 +678,10 @@ fn copies_are_known_whatever_is_added_to_the_name() {
     }
 }
 
-/// Of what is there twice, one can go at once.
+/// Of what is there twice, one can go, but not at once: what is in place now
+/// may be about to be replaced.
 #[test]
-fn exact_copies_are_offered_at_once() {
+fn exact_copies_are_offered_after_a_month() {
     let world = World::new();
     let mut a = world.create();
     let root = a.root();
@@ -687,6 +693,8 @@ fn exact_copies_are_offered_at_once() {
         bring(&world, copy, &read(&world, path));
     }
     let report = a.check(false).unwrap();
+    assert!(report.findings.iter().all(|f| f.days_left == Some(30)));
+    let report = check_after_waiting(&mut a);
     for (path, copy) in paths.iter().zip(&copies) {
         let found = at(&report, copy);
         assert_eq!(
@@ -730,7 +738,7 @@ fn interrupted_write_is_kept_if_only_it_fits_the_blocks() {
     // What a later write has gone past is only in the way.
     bring(&world, &path, &second);
     bring(&world, &tmp, &first);
-    let report = b.check(false).unwrap();
+    let report = check_after_waiting(&mut b);
     let found = at(&report, &tmp);
     assert_eq!((found.kind, found.fix()), (Kind::Tmp, Fix::Consent));
     b.repair(found).unwrap();
@@ -785,4 +793,808 @@ fn copy_signed_by_a_former_member_is_kept() {
     let found = at(&report, &conflicted(&path));
     assert_eq!((found.kind, found.fix()), (Kind::ConflictCopy, Fix::None));
     assert_eq!(found.path.as_deref(), Some("report"));
+}
+
+// What an independent review has found.
+
+/// Two versions made at once: their paths, and header and blocks of each.
+/// The version of `b` is in place afterwards.
+fn two_versions(
+    world: &World,
+    a: &mut Test<'_>,
+    b: &mut Test<'_>,
+) -> ([String; 2], [Vec<u8>; 2], [Vec<u8>; 2]) {
+    let root = a.root();
+    let first = save(a, &root, "report", b"first version");
+    b.list(&root).unwrap();
+    let paths = [header_path(&root, &first), blocks_path(&first)];
+    let base = paths.each_ref().map(|path| read(world, path));
+    save(a, &root, "report", b"version of A.");
+    let of_a = paths.each_ref().map(|path| read(world, path));
+    for (path, bytes) in paths.iter().zip(&base) {
+        bring(world, path, bytes);
+    }
+    save(b, &root, "report", b"version of B.");
+    let of_b = paths.each_ref().map(|path| read(world, path));
+    (paths, of_a, of_b)
+}
+
+/// The copies of the version that did not win come first. Until the winner
+/// is here they are the same as what is in place, and then the only ones.
+#[test]
+fn exact_copy_is_kept_while_the_winner_is_on_its_way() {
+    for header_comes_first in [false, true] {
+        let world = World::new();
+        let mut a = world.create();
+        let (lb, lc) = (TestDisk::new(), TestDisk::new());
+        let mut b = second(&world, &lb);
+        let (paths, of_a, of_b) = two_versions(&world, &mut a, &mut b);
+        let mut c = second(&world, &lc);
+        c.list(&c.root()).unwrap();
+        let copies = paths.each_ref().map(|path| conflicted(path));
+        for (path, bytes) in copies.iter().zip(&of_b) {
+            bring(&world, path, bytes);
+        }
+        if header_comes_first {
+            bring(&world, &paths[0], &of_a[0]);
+        }
+        let report = c.check(false).unwrap();
+        agree_to_all(&mut c, &report);
+        for (path, bytes) in paths.iter().zip(&of_a) {
+            bring(&world, path, bytes);
+        }
+        for (path, bytes) in copies.iter().zip(&of_b) {
+            assert!(read(&world, path) == *bytes, "{path}");
+        }
+    }
+}
+
+fn append(s: &mut Test<'_>, dir: &Dir, name: &str, at: u64, content: &[u8]) -> Item {
+    let item = s.get(dir, name).unwrap();
+    let mut edit = s.edit_file(dir, &item).unwrap();
+    s.write(&mut edit, at, content).unwrap();
+    s.commit(&mut edit, 6, u64::MAX).unwrap()
+}
+
+/// A header beside the entry says whose the end is, or one that an
+/// interrupted write has left.
+#[test]
+fn end_that_another_header_signs_is_never_cut_off() {
+    for name in ["conflicted", "0123456789abcdef.tmp"] {
+        let world = World::new();
+        let mut a = world.create();
+        let root = a.root();
+        let old = save(&mut a, &root, "log", &[1; 65_536]);
+        let path = header_path(&root, &old);
+        let first = read(&world, &path);
+        append(&mut a, &root, "log", 65_536, &[1; 134_464]);
+        let newer = read(&world, &path);
+        let (folder, _) = path.rsplit_once('/').unwrap();
+        let aside = match name {
+            "conflicted" => conflicted(&path),
+            name => format!("{folder}/{name}"),
+        };
+        bring(&world, &path, &first);
+        let blocks = read(&world, &blocks_path(&old));
+        let local = TestDisk::new();
+        let mut b = second(&world, &local);
+        // It can also come after the look.
+        let before = check_after_waiting(&mut b);
+        let tail = at(&before, &blocks_path(&old));
+        assert_eq!(tail.fix(), Fix::Consent);
+        bring(&world, &aside, &newer);
+        assert!(b.repair(tail).is_err());
+
+        let report = check_after_waiting(&mut b);
+        let tail = at(&report, &blocks_path(&old));
+        assert_eq!((tail.kind, tail.fix()), (Kind::ExtraBlocks, Fix::None));
+        assert!(tail.detail.contains(&aside), "{}", tail.detail);
+        agree_to_all(&mut b, &report);
+        assert!(read(&world, &blocks_path(&old)) == blocks);
+    }
+}
+
+/// What stands for a file that the sync client has not downloaded, in every
+/// place and for however long.
+#[test]
+fn placeholders_are_on_their_way_for_good() {
+    for form in ["icloud", "nextcloud", "owncloud", "cloud", "rsls"] {
+        let world = World::new();
+        let mut a = world.create();
+        let root = a.root();
+        let file = save(&mut a, &root, "thesis", b"years of work");
+        let config = a.changes.store().configs().unwrap().items[0].path();
+        Person::new().add(&mut a).unwrap();
+        world.disk.create_dir("request").unwrap();
+        let request = layout::request_path(&"ab".repeat(16));
+        world.disk.create(&request, b"x").unwrap();
+        let mut stand_ins = Vec::new();
+        for path in [
+            header_path(&root, &file),
+            config,
+            blocks_path(&file),
+            request,
+        ] {
+            let (folder, name) = path.rsplit_once('/').unwrap();
+            let name = match form {
+                "icloud" => format!(".{name}.icloud"),
+                form => format!("{name}.{form}"),
+            };
+            world.disk.remove_file(&path).unwrap();
+            let path = format!("{folder}/{name}");
+            world.disk.create(&path, b"not downloaded").unwrap();
+            stand_ins.push(path);
+        }
+        let report = check_after_waiting(&mut a);
+        assert!(!report.is_complete);
+        for path in &stand_ins {
+            let found = at(&report, path);
+            assert_eq!((found.kind, found.fix()), (Kind::InTransit, Fix::None));
+            assert!(found.detail.contains("not downloaded"));
+        }
+        agree_to_all(&mut a, &report);
+        for path in &stand_ins {
+            assert_eq!(read(&world, path), b"not downloaded");
+        }
+    }
+}
+
+/// A folder that a sync client has doubled holds a part of the files, and is
+/// not looked into: nothing is certain while it is there.
+#[test]
+fn nothing_is_certain_beside_a_doubled_folder() {
+    let of = |folder: String| (folder.clone(), format!("{folder} 2"));
+    for level in ["the folder of a directory", "first letters", "top"] {
+        let world = World::new();
+        let mut a = world.create();
+        let root = a.root();
+        let dir = mkdir(&mut a, &root, "trip");
+        save(&mut a, &dir, "day 1", b"rain");
+        let file = save(&mut a, &dir, "day 2", b"sun");
+        let path = header_path(&dir, &file);
+        let folder = layout::directory_path(dir.id());
+        let (from, to) = match level {
+            "top" => of("d".into()),
+            "first letters" => of(folder.rsplit_once('/').unwrap().0.into()),
+            _ => of(folder),
+        };
+        let moved = path.replacen(&from, &to, 1);
+        for (end, _) in moved.match_indices('/') {
+            let _ = world.disk.create_dir(&moved[..end]);
+        }
+        world.disk.rename(&path, &moved).unwrap();
+        let local = TestDisk::new();
+        let mut b = second(&world, &local);
+        let report = check_after_waiting(&mut b);
+        let found = at(&report, &to);
+        assert_eq!((found.kind, found.fix()), (Kind::ConflictCopy, Fix::None));
+        assert!(!report.is_complete, "{level}");
+        assert!(report.findings.iter().all(|f| f.kind != Kind::Foreign));
+        assert_eq!(at(&report, &blocks_path(&file)).fix(), Fix::None);
+        agree_to_all(&mut b, &report);
+        world.disk.rename(&moved, &path).unwrap();
+        assert_eq!(load(&mut a, &dir, "day 2").unwrap(), b"sun");
+    }
+}
+
+/// It can also be doubled between the look and the consent.
+#[test]
+fn blocks_are_kept_when_a_folder_is_doubled_after_the_look() {
+    let world = World::new();
+    let mut a = world.create();
+    let local = TestDisk::new();
+    let mut b = second(&world, &local);
+    let path = orphan(&world, &mut a, "f");
+    let report = check_after_waiting(&mut b);
+    world.disk.create_dir("d 2").unwrap();
+    world.disk.create_dir("d 2/ab").unwrap();
+    assert!(b.repair(at(&report, &path)).is_err());
+    world.disk.len(&path).unwrap();
+}
+
+/// Bob's program has not followed the revocation, or he does not care.
+#[test]
+fn copy_signed_after_a_revocation_is_not_called_that_of_a_member() {
+    let (world, bob) = (World::new(), Person::new());
+    let mut a = world.create();
+    let root = a.root();
+    save(&mut a, &root, "report", b"by the owner");
+    let mut b = bob.join(&world, &mut a);
+    let item = b.get(&root, "report").unwrap();
+    let paths = [header_path(&root, &item), blocks_path(&item)];
+    a.revoke(&[bob.id()]).unwrap();
+    let good = paths.each_ref().map(|path| read(&world, path));
+    save(&mut b, &root, "report", b"forged by bob");
+    for (path, good) in paths.iter().zip(&good) {
+        let bad = read(&world, path);
+        bring(&world, path, good);
+        bring(&world, &conflicted(path), &bad);
+    }
+    let report = a.check(false).unwrap();
+    let found = at(&report, &conflicted(&paths[0]));
+    assert_eq!(found.kind, Kind::ConflictCopy);
+    let text = &found.detail;
+    assert!(text.contains("a former member has signed"), "{text}");
+    assert!(!text.contains(" a member has signed"), "{text}");
+}
+
+/// Somebody takes a file away and leaves a header that names it, under any
+/// name. Nobody has signed it, so the file is as missing as without it.
+#[test]
+fn unsigned_header_does_not_hide_what_is_missing() {
+    for (name, has_blocks) in [("note.clh", false), ("note.clh", true), ("A", false)] {
+        let world = World::new();
+        let mut a = world.create();
+        let root = a.root();
+        let file = save(&mut a, &root, "contract", b"signed");
+        save(&mut a, &root, "other", b"x");
+        let path = header_path(&root, &file);
+        let mut entry = EntryFile::decode(&read(&world, &path)).unwrap();
+        entry.signature[0] ^= 1;
+        world.disk.remove_file(&path).unwrap();
+        if !has_blocks {
+            world.disk.remove_file(&blocks_path(&file)).unwrap();
+        }
+        let (folder, _) = path.rsplit_once('/').unwrap();
+        let forged = match name {
+            "A" => layout::entry_path(root.id(), &"A".repeat(40)),
+            name => format!("{folder}/{name}"),
+        };
+        bring(&world, &forged, &entry.encode());
+        let report = check_after_waiting(&mut a);
+        let kind = match has_blocks {
+            true => Kind::HeaderMissing,
+            false => Kind::Missing,
+        };
+        let found = report.findings.iter().find(|f| f.kind == kind);
+        let found = found.unwrap_or_else(|| panic!("{name}: {report:#?}"));
+        if has_blocks {
+            assert!(found.detail.contains(&forged), "{}", found.detail);
+        }
+        // To agree to what is offered does not silence it either.
+        agree_to_all(&mut a, &report);
+        let report = a.check(false).unwrap();
+        assert!(report.findings.iter().any(|f| f.kind == kind), "{name}");
+    }
+}
+
+/// The current version is gone, and an older one lies aside: that is not what
+/// two devices leave that write at once.
+#[test]
+fn old_version_put_aside_is_told_as_one() {
+    let world = World::new();
+    let mut a = world.create();
+    let root = a.root();
+    let file = save(&mut a, &root, "contract", b"signed 1");
+    let paths = [header_path(&root, &file), blocks_path(&file)];
+    let old = paths.each_ref().map(|path| read(&world, path));
+    save(&mut a, &root, "contract", b"signed 2");
+    world.disk.remove_file(&paths[0]).unwrap();
+    bring(&world, &paths[1], &old[1]);
+    bring(&world, &conflicted(&paths[0]), &old[0]);
+    let report = a.check(false).unwrap();
+    let text = &at(&report, &conflicted(&paths[0])).detail;
+    assert!(text.starts_with("an old version of an entry"), "{text}");
+    assert!(text.contains("this device has seen version 2"), "{text}");
+    let missing = at(&report, &paths[1]);
+    assert_eq!(missing.kind, Kind::HeaderMissing);
+    assert!(missing.detail.contains(&conflicted(&paths[0])));
+}
+
+/// The other way out of a conflict: what was in the folder is deleted, and
+/// its blocks are left over. Nothing is missing by that.
+#[test]
+fn nothing_is_missing_after_a_version_was_rejected() {
+    let world = World::new();
+    let mut a = world.create();
+    let root = a.root();
+    let local = TestDisk::new();
+    let mut b = second(&world, &local);
+    let (paths, of_a, of_b) = two_versions(&world, &mut a, &mut b);
+    for (path, bytes) in paths.iter().zip(&of_a) {
+        bring(&world, path, bytes);
+    }
+    let report = b.check(false).unwrap();
+    b.repair(at(&report, &paths[0])).unwrap();
+    let report = check_after_waiting(&mut b);
+    let [left] = &report.findings[..] else {
+        panic!("{report:#?}");
+    };
+    assert_eq!((left.kind, left.fix()), (Kind::OrphanBlocks, Fix::Consent));
+    b.repair(left).unwrap();
+    assert!(b.check(false).unwrap().findings.is_empty());
+    // The version this device knows comes back without an alarm.
+    for (path, bytes) in paths.iter().zip(&of_b) {
+        bring(&world, path, bytes);
+    }
+    assert_eq!(load(&mut b, &root, "report").unwrap(), b"version of B.");
+    assert!(b.check(true).unwrap().findings.is_empty());
+    // And if it is changed and then withheld, that is told as usual.
+    save(&mut b, &root, "report", b"a newer one");
+    world.disk.remove_file(&paths[0]).unwrap();
+    let report = b.check(false).unwrap();
+    assert_eq!(at(&report, &paths[1]).kind, Kind::HeaderMissing);
+}
+
+/// Another device has stored the whole file and given it its name; the
+/// deletion of the old name is still on its way.
+#[test]
+fn upload_that_has_got_its_name_keeps_its_content() {
+    let world = World::new();
+    let mut a = world.create();
+    let root = a.root();
+    let local = TestDisk::new();
+    let mut b = second(&world, &local);
+    let part = format!("{UNFINISHED}0011223344556677");
+    let half = save(&mut a, &root, &part, b"a large file");
+    let path = header_path(&root, &half);
+    let old = read(&world, &path);
+    let before = check_after_waiting(&mut b);
+    assert_eq!(at(&before, &path).fix(), Fix::Consent);
+    a.rename(&root, &half, &root, "film", 6).unwrap();
+    bring(&world, &path, &old);
+    assert!(b.repair(at(&before, &path)).is_err());
+    let report = check_after_waiting(&mut b);
+    agree_to_all(&mut b, &report);
+    assert_eq!(load(&mut a, &root, "film").unwrap(), b"a large file");
+}
+
+/// Renames, moves, replacements and deletions on another device: only what
+/// was deleted there is told, and as a note.
+#[test]
+fn daily_work_elsewhere_is_at_most_a_note() {
+    let world = World::new();
+    let mut a = world.create();
+    let root = a.root();
+    let local = TestDisk::new();
+    let mut b = second(&world, &local);
+    let from = mkdir(&mut a, &root, "from");
+    let to = mkdir(&mut a, &root, "to");
+    let long = "long ".repeat(40);
+    for name in ["f", "g", "h", &long] {
+        save(&mut a, &root, name, b"x");
+    }
+    save(&mut a, &from, "inner", b"y");
+    for (dir, name, to, new_name) in [
+        (&root, "f", &root, "f2"),
+        (&root, &*long, &to, &*long),
+        (&from, "inner", &to, "inner"),
+        (&root, "from", &to, "from"),
+    ] {
+        let item = b.get(dir, name).unwrap();
+        b.rename(dir, &item, to, new_name, 9).unwrap();
+    }
+    assert!(a.check(false).unwrap().findings.is_empty());
+    let item = b.get(&root, "g").unwrap();
+    b.rename(&root, &item, &root, "h", 9).unwrap();
+    let item = b.get(&root, "h").unwrap();
+    b.remove(&root, &item).unwrap();
+    save(&mut b, &root, "h", b"new one");
+    for is_listed in [false, true] {
+        if is_listed {
+            a.list(&root).unwrap();
+        }
+        let report = a.check(false).unwrap();
+        let kinds: Vec<_> = report.findings.iter().map(|f| f.kind).collect();
+        assert_eq!(kinds, [Kind::Missing], "{report:#?}");
+    }
+}
+
+/// Every header and all blocks are written anew: to this device and to
+/// another one nothing is missing.
+#[test]
+fn nothing_is_missing_after_a_revocation() {
+    let (world, bob) = (World::new(), Person::new());
+    let mut a = world.create();
+    let root = a.root();
+    let local = TestDisk::new();
+    let mut c = second(&world, &local);
+    let mut b = bob.join(&world, &mut a);
+    save(&mut a, &root, "mine", b"1");
+    save(&mut b, &root, "of bob", b"2");
+    a.list(&root).unwrap();
+    c.refresh().unwrap();
+    c.list(&root).unwrap();
+    a.revoke(&[bob.id()]).unwrap();
+    a.sign_known_again().unwrap();
+    for item in a.list(&root).unwrap().items {
+        a.reencrypt(&root, &item, u64::MAX).unwrap();
+    }
+    c.refresh().unwrap();
+    for s in [&mut a, &mut c] {
+        let report = s.check(true).unwrap();
+        assert!(report.findings.is_empty(), "{report:#?}");
+    }
+}
+
+/// What was written in the other branch is told as that.
+#[test]
+fn nothing_is_missing_in_a_fork() {
+    let (world, bob) = (World::new(), Person::new());
+    let mut a = world.create();
+    let root = a.root();
+    let mut b = bob.join(&world, &mut a);
+    save(&mut a, &root, "before", b"0");
+    b.list(&root).unwrap();
+    // Two versions of the configuration at once.
+    let configs = || {
+        let paths = files(&world).into_iter();
+        let configs = paths.filter(|(path, _)| path.starts_with("config/"));
+        configs.collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let base = configs();
+    Person::new().add(&mut a).unwrap();
+    let mut of_a = configs();
+    of_a.retain(|path, _| !base.contains_key(path));
+    for path in of_a.keys() {
+        world.disk.remove_file(path).unwrap();
+    }
+    Person::new().add(&mut b).unwrap();
+    save(&mut b, &root, "by bob", b"1");
+    for (path, bytes) in &of_a {
+        bring(&world, path, bytes);
+    }
+    save(&mut a, &root, "by the owner", b"2");
+    let _ = a.refresh();
+    let _ = b.refresh();
+    let fork = b.fork().unwrap();
+    let other = (0..fork.branches.len()).find(|i| Some(*i) != fork.own);
+    let check = |s: &mut Test<'_>| {
+        let report = check_after_waiting(s);
+        let is_missing = |f: &&Finding| [Kind::Missing, Kind::HeaderMissing].contains(&f.kind);
+        assert!(
+            !report.findings.iter().any(|f| is_missing(&f)),
+            "{report:#?}"
+        );
+        assert!(report.findings.iter().all(|f| f.fix() == Fix::None));
+    };
+    check(&mut a);
+    check(&mut b);
+    b.choose_branch(other.unwrap()).unwrap();
+    check(&mut b);
+}
+
+/// Where names in another case are one, a file can look like a copy of
+/// itself: a letter that is no ASCII is folded to one that is.
+#[test]
+fn file_is_not_its_own_copy() {
+    let world = World::ignoring_case();
+    let mut a = world.create();
+    let root = a.root();
+    let mut names = (0..).map(|n| format!("{n} {}", "long ".repeat(40)));
+    let (path, other) = loop {
+        let file = save(&mut a, &root, &names.next().unwrap(), b"");
+        let path = header_path(&root, &file);
+        let (folder, name) = path.rsplit_once('/').unwrap();
+        if name.contains('k') {
+            let name = name.replacen('k', "\u{212a}", 1);
+            break (path.clone(), format!("{folder}/{name}"));
+        }
+    };
+    let bytes = read(&world, &path);
+    world.disk.remove_file(&path).unwrap();
+    world.disk.create(&other, &bytes).unwrap();
+    let report = check_after_waiting(&mut a);
+    agree_to_all(&mut a, &report);
+    assert_eq!(read(&world, &other), bytes);
+}
+
+// What a repair has deleted is kept.
+
+/// A storage with something of every kind that a repair deletes, and a device
+/// that is offered all of it.
+fn litter<'a>(world: &'a World, local: &'a TestDisk, bob: &'a Person) -> (Test<'a>, Report) {
+    let mut a = world.create();
+    let root = a.root();
+    let mut b = bob.join(world, &mut a);
+    save(&mut b, &root, "unseen", b"by a former member");
+    a.revoke(&[bob.id()]).unwrap();
+    let rolled = save(&mut a, &root, "rolled back", b"1");
+    let old = read(world, &header_path(&root, &rolled));
+    let log = save(&mut a, &root, "log", &[1; 65_536]);
+    let first = read(world, &header_path(&root, &log));
+    append(&mut a, &root, "log", 65_536, &[1; 70_000]);
+    bring(world, &header_path(&root, &log), &first);
+    save(&mut a, &root, &format!("{UNFINISHED}00"), b"a large file");
+    orphan(world, &mut a, "orphan");
+    let again = save(&mut a, &root, "again", b"again 1");
+    let aside = read(world, &header_path(&root, &again));
+    save(&mut a, &root, "again", b"again 2");
+    let file = save(&mut a, &root, "twice", b"twice");
+    let forged = save(&mut a, &root, "forged", b"");
+
+    let mut c = second(world, local);
+    // It knows that all of them are files.
+    c.list(&root).unwrap();
+    save(&mut c, &root, "rolled back", b"2");
+    // Planted, and named so that nobody takes it for an entry.
+    let mut entry = EntryFile::decode(&read(world, &header_path(&root, &forged))).unwrap();
+    entry.signature[0] ^= 1;
+    let planted = format!("{}/planted.clh", layout::directory_path(root.id()));
+    bring(world, &planted, &entry.encode());
+    bring(world, &header_path(&root, &rolled), &old);
+    for path in [header_path(&root, &file), blocks_path(&file)] {
+        bring(world, &conflicted(&path), &read(world, &path));
+    }
+    let folder = layout::directory_path(root.id());
+    let stem = "ab".repeat(16);
+    world.disk.create_dir("request").unwrap();
+    for (path, content) in [
+        ("notes.txt".to_string(), &b"notes"[..]),
+        (format!("{folder}/0123456789abcdef.tmp"), &aside),
+        ("config/half.clc".to_string(), b"half a configuration"),
+        ("request/half (1).clq".to_string(), b"half a request"),
+        (layout::request_path(&stem), &[7; 9000]),
+    ] {
+        world.disk.create(&path, content).unwrap();
+    }
+    world.disk.settle();
+    let report = check_after_waiting(&mut c);
+    (c, report)
+}
+
+/// All files of the storage, by path.
+fn files(world: &World) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut folders = vec![String::new()];
+    while let Some(folder) = folders.pop() {
+        for (name, kind) in world.disk.list(&folder).unwrap() {
+            let path = match &*folder {
+                "" => name,
+                folder => format!("{folder}/{name}"),
+            };
+            match kind {
+                clatra_storage::disk::NodeKind::Directory => folders.push(path),
+                _ => drop(found.insert(path.clone(), read(world, &path))),
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn everything_a_repair_deletes_can_be_put_back() {
+    let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+    let (mut c, report) = litter(&world, &local, &bob);
+    let before = files(&world);
+    let offered = report.findings.iter().filter(|f| f.fix() == Fix::Consent);
+    let mut kinds = std::collections::BTreeSet::new();
+    let mut kept = Vec::new();
+    for finding in offered {
+        kinds.insert(finding.kind);
+        let mut now = c.repair(finding).unwrap();
+        assert!(!now.is_empty(), "{finding:?}");
+        kept.append(&mut now);
+    }
+    let expected = [
+        Kind::Tmp,
+        Kind::Foreign,
+        Kind::ConflictCopy,
+        Kind::Alarm,
+        Kind::FormerMember,
+        Kind::OrphanBlocks,
+        Kind::ExtraBlocks,
+        Kind::UploadPart,
+    ];
+    assert!(kinds.iter().eq(&expected), "{kinds:?}");
+    let left = files(&world);
+    assert!(left.len() < before.len());
+    assert_eq!(c.kept_files().unwrap().len(), kept.len());
+    for kept in &kept {
+        let path = kept.path.as_ref().unwrap();
+        assert!(left.get(path) != before.get(path), "{path} is still there");
+        assert_eq!(c.put_back(&kept.id).unwrap(), *kept);
+    }
+    assert!(files(&world) == before);
+    // Kept until a human says otherwise.
+    assert_eq!(c.kept_files().unwrap().len(), kept.len());
+    for kept in &kept {
+        c.forget_kept(&kept.id).unwrap();
+        assert!(matches!(c.put_back(&kept.id), Err(Error::NotFound)));
+    }
+    assert_eq!(c.kept_files().unwrap(), []);
+}
+
+/// The place for it is full or cannot be written: nothing is deleted, and
+/// nothing half is left there.
+#[test]
+fn nothing_is_deleted_that_could_not_be_kept() {
+    for step in 0..100 {
+        let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+        let (mut c, report) = litter(&world, &local, &bob);
+        let mut has_failed = false;
+        for finding in report.findings.iter().filter(|f| f.fix() == Fix::Consent) {
+            let before = files(&world);
+            let fault = [Fault::Once, Fault::ReadOnly][step % 2];
+            local.fail_after(step / 2, fault);
+            let result = c.repair(finding);
+            has_failed |= !local.resume() || result.is_err();
+            let kept = c.kept_files().unwrap();
+            if files(&world) == before {
+                assert!(result.is_err(), "{step}: {finding:?}");
+                // If it can be cleared, it is.
+                assert!(kept.is_empty() || fault == Fault::ReadOnly, "{step}");
+            } else {
+                assert!(!kept.is_empty(), "{step}: {finding:?}");
+            }
+            // For the next finding the place is as empty as for this one.
+            for kept in c.kept_files().unwrap() {
+                c.forget_kept(&kept.id).unwrap();
+            }
+        }
+        if !has_failed {
+            assert!(step > 5);
+            return;
+        }
+    }
+    panic!("it never works");
+}
+
+/// The power fails at any step of the storage or of this device: every byte
+/// is in one place or the other.
+#[test]
+fn power_loss_during_a_repair_loses_nothing() {
+    for is_local in [true, false] {
+        for step in 0..100 {
+            let mut is_done = true;
+            for seed in 0..6 {
+                let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+                let (mut c, report) = litter(&world, &local, &bob);
+                local.settle();
+                let kinds = [Kind::UploadPart, Kind::OrphanBlocks, Kind::ExtraBlocks];
+                let kind = kinds[(seed % 3) as usize];
+                let finding = report.findings.iter().find(|f| f.kind == kind).unwrap();
+                let before = files(&world);
+                match is_local {
+                    true => local.fail_after(step, Fault::PowerLoss),
+                    false => world.disk.fail_after(step, Fault::PowerLoss),
+                }
+                let _ = c.repair(finding);
+                drop(c);
+                is_done &= match is_local {
+                    true => local.resume(),
+                    false => world.disk.resume(),
+                };
+                local.restart(seed);
+                world.disk.restart(seed);
+                let key = world.identity();
+                let key = Key::Identity(&key);
+                let mut c =
+                    Storage::<_, &TestDisk>::open(&world.disk, &local, &world.id(), &key).unwrap();
+                for kept in c.kept_files().unwrap() {
+                    c.put_back(&kept.id).unwrap();
+                }
+                assert!(
+                    files(&world) == before,
+                    "{kind:?}, {is_local}, step {step}, seed {seed}"
+                );
+            }
+            if is_done {
+                assert!(step > 1);
+                break;
+            }
+            assert!(step < 99, "it never works");
+        }
+    }
+}
+
+/// The storage cannot be read at some moment: what is deleted all the same
+/// was kept before.
+#[test]
+fn read_error_during_a_repair_loses_nothing() {
+    for kind in [Kind::UploadPart, Kind::ExtraBlocks, Kind::OrphanBlocks] {
+        for step in 0.. {
+            let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+            let (mut c, report) = litter(&world, &local, &bob);
+            let finding = report.findings.iter().find(|f| f.kind == kind).unwrap();
+            let before = files(&world);
+            world.disk.fail_read_after(step);
+            let _ = c.repair(finding);
+            let is_done = world.disk.resume();
+            for kept in c.kept_files().unwrap() {
+                c.put_back(&kept.id).unwrap();
+            }
+            assert!(files(&world) == before, "{kind:?}, step {step}");
+            if is_done {
+                assert!(step > 5);
+                break;
+            }
+        }
+    }
+}
+
+/// The header comes after all, months later: the check says where the
+/// content is, and it can be put back.
+#[test]
+fn kept_blocks_are_named_when_their_header_comes() {
+    let world = World::new();
+    let mut a = world.create();
+    let root = a.root();
+    let local = TestDisk::new();
+    let mut b = second(&world, &local);
+    let file = save(&mut a, &root, "thesis", b"years of work");
+    let path = header_path(&root, &file);
+    let header = read(&world, &path);
+    world.disk.remove_file(&path).unwrap();
+    let report = check_after_waiting(&mut b);
+    let kept = b.repair(at(&report, &blocks_path(&file))).unwrap();
+    assert!(b.check(false).unwrap().findings.is_empty());
+    for path in [&path, &conflicted(&path)] {
+        bring(&world, path, &header);
+        let report = b.check(false).unwrap();
+        let told = report
+            .findings
+            .iter()
+            .find(|f| f.detail.contains(&kept[0].id));
+        assert!(told.is_some(), "{report:#?}");
+        world.disk.remove_file(path).unwrap();
+    }
+    bring(&world, &path, &header);
+    b.put_back(&kept[0].id).unwrap();
+    assert_eq!(load(&mut b, &root, "thesis").unwrap(), b"years of work");
+    assert!(b.check(true).unwrap().findings.is_empty());
+}
+
+/// The same with the end of a file.
+#[test]
+fn kept_end_is_named_when_its_header_comes() {
+    let world = World::new();
+    let mut a = world.create();
+    let root = a.root();
+    let local = TestDisk::new();
+    let mut b = second(&world, &local);
+    let old = save(&mut a, &root, "log", &[1; 65_536]);
+    let path = header_path(&root, &old);
+    let first = read(&world, &path);
+    append(&mut a, &root, "log", 65_536, &[2; 70_000]);
+    let newer = read(&world, &path);
+    bring(&world, &path, &first);
+    let report = check_after_waiting(&mut b);
+    let kept = b.repair(at(&report, &blocks_path(&old))).unwrap();
+    assert!(kept[0].offset > 0);
+    bring(&world, &path, &newer);
+    let report = b.check(false).unwrap();
+    let found = at(&report, &blocks_path(&old));
+    assert_eq!(found.kind, Kind::BlocksMissing);
+    assert!(found.detail.contains(&kept[0].id), "{}", found.detail);
+    b.put_back(&kept[0].id).unwrap();
+    assert_eq!(load(&mut b, &root, "log").unwrap().len(), 135_536);
+}
+
+/// Putting back is no way around the checks: what was refused is refused.
+#[test]
+fn nothing_is_trusted_for_having_been_kept() {
+    let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+    let (mut c, report) = litter(&world, &local, &bob);
+    let root = c.root();
+    let planted = report.findings.iter();
+    let planted = planted.filter(|f| f.disk_path.ends_with("/planted.clh"));
+    for finding in planted {
+        let kept = c.repair(finding).unwrap();
+        c.put_back(&kept[0].id).unwrap();
+        let again = check_after_waiting(&mut c);
+        let again = at(&again, &finding.disk_path);
+        assert_eq!(
+            (again.kind, &again.detail),
+            (Kind::Foreign, &finding.detail)
+        );
+        assert_eq!(load(&mut c, &root, "forged").unwrap(), b"");
+    }
+    for kind in [Kind::FormerMember, Kind::Alarm] {
+        let finding = report.findings.iter().find(|f| f.kind == kind).unwrap();
+        let kept = c.repair(finding).unwrap();
+        let listed = |c: &mut Test<'_>| {
+            let listing = c.list(&root).unwrap();
+            let names = listing.problems.iter().map(|p| p.disk_name.clone());
+            let refused: Vec<_> = names.collect();
+            let is_it = |name: &String| finding.disk_path.ends_with(&format!("/{name}.clh"));
+            assert!(!listing.items.iter().any(|i| is_it(&i.disk_name)));
+            refused.iter().any(is_it)
+        };
+        assert!(!listed(&mut c));
+        c.put_back(&kept[0].id).unwrap();
+        assert!(listed(&mut c), "{kind:?}");
+        let again = c.check(false).unwrap();
+        assert_eq!(at(&again, &finding.disk_path).kind, kind);
+    }
 }

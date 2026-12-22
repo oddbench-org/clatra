@@ -1,12 +1,16 @@
 //! Looking over the whole storage, and tidying it up as far as the human
 //! agrees.
 
-use std::io::{self, IsTerminal, Write};
+use std::{
+    io::{self, IsTerminal, Write},
+    path::Path,
+};
 
-use clatra_vfs::{Finding, Fix, Kind, Report};
+use clatra_vfs::{Finding, Fix, KeptFile, Kind, Report};
 
 use crate::{
     failure::Failure,
+    kept::how_much,
     names::{escape, is_deceptive},
     secret,
     session::Open,
@@ -35,16 +39,20 @@ pub fn check(storage: &mut Open, json: bool, data: bool) -> Result<(), Failure> 
         }
     }
     out.flush()?;
-    verdict(
-        &report.findings.iter().collect::<Vec<_>>(),
-        report.is_complete,
-    )
+    let kinds: Vec<_> = report.findings.iter().map(|f| f.kind).collect();
+    verdict(&kinds, report.is_complete)
 }
 
 /// `interactive` unless the password comes from a file: then nobody is
 /// asked, as everywhere.
-pub fn repair(storage: &mut Open, yes: &[String], interactive: bool) -> Result<(), Failure> {
+pub fn repair(
+    storage: &mut Open,
+    state: &Path,
+    yes: &[String],
+    interactive: bool,
+) -> Result<(), Failure> {
     let agreed = kinds(yes)?;
+    let kept_before = storage.kept_files()?;
     let mut report = storage.check(false)?;
     // Names first, and from the outside in: what is in a folder under a name
     // in another case is seen only when the folder has its own again.
@@ -56,7 +64,7 @@ pub fn repair(storage: &mut Open, yes: &[String], interactive: bool) -> Result<(
                 continue;
             }
             match storage.repair(finding) {
-                Ok(()) => {
+                Ok(_) => {
                     println!("repaired  {}", line(finding));
                     is_renamed = true;
                 }
@@ -77,7 +85,7 @@ pub fn repair(storage: &mut Open, yes: &[String], interactive: bool) -> Result<(
         // A name that could not be given back was told above.
         if finding.fix() != Fix::Consent {
             println!("left      {text}");
-            left.push(finding);
+            left.push(finding.kind);
             continue;
         }
         let is_asked = interactive && !agreed.contains(&finding.kind);
@@ -87,21 +95,41 @@ pub fn repair(storage: &mut Open, yes: &[String], interactive: bool) -> Result<(
                 "skipped   {text} (to delete it, agree at a terminal or give --yes {name}){}",
                 warning(finding)
             );
-            left.push(finding);
+            left.push(finding.kind);
             continue;
         }
         match storage.repair(finding) {
-            Ok(()) if finding.kind == Kind::Alarm => {
-                println!("repaired  {text} (deleted the version that was in the folder)");
+            Ok(kept) => {
+                let what = match finding.kind {
+                    Kind::Alarm => " (deleted the version that was in the folder)",
+                    _ => "",
+                };
+                println!("repaired  {text}{what}{}", kept_as(&kept));
             }
-            Ok(()) => println!("repaired  {text}"),
             Err(e) => {
                 eprintln!("! {}: {e}", place(finding));
-                left.push(finding);
+                left.push(finding.kind);
             }
         }
     }
+    // Also what an error has left there: it may be the only copy.
+    let kept = storage.kept_files()?;
+    if kept.iter().any(|file| !kept_before.contains(file)) {
+        println!(
+            "{}. `clatra kept restore ID` puts a file back, `clatra kept empty` deletes them \
+             for good.",
+            how_much(storage, state, &kept)
+        );
+    }
     verdict(&left, report.is_complete)
+}
+
+fn kept_as(kept: &[KeptFile]) -> String {
+    let ids: Vec<_> = kept.iter().map(|file| &*file.id).collect();
+    match ids.is_empty() {
+        true => String::new(),
+        false => format!("; kept as {}", ids.join(" and ")),
+    }
 }
 
 /// The storage folder, a folder for the first characters of an id, the folder
@@ -141,7 +169,9 @@ fn warning(finding: &Finding) -> &'static str {
         }
         Kind::OrphanBlocks => {
             "\n          The file may still be arriving: its header can be on a device that was \
-             off all the time. Deleting takes its content from every device."
+             off all the time. Or somebody has taken the header away: this device knows only \
+             files that it has listed or opened itself, not those that `check` has looked at. \
+             Deleting takes the content from every device."
         }
         Kind::ExtraBlocks => {
             "\n          A newer version of the file may still be arriving: its header can be on \
@@ -169,23 +199,22 @@ fn ask(text: &str, finding: &Finding) -> Result<bool, Failure> {
     if !io::stdin().is_terminal() {
         return Ok(false);
     }
-    let answer = secret::ask(&format!("{text}{}\nDelete it? [y/N]", warning(finding)))?;
+    let after = match finding.kind {
+        // The human empties this as they empty what was kept.
+        Kind::Kept => " It is gone for good then.",
+        Kind::LeftoverFolder => "",
+        _ => " This device keeps a copy.",
+    };
+    let warning = warning(finding);
+    let answer = secret::ask(&format!("{text}{warning}\nDelete it?{after} [y/N]"))?;
     Ok(answer.is_some_and(|answer| ["y", "yes"].contains(&&*answer.to_ascii_lowercase())))
 }
 
 /// The exit code says the worst of what is there, or is left. A report that
 /// is not complete is never a clean one: the human is told, also beside the
-/// output for a script.
-fn verdict(findings: &[&Finding], is_complete: bool) -> Result<(), Failure> {
-    let kinds = findings.iter().filter(|finding| !finding.is_note());
-    verdict_on(
-        &kinds.map(|finding| finding.kind).collect::<Vec<_>>(),
-        is_complete,
-    )
-}
-
-/// The same for the kinds of what is no note.
-fn verdict_on(kinds: &[Kind], is_complete: bool) -> Result<(), Failure> {
+/// output for a script. What may still be arriving counts: a script that
+/// hears nothing of a file whose header is withheld would call it healthy.
+fn verdict(kinds: &[Kind], is_complete: bool) -> Result<(), Failure> {
     if !is_complete {
         eprintln!(
             "warning: not everything could be read, so what looks unused or unreachable may \
@@ -193,7 +222,7 @@ fn verdict_on(kinds: &[Kind], is_complete: bool) -> Result<(), Failure> {
         );
     }
     let alarms = kinds.iter().filter(|kind| **kind == Kind::Alarm).count();
-    match (kinds.len(), alarms) {
+    match (kinds.iter().filter(|kind| !kind.is_note()).count(), alarms) {
         (0, _) if is_complete => Ok(()),
         (0, _) => Err(Failure::new("the check is not complete")),
         (n, 0) => Err(Failure::new(format!("{n} findings"))),
@@ -253,7 +282,7 @@ fn finding_json(finding: &Finding) -> String {
         quote(&finding.disk_path),
         quote(&finding.detail),
         finding.is_certain,
-        finding.is_note(),
+        finding.kind.is_note(),
         days_left.as_deref().unwrap_or("null"),
     )
 }
@@ -301,8 +330,7 @@ mod tests {
     #[test]
     fn exit_code_is_that_of_the_worst_finding() {
         let of = |kinds: &[Kind], is_complete| {
-            let kinds = kinds.iter().copied().filter(|kind| !kind.is_note());
-            verdict_on(&kinds.collect::<Vec<_>>(), is_complete).map_err(|f| f.code())
+            verdict(kinds, is_complete).map_err(|failure| failure.code())
         };
         let code = |kinds: &[Kind]| of(kinds, true);
         assert_eq!(code(&[]), Ok(()));
@@ -317,6 +345,9 @@ mod tests {
         assert_eq!(code(&[Kind::PendingRequest]), Ok(()));
         // Nor is what another device has most likely deleted.
         assert_eq!(code(&[Kind::Missing]), Ok(()));
+        // A deletion takes the content too, so this is something else.
+        assert_eq!(code(&[Kind::HeaderMissing]), Err(1));
+        assert_eq!(code(&[Kind::OrphanBlocks]), Err(1));
         assert_eq!(code(&[Kind::ConflictCopy]), Err(1));
         assert_eq!(code(&[Kind::AnsweredRequest]), Err(1));
         assert_eq!(code(&[Kind::NotHere, Kind::Foreign]), Err(1));

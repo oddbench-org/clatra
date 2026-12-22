@@ -11,6 +11,7 @@ mod failure;
 mod flow;
 mod fork;
 mod join;
+mod kept;
 mod keys;
 mod names;
 mod place;
@@ -127,6 +128,12 @@ enum Command {
     /// Looks over the whole storage for what is damaged, unreachable, missing
     /// or left behind. Changes nothing in the storage. This device only takes
     /// down since when it has seen what may still be arriving.
+    ///
+    /// The exit code is 0 if there is nothing to do, also with notes such as
+    /// `missing` for what another device has deleted; 1 if there is something
+    /// to look at, also as long as it may still be arriving, or if not
+    /// everything could be read; 4 if something contradicts what this device
+    /// has seen. `repair` says the same of what it leaves.
     Check {
         #[command(flatten)]
         open: Opening,
@@ -144,7 +151,8 @@ enum Command {
     /// the folder, for every device: see `alarm` first. What may still be
     /// arriving, such as content without a header, is offered only after
     /// `check` or `repair` has seen it unchanged for 30 days; the time between
-    /// two looks counts for at most 15.
+    /// two looks counts for at most 15. What is deleted stays on this device:
+    /// see `kept`.
     Repair {
         #[command(flatten)]
         open: Opening,
@@ -152,6 +160,12 @@ enum Command {
         /// Without a terminal nothing else is deleted.
         #[arg(long, value_name = "KIND", value_delimiter = ',')]
         yes: Vec<String>,
+    },
+    /// What `repair` has deleted: this device keeps it, as it was, until you
+    /// empty it.
+    Kept {
+        #[command(subcommand)]
+        command: kept::Command,
     },
     /// What this device remembers about a storage.
     State {
@@ -279,8 +293,18 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
         }
         Command::Repair { open, yes } => {
             let interactive = open.source.is_interactive();
-            check::repair(&mut open.storage(&state, keys)?, &yes, interactive)
+            check::repair(&mut open.storage(&state, keys)?, &state, &yes, interactive)
         }
+        Command::Kept { command } => match command {
+            kept::Command::List { open } => kept::list(&open.storage(&state, keys)?, &state),
+            kept::Command::Restore { open, ids } => {
+                kept::restore(&mut open.storage(&state, keys)?, &ids)
+            }
+            kept::Command::Empty { open, ids, yes } => {
+                let consent = Consent::of(&open.source, yes);
+                kept::empty(&open.storage(&state, keys)?, &state, &ids, consent)
+            }
+        },
         Command::State {
             command:
                 StateCommand::Reset {
