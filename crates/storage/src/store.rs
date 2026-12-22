@@ -1,10 +1,6 @@
 //! Reading and changing the files of a storage.
 
-use std::{
-    collections::BTreeSet,
-    io::{self, ErrorKind},
-    sync::{Arc, Mutex, PoisonError},
-};
+use std::io::{self, ErrorKind};
 
 use data_encoding::HEXLOWER;
 
@@ -60,17 +56,11 @@ impl BlockFile {
 #[derive(Clone, Debug)]
 pub struct Store<D> {
     disk: D,
-    /// Folders this store has seen to exist and has flushed the parents of.
-    /// One removed meanwhile is made again, and flushed then.
-    flushed: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl<D: Disk> Store<D> {
     pub fn new(disk: D) -> Store<D> {
-        Store {
-            disk,
-            flushed: Arc::default(),
-        }
+        Store { disk }
     }
 
     pub fn disk(&self) -> &D {
@@ -383,22 +373,14 @@ impl<D: Disk> Store<D> {
         ignore_missing(self.disk.sync_dir(parent(path)))
     }
 
-    /// Flushes also the directories that exist, once: whoever made them may
-    /// have been interrupted before that.
+    /// Flushes also the directories that exist: whoever made them may have
+    /// been interrupted before that.
     fn make_dirs(&self, path: &str) -> io::Result<()> {
         let ends = path.match_indices('/').map(|(i, _)| i);
         for end in ends.chain([path.len()]) {
             let dir = &path[..end];
-            let is_new = match self.disk.create_dir(dir) {
-                Ok(()) => true,
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
-                Err(e) => return Err(e),
-            };
-            let mut flushed = self.flushed.lock().unwrap_or_else(PoisonError::into_inner);
-            if is_new || !flushed.contains(dir) {
-                self.disk.sync_dir(parent(dir))?;
-                flushed.insert(dir.to_string());
-            }
+            ignore(self.disk.create_dir(dir), ErrorKind::AlreadyExists)?;
+            self.disk.sync_dir(parent(dir))?;
         }
         Ok(())
     }
@@ -558,24 +540,26 @@ mod tests {
         }
     }
 
+    /// The sync client has not flushed the folder, so the store has to, even
+    /// if it has flushed one of that name before.
     #[test]
-    fn folders_made_and_flushed_once_are_not_flushed_again() {
-        let store = Store::new(TestDisk::new());
-        let other = BlockFile {
-            file_id: [3; 16],
-            ..FILE
-        };
-        store.create_blocks(&FILE).unwrap();
-        let first = store.disk.syncs();
-        store.create_blocks(&other).unwrap();
-        // The file's own folder is new, the rest only its parent is flushed.
-        assert!(
-            store.disk.syncs() - first <= 2,
-            "{}",
-            store.disk.syncs() - first
-        );
-        store.create_blocks(&FILE).unwrap();
-        assert!(store.disk.syncs() - first <= 3);
+    fn a_folder_made_again_by_a_sync_client_is_flushed() {
+        let folder = parent(&FILE.path()).to_owned();
+        let mut file_id = [3; 16];
+        file_id[0] = FILE.file_id[0];
+        let other = BlockFile { file_id, ..FILE };
+        assert_eq!(parent(&other.path()), folder);
+        for seed in 0..32 {
+            let store = Store::new(TestDisk::new());
+            store.create_blocks(&FILE).unwrap();
+            store.disk.remove_file(&FILE.path()).unwrap();
+            store.disk.remove_dir(&folder).unwrap();
+            store.disk.settle();
+            store.disk.create_dir(&folder).unwrap();
+            store.create_blocks(&other).unwrap();
+            store.disk.restart(seed);
+            assert_eq!(store.blocks_len(&other).unwrap(), 0, "seed {seed}");
+        }
     }
 
     #[test]
