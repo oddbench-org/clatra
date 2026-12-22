@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Asks, Dir, Error, Item, Problem, Storage, Why,
-    copies::{Beside, Budget, ConfigCopy, NotRead, Signer, Version, files_in_name},
+    copies::{Beside, Signer, Version, files_in_name},
     state::{Ignorable, State},
     write::stored_len,
 };
@@ -74,9 +74,6 @@ const NOT_SEARCHED: &str = "a signed entry of this directory under a name that i
 
 const MISNAMED: &str = "a signed entry of this directory under a name that is not its own; \
                         there are too many ways to write it in another case to find the right one";
-
-const TOO_MUCH_TO_READ: &str = "it is too large to be compared without being asked to: check \
-                                again with all data";
 
 /// What a finding is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -427,8 +424,6 @@ fn in_another_case(name: &str, hash: &[u8; 32]) -> Option<String> {
 }
 
 struct Scan {
-    /// For comparing copies.
-    budget: Budget,
     findings: Vec<Finding>,
     /// Directories the root leads to.
     seen: BTreeSet<[u8; 16]>,
@@ -465,9 +460,8 @@ struct Scan {
 }
 
 impl Scan {
-    fn new(budget: Budget, searched: Searched) -> Scan {
+    fn new(searched: Searched) -> Scan {
         Scan {
-            budget,
             searched,
             findings: Vec::new(),
             seen: BTreeSet::new(),
@@ -562,7 +556,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     fn look_over(&mut self, read_data: bool) -> Result<Report, Error> {
         let searched = std::mem::take(&mut self.searched);
-        let mut scan = Scan::new(Budget::new(read_data), searched);
+        let mut scan = Scan::new(searched);
         scan.searched.left = MOST_TRIED;
         scan.searched.present.clear();
         if self.is_unfinished {
@@ -868,14 +862,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             true => (Kind::Tmp, "left by an interrupted write"),
             false => (Kind::Foreign, "not a file of the storage"),
         };
-        let copied = match kind {
-            Kind::Tmp => Kind::Tmp,
-            _ => Kind::ConflictCopy,
-        };
-        let same = |right: &str| (copied, format!("the same as {right}, which is there"));
         let (kind, detail) = match path.split('/').collect::<Vec<_>>()[..] {
             ["d", _, _, _] => match self.beside(&path) {
-                Beside::Same(right) => same(&right),
+                Beside::Same(right) => {
+                    let is_tmp = kind == Kind::Tmp;
+                    let kind = if is_tmp { kind } else { Kind::ConflictCopy };
+                    (kind, format!("the same as {right}, which is there"))
+                }
                 Beside::Version(version) => return self.tell_version(scan, path, &version),
                 Beside::Unsigned => (
                     kind,
@@ -886,44 +879,18 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     format!("{what}, or a copy of a header of which only a part has arrived"),
                 ),
             },
-            ["config", _] => match self.config_copy(&path) {
-                ConfigCopy::Same(right) => same(&right),
-                ConfigCopy::Only(right) => {
-                    let detail = format!(
-                        "a version of the configuration under a name that is not its own; what \
-                         belongs at {right} is not there"
-                    );
-                    scan.add(copied, None, path, detail);
-                    return;
-                }
-                ConfigCopy::Unparsed => (
-                    kind,
-                    format!(
-                        "{what}, or a copy of a version of the configuration of which only a part \
-                         has arrived"
-                    ),
-                ),
-            },
+            ["config", name] if name.contains(".clc") => {
+                let detail = "named like a version of the configuration, with something added; it \
+                              can be the only copy of that version";
+                scan.add(Kind::ConflictCopy, None, path, detail.into());
+                return;
+            }
             ["request", _] => (kind, format!("{what}, or a copy of a request")),
-            ["b", first, _] if first.len() == 2 => {
-                let files = files_in_name(&path);
-                if files.is_empty() {
-                    (kind, format!("{what}, or blocks under another name"))
-                } else {
-                    match self.compare_blocks(scan, &path, &files) {
-                        Ok(Ok(right)) => same(&right),
-                        Ok(Err(detail)) => {
-                            scan.add(Kind::ConflictCopy, None, path, detail);
-                            return;
-                        }
-                        Err(NotRead) => {
-                            let detail =
-                                format!("a copy of the content of a file; {TOO_MUCH_TO_READ}");
-                            scan.add(Kind::ConflictCopy, None, path, detail);
-                            return;
-                        }
-                    }
-                }
+            ["b", _, _] if !files_in_name(&path).is_empty() => {
+                let detail = "named like the content of a file, with something added; it can be \
+                              the only copy of that version";
+                scan.add(Kind::ConflictCopy, None, path, detail.into());
+                return;
             }
             _ => (kind, what.into()),
         };
@@ -972,16 +939,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             ),
         };
         match (h.kind, &version.opened) {
-            (EntryKind::File, _) if version.entry.leaves.is_empty() => {
-                detail.push_str("; it is empty");
-            }
             (EntryKind::File, _) => {
-                let blocks = self.blocks_that_fit(&version.entry, &scan.budget);
-                detail.push_str(&match blocks {
-                    Ok(Some(blocks)) => format!("; its content is in {blocks}"),
-                    Ok(None) => "; its content is not here, or not all of it".into(),
-                    Err(NotRead) => format!("; {TOO_MUCH_TO_READ}"),
-                });
+                let blocks = layout::blocks_path(&h.file_id);
+                detail.push_str(&format!(
+                    "; its content is in {blocks} or in a file named like that with something added"
+                ));
             }
             (_, Some((_, EntryMeta::Directory { dir_id, .. }))) => {
                 scan.held.insert(*dir_id);
@@ -995,60 +957,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             (EntryKind::Symlink, _) => {}
         }
         scan.add(kind, named, path, detail);
-    }
-
-    /// Whether the path is the one that the header there says.
-    fn is_entry(&self, path: &str) -> bool {
-        let stem = last_name(path).strip_suffix(".clh");
-        let bytes = self.changes.store().disk().read(path, MAX_ENTRY_LEN);
-        let entry = bytes.ok().and_then(|bytes| EntryFile::decode(&bytes).ok());
-        let place = entry.as_ref().zip(stem).zip(layout::id_of(path));
-        place.is_some_and(|((entry, stem), dir_id)| {
-            let threshold = self.config.shorten_threshold;
-            entry.check_place(&dir_id, stem, threshold).is_ok()
-        })
-    }
-
-    /// A file whose name is made of that of the blocks of one of `files`: the
-    /// path of those that are the same, or what can be said about it.
-    fn compare_blocks(
-        &self,
-        scan: &Scan,
-        path: &str,
-        files: &[[u8; 16]],
-    ) -> Result<Result<String, String>, NotRead> {
-        for file_id in files {
-            let own = layout::blocks_path(file_id);
-            if self.have_same_content(&own, path, &scan.budget)? {
-                return Ok(Ok(own));
-            }
-        }
-        let headers = files.iter().flat_map(|file_id| scan.headers_of(file_id));
-        let headers: Vec<_> = headers.collect();
-        let mut fitting = None;
-        for header in &headers {
-            let bytes = self.changes.store().disk().read(header, MAX_ENTRY_LEN);
-            let entry = bytes.ok().and_then(|bytes| EntryFile::decode(&bytes).ok());
-            if let Some(entry) = entry
-                && self.fits(&entry, path, &scan.budget)?
-            {
-                fitting = Some(header);
-                break;
-            }
-        }
-        let detail = match (fitting, headers.first()) {
-            (Some(header), _) if self.is_entry(header) => format!(
-                "the content that the entry {header} signs; what is under the right name is of \
-                 another version"
-            ),
-            (Some(header), _) => format!("the content of the version in {header}"),
-            (None, Some(header)) => format!(
-                "a copy of the content of the file of {header}, of a version whose header is not \
-                 here; or not all of it has arrived"
-            ),
-            (None, None) => "a copy of the content of a file that no header here names".into(),
-        };
-        Ok(Err(detail))
     }
 
     /// A path that would be of the format in another case, or that an
@@ -2129,7 +2037,7 @@ mod tests {
         let mut foreign = [
             &copy,
             "b/notes.txt",
-            "config/1-copy.clc",
+            "config/copy.txt",
             "d/XY.txt",
             "stray.txt",
         ];

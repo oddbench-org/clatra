@@ -3,50 +3,19 @@
 //! When a file was changed on two devices at once, a sync client keeps one
 //! version under the name and puts the other beside it. It does that for the
 //! header and for the blocks apart, so the last halves of both versions can
-//! be under names that are not of the format. They are recognised by what is
-//! in them.
-
-use std::cell::Cell;
+//! be under names that are not of the format. A header is recognised by what
+//! is in it, blocks only by their name.
 
 use clatra_core::{
-    blocks::sealed_block_len,
-    config::Config,
     entry::{EntryFile, EntryMeta, open_entry},
-    header::{leaf_hash, verify_header},
+    header::verify_header,
     names::shorten,
 };
-use clatra_storage::{
-    MAX_CONFIG_LEN, MAX_ENTRY_LEN,
-    disk::Disk,
-    layout::{self, ConfigName},
-};
+use clatra_storage::{MAX_ENTRY_LEN, disk::Disk, layout};
 use data_encoding::HEXLOWER;
 use sha2::{Digest, Sha256};
 
 use crate::{Dir, Storage};
-
-/// How much may be read to compare contents. A check that was not asked to
-/// read the files must not take hours over one large copy, or over many that
-/// somebody has put there.
-pub(crate) struct Budget(Cell<u64>);
-
-/// More would have to be read than the [`Budget`] allows.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct NotRead;
-
-impl Budget {
-    pub fn new(read_data: bool) -> Budget {
-        Budget(Cell::new(match read_data {
-            true => u64::MAX,
-            false => 1 << 30,
-        }))
-    }
-
-    fn take(&self, len: u64) -> Result<(), NotRead> {
-        self.0.set(self.0.get().checked_sub(len).ok_or(NotRead)?);
-        Ok(())
-    }
-}
 
 /// A file beside the entries of a directory.
 pub(crate) enum Beside {
@@ -81,15 +50,6 @@ pub(crate) enum Signer {
     /// Their signature says nothing about when: it can be from before they
     /// lost their access, or from after it.
     Former,
-}
-
-/// A copy of a version of the configuration.
-pub(crate) enum ConfigCopy {
-    Unparsed,
-    /// The same version is there under its own name, which is this path.
-    Same(String),
-    /// It is not, and this is where it would be.
-    Only(String),
 }
 
 /// The files that a name in a folder of blocks can be derived from: it begins
@@ -192,103 +152,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let other = self.open_other(&dir, stem, bytes).map(|(found, _)| found);
         let found = other.or_else(|_| self.open_former(&dir, stem, bytes).map(|(found, _)| found));
         found.ok().map(|(_, name, meta, _)| (name, meta))
-    }
-
-    /// Whether the file at `path` holds exactly the blocks that a header
-    /// signs. What cannot be read does not fit.
-    pub(crate) fn fits(
-        &self,
-        entry: &EntryFile,
-        path: &str,
-        budget: &Budget,
-    ) -> Result<bool, NotRead> {
-        let disk = self.changes.store().disk();
-        let h = &entry.header;
-        let overhead = sealed_block_len(h.suite, 0) as u64;
-        let signed = h.plain_len + entry.leaves.len() as u64 * overhead;
-        // An empty file needs no blocks.
-        if disk.len(path).unwrap_or(0) != signed {
-            return Ok(false);
-        }
-        let mut offset = 0;
-        for (index, leaf) in (0..).zip(&entry.leaves) {
-            let Some(len) = h.block_len(index) else {
-                return Ok(false);
-            };
-            let len = len + overhead;
-            budget.take(len)?;
-            match disk.read_at(path, offset, len as usize) {
-                Ok(block) if leaf_hash(&block) == *leaf => offset += len,
-                _ => return Ok(false),
-            }
-        }
-        Ok(true)
-    }
-
-    /// The file with the blocks that a header signs, under their own name or
-    /// under one that a sync client has made of it.
-    pub(crate) fn blocks_that_fit(
-        &self,
-        entry: &EntryFile,
-        budget: &Budget,
-    ) -> Result<Option<String>, NotRead> {
-        let file_id = entry.header.file_id;
-        let own = layout::blocks_path(&file_id);
-        if self.fits(entry, &own, budget)? {
-            return Ok(Some(own));
-        }
-        let folder = own.rsplit_once('/').map_or("", |(folder, _)| folder);
-        let names = self.changes.store().disk().list(folder);
-        for (name, _) in names.unwrap_or_default() {
-            let path = format!("{folder}/{name}");
-            if files_in_name(&path).contains(&file_id) && self.fits(entry, &path, budget)? {
-                return Ok(Some(path));
-            }
-        }
-        Ok(None)
-    }
-
-    pub(crate) fn have_same_content(
-        &self,
-        a: &str,
-        b: &str,
-        budget: &Budget,
-    ) -> Result<bool, NotRead> {
-        const PART: u64 = 1 << 20;
-        let disk = self.changes.store().disk();
-        let (Ok(len), Ok(other)) = (disk.len(a), disk.len(b)) else {
-            return Ok(false);
-        };
-        if len != other {
-            return Ok(false);
-        }
-        for offset in (0..len.div_ceil(PART)).map(|part| part * PART) {
-            let part = (len - offset).min(PART);
-            budget.take(2 * part)?;
-            let read = |path| disk.read_at(path, offset, part as usize).ok();
-            if read(a).is_none_or(|bytes| read(b) != Some(bytes)) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// What a file in the folder of the configuration is that has not the
-    /// name of a version.
-    pub(crate) fn config_copy(&self, path: &str) -> ConfigCopy {
-        let read = |path: &str| {
-            let bytes = self.changes.store().disk().read(path, MAX_CONFIG_LEN);
-            Config::decode(&bytes.ok()?).ok()
-        };
-        let Some(config) = read(path) else {
-            return ConfigCopy::Unparsed;
-        };
-        let right = ConfigName::new(config.seq, &config.hash()).path();
-        // The MAC and the signature are not in the hash.
-        match read(&right).is_some_and(|there| there == config) {
-            true => ConfigCopy::Same(right),
-            false => ConfigCopy::Only(right),
-        }
     }
 }
 

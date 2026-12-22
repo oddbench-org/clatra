@@ -159,16 +159,15 @@ fn litter<'a>(world: &'a World, local: &'a TestDisk, bob: &'a Person) -> Test<'a
     let planted = format!("{}/planted.clh", layout::directory_path(root.id()));
     bring(world, &planted, &entry.encode());
     bring(world, &header_path(&root, &rolled), &old);
-    for path in [header_path(&root, &file), blocks_path(&file)] {
-        bring(world, &conflicted(&path), &read(world, &path));
-    }
+    let path = header_path(&root, &file);
+    bring(world, &conflicted(&path), &read(world, &path));
     let folder = layout::directory_path(root.id());
     let stem = "ab".repeat(16);
     world.disk.create_dir("request").unwrap();
     for (path, content) in [
         ("notes.txt".to_string(), &b"notes"[..]),
         (format!("{folder}/0123456789abcdef.tmp"), &aside),
-        ("config/half.clc".to_string(), b"half a configuration"),
+        ("config/notes".to_string(), b"about the configuration"),
         ("request/half (1).clq".to_string(), b"half a request"),
         (layout::request_path(&stem), &[7; 9000]),
     ] {
@@ -404,38 +403,12 @@ fn copies_say_what_they_are() {
     assert_eq!(header.path.as_deref(), Some("report"));
     let text = &header.detail;
     assert!(text.starts_with("another version of this entry"), "{text}");
-    assert!(text.contains(&format!("its content is in {}", copies[1])));
-    let text = &at(&report, &copies[1]).detail;
-    assert_eq!(
-        *text,
-        format!("the content of the version in {}", copies[0])
-    );
-
-    // Each half of ours is under the other name.
-    let path = blocks_path(&ours);
-    let (of_a, of_b) = (read(&world, &path), read(&world, &copies[1]));
-    bring(&world, &path, &of_b);
-    bring(&world, &copies[1], &of_a);
-    let report = look(&world, &mut a);
-    let text = &at(&report, &copies[0]).detail;
-    assert!(
-        text.ends_with(&format!("its content is in {path}")),
-        "{text}"
-    );
-    let text = &at(&report, &copies[1]).detail;
-    assert!(text.starts_with("the content that the entry"), "{text}");
-
-    // Without its header, which is late or lost.
-    bring(&world, &path, &of_a);
-    bring(&world, &copies[1], &of_b);
-    let whole = read(&world, &copies[0]);
-    world.disk.remove_file(&copies[0]).unwrap();
-    let report = look(&world, &mut a);
+    assert!(text.contains(&format!("its content is in {}", blocks_path(&ours))));
     let blocks = at(&report, &copies[1]);
     assert_eq!((blocks.kind, blocks.is_note), (Kind::ConflictCopy, false));
-    assert!(blocks.detail.contains("whose header is not here"));
 
     // A copy can come in parts too, and then it says nothing about itself.
+    let whole = read(&world, &copies[0]);
     bring(&world, &copies[0], &whole[..whole.len() / 2]);
     let report = look(&world, &mut a);
     assert_eq!(at(&report, &copies[0]).kind, Kind::Foreign);
@@ -474,26 +447,26 @@ fn copies_are_known_whatever_is_added_to_the_name() {
     }
 }
 
-/// Nothing is lost with a copy of what is there, and nobody has to look at it.
+/// Nothing is lost with a copy of a header that is there. Contents and
+/// configurations are not compared, so a human has to look at their copies.
 #[test]
-fn exact_copies_are_notes() {
+fn copy_of_a_header_in_place_is_a_note() {
     let world = World::new();
     let mut a = world.create();
     let root = a.root();
     let file = save(&mut a, &root, "f", &[7; 70_000]);
     let config = a.changes.store().configs().unwrap().items[0].path();
     let paths = [header_path(&root, &file), blocks_path(&file), config];
-    let copies = paths.each_ref().map(|path| conflicted(path));
-    for (path, copy) in paths.iter().zip(&copies) {
-        bring(&world, copy, &read(&world, path));
+    for path in &paths {
+        bring(&world, &conflicted(path), &read(&world, path));
     }
     let report = look(&world, &mut a);
     assert_eq!(kinds(&report), [Kind::ConflictCopy; 3]);
-    for (path, copy) in paths.iter().zip(&copies) {
-        let found = at(&report, copy);
-        assert!(found.is_note, "{found:?}");
-        assert!(found.detail.contains(&format!("the same as {path}")));
+    for (n, path) in paths.iter().enumerate() {
+        assert_eq!(at(&report, &conflicted(path)).is_note, n == 0);
     }
+    let header = &at(&report, &conflicted(&paths[0])).detail;
+    assert!(header.contains(&format!("the same as {}", paths[0])));
 }
 
 /// Without a version of the configuration nobody gets past it.
