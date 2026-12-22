@@ -274,8 +274,8 @@ impl<D: Disk> Store<D> {
     /// whatever case. Where case is ignored, a rename onto a name replaces
     /// what has it in another case.
     ///
-    /// Between looking and renaming a sync client can put a file under the
-    /// right name; file systems do not let the two be one action.
+    /// Something can still arrive under the right name meanwhile: see
+    /// [`Disk::rename_new`].
     pub fn restore_name(&self, found: &str, right: &str) -> io::Result<()> {
         let dir = parent(right);
         let aside = layout::renaming_path(right);
@@ -297,7 +297,7 @@ impl<D: Disk> Store<D> {
             self.disk.rename(found, &aside)?;
             self.disk.sync_dir(dir)?;
         }
-        self.disk.rename(&aside, right)?;
+        self.disk.rename_new(&aside, right)?;
         self.disk.sync_dir(dir)
     }
 
@@ -977,6 +977,21 @@ mod tests {
         assert_eq!(store.in_the_way(&upper(&right), &right).unwrap(), None);
         store.restore_name(&upper(&right), &right).unwrap();
         assert_eq!(store.block_files().unwrap().items, [[0xcd; 16]]);
+    }
+
+    /// After the look that [`Store::restore_name`] takes.
+    #[test]
+    fn restore_name_never_replaces_what_has_just_arrived() {
+        let store = Store::new(TestDisk::new());
+        let (found, right) = in_another_case().remove(0);
+        store.create_directory(&[0xab; 16]).unwrap();
+        store.disk.create(&found, b"old").unwrap();
+        store.disk.arrives_late(&right, b"newer");
+        let refused = store.restore_name(&found, &right).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(store.disk.read(&right, 100).unwrap(), b"newer");
+        let aside = layout::renaming_path(&right);
+        assert_eq!(store.disk.read(&aside, 100).unwrap(), b"old");
     }
 
     #[test]
