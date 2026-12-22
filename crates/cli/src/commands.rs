@@ -15,7 +15,7 @@ use clatra_core::{
 };
 use clatra_storage::disk::RealDisk;
 pub use clatra_vfs::UNFINISHED;
-use clatra_vfs::{Dir, Error, Item, Storage, Why};
+use clatra_vfs::{Dir, Error, Item, Problem, Storage, Why};
 use data_encoding::HEXLOWER;
 use zeroize::Zeroizing;
 
@@ -247,18 +247,26 @@ pub fn ls(storage: &mut Open, path: &str, null: bool) -> Result<(), Failure> {
             .name
             .as_deref()
             .unwrap_or(problem.disk_name.as_str());
-        eprintln!("! {}: {}", escape(name), why_text(&problem.why));
+        eprintln!("! {}: {}", escape(name), problem_text(problem));
     }
-    let alarms = listing
-        .problems
-        .iter()
-        .filter(|p| matches!(p.why, Why::Alarm(_)));
-    match alarms.count() {
+    match listing.problems.iter().filter(|p| is_alarm(p)).count() {
         0 => Ok(()),
         n => Err(Failure::alarm(format!(
             "{n} entries contradict what this device has seen; the others are listed. `clatra \
              alarm show PATH` says what is known about one"
         ))),
+    }
+}
+
+/// Whether it is for the exit code: not if the human has decided about it.
+pub fn is_alarm(problem: &Problem) -> bool {
+    matches!(problem.why, Why::Alarm(_)) && !problem.is_ignored
+}
+
+pub fn problem_text(problem: &Problem) -> String {
+    match problem.is_ignored {
+        true => "ignored, as you have chosen; it is not used".into(),
+        false => why_text(&problem.why),
     }
 }
 
@@ -275,12 +283,16 @@ pub fn why_text(why: &Why) -> String {
         }
         Why::FormerMember { is_known: false } => {
             "signed by a former member, and not seen here before the revocation; look at it, then \
-             `sign-again --confirm` or `repair`"
+             `sign-again --confirm` or `ignore`"
                 .into()
         }
         Why::OtherBranch => "written in a branch of the configuration that was left".into(),
         Why::Io(e) => format!("cannot be read: {e}"),
-        Why::Foreign => "not a file of the storage, perhaps a copy made by a sync client".into(),
+        Why::Foreign => {
+            "not under the name of an entry: a copy made by a sync client, or no file of the \
+             storage. `clatra check` says which"
+                .into()
+        }
         Why::NotHere => "the directory itself is not here yet".into(),
     }
 }
@@ -478,8 +490,8 @@ fn put_in_parts(
 ) -> Result<Item, Failure> {
     let mut edit = storage.create_file(dir, name)?;
     // Its header first, empty: whatever is stored before the next one then
-    // belongs to a file that has a name, which `repair` finds as an
-    // interrupted upload and removes with its blocks.
+    // belongs to a file that has a name, which `check` finds as an
+    // interrupted upload and `rm` removes with its blocks.
     storage.commit(&mut edit, mtime_ms, u64::MAX)?;
     let mut offset = 0u64;
     loop {
@@ -515,7 +527,7 @@ fn fill(from: &mut impl Read, into: &mut Zeroizing<Vec<u8>>) -> Result<bool, Fai
 }
 
 /// Names that begin like the hidden ones of uploads in parts are kept for
-/// them: `export` leaves such an entry out and `repair` offers to delete it.
+/// them: `export` leaves such an entry out.
 pub fn not_reserved(name: &str) -> Result<(), Failure> {
     match name.starts_with(UNFINISHED) {
         true => Err(Failure::new(format!(

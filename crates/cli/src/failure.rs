@@ -6,8 +6,10 @@ use clatra_core::types::FormatError;
 use clatra_vfs::Error;
 use data_encoding::HEXLOWER;
 
-/// Exit codes. 2 is a mistake in the command line, as `clap` reports it.
+/// Exit codes.
 pub const GENERAL: u8 = 1;
+/// A mistake in the command line, as `clap` reports it.
+pub const USAGE: u8 = 2;
 pub const WRONG_KEY: u8 = 3;
 pub const ALARM: u8 = 4;
 pub const NOT_FOUND: u8 = 5;

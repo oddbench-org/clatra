@@ -56,7 +56,9 @@ The password is asked every time, at the terminal, or read with `--password-file
 | `status [--full]` | Shows the id of the storage, its version, its members and a fork that waits. With `--full` it reads every directory and counts what is under old keys or left in a branch |
 | `ls`, `cat`, `put`, `mkdir`, `rm`, `mv` | Work on single files and directories |
 | `import`, `export` | Copy a directory tree in or out. After an interrupted `import`, run it again: it replaces what is there already |
-| `check`, `repair` | Look for what is damaged or left behind, and tidy it up. `repair` deletes only with consent, kind by kind |
+| `check` | Looks for what is damaged, missing or left behind |
+| `repair` | Gives files and folders their names back that a sync client has changed in case. It deletes nothing |
+| `ignore ID…` | Has this device leave alone what you have looked at and do not want, such as the version behind an alarm |
 | `alarm show PATH`, `alarm cat PATH`, `alarm accept PATH --id ID` | Look at a file that contradicts what this device has seen, read it, and accept it, without deleting anything |
 | `state reset` | Puts aside what this device knows about a storage, when that is damaged or lost. An older state of the storage is not noticed afterwards, so it asks first |
 | `members list` | Lists who can open the storage, by fingerprint: as groups, as a link, and as words with `--words` |
@@ -90,9 +92,21 @@ If two members change who has access at the same moment, for example each remove
    If you set or changed your password, recovery key or keys in a branch that is left, `fork show`, `fork choose` and `fork changes` say so, and what to run again. Nothing of the left branch is carried over. If your only password was set there, as after a `join finish` at the wrong moment, `fork choose` has you set a new one before it takes the branch (`--new-password-file` and `--recovery-key` or `--no-recovery-key` for a script); the password and the recovery key of the left branch are void.
 4. `clatra fork adopt` takes over the files, and `clatra fork clean` deletes the left versions once nothing is left to take over and every device has chosen. It refuses while they hold the only password of a member who has not set a new one yet, and names that member; `--lock-out FINGERPRINT` is for somebody who will not return. If a `fork choose` was stopped before the new password was stored, running `clatra fork choose` again, with the old password and no branch, goes on from there.
 
-When one file is changed on two devices before they have synced, both versions carry the same number and only one is in the folder. Every device that saw the other one refuses that file, and only that file: `ls`, `check` and `export` go on and name it. `clatra alarm show PATH` says who signed what is there and what this device saw; `clatra alarm accept PATH --id ID` takes it, always with the password, and only the version whose id `alarm show` printed. Anything but that plain conflict is a possible rollback, for example a version older than the one this device saw, which can also be the lost update of a device that saved twice: at a terminal you confirm it by typing, a script adds `--rollback` to `--yes`. The same refusal is how an old version that somebody put back shows up, and `alarm show` tells these cases apart: read it before accepting. `clatra repair --yes alarm` is the other way out: it deletes the version in the folder, for everybody.
+When one file is changed on two devices before they have synced, both versions carry the same number and only one is in the folder under the right name. Many sync clients put the other one beside it under a name of their own, its header and its content each for itself: `check` calls these `conflict-copy` and says what each of them is. Every device that saw the other one refuses that file, and only that file: `ls`, `check` and `export` go on and name it. `clatra alarm show PATH` says who signed what is there and what this device saw; `clatra alarm accept PATH --id ID` takes it, always with the password, and only the version whose id `alarm show` printed. Anything but that plain conflict is a possible rollback, for example a version older than the one this device saw, which can also be the lost update of a device that saved twice: at a terminal you confirm it by typing, a script adds `--rollback` to `--yes`. The same refusal is how an old version that somebody put back shows up, and `alarm show` tells these cases apart: read it before accepting. If you do not want that version, `clatra ignore ID` has this device leave it alone: `check` calls it `ignored`, and it is no error any more. It is still not used, and nothing is deleted. Any other version there is an alarm as before, and so is this one once the version this device knows, or a newer one, has been back in its place. Until then the name stays taken: to use it for something else, accept what is there and then remove it.
 
-`repair` also rejects, with `--yes former-member`, a file of a former member that this device has not seen before the revocation; directories are never deleted like this.
+`ignore` also takes what a former member has signed and this device has not seen before the revocation, what is damaged or forged, and content whose header is gone (`header-missing`). `check` prints the id of each.
+
+No program can tell for certain what is only left over from what a sync client is still bringing, so nothing cleans up by itself, and `repair` has no option for it. What is left over takes up room and does no harm. A `conflict-copy` that is not the same as what is under the right name can be the only copy of what somebody wrote: if you want it out of the storage, move it somewhere else and keep it.
+
+`check` and `repair` tell a script by the exit code how it stands:
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Nothing to do. There can be notes: a file that another device has deleted (`missing`), what is left over or still arriving, a request that waits, what you have chosen to ignore |
+| 1 | Something to look at, such as a file without its content or a conflict copy, or not everything could be read. Also any other error |
+| 4 | Alarm: something contradicts what this device has seen |
+
+A device that only ever runs `check` does not learn which files there are: only listing or opening them does that. If somebody then takes away the header of a file, `check` can only say that nothing names its content (`orphan-blocks`, a note). A device that has listed the file says `header-missing`, which is no note.
 
 An invited member who opens the storage on a second device is told the fingerprint of the member who signed the configuration found there. They compare it with that member over another channel, as when they joined, and then give it once with `--signer`; the program never asks yes or no about it.
 

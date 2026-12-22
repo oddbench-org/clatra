@@ -16,7 +16,7 @@ use clatra_core::{
 use clatra_storage::{BlockFile, Store, disk::Disk};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Notice, Storage, access::Former};
+use crate::{Error, Notice, Storage, access::Former, state::Ignorable};
 
 /// A directory and the way to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +96,9 @@ pub struct Problem {
     pub why: Why,
     /// Of the header file, if it could be read.
     pub(crate) hash: Option<[u8; 32]>,
+    /// A human has decided to ignore exactly this version, see
+    /// [`Storage::ignore`]. It is refused as before.
+    pub is_ignored: bool,
 }
 
 #[derive(Debug)]
@@ -189,6 +192,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     name: None,
                     why: Why::NotHere,
                     hash: None,
+                    is_ignored: false,
                 });
                 return Ok(listing);
             }
@@ -201,6 +205,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 name: None,
                 why: Why::Foreign,
                 hash: None,
+                is_ignored: false,
             }));
         for disk_name in found.items {
             let mut hash = None;
@@ -255,7 +260,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 Err(e) => return Err(e),
             };
             if hash.is_none() {
-                // So that it can be deleted.
+                // So that it can be ignored.
                 let bytes = self.changes.store().read_entry(dir.id(), &disk_name);
                 hash = bytes.ok().map(|bytes| Sha256::digest(bytes).into());
             }
@@ -264,7 +269,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 name,
                 why,
                 hash,
+                is_ignored: false,
             });
+        }
+        // After everything has been seen that is in order here.
+        for problem in &mut listing.problems {
+            let ignorable = self.ignorable(dir, problem);
+            problem.is_ignored = ignorable.is_some_and(|i| self.state.is_ignored(&i));
         }
         // A newer entry of the same file can come later in the list.
         let memory = self.state.memory();
@@ -275,6 +286,29 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         listing.items.sort_by(|a, b| a.name.cmp(&b.name));
         self.state.save()?;
         Ok(listing)
+    }
+
+    /// What a human can decide to ignore instead of taking it.
+    pub(crate) fn ignorable(&self, dir: &Dir, problem: &Problem) -> Option<Ignorable> {
+        let hash = problem.hash?;
+        let entry = match problem.why {
+            Why::Alarm(Alarm::Leftover) => {
+                let bytes = self
+                    .changes
+                    .store()
+                    .read_entry(dir.id(), &problem.disk_name);
+                Some(EntryFile::decode(&bytes.ok()?).ok()?)
+            }
+            Why::Alarm(_) | Why::Invalid(_) | Why::FormerMember { is_known: false } => None,
+            _ => return None,
+        };
+        let file_id = entry.as_ref().map(|entry| &entry.header.file_id);
+        Some(Ignorable::refused(
+            dir.id(),
+            &problem.disk_name,
+            file_id,
+            hash,
+        ))
     }
 
     /// One entry of a directory.

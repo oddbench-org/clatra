@@ -9,13 +9,13 @@ use std::{
 
 use clap::Args;
 use clatra_core::entry::EntryMeta;
-use clatra_vfs::{Dir, Error, Group, Item, MOST_GROUPED, Why};
+use clatra_vfs::{Dir, Error, Group, Item, MOST_GROUPED};
 use zeroize::Zeroizing;
 
 use crate::{
     commands::{
-        UNFINISHED, copy_out, ms_of, not_reserved, now, open_regular, put_file, system_time,
-        why_text,
+        UNFINISHED, copy_out, is_alarm, ms_of, not_reserved, now, open_regular, problem_text,
+        put_file, system_time,
     },
     failure::ALARM,
     failure::Failure,
@@ -347,10 +347,10 @@ impl Plan {
                 .name
                 .as_deref()
                 .unwrap_or(problem.disk_name.as_str());
-            eprintln!("! {}: {}", shown(&at.join(name)), why_text(&problem.why));
-            match problem.why {
-                Why::Alarm(_) => self.alarms += 1,
-                _ => self.unread += 1,
+            eprintln!("! {}: {}", shown(&at.join(name)), problem_text(problem));
+            match is_alarm(problem) {
+                true => self.alarms += 1,
+                false => self.unread += 1,
             }
         }
         let mut items = listing.items;

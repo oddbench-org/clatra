@@ -265,16 +265,57 @@ pub fn is_of_a_sync_client(name: &str) -> bool {
         "@eadir",
     ];
     let lower = name.to_ascii_lowercase();
+    // iCloud puts a dot in front of a name, which can begin with `_` itself.
+    // No name of the format begins with a dot.
+    let is_placeholder = lower.ends_with(".icloud") && !lower.starts_with("._.");
     NAMES.contains(&&*lower)
-        || ["._", ".sync_"]
-            .iter()
-            .any(|start| lower.starts_with(start))
+        || !is_placeholder
+            && ["._", ".sync_"]
+                .iter()
+                .any(|start| lower.starts_with(start))
+}
+
+/// Whether a folder in the folder of the storage has the name of one of the
+/// format with something added, as `d 2` or `b (conflicted copy)`: a sync
+/// client that has doubled a folder has put a part of its files there.
+pub fn is_doubled(name: &str) -> bool {
+    let ends = name.find(|c: char| !c.is_ascii_alphanumeric());
+    let first = ends.map(|end| name[..end].to_ascii_lowercase());
+    first.is_some_and(|first| [CONFIGS, DIRECTORIES, BLOCKS, REQUESTS].contains(&&*first))
+}
+
+/// Whether a sync client puts a file or a folder of this name where one is
+/// that it has not downloaded: iCloud Drive before macOS 14, Nextcloud and
+/// ownCloud on Linux and macOS, odrive, and Resilio Sync, which has a letter
+/// more for some types of files. It can stay so for good. Other clients, and
+/// iCloud Drive today, leave the name as it is and bring the content when it
+/// is read.
+pub fn is_not_downloaded(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let ends = [
+        ".nextcloud",
+        ".owncloud",
+        ".cloud",
+        ".cloudf",
+        ".rsls",
+        ".rslsa",
+        ".rslsc",
+        ".rslsi",
+        ".rslsv",
+        ".rlsc",
+    ];
+    (lower.starts_with('.') && lower.ends_with(".icloud"))
+        || ends.iter().any(|end| lower.ends_with(end))
 }
 
 /// Whether a sync client or a browser names a file like this while it is
-/// still arriving. It can be a file of the storage on its way, so it is
-/// neither used nor deleted.
+/// still arriving, or has not downloaded it, see [`is_not_downloaded`]. It
+/// can be a file of the storage on its way, so it is neither used nor
+/// deleted.
 pub fn is_in_transit(name: &str) -> bool {
+    if is_not_downloaded(name) {
+        return true;
+    }
     let lower = name.to_ascii_lowercase();
     let starts = [".syncthing.", "~syncthing~", ".~", "~$", ".goutputstream-"];
     let ends = [
@@ -395,6 +436,32 @@ mod tests {
     }
 
     #[test]
+    fn placeholders_and_doubled_folders_are_known_by_their_names() {
+        let name = BASE64URL_NOPAD.encode(&[7; 17]);
+        for name in [
+            format!(".{name}.clh.icloud"),
+            format!("{name}.clh.nextcloud"),
+            format!("{name}.clh.owncloud"),
+            format!("{name}.clb.cloud"),
+            "ab.cloudf".to_string(),
+            format!("{name}.clb.rsls"),
+            format!("{name}.CLB.RSLSI"),
+            "ab.rlsc".to_string(),
+        ] {
+            assert!(is_not_downloaded(&name) && is_in_transit(&name), "{name}");
+        }
+        for name in ["notes.icloud", "x.clh", "icloud", ".icloud.txt"] {
+            assert!(!is_not_downloaded(name), "{name}");
+        }
+        for name in ["d 2", "b (1)", "config.sync-conflict-1", "Request-old"] {
+            assert!(is_doubled(name), "{name}");
+        }
+        for name in ["d", "photos 2", "data", "b2", " d"] {
+            assert!(!is_doubled(name), "{name}");
+        }
+    }
+
+    #[test]
     fn renaming_path_leads_back_to_the_right_one() {
         let rest = "ab".repeat(15);
         let name = BASE64URL_NOPAD.encode(&[7; 187]);
@@ -442,6 +509,16 @@ mod tests {
         }
         for name in ["notes.txt", "d", ".hidden", "sync", ".syncthing.x.tmp"] {
             assert!(!is_of_a_sync_client(name), "{name:?}");
+        }
+        // A name of the format can begin with `_`, and then its placeholder
+        // looks like a file that macOS leaves beside another one.
+        for (name, is_other) in [
+            ("._x.clh.icloud", false),
+            (".sync_x.clh.icloud", false),
+            ("._.x.clh.icloud", true),
+            ("._x.clh", true),
+        ] {
+            assert_eq!(is_of_a_sync_client(name), is_other, "{name:?}");
         }
         for name in [
             ".syncthing.x.clh.tmp",

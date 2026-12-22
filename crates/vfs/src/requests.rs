@@ -818,57 +818,22 @@ mod tests {
         let found = |path: &str| {
             let finding = report.findings.iter().find(|f| f.disk_path == path);
             let finding = finding.unwrap_or_else(|| panic!("{path}: {report:?}"));
+            assert!(finding.is_note, "{finding:?}");
             (finding.kind, finding.fix())
         };
         assert_eq!(report.findings.len(), 6, "{report:?}");
         let path = |r: &Request| layout::request_path(&r.stem());
         // It waits for a member: nothing is wrong, and nothing is repaired.
         assert_eq!(found(&path(&pending)), (Kind::PendingRequest, Fix::None));
-        assert!(Kind::PendingRequest.is_note() && !Kind::AnsweredRequest.is_note());
-        assert_eq!(
-            found(&path(&answered)),
-            (Kind::AnsweredRequest, Fix::Consent)
-        );
-        // Deleted only when a human has agreed.
-        for path in [&strange, &long, note] {
-            assert_eq!(found(path), (Kind::Foreign, Fix::Consent), "{path}");
+        assert_eq!(found(&path(&answered)), (Kind::AnsweredRequest, Fix::None));
+        for path in [&strange, &long, &junk, note] {
+            assert_eq!(found(path), (Kind::Foreign, Fix::None), "{path}");
         }
-        // It may be a request that has only half arrived.
-        assert_eq!(found(&junk), (Kind::Foreign, Fix::None));
-        let pending_finding = report
-            .findings
-            .iter()
-            .find(|f| f.kind == Kind::PendingRequest);
-        assert!(a.repair(pending_finding.unwrap()).is_err());
-
-        // What has changed since is not what was agreed to.
-        let store = a.changes.store();
-        store
-            .put_request(&"0a".repeat(16), &pending.encode())
-            .unwrap();
-        let later = leave_request(&world.disk, &bob.identity, Some("Bob"), 2, None).unwrap();
+        let before = world.disk.list("request").unwrap();
         for finding in &report.findings {
-            let result = a.repair(finding);
-            let is_same = [long.as_str(), note, &strange].contains(&&*finding.disk_path);
-            assert_eq!(result.is_ok(), is_same, "{finding:?}");
+            assert!(a.repair(finding).is_err());
         }
-        assert_eq!(
-            own_request(&world.disk, &bob.identity, None).unwrap(),
-            Some(later)
-        );
-
-        let report = a.check(false).unwrap();
-        let kinds: Vec<_> = report.findings.iter().map(|f| f.kind).collect();
-        let expected = [Kind::Foreign, Kind::PendingRequest, Kind::AnsweredRequest];
-        assert_eq!(kinds.len(), 3, "{report:?}");
-        assert!(expected.iter().all(|kind| kinds.contains(kind)));
-        for finding in report.findings.iter().filter(|f| f.fix() == Fix::Consent) {
-            a.repair(finding).unwrap();
-        }
-        let report = a.check(false).unwrap();
-        let kinds: Vec<_> = report.findings.iter().map(|f| f.kind).collect();
-        assert_eq!(kinds, [Kind::PendingRequest]);
-        assert_eq!(states(&a.requests().unwrap()), [Asks::Pending]);
+        assert_eq!(world.disk.list("request").unwrap(), before);
     }
 
     #[test]
@@ -992,7 +957,7 @@ mod tests {
         found.sort_by_key(|(kind, _)| kind.name());
         let expected = [(Kind::Foreign, Fix::None), (Kind::NewerRequest, Fix::None)];
         assert_eq!(found, expected, "{report:?}");
-        assert!(Kind::NewerRequest.is_note());
+        assert!(report.findings.iter().all(|f| f.is_note));
         for finding in &report.findings {
             assert!(a.repair(finding).is_err());
         }

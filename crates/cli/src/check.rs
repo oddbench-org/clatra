@@ -1,14 +1,15 @@
-//! Looking over the whole storage, and tidying it up as far as the human
-//! agrees.
+//! Looking over the whole storage, giving names their case back, and leaving
+//! alone what the human has looked at.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 
 use clatra_vfs::{Finding, Fix, Kind, Report};
+use data_encoding::HEXLOWER;
 
 use crate::{
-    failure::Failure,
+    failure::{Failure, NOT_FOUND, USAGE},
     names::{escape, is_deceptive},
-    secret,
+    secret::Consent,
     session::Open,
 };
 
@@ -35,13 +36,21 @@ pub fn check(storage: &mut Open, json: bool, data: bool) -> Result<(), Failure> 
         }
     }
     out.flush()?;
-    verdict(report.findings.iter().map(|f| f.kind), report.is_complete)
+    verdict(report.findings.iter(), report.is_complete)
 }
 
-/// `interactive` unless the password comes from a file: then nobody is
-/// asked, as everywhere.
-pub fn repair(storage: &mut Open, yes: &[String], interactive: bool) -> Result<(), Failure> {
-    let agreed = kinds(yes)?;
+/// `agreed` is what `--yes` was given, which is not taken any more.
+pub fn repair(storage: &mut Open, agreed: &[String]) -> Result<(), Failure> {
+    if !agreed.is_empty() {
+        let mut failure = Failure::new(
+            "`repair` deletes nothing any more, so there is nothing to agree to, and nothing was \
+             done. What is only left over does no harm. An alarm or a file of a former member \
+             that you have looked at is left alone with `clatra ignore ID`; `clatra check` \
+             prints the id",
+        );
+        failure.set_code(USAGE);
+        return Err(failure);
+    }
     let mut report = storage.check(false)?;
     // Names first, and from the outside in: what is in a folder under a name
     // in another case is seen only when the folder has its own again.
@@ -68,37 +77,43 @@ pub fn repair(storage: &mut Open, yes: &[String], interactive: bool) -> Result<(
         }
         report = storage.check(false)?;
     }
-    let mut left = Vec::new();
+    // A name that could not be given back was told above.
     for finding in &report.findings {
-        let text = line(finding);
-        // A name that could not be given back was told above.
-        if finding.fix() != Fix::Consent {
-            println!("left      {text}");
-            left.push(finding.kind);
-            continue;
-        }
-        let is_asked = interactive && !agreed.contains(&finding.kind);
-        if !agreed.contains(&finding.kind) && !(is_asked && ask(&text, finding.kind)?) {
-            let name = finding.kind.name();
-            println!(
-                "skipped   {text} (to delete it, agree at a terminal or give --yes {name}){}",
-                warning(finding.kind)
-            );
-            left.push(finding.kind);
-            continue;
-        }
-        match storage.repair(finding) {
-            Ok(()) if finding.kind == Kind::Alarm => {
-                println!("repaired  {text} (deleted the version that was in the folder)");
-            }
-            Ok(()) => println!("repaired  {text}"),
-            Err(e) => {
-                eprintln!("! {}: {e}", place(finding));
-                left.push(finding.kind);
-            }
+        println!("left      {}", line(finding));
+    }
+    verdict(report.findings.iter(), report.is_complete)
+}
+
+/// Has this device tell something as ignored from now on, by the ids that
+/// `check` prints.
+pub fn ignore(storage: &mut Open, ids: &[String], consent: Consent) -> Result<(), Failure> {
+    let findings = storage.check(false)?.findings;
+    let mut chosen = Vec::new();
+    for id in ids {
+        let is_it = |f: &&Finding| id_of(f).is_some_and(|i| i.eq_ignore_ascii_case(id.trim()));
+        let before = chosen.len();
+        chosen.extend(findings.iter().filter(is_it));
+        if chosen.len() == before {
+            let text = "nothing was ignored: nothing with this id is there now, or it is ignored \
+                        already. `clatra check` prints the ids";
+            let mut failure = Failure::new(text);
+            failure.set_code(NOT_FOUND);
+            return Err(failure.about(id));
         }
     }
-    verdict(left.into_iter(), report.is_complete)
+    for finding in &chosen {
+        eprintln!("{}", line(finding));
+    }
+    eprintln!(
+        "This device will leave exactly this alone, until what it knows, or something newer, is \
+         there again. Nothing is deleted, and what was refused is not used. Other devices are \
+         not told."
+    );
+    consent.ask("Type yes to ignore it:", "nothing was ignored")?;
+    for finding in chosen {
+        storage.ignore(finding)?;
+    }
+    Ok(())
 }
 
 /// The storage folder, a folder for the first characters of an id, the folder
@@ -106,62 +121,40 @@ pub fn repair(storage: &mut Open, yes: &[String], interactive: bool) -> Result<(
 /// more look shows that nothing is left.
 const MOST_ROUNDS: usize = 5;
 
-/// The kinds given on the command line. No word stands for all of them: what
-/// may be deleted while syncing is over differs from kind to kind.
-fn kinds(names: &[String]) -> Result<Vec<Kind>, Failure> {
-    let parse = |name: &String| {
-        let kind = Kind::ALL.into_iter().find(|kind| kind.name() == name);
-        kind.ok_or_else(|| {
-            let all: Vec<_> = Kind::ALL.iter().map(|kind| kind.name()).collect();
-            Failure::new(format!(
-                "'{}' is no kind of finding; they are: {}",
-                escape(name),
-                all.join(", ")
-            ))
-        })
-    };
-    names.iter().map(parse).collect()
-}
-
-/// What deleting means where it is not plain from the finding.
-fn warning(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Alarm => {
-            "\n          Deleting removes the version that is in the folder, for every device; \
-             the one this device saw is not there to come back. First see `clatra alarm show \
-             PATH`: `clatra alarm accept PATH` keeps it instead."
-        }
-        Kind::FormerMember => {
-            "\n          Deleting rejects what the former member wrote, for every device. If it \
-             is what you expect there, keep it instead with `clatra sign-again --confirm PATH`."
-        }
-        _ => "",
-    }
-}
-
-/// Asks only a human who is also the one typing the command: a script with a
-/// terminal somewhere behind it must not hang on a question.
-fn ask(text: &str, kind: Kind) -> Result<bool, Failure> {
-    if !io::stdin().is_terminal() {
-        return Ok(false);
-    }
-    let answer = secret::ask(&format!("{text}{}\nDelete it? [y/N]", warning(kind)))?;
-    Ok(answer.is_some_and(|answer| ["y", "yes"].contains(&&*answer.to_ascii_lowercase())))
-}
-
 /// The exit code says the worst of what is there, or is left. A report that
 /// is not complete is never a clean one: the human is told, also beside the
 /// output for a script.
-fn verdict(kinds: impl Iterator<Item = Kind>, is_complete: bool) -> Result<(), Failure> {
+fn verdict<'a>(
+    findings: impl Iterator<Item = &'a Finding>,
+    is_complete: bool,
+) -> Result<(), Failure> {
+    let found: Vec<_> = findings.filter(|f| !f.is_note).collect();
+    let alarms = found.iter().filter(|f| f.kind == Kind::Alarm).count();
+    // One that was seen here before the revocation has no id: `sign-again`
+    // takes it without a question.
+    let is_open = |f: &&&Finding| f.kind == Kind::FormerMember && f.id().is_some();
+    let former = found.iter().filter(is_open).count();
     if !is_complete {
         eprintln!(
             "warning: not everything could be read, so what looks unused or unreachable may \
              only be late, and more may be wrong than is shown. Check again when syncing is over."
         );
     }
-    let kinds: Vec<_> = kinds.filter(|kind| !kind.is_note()).collect();
-    let alarms = kinds.iter().filter(|kind| **kind == Kind::Alarm).count();
-    match (kinds.len(), alarms) {
+    if alarms > 0 {
+        eprintln!(
+            "An alarm is about a version that is there and is not used. `clatra alarm show PATH` \
+             says what is known about it, and `clatra alarm accept` takes it. If you do not want \
+             it, `clatra ignore ID` has this device leave it alone."
+        );
+    }
+    if former > 0 {
+        eprintln!(
+            "What a former member has signed is not used until you decide. If it is what you \
+             expect there: `clatra sign-again --confirm PATH`. If not, `clatra ignore ID` has \
+             this device leave it alone."
+        );
+    }
+    match (found.len(), alarms) {
         (0, _) if is_complete => Ok(()),
         (0, _) => Err(Failure::new("the check is not complete")),
         (n, 0) => Err(Failure::new(format!("{n} findings"))),
@@ -182,12 +175,18 @@ fn line(finding: &Finding) -> String {
         true => "",
         false => " (not sure: not everything could be read)",
     };
+    let id = id_of(finding).map_or(String::new(), |id| format!("; id {id}"));
     format!(
-        "{:<15} {}: {}{doubt}",
+        "{:<15} {}: {}{doubt}{id}",
         finding.kind.name(),
         place(finding),
         escape(&finding.detail)
     )
+}
+
+/// The same as `alarm show` prints.
+fn id_of(finding: &Finding) -> Option<String> {
+    finding.id().map(|id| HEXLOWER.encode(&id))
 }
 
 fn to_json(report: &Report) -> String {
@@ -207,15 +206,16 @@ fn finding_json(finding: &Finding) -> String {
     let repair = match finding.fix() {
         Fix::None => "none",
         Fix::Safe => "auto",
-        Fix::Consent => "consent",
     };
+    let id = id_of(finding).map_or("null".into(), |id| quote(&id));
     format!(
         "{{\"kind\":\"{}\",\"path\":{path},\"disk_path\":{},\"detail\":{},\"certain\":{},\
-         \"repair\":\"{repair}\"}}",
+         \"note\":{},\"repair\":\"{repair}\",\"id\":{id}}}",
         finding.kind.name(),
         quote(&finding.disk_path),
         quote(&finding.detail),
-        finding.is_certain
+        finding.is_certain,
+        finding.is_note
     )
 }
 
@@ -257,33 +257,5 @@ mod tests {
     #[test]
     fn strings_of_json_are_escaped() {
         assert_eq!(quote("a\"b\\c\n\u{1}é"), "\"a\\\"b\\\\c\\u000a\\u0001é\"");
-    }
-
-    #[test]
-    fn exit_code_is_that_of_the_worst_finding() {
-        let of = |kinds: &[Kind], is_complete| {
-            verdict(kinds.iter().copied(), is_complete).map_err(|f| f.code())
-        };
-        let code = |kinds: &[Kind]| of(kinds, true);
-        assert_eq!(code(&[]), Ok(()));
-        assert_eq!(of(&[], false), Err(1));
-        assert_eq!(of(&[Kind::NotHere], false), Err(1));
-        assert_eq!(of(&[Kind::Alarm], false), Err(4));
-        assert_eq!(
-            code(&[Kind::NotHere, Kind::NewerConfig, Kind::Unreadable]),
-            Ok(())
-        );
-        // Somebody waiting for an answer is nothing wrong.
-        assert_eq!(code(&[Kind::PendingRequest]), Ok(()));
-        assert_eq!(code(&[Kind::AnsweredRequest]), Err(1));
-        assert_eq!(code(&[Kind::NotHere, Kind::Foreign]), Err(1));
-        assert_eq!(code(&[Kind::Foreign, Kind::Alarm]), Err(4));
-    }
-
-    #[test]
-    fn only_known_kinds_are_taken() {
-        let given = ["tmp".to_string(), "orphan-blocks".to_string()];
-        assert_eq!(kinds(&given).unwrap(), [Kind::Tmp, Kind::OrphanBlocks]);
-        assert!(kinds(&["all".to_string()]).is_err());
     }
 }

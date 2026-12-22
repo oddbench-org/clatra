@@ -804,48 +804,6 @@ mod tests {
     }
 
     #[test]
-    fn unusable_entry_is_discarded_only_if_it_is_the_one_shown() {
-        let (world, bob) = (World::new(), Person::new());
-        let mut a = world.create();
-        let root = a.root();
-        let mut b = bob.join(&world, &mut a);
-        write(&mut b, &root, "known", b"1");
-        a.get(&root, "known").unwrap();
-        let kept = b.find_former(&root, "known");
-        a.revoke(&[bob.id()]).unwrap();
-        put_file(&b, &root, "forged", b"!", 0);
-        let junk = a.disk_name(&root, "junk").unwrap().1;
-        let store = a.changes.store();
-        store.put_entry(root.id(), &junk, b"junk").unwrap();
-        let problems = a.list(&root).unwrap().problems;
-        assert_eq!(problems.len(), 3);
-        let store = a.changes.store();
-        store.put_entry(root.id(), &junk, b"other").unwrap();
-        for problem in &problems {
-            let result = a.discard(&root, problem);
-            assert_eq!(result.is_ok(), problem.disk_name != junk, "{result:?}");
-        }
-        let problems = a.list(&root).unwrap().problems;
-        assert_eq!(problems.len(), 1);
-        a.discard(&root, &problems[0]).unwrap();
-        assert!(a.list(&root).unwrap().problems.is_empty());
-        // What was known is remembered as deleted.
-        let known = kept;
-        let name = a.disk_name(&root, "known").unwrap().1;
-        let store = a.changes.store();
-        store.put_entry(root.id(), &name, &known.encode()).unwrap();
-        let problems = a.list(&root).unwrap().problems;
-        assert!(matches!(
-            problems[..],
-            [Problem {
-                why: Why::Alarm(Alarm::Rollback),
-                ..
-            }]
-        ));
-        a.create_file(&root, "junk").unwrap();
-    }
-
-    #[test]
     fn entry_made_while_the_own_revocation_waits_is_not_known() {
         let (world, bob) = (World::new(), Person::new());
         let mut a = world.create();

@@ -175,20 +175,17 @@ fn meaning(cause: Cause) -> String {
 pub fn show(storage: &mut Open, path: &str) -> Result<(), Failure> {
     let (_, _, refused) = find(storage, path)?;
     describe(storage, path, &refused);
-    // `repair` never deletes a directory entry: it may lead to content.
-    let delete = match refused.item.meta {
-        EntryMeta::Directory { .. } => {
-            "`clatra repair` does not delete a directory; ask the member who signed it."
-        }
-        _ => "To delete it instead, for every device: `clatra repair`.",
-    };
     let id = id_of(&refused.item);
+    let leave = format!(
+        "If you do not want it: `clatra ignore {id}` has this device leave this version alone, \
+         without an alarm and without using it."
+    );
     match refused.acceptance != Acceptance::Never {
         true => eprintln!(
             "To read it: `clatra alarm cat PATH`. To use it from now on: `clatra alarm accept \
-             PATH --id {id}`, which deletes nothing. {delete}"
+             PATH --id {id}`, which deletes nothing. {leave}"
         ),
-        false => eprintln!("Ask the member who signed it. {delete}"),
+        false => eprintln!("Ask the member who signed it. {leave}"),
     }
     Ok(())
 }

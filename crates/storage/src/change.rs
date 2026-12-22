@@ -178,12 +178,6 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         Ok(kept)
     }
 
-    /// Deletes a journal returned by [`Changes::kept`], after a human has
-    /// decided.
-    pub fn remove_kept(&self, path: &str) -> Result<(), Error> {
-        Ok(self.journal.remove_kept(path)?)
-    }
-
     /// Starts a new version of a file: pass the blocks, then the header.
     pub fn update<'a>(
         &'a self,
@@ -1370,23 +1364,6 @@ mod tests {
         let result = write(&c, (Some(OLD), NEW), Via::Storage, &[], 0, 8);
         assert!(matches!(result, Err(Error::Io(e)) if e.kind() == ErrorKind::InvalidInput));
         assert_eq!(entry(&c, 1).unwrap(), OLD);
-    }
-
-    #[test]
-    fn kept_data_is_removed_only_by_its_path() {
-        let disk = sealed();
-        let c = changes(&disk);
-        c.store().put_entry(&DIR, &name(1), FOREIGN).unwrap();
-        c.recover().unwrap();
-        let kept = c.kept().unwrap();
-        let [Outcome::Lost { path, .. }] = &kept[..] else {
-            panic!("{kept:?}")
-        };
-        let config = ConfigName::new(0, &[0; 32]);
-        assert!(c.remove_kept(&config.path()).is_err());
-        assert!(c.store().read_config(&config).is_ok());
-        c.remove_kept(path).unwrap();
-        assert_eq!(c.kept().unwrap(), []);
     }
 
     #[test]

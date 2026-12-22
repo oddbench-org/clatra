@@ -254,14 +254,6 @@ impl<L: Disk> Journal<L> {
         Ok(paths)
     }
 
-    pub fn remove_kept(&self, path: &str) -> io::Result<()> {
-        if !self.kept()?.iter().any(|kept| kept == path) {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        self.disk.remove_file(path)?;
-        self.flush_names()
-    }
-
     pub fn load(&self, path: &str) -> Result<Loaded, Error> {
         let len = self.disk.len(path)?;
         let hashed = len.checked_sub(32).ok_or(Error::Damaged)?;
