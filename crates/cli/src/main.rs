@@ -158,7 +158,8 @@ enum Command {
     /// damaged or forged, or content whose header is gone. `check` then
     /// tells it as `ignored`, which is no error. Nothing is deleted, what was
     /// refused is still not used, and any other version is an alarm as before.
-    /// If something that this device knows is gone, that is told by itself.
+    /// If the version that this device knows is not there, `check` goes on
+    /// telling that by itself, and it can be ignored too.
     Ignore {
         #[command(flatten)]
         open: Opening,

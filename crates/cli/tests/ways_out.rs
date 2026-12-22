@@ -378,8 +378,15 @@ fn old_version_put_back_is_told_apart_and_can_be_ignored() {
     assert_eq!(code(&place.run("alice", &["check"])), 4);
     let before = files_in(&place.path("storage"));
     said(place.run("alice", &["ignore", &id, "--yes"]));
-    let told = ok(place.run("alice", &["check"]));
+    // That the version this device saw is not there is another matter.
+    let out = place.run("alice", &["check"]);
+    let told = text(&out.stdout);
+    assert_eq!(code(&out), 1, "{told}");
     assert!(told.starts_with("ignored         notes.txt: "), "{told}");
+    let gone = told.split("\nheader-missing ").nth(1).unwrap();
+    let gone = gone.split("; id ").nth(1).unwrap().trim();
+    said(place.run("alice", &["ignore", gone, "--yes"]));
+    ok(place.run("alice", &["check"]));
     ok(place.run("alice", &["repair"]));
     let listed = place.run("alice", &["ls"]);
     assert_eq!(code(&listed), 0);

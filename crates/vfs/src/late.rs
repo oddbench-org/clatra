@@ -208,10 +208,17 @@ fn nothing_is_deleted_whatever_is_found() {
         assert!(finding.id().is_some());
         c.ignore(finding).unwrap();
     }
+    // The version that this device knows is not there, which is another thing
+    // to agree to.
+    let report = look(&world, &mut c);
+    let (_, others): (Vec<_>, Vec<_>) = report.findings.iter().partition(|f| f.is_note);
+    assert_eq!(others.len(), 1, "{report:#?}");
+    assert_eq!(others[0].kind, Kind::HeaderMissing);
+    c.ignore(others[0]).unwrap();
     let report = look(&world, &mut c);
     assert!(report.findings.iter().all(|f| f.is_note), "{report:#?}");
     let told = report.findings.iter().filter(|f| f.kind == Kind::Ignored);
-    assert_eq!(told.count(), 2);
+    assert_eq!(told.count(), 3);
     assert!(files(&world) == before);
 }
 
@@ -653,7 +660,7 @@ fn missing_is_not_certain_while_syncing_goes_on() {
 
 /// The place is not empty, and what stands there is told as what it is.
 #[test]
-fn file_under_a_refused_header_is_not_missing_too() {
+fn file_under_a_refused_header_is_missing_too() {
     let world = World::new();
     let mut a = world.create();
     let root = a.root();
@@ -664,9 +671,10 @@ fn file_under_a_refused_header_is_not_missing_too() {
     let report = look(&world, &mut a);
     assert_eq!(
         kinds(&report),
-        [Kind::Invalid, Kind::Invalid],
+        [Kind::Invalid, Kind::Invalid, Kind::Missing],
         "{report:#?}"
     );
+    assert!(report.findings[2].detail.contains("2 files or links"));
 }
 
 /// The folder of a directory this device knows is never offered.
@@ -949,24 +957,19 @@ fn what_waits_for_a_configuration_leaves_the_check_incomplete() {
         assert!(!report.is_complete);
         let found = at(&report, &header_path(&root, &one));
         assert_eq!((found.kind, found.is_note), (Kind::NewerConfig, true));
-        assert!(!found.detail.contains(NOT_IN_PLACE), "{found:?}");
         let found = at(&report, &header_path(&root, &other));
         assert_eq!(found.kind, Kind::NewerConfig);
-        assert!(found.detail.contains(NOT_IN_PLACE), "{found:?}");
+        // Whatever that is, the file that was there is told, with its content
+        // gone too.
+        assert!(kinds(&report).contains(&Kind::Missing), "{report:#?}");
 
         let newer = read(&world, &header_path(&root, &one));
         bring(&world, &header_path(&root, &two), &newer);
         let report = look(&world, &mut c);
         let found = at(&report, &header_path(&root, &two));
         assert!(!found.is_note, "{found:?}");
-        match found.kind {
-            Kind::Invalid => assert!(found.detail.contains(NOT_IN_PLACE), "{found:?}"),
-            Kind::Misnamed => {
-                let gone = at(&report, &blocks_path(&two));
-                assert_eq!((gone.kind, gone.is_note), (Kind::HeaderMissing, false));
-            }
-            _ => panic!("{found:?}"),
-        }
+        assert!([Kind::Invalid, Kind::Misnamed].contains(&found.kind));
+        assert_eq!(at(&report, &blocks_path(&two)).kind, Kind::HeaderMissing);
     }
 }
 
@@ -1059,10 +1062,16 @@ fn ignoring_ends_when_the_known_version_is_back() {
             let report = look(&world, &mut b);
             assert_eq!(kinds(&report), [Kind::Alarm], "{what}, round {round}");
             b.ignore(at(&report, &paths[0])).unwrap();
+            // That its own version is not there is told by itself then.
+            let report = look(&world, &mut b);
+            let expected = [Kind::Ignored, Kind::HeaderMissing];
+            assert_eq!(kinds(&report), expected, "{what}, round {round}");
+            b.ignore(&report.findings[1]).unwrap();
             for _ in 0..2 {
                 let report = look(&world, &mut b);
-                assert_eq!(kinds(&report), [Kind::Ignored], "{what}, round {round}");
-                assert!(report.findings[0].is_note && report.is_complete);
+                let expected = [Kind::Ignored, Kind::Ignored];
+                assert_eq!(kinds(&report), expected, "{what}, round {round}");
+                assert!(is_clean(&report));
                 drop(b);
                 b = reopen(&world, &local);
             }
@@ -1117,7 +1126,8 @@ fn another_false_version_is_an_alarm() {
         b.ignore(&report.findings[0]).unwrap();
         for n in [0, 1] {
             put(n);
-            assert_eq!(kinds(&b.check(false).unwrap()), [Kind::Ignored]);
+            let report = b.check(false).unwrap();
+            assert_eq!(kinds(&report), [Kind::Ignored, Kind::HeaderMissing]);
             assert!(matches!(b.get(&root, name), Err(Error::Alarm(_))));
         }
         // A newer version than the known one ends it too, for both.
@@ -1183,7 +1193,8 @@ fn ignoring_ends_when_the_file_is_back_where_it_was_moved_to() {
         bring(&world, &from, &old);
         world.disk.remove_file(&to).unwrap();
         let report = a.check(false).unwrap();
-        assert_eq!(kinds(&report), [Kind::Alarm], "{report:#?}");
+        let expected = [Kind::Alarm, Kind::HeaderMissing];
+        assert_eq!(kinds(&report), expected, "{report:#?}");
         a.ignore(&report.findings[0]).unwrap();
         let report = a.check(false).unwrap();
         assert_eq!(kinds(&report), [Kind::Ignored, Kind::HeaderMissing]);
@@ -1233,7 +1244,7 @@ fn ignored_junk_does_not_keep_the_check_incomplete() {
         bring(&world, &path, b"junk");
         for _ in 0..2 {
             let report = a.check(false).unwrap();
-            assert_eq!(kinds(&report), [Kind::Invalid]);
+            assert_eq!(kinds(&report), [Kind::Invalid, Kind::HeaderMissing]);
             assert!(!report.is_complete);
             a.ignore(&report.findings[0]).unwrap();
             let report = a.check(false).unwrap();
@@ -1241,7 +1252,8 @@ fn ignored_junk_does_not_keep_the_check_incomplete() {
             assert!(report.is_complete);
             // Other junk is not the same.
             bring(&world, &path, b"other junk");
-            assert_eq!(kinds(&a.check(false).unwrap()), [Kind::Invalid]);
+            let report = a.check(false).unwrap();
+            assert_eq!(kinds(&report), [Kind::Invalid, Kind::HeaderMissing]);
             bring(&world, &path, &good);
             assert!(a.check(false).unwrap().findings.is_empty());
             bring(&world, &path, b"junk");
@@ -1306,6 +1318,269 @@ fn ignored_junk_does_not_hide_the_file_in_whose_place_it_is() {
     }
 }
 
+/// Two devices give a file different names at once, and somebody takes one of
+/// the two away. To ignore the other one is not to agree to that.
+#[test]
+fn ignored_conflict_under_another_name_does_not_hide_the_file() {
+    let (world, local) = (World::new(), TestDisk::new());
+    let mut a = world.create();
+    let root = a.root();
+    let file = save(&mut a, &root, "f", b"data");
+    let mut b = second(&world, &local);
+    let of_b = b.get(&root, "f").unwrap();
+    let path = header_path(&root, &file);
+    let first = read(&world, &path);
+    let of_a = a.rename(&root, &file, &root, "of a", 6).unwrap();
+    bring(&world, &path, &first);
+    b.rename(&root, &of_b, &root, "of b", 6).unwrap();
+    world.disk.remove_file(&header_path(&root, &of_a)).unwrap();
+    let report = look(&world, &mut a);
+    assert_eq!(kinds(&report), [Kind::Alarm, Kind::HeaderMissing]);
+    a.ignore(&report.findings[0]).unwrap();
+    let report = look(&world, &mut a);
+    assert_eq!(kinds(&report), [Kind::Ignored, Kind::HeaderMissing]);
+    assert!(!is_clean(&report));
+}
+
+/// The entry itself lies beside, and is only a note there, since the same is
+/// under the right name: but that one is refused.
+#[test]
+fn copy_of_an_ignored_entry_does_not_hide_the_file() {
+    let (world, bob) = (World::new(), Person::new());
+    let mut a = world.create();
+    let root = a.root();
+    let mut b = bob.join(&world, &mut a);
+    let file = save(&mut a, &root, "contract", b"signed");
+    save(&mut b, &root, "contract", b"forged");
+    a.revoke(&[bob.id()]).unwrap();
+    let path = header_path(&root, &file);
+    let copy = path.replace(".clh", " (copy).clh");
+    bring(&world, &copy, &read(&world, &path));
+    let report = look(&world, &mut a);
+    at(&report, &blocks_path(&file));
+    a.ignore(at(&report, &path)).unwrap();
+    let report = look(&world, &mut a);
+    assert_eq!(at(&report, &path).kind, Kind::Ignored);
+    assert_eq!(at(&report, &copy).kind, Kind::ConflictCopy);
+    assert_eq!(at(&report, &blocks_path(&file)).kind, Kind::HeaderMissing);
+    assert!(!is_clean(&report));
+}
+
+/// What this device knows, and headers that can stand in its place or beside
+/// it, each signed by somebody who is or was a member.
+struct Known {
+    item: Item,
+    /// The folder of a directory.
+    folder: Option<Dir>,
+    good: Vec<u8>,
+    /// For its own place.
+    in_place: Vec<(&'static str, Vec<u8>)>,
+    /// With the path where each belongs.
+    elsewhere: Vec<(&'static str, String, Vec<u8>)>,
+}
+
+/// `what` under the name "x", as `a` has seen it last.
+fn known<'a>(
+    world: &'a World,
+    a: &mut Test<'a>,
+    people: &'a [Person; 2],
+    local: &'a TestDisk,
+    what: &str,
+) -> Known {
+    let root = a.root();
+    let mut b = people[0].join(world, a);
+    let mut c = people[1].join(world, a);
+    let mut d = second(world, local);
+    let mut folder = None;
+    match what {
+        "file" => drop(save(a, &root, "x", b"data")),
+        "empty file" => drop(save(a, &root, "x", b"")),
+        "link" => drop(a.create_link(&root, "x", "y", 4).unwrap()),
+        _ => {
+            let dir = mkdir(a, &root, "x");
+            if what == "directory" {
+                save(a, &dir, "inside", b"1");
+            }
+            folder = Some(dir);
+        }
+    }
+    let first = a.get(&root, "x").unwrap();
+    let path = header_path(&root, &first);
+    let old = read(world, &path);
+    let there = a.rename(&root, &first, &root, "z", 6).unwrap();
+    let from = header_path(&root, &there);
+    let between = read(world, &from);
+    let renamed = |s: &mut Test<'_>, name: &str, mtime: i64| {
+        bring(world, &from, &between);
+        let item = s.get(&root, "z").unwrap();
+        let item = s.rename(&root, &item, &root, name, mtime).unwrap();
+        let path = header_path(&root, &item);
+        let bytes = read(world, &path);
+        world.disk.remove_file(&path).unwrap();
+        (path, bytes)
+    };
+    // At once with what `a` does below, so with the same version. A device of
+    // the same member would write the same.
+    let (_, conflict) = renamed(&mut c, "x", 7);
+    let (other_path, other) = renamed(&mut d, "y", 7);
+    let (_, of_bob) = renamed(&mut b, "x", 7);
+    bring(world, &from, &between);
+    let item = a.rename(&root, &there, &root, "x", 8).unwrap();
+    assert_eq!(header_path(&root, &item), path);
+    a.revoke(&[people[0].id()]).unwrap();
+    let item = a.get(&root, "x").unwrap();
+    let good = read(world, &path);
+    let mut forged = EntryFile::decode(&good).unwrap();
+    forged.signature[0] ^= 1;
+    assert!(conflict != good && of_bob != good);
+    let neighbour = a.get(&root, "neighbour").unwrap();
+    Known {
+        in_place: vec![
+            ("nothing", Vec::new()),
+            ("junk", b"junk".to_vec()),
+            ("a part of it", good[..good.len() / 2].to_vec()),
+            ("a forgery", forged.encode()),
+            ("an old version", old),
+            ("a conflicting version", conflict),
+            ("one of a former member", of_bob),
+            (
+                "another entry",
+                read(world, &header_path(&root, &neighbour)),
+            ),
+        ],
+        elsewhere: vec![("conflict under another name", other_path, other)],
+        item,
+        folder,
+        good,
+    }
+}
+
+/// The rule behind all of the above: a file or directory is there if its entry
+/// is accepted in its place. Whatever stands there instead or lies beside, and
+/// whatever a human has decided to ignore, it is told that it is gone.
+#[test]
+fn whatever_is_in_its_place_or_beside_it_what_is_gone_is_told() {
+    let mut count = 0;
+    for what in ["file", "empty file", "link", "directory", "empty directory"] {
+        let (world, local) = (World::new(), TestDisk::new());
+        let people = [Person::new(), Person::new()];
+        let mut a = world.create();
+        let root = a.root();
+        let archive = mkdir(&mut a, &root, "archive");
+        save(&mut a, &root, "neighbour", b"another");
+        let known = known(&world, &mut a, &people, &local, what);
+        assert!(is_clean(&look(&world, &mut a)));
+        let path = header_path(&root, &known.item);
+        let (folder, stem) = path.rsplit_once('/').unwrap();
+        let stem = stem.strip_suffix(".clh").unwrap();
+        let good = &known.good;
+        let mut beside = vec![("nothing", String::new(), good.clone())];
+        for (what, name) in [
+            ("a copy", format!("{stem} (copy).clh")),
+            (
+                "a copy with a name of the format",
+                format!("{stem}-DESKTOP.clh"),
+            ),
+            ("a copy in front", format!("copy of {stem}.clh")),
+            ("a temporary file", "0123456789abcdef.tmp".into()),
+            ("half renamed", format!("{stem}.clr")),
+            ("half renamed to nowhere", "notes.clr".into()),
+            ("in another case", format!("{stem}.CLH")),
+            ("under another name", "AAAAAAAAAAAAAAAAAAAAAAAA.clh".into()),
+        ] {
+            beside.push((what, format!("{folder}/{name}"), good.clone()));
+        }
+        let moved = layout::entry_path(archive.id(), stem);
+        beside.push(("in another directory", moved, good.clone()));
+        beside.push((
+            "in a doubled folder",
+            format!("{folder} 2/{stem}.clh"),
+            good.clone(),
+        ));
+        beside.extend(known.elsewhere.iter().cloned());
+
+        let blocks = (what == "file").then(|| blocks_path(&known.item));
+        let content = blocks.as_ref().map(|path| read(&world, path));
+        for (in_place, bytes) in &known.in_place {
+            for (what_beside, beside, copy) in &beside {
+                // The copy that is the same as what is refused.
+                let copies = [copy, bytes];
+                let copies = &copies[..1 + usize::from(what_beside.starts_with("a copy"))];
+                for copy in copies {
+                    for has_content in [true, false] {
+                        if !has_content && blocks.is_none() {
+                            continue;
+                        }
+                        let case = format!("{what}: {in_place}, {what_beside}, {has_content}");
+                        world.disk.remove_file(&path).unwrap();
+                        if *in_place != "nothing" {
+                            bring(&world, &path, bytes);
+                        }
+                        let parent = beside.rsplit_once('/').map_or("", |(parent, _)| parent);
+                        let is_new = !beside.is_empty() && world.disk.create_dir(parent).is_ok();
+                        if !beside.is_empty() {
+                            bring(&world, beside, copy);
+                        }
+                        if let (Some(blocks), false) = (&blocks, has_content) {
+                            world.disk.remove_file(blocks).unwrap();
+                        }
+
+                        let is_gone = |f: &Finding| match f.kind {
+                            Kind::Missing => f.path.as_deref() == Some("/"),
+                            Kind::HeaderMissing => {
+                                let of = known.folder.as_ref().map(|dir| dir.id());
+                                let of = of.map(layout::directory_path);
+                                let has =
+                                    |path: &Option<String>| path.as_ref() == Some(&f.disk_path);
+                                has(&of) || has(&blocks) || [&path, beside].contains(&&f.disk_path)
+                            }
+                            // It speaks of that very file.
+                            Kind::Alarm => f.disk_path == path,
+                            _ => false,
+                        };
+                        let report = a.check(false).unwrap();
+                        let findings = &report.findings;
+                        assert!(findings.iter().any(is_gone), "{case}: {report:#?}");
+                        for finding in findings {
+                            if finding.id().is_some() && finding.kind != Kind::HeaderMissing {
+                                a.ignore(finding).unwrap();
+                            }
+                        }
+                        let report = a.check(false).unwrap();
+                        let findings = &report.findings;
+                        assert!(findings.iter().any(is_gone), "{case}, ignored: {report:#?}");
+                        assert!(!findings.iter().any(|f| f.kind == Kind::Alarm), "{case}");
+                        // No deletion leaves these behind.
+                        let is_hinted = has_content && (blocks.is_some() || known.folder.is_some());
+                        assert!(!is_hinted || !is_clean(&report), "{case}: {report:#?}");
+                        for finding in findings.iter().filter(|f| f.kind == Kind::Ignored) {
+                            a.stop_ignoring(finding).unwrap();
+                        }
+
+                        if !beside.is_empty() {
+                            world.disk.remove_file(beside).unwrap();
+                        }
+                        if is_new {
+                            world.disk.remove_dir(parent).unwrap();
+                        }
+                        bring(&world, &path, good);
+                        if let (Some(blocks), Some(content)) = (&blocks, &content) {
+                            bring(&world, blocks, content);
+                        }
+                        let report = a.check(false).unwrap();
+                        assert!(
+                            is_clean(&report) && report.findings.is_empty(),
+                            "{case}: {report:#?}"
+                        );
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(count > 500, "{count}");
+}
+
 /// A former member's version stands in the place of a directory, with all
 /// that is in it.
 #[test]
@@ -1320,11 +1595,13 @@ fn ignored_entry_does_not_hide_a_directory() {
     b.rename(&root, &item, &root, "years", 9).unwrap();
     a.revoke(&[bob.id()]).unwrap();
     let report = look(&world, &mut a);
-    assert_eq!(kinds(&report), [Kind::FormerMember]);
     a.ignore(&report.findings[0]).unwrap();
-    let report = look(&world, &mut a);
-    let gone = at(&report, &layout::directory_path(dir.id()));
-    assert!(!gone.is_note, "{report:#?}");
+    for report in [report, look(&world, &mut a)] {
+        let entry = &report.findings[0];
+        assert!([Kind::FormerMember, Kind::Ignored].contains(&entry.kind));
+        let gone = at(&report, &layout::directory_path(dir.id()));
+        assert_eq!((gone.kind, gone.is_note), (Kind::HeaderMissing, false));
+    }
 }
 
 /// What nobody known has signed can turn out to contradict what is known, once
@@ -1352,7 +1629,7 @@ fn ignoring_ends_when_the_reason_is_another() {
     world.disk.remove_file(&new.path()).unwrap();
     bring(&world, &paths[0], &of_b);
     let report = c.check(false).unwrap();
-    assert_eq!(kinds(&report), [Kind::Invalid]);
+    assert_eq!(kinds(&report), [Kind::Invalid, Kind::HeaderMissing]);
     c.ignore(&report.findings[0]).unwrap();
     bring(&world, &new.path(), &config);
     c.refresh().unwrap();

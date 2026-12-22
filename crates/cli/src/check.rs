@@ -26,8 +26,8 @@ pub fn check(storage: &mut Open, json: bool, data: bool) -> Result<(), Failure> 
         for finding in others {
             writeln!(out, "{}", line(finding))?;
         }
-        // Apart from the rest: nothing is missing here, and most of it
-        // `repair` puts right without a question.
+        // Apart from the rest: most of it `repair` puts right without a
+        // question, and with it what is told as missing above.
         if !cased.is_empty() {
             writeln!(out, "Names that differ from the right ones only in case:")?;
         }
@@ -94,7 +94,8 @@ pub fn ignore(storage: &mut Open, ids: &[String], consent: Consent) -> Result<()
     eprintln!(
         "This device will leave exactly this alone, until what it knows, or something newer, is \
          there again. Nothing is deleted, and what was refused is not used. Other devices are \
-         not told. `clatra ignore --undo ID` takes it back."
+         not told. If the version that this device knows is not there, `check` goes on telling \
+         that by itself. `clatra ignore --undo ID` takes it back."
     );
     consent.ask("Type yes to ignore it:", "nothing was ignored")?;
     for finding in &chosen {
