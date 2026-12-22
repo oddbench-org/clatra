@@ -68,7 +68,36 @@ pub enum Cause {
     Reused,
 }
 
+/// What it takes for a human to have an entry used that the check refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Acceptance {
+    /// Two writers at once is the likely reason: the usual consent.
+    Ordinary,
+    /// It can be an old state put back. A consent of its own, apart from
+    /// one that a script gives to everything.
+    PossibleRollback,
+    /// Not at all, see [`EntryMemory::can_accept`].
+    Never,
+}
+
 impl Cause {
+    /// Every cause is named here, so that a new one has to be judged.
+    pub fn acceptance(self) -> Acceptance {
+        match self {
+            Cause::SameVersion => Acceptance::Ordinary,
+            Cause::Gone { .. } | Cause::Older { .. } | Cause::OtherFile { .. } => {
+                Acceptance::PossibleRollback
+            }
+            // An older entry of a file that moved, whose newer entry is
+            // gone: the old place and the old content are back.
+            Cause::Leftover => Acceptance::PossibleRollback,
+            // Not refused by the check, only told to the user, so nothing
+            // asks to accept it. If that changes, it is an old name back.
+            Cause::Reused => Acceptance::PossibleRollback,
+            Cause::FarAhead { .. } | Cause::DirectoryTaken => Acceptance::Never,
+        }
+    }
+
     pub fn alarm(self) -> Alarm {
         match self {
             Cause::Gone { .. } | Cause::Older { .. } => Alarm::Rollback,

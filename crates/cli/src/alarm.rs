@@ -6,7 +6,7 @@ use std::io;
 use clap::Subcommand;
 use clatra_core::{
     entry::EntryMeta,
-    memory::{Alarm, Cause},
+    memory::{Acceptance, Cause},
 };
 use clatra_vfs::Item;
 use clatra_vfs::{Dir, Problem, Refused, Why};
@@ -52,8 +52,9 @@ pub enum Command {
         /// Do not ask.
         #[arg(long)]
         yes: bool,
-        /// With --yes, also take a version that is older than the one this
-        /// device saw, or one that it saw deleted.
+        /// With --yes, also take what is a possible rollback: a version
+        /// older than the one this device saw, one it saw deleted or moved
+        /// away, or another file than the one it knows under the name.
         #[arg(long, requires = "yes")]
         rollback: bool,
     },
@@ -156,8 +157,9 @@ fn meaning(cause: Cause) -> String {
             "ROLLBACK. This device saw this file deleted or replaced at version {seen}, and \
              what is there is no newer: something that was removed is back."
         ),
-        Cause::Leftover | Cause::Reused => "It is an older entry of a file that was seen \
-             elsewhere since, and the newer one is gone."
+        Cause::Leftover | Cause::Reused => "POSSIBLE ROLLBACK. It is an older entry of a file \
+             that was seen elsewhere since, and the newer one is gone: the file is back at an \
+             old place with its old content."
             .into(),
         Cause::FarAhead { latest } => format!(
             "Its version is further above {latest}, the highest known, than any program of \
@@ -230,22 +232,24 @@ pub fn accept(
          that have it do. Nothing is deleted. If it is not what you expect there, do not \
          accept it."
     );
-    // An old version is not taken on a --yes that a script gives to
+    // A possible rollback is not taken on a --yes that a script gives to
     // everything: a human types it, or the script says that it means it.
-    let is_rollback = refused.cause.alarm() == Alarm::Rollback;
-    let consent = match is_rollback && !rollback {
-        true if consent.yes && !consent.interactive => {
+    let consent = match (refused.cause.acceptance(), rollback) {
+        (Acceptance::Never, _) => {
+            return Err(Failure::alarm("nothing was accepted: this cannot be").about(path));
+        }
+        (Acceptance::Ordinary, _) | (Acceptance::PossibleRollback, true) => consent,
+        (Acceptance::PossibleRollback, false) if consent.yes && !consent.interactive => {
             return Err(Failure::alarm(
-                "nothing was accepted: it is older than what this device saw. Repeat with \
-                 --rollback besides --yes if this is what you want",
+                "nothing was accepted: it is a possible rollback. Repeat with --rollback \
+                 besides --yes if this is what you want",
             )
             .about(path));
         }
-        true => Consent {
+        (Acceptance::PossibleRollback, false) => Consent {
             yes: false,
             ..consent
         },
-        false => consent,
     };
     consent.ask("Type yes to accept it:", "nothing was accepted")?;
     storage.accept(&dir, &problem)?;

@@ -398,10 +398,13 @@ fn another_file_under_the_name_is_shown_as_a_possible_rollback() {
     assert!(shown.contains(version), "{shown}");
     // The human may still know better.
     let id = shown_id(&shown);
-    said(place.run(
-        "alice",
-        &["alarm", "accept", "notes.txt", "--yes", "--id", &id],
-    ));
+    let accept = ["alarm", "accept", "notes.txt", "--yes", "--id", &id];
+    let (_, why) = refused(place.run("alice", &accept));
+    assert!(
+        why.contains("possible rollback") && why.contains("--rollback"),
+        "{why}"
+    );
+    said(place.run("alice", &[&accept[..], &["--rollback"]].concat()));
     assert_eq!(place.cat("alice", "notes.txt"), b"made elsewhere");
 }
 
@@ -449,9 +452,38 @@ fn accepting_is_bound_to_what_was_shown_and_a_rollback_is_said_apart() {
         why.contains("--rollback") && why.contains("nothing was accepted"),
         "{why}"
     );
+    assert!(why.contains("possible rollback"), "{why}");
     assert_eq!(code(&place.run("alice", &["cat", "notes.txt"])), 4);
     said(place.run("alice", &[&accept[..], &["--id", &second]].concat()));
     assert_eq!(place.cat("alice", "notes.txt"), b"mid");
+}
+
+/// A file was moved, and the folder is put back to before: the entry at the
+/// old place is there and the newer one is gone. A script does not take
+/// that on --yes alone either.
+#[test]
+fn moved_file_back_at_its_old_place_is_a_possible_rollback() {
+    let place = Place::new();
+    place.put("alice", "notes.txt", b"old");
+    copy_dir(&place.path("storage"), &place.path("before"));
+    ok(place.run("alice", &["mv", "notes.txt", "moved.txt"]));
+    fs::remove_dir_all(place.path("storage")).unwrap();
+    copy_dir(&place.path("before"), &place.path("storage"));
+
+    let shown = said(place.run("alice", &["alarm", "show", "notes.txt"]));
+    assert!(
+        shown.contains("POSSIBLE ROLLBACK") && shown.contains("old place"),
+        "{shown}"
+    );
+    let id = shown_id(&shown);
+    let accept = ["alarm", "accept", "notes.txt", "--yes", "--id", &id];
+    let (_, why) = refused(place.run("alice", &accept));
+    assert!(
+        why.contains("possible rollback") && why.contains("--rollback"),
+        "{why}"
+    );
+    said(place.run("alice", &[&accept[..], &["--rollback"]].concat()));
+    assert_eq!(place.cat("alice", "notes.txt"), b"old");
 }
 
 /// The other branch of the fork that `fork show` prints.
