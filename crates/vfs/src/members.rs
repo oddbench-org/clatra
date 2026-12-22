@@ -408,7 +408,14 @@ mod tests {
         let old = problems.iter().find(|p| p.name.as_deref() == Some("x"));
         let old = old.unwrap();
         assert!(matches!(old.why, Why::Alarm(Alarm::Rollback)));
-        assert!(matches!(a.accept(&root, old), Err(Error::FormerMember)));
+        assert!(matches!(
+            a.accept(
+                &root,
+                old,
+                clatra_core::memory::Acceptance::PossibleRollback
+            ),
+            Err(Error::FormerMember)
+        ));
         assert!(matches!(
             a.sign_again(&root, old),
             Err(Error::Alarm(Alarm::Rollback))

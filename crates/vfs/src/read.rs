@@ -9,7 +9,7 @@ use clatra_core::{
     },
     file::File,
     header::verify_header,
-    memory::{Alarm, Cause},
+    memory::{Acceptance, Alarm, Cause},
     names::{encrypt_name, shorten},
     types::FormatError,
 };
@@ -75,14 +75,15 @@ impl Item {
 pub struct Refused {
     /// As it is in the storage. Its content can be read like any other.
     pub item: Item,
-    /// The rule it breaks. Say it as it is: the causes differ in what
-    /// accepting means.
-    pub cause: Cause,
+    /// Every rule it breaks; the first is why it is refused. Say each as it
+    /// is: the causes differ in what accepting means.
+    pub causes: Vec<Cause>,
     /// The highest version this device has seen under this name, 0 if none.
     pub version_at_place: u64,
-    /// Why [`Storage::accept`] does not take it, if so. That does not follow
-    /// from the cause, which is only the first rule that is broken.
-    pub bar: Option<Cause>,
+    /// What accepting it takes: the strictest of what the causes need.
+    /// [`Storage::accept`] refuses `Never`; the consent for a possible
+    /// rollback is for the application to get.
+    pub acceptance: Acceptance,
 }
 
 /// Something in a directory that is not shown as an entry.
@@ -351,16 +352,17 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         let (entry, name, meta, hash) = found;
         let memory = self.state.memory();
-        let cause = match memory.explain(&entry, &meta) {
-            // Only a trace of a move, if the newer entry is there.
-            Err(Cause::Leftover) => {
-                let judged = self.judge_leftover(dir, &problem.disk_name)?;
-                judged.map(|_| Cause::Leftover)
-            }
-            Err(cause) => Some(cause),
-            Ok(()) => None,
-        };
-        let bar = memory.can_accept(&entry, &meta).err();
+        let causes = memory.causes(&entry, &meta);
+        // Only a trace of a move, if the newer entry is there.
+        if causes.first() == Some(&Cause::Leftover)
+            && self.judge_leftover(dir, &problem.disk_name)?.is_none()
+        {
+            return Err(Error::NotFound);
+        }
+        if causes.is_empty() {
+            return Err(Error::NotFound);
+        }
+        let acceptance = memory.acceptance(&entry, &meta);
         let header = &entry.header;
         let version_at_place = memory.version_at(&header.parent_dir_id, &header.enc_name_hash);
         Ok(Refused {
@@ -372,9 +374,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 entry,
                 hash,
             },
-            cause: cause.ok_or(Error::NotFound)?,
+            causes,
             version_at_place,
-            bar,
+            acceptance,
         })
     }
 
@@ -383,13 +385,25 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// longer the one that was shown: the hash of the header file is compared,
     /// and the header signs the content. The alarm again if
     /// [`Refused::bar`] says that it cannot be taken.
-    pub fn accept(&mut self, dir: &Dir, problem: &Problem) -> Result<(), Error> {
+    ///
+    /// `agreed` is what the human agreed to. `ConsentNeeded` if the entry
+    /// takes more, see [`Refused::acceptance`]: a possible rollback is not
+    /// taken on a consent that was given for a conflict.
+    pub fn accept(
+        &mut self,
+        dir: &Dir,
+        problem: &Problem,
+        agreed: Acceptance,
+    ) -> Result<(), Error> {
         let found = self.find(dir, &problem.disk_name)?.ok_or(Error::NotFound)?;
         if problem.hash != Some(found.3) {
             return Err(clatra_storage::Error::Changed.into());
         }
         if let Err(bar) = self.state.memory().can_accept(&found.0, &found.2) {
             return Err(Error::Alarm(bar.alarm()));
+        }
+        if self.state.memory().acceptance(&found.0, &found.2) > agreed {
+            return Err(Error::ConsentNeeded);
         }
         let signer = found.0.header.signer;
         if self.config.members.iter().all(|m| m.id() != signer) {
@@ -631,8 +645,9 @@ mod tests {
         assert_eq!(alarms(&listing), [Alarm::Conflict]);
         let problem = &listing.problems[0];
         let refused = s.refused(&root, problem).unwrap();
-        let accepted = s.accept(&root, problem);
-        (refused.cause, refused.version_at_place, accepted)
+        // With no more than the ordinary consent.
+        let accepted = s.accept(&root, problem, Acceptance::Ordinary);
+        (refused.causes[0], refused.version_at_place, accepted)
     }
 
     #[test]
@@ -661,7 +676,14 @@ mod tests {
         put_dir_at(&s, &root, "a", [2; 16], 4);
         let (cause, at_place, accepted) = judged(&mut s);
         assert_eq!((cause, at_place), (Cause::OtherFile { at_place: 5 }, 5));
-        accepted.unwrap();
+        // Not on a consent that was given for a conflict: the library
+        // holds this, whatever the application asks.
+        assert!(matches!(accepted, Err(Error::ConsentNeeded)));
+        let listing = s.list(&root).unwrap();
+        assert_eq!(alarms(&listing), [Alarm::Conflict]);
+        s.accept(&root, &listing.problems[0], Acceptance::PossibleRollback)
+            .unwrap();
+        assert!(alarms(&s.list(&root).unwrap()).is_empty());
 
         // A version nobody gets to by writing.
         let world = World::new();
@@ -704,10 +726,15 @@ mod tests {
             let listing = s.list(&root).unwrap();
             let problem = &listing.problems[0];
             let refused = s.refused(&root, problem).unwrap();
-            assert_eq!(refused.cause, shown);
-            assert_eq!(refused.bar, Some(Cause::DirectoryTaken));
+            assert_eq!(refused.causes[0], shown);
+            assert!(refused.causes.contains(&Cause::DirectoryTaken));
+            assert_eq!(refused.acceptance, Acceptance::Never);
             let before = s.state.memory().clone();
-            let accepted = s.accept(&root, problem);
+            let accepted = s.accept(
+                &root,
+                problem,
+                clatra_core::memory::Acceptance::PossibleRollback,
+            );
             assert!(matches!(accepted, Err(Error::Alarm(Alarm::Conflict))));
             assert_eq!(*s.state.memory(), before);
             assert_eq!(names(&s.list(&root).unwrap()), ["b"]);
@@ -882,7 +909,11 @@ mod tests {
             .store()
             .put_entry(root.id(), old.disk_name(), &new.encode())
             .unwrap();
-        let changed = s.accept(&root, problem);
+        let changed = s.accept(
+            &root,
+            problem,
+            clatra_core::memory::Acceptance::PossibleRollback,
+        );
         assert!(matches!(
             changed,
             Err(Error::Storage(clatra_storage::Error::Changed))
@@ -891,7 +922,12 @@ mod tests {
             .store()
             .put_entry(root.id(), old.disk_name(), &old.entry.encode())
             .unwrap();
-        s.accept(&root, problem).unwrap();
+        s.accept(
+            &root,
+            problem,
+            clatra_core::memory::Acceptance::PossibleRollback,
+        )
+        .unwrap();
         drop(s);
         let mut s = world.open();
         assert_eq!(s.list(&root).unwrap().items[0].version(), 1);

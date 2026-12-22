@@ -69,7 +69,7 @@ pub enum Cause {
 }
 
 /// What it takes for a human to have an entry used that the check refuses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Acceptance {
     /// Two writers at once is the likely reason: the usual consent.
     Ordinary,
@@ -167,70 +167,80 @@ impl EntryMemory {
     }
 
     /// As [`EntryMemory::check`], with the rule that was broken and what the
-    /// device remembers, to tell a human.
+    /// device remembers, to tell a human. It is the first of
+    /// [`EntryMemory::causes`]; what accepting takes is decided by all of
+    /// them, see [`EntryMemory::acceptance`].
     pub fn explain(&self, entry: &EntryFile, meta: &EntryMeta) -> Result<(), Cause> {
+        match self.causes(entry, meta).first() {
+            Some(cause) => Err(*cause),
+            None => Ok(()),
+        }
+    }
+
+    /// Every rule the entry breaks, in the order of the check: the first one
+    /// is why it is refused, and any of them can decide what accepting it
+    /// would mean. An entry at a version this device saw can also stand at
+    /// the name of another file, or name a directory of another entry.
+    pub fn causes(&self, entry: &EntryFile, meta: &EntryMeta) -> Vec<Cause> {
         let id = entry.header.file_id;
         let record = Record::of(entry, meta);
         let at_place = self.version_at(&record.place.0, &record.place.1);
-        if let Some(known) = self.records.get(&id) {
+        let known = self.records.get(&id);
+        let mut causes = Vec::new();
+        if let Some(known) = known {
             let seen = known.version;
             if known.superseded && record.version <= seen {
-                return Err(Cause::Gone { seen });
+                causes.push(Cause::Gone { seen });
             }
             if record.version < seen {
-                return Err(if record.place == known.place {
-                    Cause::Older { seen }
-                } else {
-                    Cause::Leftover
+                causes.push(match record.place == known.place {
+                    true => Cause::Older { seen },
+                    false => Cause::Leftover,
                 });
             }
             if record.version == seen && record.hash != known.hash {
-                return Err(Cause::SameVersion);
+                causes.push(Cause::SameVersion);
             }
         }
-        let known = self.records.get(&id);
         let latest = known.map_or(at_place, |k| k.version.max(at_place));
         if record.version.saturating_sub(latest) > MAX_STEP {
-            return Err(Cause::FarAhead { latest });
+            causes.push(Cause::FarAhead { latest });
         }
         let owner = record.dir_id.and_then(|dir| self.directories.get(&dir));
         if owner.is_some_and(|owner| *owner != id) {
-            return Err(Cause::DirectoryTaken);
+            causes.push(Cause::DirectoryTaken);
         }
         // Otherwise somebody could put back a file from before the current one
         // was saved under this name, if this device has never seen it.
         let occupant = self.places.get(&record.place);
         if occupant != Some(&id) && record.version <= at_place {
-            return Err(match occupant {
+            causes.push(match occupant {
                 Some(_) => Cause::OtherFile { at_place },
                 None => Cause::Reused,
             });
         }
-        Ok(())
+        causes
     }
 
-    /// Whether a human may take an entry that [`EntryMemory::check`]
-    /// refuses, after looking at it; otherwise the rule that bars it. That
-    /// is asked apart from the cause the check gives, which is only the
-    /// first rule broken: an entry at a version this device saw can also
-    /// name a directory of another entry. What no program of the storage
-    /// writes is not taken: a version far ahead would use up the versions of
-    /// the file, and a second entry of a directory would give it two places
-    /// in the tree.
+    /// What it takes to have the entry used: the strictest of what its
+    /// causes need. The one place that decides it. What no program of the
+    /// storage writes is never taken: a version far ahead would use up the
+    /// versions of the file, and a second entry of a directory would give
+    /// it two places in the tree.
+    pub fn acceptance(&self, entry: &EntryFile, meta: &EntryMeta) -> Acceptance {
+        let causes = self.causes(entry, meta);
+        let needed = causes.into_iter().map(Cause::acceptance);
+        needed.max().unwrap_or(Acceptance::Ordinary)
+    }
+
+    /// Whether a human may take the entry at all, see
+    /// [`EntryMemory::acceptance`]; otherwise the rule that bars it.
     pub fn can_accept(&self, entry: &EntryFile, meta: &EntryMeta) -> Result<(), Cause> {
-        let id = entry.header.file_id;
-        let record = Record::of(entry, meta);
-        let at_place = self.version_at(&record.place.0, &record.place.1);
-        let known = self.records.get(&id);
-        let latest = known.map_or(at_place, |k| k.version.max(at_place));
-        if record.version.saturating_sub(latest) > MAX_STEP {
-            return Err(Cause::FarAhead { latest });
-        }
-        let owner = record.dir_id.and_then(|dir| self.directories.get(&dir));
-        if owner.is_some_and(|owner| *owner != id) {
-            return Err(Cause::DirectoryTaken);
-        }
-        Ok(())
+        let causes = self.causes(entry, meta);
+        let mut bars = causes
+            .into_iter()
+            .filter(|c| c.acceptance() == Acceptance::Never);
+        bars.next().map_or(Ok(()), Err)
     }
 
     /// Latest version seen at a place, 0 if none. For a new entry see
@@ -575,6 +585,111 @@ mod tests {
             assert!(memory == snapshot, "a refused entry must not be remembered");
         }
         result
+    }
+
+    /// What the last entry breaks after the others were seen.
+    fn broken(
+        seen: &[(EntryFile, EntryMeta)],
+        last: (EntryFile, EntryMeta),
+    ) -> (Vec<Cause>, Acceptance) {
+        let mut memory = EntryMemory::default();
+        for (entry, meta) in seen {
+            assert_eq!(memory.observe(entry, meta), Ok(()));
+        }
+        let causes = memory.causes(&last.0, &last.1);
+        // What is refused, and why, stays what the first rule says.
+        assert_eq!(
+            memory.explain(&last.0, &last.1).err(),
+            causes.first().copied()
+        );
+        (causes, memory.acceptance(&last.0, &last.1))
+    }
+
+    /// The version this device saw of a file, with another content, is
+    /// most often two devices writing at once. Not at a name that another,
+    /// newer file holds: there it is also an old file put back.
+    #[test]
+    fn same_version_at_a_name_of_a_newer_file_is_a_possible_rollback() {
+        let file = |id, version, place| (entry(id, version, place), FILE);
+        let seen = [file(1, 5, 1), file(2, 9, 2)];
+        let (causes, needed) = broken(&seen, file(1, 5, 2));
+        assert_eq!(
+            causes,
+            [Cause::SameVersion, Cause::OtherFile { at_place: 9 }]
+        );
+        assert_eq!(needed, Acceptance::PossibleRollback);
+        // Alone it is the ordinary conflict.
+        let mut other = entry(1, 5, 1);
+        other.header.plain_len = 1;
+        let (causes, needed) = broken(&seen, (other, FILE));
+        assert_eq!(causes, [Cause::SameVersion]);
+        assert_eq!(needed, Acceptance::Ordinary);
+    }
+
+    /// The pairs of causes that can come together: the strictest decides,
+    /// whichever rule is broken first.
+    #[test]
+    fn strictest_of_all_causes_decides_what_accepting_takes() {
+        use Acceptance::{Never, PossibleRollback};
+        let file = |id, version, place| (entry(id, version, place), FILE);
+        let dir = |id, version, place, dir_id: u8| {
+            let meta = EntryMeta::Directory {
+                dir_id: [dir_id; 16],
+                mtime_ms: 0,
+            };
+            (entry(id, version, place), meta)
+        };
+        let same = Cause::SameVersion;
+        let other = |at_place| Cause::OtherFile { at_place };
+        let cases: Vec<(Vec<_>, _, Vec<Cause>, Acceptance)> = vec![
+            (
+                vec![file(1, 5, 1), file(2, 9, 2)],
+                file(1, 5, 2),
+                vec![same, other(9)],
+                PossibleRollback,
+            ),
+            (
+                vec![file(1, 5, 1), file(2, 9, 2), file(2, 10, 3)],
+                file(1, 5, 2),
+                vec![same, Cause::Reused],
+                PossibleRollback,
+            ),
+            (
+                vec![dir(1, 5, 1, 7), dir(2, 5, 2, 8)],
+                dir(1, 5, 3, 8),
+                vec![same, Cause::DirectoryTaken],
+                Never,
+            ),
+            (
+                vec![file(1, 5, 1), file(1, 6, 2), file(2, 9, 3)],
+                file(1, 4, 3),
+                vec![Cause::Leftover, other(9)],
+                PossibleRollback,
+            ),
+            (
+                vec![dir(1, 5, 1, 7), dir(1, 6, 1, 7), dir(2, 5, 2, 8)],
+                dir(1, 4, 1, 8),
+                vec![Cause::Older { seen: 6 }, Cause::DirectoryTaken],
+                Never,
+            ),
+            (
+                vec![dir(1, 5, 1, 7), dir(2, 9, 2, 8)],
+                dir(3, 4, 2, 7),
+                vec![Cause::DirectoryTaken, other(9)],
+                Never,
+            ),
+            (
+                vec![dir(1, 5, 1, 7)],
+                dir(2, 5 + MAX_STEP + 1, 2, 7),
+                vec![Cause::FarAhead { latest: 0 }, Cause::DirectoryTaken],
+                Never,
+            ),
+        ];
+        for (seen, last, causes, needed) in cases {
+            let (found, takes) = broken(&seen, last);
+            assert_eq!(found, causes);
+            assert_eq!(takes, needed, "{causes:?}");
+        }
     }
 
     #[test]

@@ -117,10 +117,9 @@ fn describe(storage: &Open, path: &str, refused: &Refused) {
         EntryMeta::Directory { .. } => eprintln!("  kind       a directory"),
         EntryMeta::Symlink { target, .. } => eprintln!("  link to    {}", escape(target)),
     }
-    eprintln!("{}", meaning(refused.cause));
-    // Not only the first rule that is broken decides.
-    if let Some(bar) = refused.bar.filter(|bar| *bar != refused.cause) {
-        eprintln!("{}", meaning(bar));
+    // Not only the first rule that is broken decides: all are told.
+    for cause in &refused.causes {
+        eprintln!("{}", meaning(*cause));
     }
 }
 
@@ -184,7 +183,7 @@ pub fn show(storage: &mut Open, path: &str) -> Result<(), Failure> {
         _ => "To delete it instead, for every device: `clatra repair`.",
     };
     let id = id_of(&refused.item);
-    match refused.bar.is_none() {
+    match refused.acceptance != Acceptance::Never {
         true => eprintln!(
             "To read it: `clatra alarm cat PATH`. To use it from now on: `clatra alarm accept \
              PATH --id {id}`, which deletes nothing. {delete}"
@@ -224,9 +223,6 @@ pub fn accept(
         .about(path));
     }
     describe(storage, path, &refused);
-    if refused.bar.is_some() {
-        return Err(Failure::alarm("nothing was accepted: this cannot be").about(path));
-    }
     eprintln!(
         "Accepting makes this device use the version that is there, as the other devices \
          that have it do. Nothing is deleted. If it is not what you expect there, do not \
@@ -234,7 +230,7 @@ pub fn accept(
     );
     // A possible rollback is not taken on a --yes that a script gives to
     // everything: a human types it, or the script says that it means it.
-    let consent = match (refused.cause.acceptance(), rollback) {
+    let consent = match (refused.acceptance, rollback) {
         (Acceptance::Never, _) => {
             return Err(Failure::alarm("nothing was accepted: this cannot be").about(path));
         }
@@ -252,7 +248,9 @@ pub fn accept(
         },
     };
     consent.ask("Type yes to accept it:", "nothing was accepted")?;
-    storage.accept(&dir, &problem)?;
+    // What was agreed to is what was shown; the library refuses if the
+    // entry takes more by now.
+    storage.accept(&dir, &problem, refused.acceptance)?;
     eprintln!("Accepted: {} opens as any other entry now.", escape(path));
     Ok(())
 }
