@@ -24,7 +24,7 @@ use crate::{
     fork,
     names::escape,
     place,
-    secret::{self, Source},
+    secret::{self, Consent, Source},
     session::{Open, report},
 };
 
@@ -292,7 +292,42 @@ pub fn parent(storage: &mut Open, path: &str) -> Result<(Dir, String), Failure> 
     if name.is_empty() {
         return Err(Failure::new("give a path inside the storage"));
     }
-    Ok((storage.find_dir(dir)?, name.to_owned()))
+    let dir = match storage.find_dir(dir) {
+        Err(Error::NotFound) if dir.contains("\\u{") => find_dir_as_shown(storage, dir)?,
+        found => found?,
+    };
+    // A name with characters that are shown as escapes can be given as it
+    // was printed. The name as it is goes first.
+    if name.contains("\\u{") && matches!(storage.get(&dir, name), Err(Error::NotFound)) {
+        let listing = storage.list(&dir)?;
+        let items = listing.items.iter().map(|item| item.name.as_str());
+        let problems = listing.problems.iter().filter_map(|p| p.name.as_deref());
+        let mut shown = items.chain(problems).filter(|real| escape(real) == name);
+        if let (Some(real), None) = (shown.next(), shown.next()) {
+            return Ok((dir, real.to_owned()));
+        }
+    }
+    Ok((dir, name.to_owned()))
+}
+
+/// As [`Storage::find_dir`], with names as [`escape`] prints them.
+fn find_dir_as_shown(storage: &mut Open, path: &str) -> Result<Dir, Error> {
+    let mut dir = storage.root();
+    for name in path.split('/').filter(|name| !name.is_empty()) {
+        let item = match storage.get(&dir, name) {
+            Err(Error::NotFound) => {
+                let items = storage.list(&dir)?.items;
+                let mut shown = items.into_iter().filter(|item| escape(&item.name) == name);
+                match (shown.next(), shown.next()) {
+                    (Some(item), None) => item,
+                    _ => return Err(Error::NotFound),
+                }
+            }
+            item => item?,
+        };
+        dir = storage.enter(&dir, &item)?;
+    }
+    Ok(dir)
 }
 
 pub fn cat(storage: &mut Open, path: &str) -> Result<(), Failure> {
@@ -318,6 +353,7 @@ pub fn copy_out(storage: &Open, item: &Item, to: &mut impl Write) -> Result<(), 
 
 pub fn put(storage: &mut Open, path: &str, file: Option<&Path>) -> Result<(), Failure> {
     let (dir, name) = parent(storage, path)?;
+    not_reserved(&name)?;
     match file {
         Some(file) => {
             let (mut opened, mtime) = open_regular(file, true)?;
@@ -418,6 +454,10 @@ fn put_in_parts(
     mtime_ms: i64,
 ) -> Result<Item, Failure> {
     let mut edit = storage.create_file(dir, name)?;
+    // Its header first, empty: whatever is stored before the next one then
+    // belongs to a file that has a name, which `repair` finds as an
+    // interrupted upload and removes with its blocks.
+    storage.commit(&mut edit, mtime_ms, u64::MAX)?;
     let mut offset = 0u64;
     loop {
         storage.write(&mut edit, offset, &part)?;
@@ -451,8 +491,21 @@ fn fill(from: &mut impl Read, into: &mut Zeroizing<Vec<u8>>) -> Result<bool, Fai
     Ok(ended)
 }
 
+/// Names that begin like the hidden ones of uploads in parts are kept for
+/// them: `export` leaves such an entry out and `repair` offers to delete it.
+pub fn not_reserved(name: &str) -> Result<(), Failure> {
+    match name.starts_with(UNFINISHED) {
+        true => Err(Failure::new(format!(
+            "names that begin with {UNFINISHED} are kept for uploads that are under way"
+        ))
+        .about(name)),
+        false => Ok(()),
+    }
+}
+
 pub fn mkdir(storage: &mut Open, path: &str) -> Result<(), Failure> {
     let (dir, name) = parent(storage, path)?;
+    not_reserved(&name)?;
     storage.create_dir(&dir, &name, now())?;
     Ok(())
 }
@@ -464,7 +517,7 @@ pub fn rm(storage: &mut Open, path: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-pub fn mv(storage: &mut Open, from: &str, to: &str) -> Result<(), Failure> {
+pub fn mv(storage: &mut Open, from: &str, to: &str, consent: Consent) -> Result<(), Failure> {
     let (from_dir, name) = parent(storage, from)?;
     let item = storage.get(&from_dir, &name)?;
     let (to_dir, to_name) = match storage.find_dir(to) {
@@ -472,6 +525,19 @@ pub fn mv(storage: &mut Open, from: &str, to: &str) -> Result<(), Failure> {
         Err(Error::NotFound | Error::NotADirectory) => parent(storage, to)?,
         Err(e) => return Err(e.into()),
     };
+    not_reserved(&to_name)?;
+    // A file at the new place is replaced, and nothing brings it back.
+    match storage.get(&to_dir, &to_name) {
+        Ok(there) if there.disk_name() == item.disk_name() && to_dir.id() == from_dir.id() => {}
+        Ok(there) if !matches!(there.meta, EntryMeta::Directory { .. }) => {
+            eprintln!(
+                "{} is there already, and would be replaced: its content is gone then.",
+                escape(&to_name)
+            );
+            consent.ask("Type yes to replace it:", "nothing was moved")?;
+        }
+        _ => {}
+    }
     storage.rename(&from_dir, &item, &to_dir, &to_name, now())?;
     Ok(())
 }

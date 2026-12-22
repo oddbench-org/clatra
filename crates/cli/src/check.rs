@@ -38,7 +38,9 @@ pub fn check(storage: &mut Open, json: bool, data: bool) -> Result<(), Failure> 
     verdict(report.findings.iter().map(|f| f.kind), report.is_complete)
 }
 
-pub fn repair(storage: &mut Open, yes: &[String]) -> Result<(), Failure> {
+/// `interactive` unless the password comes from a file: then nobody is
+/// asked, as everywhere.
+pub fn repair(storage: &mut Open, yes: &[String], interactive: bool) -> Result<(), Failure> {
     let agreed = kinds(yes)?;
     let mut report = storage.check(false)?;
     // Names first, and from the outside in: what is in a folder under a name
@@ -75,7 +77,8 @@ pub fn repair(storage: &mut Open, yes: &[String]) -> Result<(), Failure> {
             left.push(finding.kind);
             continue;
         }
-        if !agreed.contains(&finding.kind) && !ask(&text, finding.kind)? {
+        let is_asked = interactive && !agreed.contains(&finding.kind);
+        if !agreed.contains(&finding.kind) && !(is_asked && ask(&text, finding.kind)?) {
             let name = finding.kind.name();
             println!(
                 "skipped   {text} (to delete it, agree at a terminal or give --yes {name}){}",

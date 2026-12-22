@@ -65,7 +65,7 @@ impl Place {
         let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
         // A subcommand of two words comes before the flags.
         let words = match args[0] {
-            "members" | "fork" | "recovery-key" | "alarm" | "state" => 2,
+            "members" | "fork" | "recovery-key" | "alarm" | "state" | "identity" => 2,
             _ => 1,
         };
         let (name, rest) = args.split_at(words);
@@ -629,4 +629,92 @@ fn lost_local_state_is_not_made_anew_without_consent() {
     ok(place.run("alice", &["ls"]));
     fs::remove_file(&path).unwrap();
     assert_eq!(code(&place.run("alice", &["ls"])), 1);
+}
+
+/// One rule for whatever cannot be undone: with the password from a file
+/// nobody is asked, and nothing is done without `--yes`.
+#[test]
+fn nothing_that_cannot_be_undone_is_done_without_consent() {
+    let place = Place::new();
+    place.put("alice", "a.txt", b"one");
+    place.put("alice", "b.txt", b"two");
+    let key = ok(place.run("alice", &["recovery-key", "new"]));
+    place.secret("key password", key.trim());
+
+    let (_, why) = refused(place.run("alice", &["mv", "a.txt", "b.txt"]));
+    assert!(why.contains("would be replaced"), "{why}");
+    assert!(why.contains("nothing was moved"), "{why}");
+    assert_eq!(place.cat("alice", "b.txt"), b"two");
+    ok(place.run("alice", &["mv", "a.txt", "b.txt", "--yes"]));
+    assert_eq!(place.cat("alice", "b.txt"), b"one");
+    // Nothing is in the way here.
+    ok(place.run("alice", &["mv", "b.txt", "c.txt"]));
+
+    let (_, why) = refused(place.run("alice", &["recovery-key", "remove"]));
+    assert!(why.contains("nothing was removed"), "{why}");
+    ok(place.run_in("storage", "alice", "key", &["ls", "--recovery"]));
+
+    place.secret("new password", "another one altogether");
+    let new = place.path("new password");
+    let replace = [
+        "identity",
+        "replace",
+        "--new-password-file",
+        new.to_str().unwrap(),
+    ];
+    let (_, why) = refused(place.run("alice", &replace));
+    assert!(why.contains("nothing was replaced"), "{why}");
+    ok(place.run("alice", &["ls"]));
+}
+
+/// Names that begin like the hidden ones of uploads in parts are not given
+/// to anything else: `export` would leave it out, and `repair` delete it.
+#[test]
+fn names_kept_for_uploads_are_refused() {
+    let place = Place::new();
+    place.put("alice", "a.txt", b"one");
+    let from = place.path("content");
+    let from = from.to_str().unwrap();
+    let hidden = ".clatra-part-mine";
+    for args in [
+        vec!["put", hidden, from],
+        vec!["mkdir", hidden],
+        vec!["mv", "a.txt", hidden],
+    ] {
+        let (rc, why) = refused(place.run("alice", &args));
+        assert_eq!(rc, 1, "{args:?}");
+        assert!(why.contains("kept for uploads"), "{args:?}: {why}");
+    }
+    let tree = place.path("tree");
+    fs::create_dir_all(tree.join(hidden)).unwrap();
+    fs::write(tree.join("plain.txt"), b"x").unwrap();
+    let (_, why) = refused(place.run("alice", &["import", tree.to_str().unwrap(), ""]));
+    assert!(why.contains("kept for uploads"), "{why}");
+    let listed = ok(place.run("alice", &["ls"]));
+    assert!(
+        listed.contains("plain.txt") && !listed.contains("clatra-part"),
+        "{listed}"
+    );
+}
+
+/// A name with a character that is printed as an escape can be given as it
+/// was printed.
+#[test]
+fn path_can_be_given_as_it_was_printed() {
+    let place = Place::new();
+    let bob = fingerprint_link(&place.add("bob"));
+    let name = "evil\u{202e}txt.exe";
+    place.put("bob", name, b"by bob");
+    let revoked = said(place.run("alice", &["members", "revoke", &bob, "--yes"]));
+    let shown = "evil\\u{202e}txt.exe";
+    assert!(revoked.contains(shown), "{revoked}");
+    // Vouching for it is not done on the word of a device that remembers:
+    // a wrong password is refused.
+    place.secret("wrong password", "not this one");
+    let confirm = ["sign-again", "--confirm", shown];
+    let out = place.run_in("storage", "alice", "wrong", &confirm);
+    assert_eq!(code(&out), 3, "{}", text(&out.stderr));
+    said(place.run("alice", &confirm));
+    assert_eq!(ok(place.run("alice", &["cat", shown])), "by bob");
+    assert_eq!(ok(place.run("alice", &["cat", name])), "by bob");
 }

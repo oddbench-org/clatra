@@ -120,6 +120,9 @@ enum Command {
         from: String,
         /// New path; into it if it is a directory.
         to: String,
+        /// Replace a file that is at the new path without asking.
+        #[arg(long)]
+        yes: bool,
     },
     /// Looks over the whole storage for what is damaged, unreachable or left
     /// behind. Changes nothing, neither in the storage nor in what this device
@@ -259,13 +262,22 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
         }
         Command::Mkdir { open, path } => commands::mkdir(&mut open.storage(&state, keys)?, &path),
         Command::Rm { open, path } => commands::rm(&mut open.storage(&state, keys)?, &path),
-        Command::Mv { open, from, to } => {
-            commands::mv(&mut open.storage(&state, keys)?, &from, &to)
+        Command::Mv {
+            open,
+            from,
+            to,
+            yes,
+        } => {
+            let consent = Consent::of(&open.source, yes);
+            commands::mv(&mut open.storage(&state, keys)?, &from, &to, consent)
         }
         Command::Check { open, json, data } => {
             check::check(&mut open.storage(&state, keys)?, json, data)
         }
-        Command::Repair { open, yes } => check::repair(&mut open.storage(&state, keys)?, &yes),
+        Command::Repair { open, yes } => {
+            let interactive = open.source.is_interactive();
+            check::repair(&mut open.storage(&state, keys)?, &yes, interactive)
+        }
         Command::State {
             command:
                 StateCommand::Reset {
@@ -317,7 +329,10 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
                 open,
                 fingerprints,
                 yes,
-            } => access::revoke(&mut open.storage_by_secret(&state)?, &fingerprints, yes),
+            } => {
+                let consent = Consent::of(&open.source, yes);
+                access::revoke(&mut open.storage_by_secret(&state)?, &fingerprints, consent)
+            }
         },
         Command::Join { command } => match command {
             join::Join::Request {
@@ -348,8 +363,9 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             access::RecoveryKey::New { open } => {
                 access::recovery_new(&mut open.storage_by_secret(&state)?, &open)
             }
-            access::RecoveryKey::Remove { open } => {
-                access::recovery_remove(&mut open.storage_by_secret(&state)?)
+            access::RecoveryKey::Remove { open, yes } => {
+                let consent = Consent::of(&open.source, yes);
+                access::recovery_remove(&mut open.storage_by_secret(&state)?, consent)
             }
         },
         Command::Identity { command } => match command {
@@ -359,7 +375,13 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             }
         },
         Command::SignAgain { open, confirm } => {
-            access::sign_again(&mut open.storage(&state, keys)?, &confirm)
+            // Vouching for what a former member wrote is a decision of the
+            // member, not of whoever sits at a device that remembers.
+            let mut storage = match confirm.is_empty() {
+                true => open.storage(&state, keys)?,
+                false => open.storage_by_secret(&state)?,
+            };
+            access::sign_again(&mut storage, &confirm)
         }
         Command::Fork { command } => match command {
             fork::Fork::Show { open, json } => fork::show(&open.storage(&state, keys)?, json),
@@ -613,7 +635,7 @@ mod tests {
         let (_, old) = device.item();
         device.secret("new", "another password");
         let new = device.path("new");
-        let args = ["identity", "replace", "--new-password-file", &new];
+        let args = ["identity", "replace", "--new-password-file", &new, "--yes"];
         device.run("password", &args).unwrap();
         let (_, kept) = device.item();
         assert_ne!(old, kept);
@@ -785,13 +807,14 @@ mod tests {
         let changes: [&[&str]; 5] = [
             &["password", "--new-password-file", &new],
             &["recovery-key", "new"],
-            &["recovery-key", "remove"],
+            &["recovery-key", "remove", "--yes"],
             &[
                 "identity",
                 "replace",
                 "--new-password-file",
                 &new,
                 "--no-recovery-key",
+                "--yes",
             ],
             &["members", "revoke", &bob, "--yes"],
         ];

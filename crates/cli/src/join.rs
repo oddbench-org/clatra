@@ -36,7 +36,7 @@ use crate::{
     names::escape,
     place,
     qr::{self, Qr},
-    secret::{self, NewSource},
+    secret::{self, Consent, NewSource},
     session::{Open, choose, list_ids, parse_id, parse_signer, report, storage_ids},
 };
 
@@ -334,15 +334,13 @@ pub fn finish(state: &Path, args: &Finish, keys: &dyn KeyStore) -> Result<(), Fa
     let id = pending.storage_id;
     let key = Key::Identity(&pending.identity);
     let interactive = args.new.is_interactive();
+    // Asked for only where a password is set: a run that goes on after an
+    // interruption sets none.
     let with_recovery = match (args.recovery_key, args.no_recovery_key) {
-        (true, _) => true,
-        (_, true) => false,
-        _ if interactive => true,
-        _ => {
-            return Err(Failure::new(
-                "without a terminal, choose --recovery-key or --no-recovery-key",
-            ));
-        }
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ if interactive => Some(true),
+        _ => None,
     };
     let signer = inviter(args.signer.as_deref())?;
     let local = || RealDisk::new(state);
@@ -399,6 +397,9 @@ pub fn finish(state: &Path, args: &Finish, keys: &dyn KeyStore) -> Result<(), Fa
     if is_joining {
         let params = args.cost.params(&[])?;
         let suite = Suite::from_id(storage.config().suite_id)?;
+        let with_recovery = with_recovery.ok_or_else(|| {
+            Failure::new("without a terminal, choose --recovery-key or --no-recovery-key")
+        })?;
         let new = args.new.password_alone()?;
         if with_recovery {
             recovery = Some(new_recovery(interactive)?);
@@ -633,17 +634,8 @@ pub fn add(storage: &mut Open, args: &Add) -> Result<(), Failure> {
                  fingerprint is the one they sent now, repeat with --former",
             ));
         }
-        if !args.yes {
-            match secret::ask("Type yes to let them in again:")? {
-                Some(typed) if typed.eq_ignore_ascii_case("yes") => {}
-                Some(_) => return Err(Failure::new("nobody was added")),
-                None => {
-                    return Err(Failure::new(
-                        "no terminal to ask once more: repeat with --former --yes",
-                    ));
-                }
-            }
-        }
+        let consent = Consent::of(&args.open.source, args.yes);
+        consent.ask("Type yes to let them in again:", "nobody was added")?;
     }
     let approved = match with_care {
         true => storage.approve_with_care(&member, &print),

@@ -618,7 +618,7 @@ fn password_of_a_new_member_outlives_the_branch_it_was_set_in() {
     let kept = fs::read(config.join(&held[0])).unwrap();
     fs::remove_file(config.join(&held[0])).unwrap();
     let new = world.path("alice password");
-    let replace = ["identity", "replace", "--new-password-file", &new];
+    let replace = ["identity", "replace", "--new-password-file", &new, "--yes"];
     world
         .alice(&[&replace[..], &["--argon-memory", "64"]].concat())
         .unwrap();
