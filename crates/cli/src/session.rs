@@ -3,6 +3,7 @@
 
 use std::{
     collections::BTreeSet,
+    fs,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -126,6 +127,7 @@ impl Opening {
             && let Some(mut storage) = self.open_remembered(state, keys, id)?
         {
             place::bind(state, &self.storage, id)?;
+            clear_reset_mark(state, id)?;
             report(&mut storage);
             return Ok(storage);
         }
@@ -147,18 +149,33 @@ impl Opening {
         let local = RealDisk::new(state);
         let mut storage = match known.as_slice() {
             [id] => match Storage::open(disk, local, id, &key) {
-                // After `state reset`: as on a device that never knew it.
-                Err(clatra_vfs::Error::State(clatra_vfs::state::Error::Missing)) => {
+                // Only after `state reset`, where a human agreed to go on
+                // without what this device had seen. A state that is gone
+                // for any other reason stays an error.
+                Err(clatra_vfs::Error::State(clatra_vfs::state::Error::Missing))
+                    if reset_mark(state, id).exists() =>
+                {
                     eprintln!(
-                        "warning: this device has no memory of storage {} any more. It is \
-                         opened as on a new device: an old state of the storage would not be \
-                         noticed now.",
+                        "warning: this device has no memory of storage {} any more, and you \
+                         agreed to start anew. It is opened as on a new device: an old state \
+                         of the storage would not be noticed now.",
                         HEXLOWER.encode(id)
                     );
                     let (disk, local) = (RealDisk::new(&self.storage), RealDisk::new(state));
-                    self.first_opening(disk, local, &key, signer, &BTreeSet::from([*id]))?
+                    let opened =
+                        self.first_opening(disk, local, &key, signer, &BTreeSet::from([*id]))?;
+                    // The new state is saved by now. Before that the mark
+                    // stays, so that an interrupted run can be repeated.
+                    clear_reset_mark(state, id)?;
+                    opened
                 }
-                opened => opened?,
+                opened => {
+                    let opened = opened?;
+                    // Left by a run that was interrupted after the state was
+                    // made: the consent was for that one loss.
+                    clear_reset_mark(state, id)?;
+                    opened
+                }
             },
             // Without a known one, only what --storage-id allows is offered.
             [] => self.first_opening(disk, local, &key, signer, &ids_here)?,
@@ -336,34 +353,67 @@ pub fn reset_state(
         }
     };
     let hex = HEXLOWER.encode(&id);
-    match State::open(RealDisk::new(state), &id) {
-        Err(clatra_vfs::state::Error::Damaged) => {}
+    let is_damaged = match State::open(RealDisk::new(state), &id) {
+        Err(clatra_vfs::state::Error::Damaged) => true,
+        Err(clatra_vfs::state::Error::Missing) => false,
         Err(e) => return Err(clatra_vfs::Error::from(e).into()),
         Ok(_) => {
             return Err(Failure::new(format!(
-                "the local data about storage {hex} is not damaged: nothing to reset"
+                "the local data about storage {hex} is there and not damaged: nothing to reset"
             )));
         }
-    }
+    };
+    let found = match is_damaged {
+        true => "is damaged",
+        false => "is gone",
+    };
     eprintln!(
-        "The local data about storage {hex} is damaged. It is what this device remembers of \
+        "The local data about storage {hex} {found}. It is what this device remembers of \
          the storage: the version of the configuration it has accepted, and the newest version \
          of every file it has seen.\n\
-         Putting it aside makes this device start anew, as one that never knew the storage:\n\
+         Going on without it makes this device start anew, as one that never knew the \
+         storage:\n\
          - An old state of the storage, put back before now, will NOT be noticed: neither old \
          files, nor an old list of members. From now on it is watched again.\n\
          - If a member other than you signed the configuration, you compare their fingerprint \
          again (--signer).\n\
-         - Nothing in the storage is changed, and the damaged data is kept beside the new.\n\
+         - Nothing in the storage is changed, and damaged data is kept beside the new.\n\
          If you have a backup of the state directory, putting that back is better."
     );
-    consent.ask("Type yes to put it aside:", "nothing was reset")?;
-    let path = State::set_aside(RealDisk::new(state), &id).map_err(clatra_vfs::Error::from)?;
-    eprintln!(
-        "Put aside as {}. Open the storage with your password now.",
-        state.join(path).display()
-    );
+    consent.ask("Type yes to start anew:", "nothing was reset")?;
+    // The mark first: with it and a damaged state the command is simply run
+    // again, without it a state put aside would look like one that was lost.
+    let mark = reset_mark(state, &id);
+    let written = fs::create_dir_all(mark.parent().expect("in the directory of the storage"))
+        .and_then(|()| fs::File::create(&mark))
+        .and_then(|file| file.sync_all());
+    written.map_err(|e| Failure::new(format!("{}: {e}", mark.display())))?;
+    if is_damaged {
+        let path = State::set_aside(RealDisk::new(state), &id).map_err(clatra_vfs::Error::from)?;
+        eprintln!(
+            "The damaged data is put aside as {}.",
+            state.join(path).display()
+        );
+    }
+    eprintln!("The next command that opens the storage starts anew, once.");
     Ok(())
+}
+
+/// Says that a human agreed, with `state reset`, to open this storage once
+/// without what the device had seen. Not the damaged state put aside: that
+/// stays for good, and every later loss would pass.
+fn reset_mark(state: &Path, id: &[u8; 16]) -> PathBuf {
+    state.join(State::<RealDisk>::dir(id)).join("reset-agreed")
+}
+
+fn clear_reset_mark(state: &Path, id: &[u8; 16]) -> Result<(), Failure> {
+    let mark = reset_mark(state, id);
+    match fs::remove_file(&mark) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            Err(Failure::new(format!("{}: {e}", mark.display())))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn parse_id(text: &str) -> Result<[u8; 16], Failure> {

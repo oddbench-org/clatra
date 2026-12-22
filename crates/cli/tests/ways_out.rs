@@ -543,7 +543,7 @@ fn damaged_local_state_is_put_aside_with_consent() {
     };
     // Nothing to do while it is whole.
     let (_, why) = refused(reset(&["--yes"]));
-    assert!(why.contains("is not damaged"), "{why}");
+    assert!(why.contains("not damaged: nothing to reset"), "{why}");
 
     let logs: Vec<_> = files_in(&place.path("alice"))
         .into_iter()
@@ -575,4 +575,58 @@ fn damaged_local_state_is_put_aside_with_consent() {
     );
     place.put("alice", "a.txt", b"more");
     assert_eq!(place.cat("alice", "a.txt"), b"more");
+}
+
+/// The memory of a storage this device knows is gone: a cleaner, a backup
+/// put back by half. Nobody has agreed to go without it, so nothing opens
+/// and nothing new is made, until `state reset` was run; and that holds
+/// for one opening only.
+#[test]
+fn lost_local_state_is_not_made_anew_without_consent() {
+    let place = Place::new();
+    place.put("alice", "a.txt", b"content");
+    let reset = |more: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
+        command.args(["state", "reset", "--storage"]);
+        command.arg(place.path("storage"));
+        command.args(more);
+        command.arg("--state-dir").arg(place.path("alice"));
+        command.env_remove("CLATRA_STATE_DIR");
+        command.stdin(Stdio::null());
+        command.output().unwrap()
+    };
+    let log = || {
+        let all = files_in(&place.path("alice"));
+        all.into_iter().find(|path| path.ends_with("state.log"))
+    };
+    let path = log().unwrap();
+    for round in 0..2 {
+        fs::remove_file(&path).unwrap();
+        for args in [vec!["ls"], vec!["cat", "a.txt"], vec!["check"]] {
+            let (rc, why) = refused(place.run("alice", &args));
+            assert_eq!(rc, 1, "round {round}, {args:?}: {why}");
+            assert!(why.contains("clatra state reset"), "{why}");
+            assert!(why.contains("would not be noticed"), "{why}");
+        }
+        assert_eq!(log(), None, "no state is made without consent");
+        let (_, why) = refused(reset(&[]));
+        assert!(why.contains("nothing was reset"), "{why}");
+        assert_eq!(code(&place.run("alice", &["ls"])), 1);
+
+        said(reset(&["--yes"]));
+        let out = place.run("alice", &["ls"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("no memory of storage"));
+        assert_eq!(log(), Some(path.clone()));
+        // The consent is used up: the next loss is refused again.
+        let out = place.run("alice", &["ls"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    }
+    // Agreed, but not yet opened, and then run again: nothing is lost by it.
+    fs::remove_file(&path).unwrap();
+    said(reset(&["--yes"]));
+    said(reset(&["--yes"]));
+    ok(place.run("alice", &["ls"]));
+    fs::remove_file(&path).unwrap();
+    assert_eq!(code(&place.run("alice", &["ls"])), 1);
 }
