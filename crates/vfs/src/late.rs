@@ -8,11 +8,12 @@ use clatra_core::{entry::EntryFile, memory::Acceptance};
 use clatra_storage::{
     disk::{Disk, NodeKind},
     layout,
-    testing::TestDisk,
+    testing::{Fault, TestDisk},
 };
 
 use crate::{
     Dir, Error, Finding, Fix, Item, Key, Kind, Report, Storage, UNFINISHED, Why,
+    check::NOT_IN_PLACE,
     state::State,
     testing::{Person, Test, World},
 };
@@ -865,6 +866,157 @@ fn check_alone_remembers_nothing() {
     assert!(!report.findings[0].is_note);
 }
 
+/// All that a check says is a note, and it has seen everything: exit code 0.
+fn is_clean(report: &Report) -> bool {
+    report.is_complete && report.findings.iter().all(|f| f.is_note)
+}
+
+/// Whoever deletes a file takes its header first. One that is there under a
+/// name of its own making was not deleted, whatever else is gone.
+#[test]
+fn header_under_the_name_of_a_temporary_file_is_missed_in_its_place() {
+    for (what, name) in [
+        ("file", "0123456789abcdef.tmp"),
+        ("empty file", "0123456789abcdef.tmp"),
+        ("link", "0123456789abcdef.tmp"),
+        ("directory", "0123456789abcdef.tmp"),
+        ("empty directory", "0123456789abcdef.tmp"),
+        ("file", "0123456789abcdef.clr"),
+    ] {
+        let (world, local) = (World::new(), TestDisk::new());
+        let mut a = world.create();
+        let root = a.root();
+        let item = match what {
+            "file" => save(&mut a, &root, "x", b"signed"),
+            "empty file" => save(&mut a, &root, "x", b""),
+            "link" => a.create_link(&root, "x", "y", 4).unwrap(),
+            _ => {
+                let dir = mkdir(&mut a, &root, "x");
+                if what == "directory" {
+                    save(&mut a, &dir, "inside", b"1");
+                }
+                a.get(&root, "x").unwrap()
+            }
+        };
+        let path = header_path(&root, &item);
+        let aside = format!("{}/{name}", path.rsplit_once('/').unwrap().0);
+        // Left by an interrupted write, with the entry in place.
+        bring(&world, &aside, &read(&world, &path));
+        assert!(is_clean(&look(&world, &mut a)), "{what}");
+        world.disk.remove_file(&path).unwrap();
+        let mut new = second(&world, &local);
+        for with_content in [true, false] {
+            if !with_content && what == "file" {
+                world.disk.remove_file(&blocks_path(&item)).unwrap();
+            }
+            let report = look(&world, &mut a);
+            assert!(!is_clean(&report), "{what}: {report:#?}");
+            // To a device that never saw it, it can be a file on its way.
+            let report = look(&world, &mut new);
+            let is_dir = what.ends_with("directory");
+            assert!(is_dir || is_clean(&report), "{report:#?}");
+        }
+    }
+}
+
+/// A device that has not got the new configuration, and somebody who uses that
+/// to put one file in the place of another.
+#[test]
+fn what_waits_for_a_configuration_leaves_the_check_incomplete() {
+    // Whether the search for the right name comes to an end depends on how many
+    // letters are in the name on the disk.
+    for _ in 0..8 {
+        let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+        let mut a = world.create();
+        let root = a.root();
+        bob.add(&mut a).unwrap();
+        let mut c = second(&world, &local);
+        let one = save(&mut a, &root, "one", b"1");
+        let two = save(&mut a, &root, "two", b"2");
+        let three = save(&mut a, &root, "three", b"3");
+        c.list(&root).unwrap();
+        let before = a.changes.store().configs().unwrap().items;
+        a.revoke(&[bob.id()]).unwrap();
+        let after = a.changes.store().configs().unwrap().items;
+        save(&mut a, &root, "one", b"1 new");
+        a.remove(&root, &three).unwrap();
+        let other = save(&mut a, &root, "three", b"another file");
+        for name in after.iter().filter(|name| !before.contains(name)) {
+            world.disk.remove_file(&name.path()).unwrap();
+        }
+        // By itself that is a note, but not all was seen.
+        let report = look(&world, &mut c);
+        assert!(!report.is_complete);
+        let found = at(&report, &header_path(&root, &one));
+        assert_eq!((found.kind, found.is_note), (Kind::NewerConfig, true));
+        assert!(!found.detail.contains(NOT_IN_PLACE), "{found:?}");
+        let found = at(&report, &header_path(&root, &other));
+        assert_eq!(found.kind, Kind::NewerConfig);
+        assert!(found.detail.contains(NOT_IN_PLACE), "{found:?}");
+
+        let newer = read(&world, &header_path(&root, &one));
+        bring(&world, &header_path(&root, &two), &newer);
+        let report = look(&world, &mut c);
+        let found = at(&report, &header_path(&root, &two));
+        assert!(!found.is_note, "{found:?}");
+        match found.kind {
+            Kind::Invalid => assert!(found.detail.contains(NOT_IN_PLACE), "{found:?}"),
+            Kind::Misnamed => {
+                let gone = at(&report, &blocks_path(&two));
+                assert_eq!((gone.kind, gone.is_note), (Kind::HeaderMissing, false));
+            }
+            _ => panic!("{found:?}"),
+        }
+    }
+}
+
+/// `check` is to look, so a change that was interrupted waits. The rest of it
+/// could cut off what another device has added since.
+#[test]
+fn opening_to_look_finishes_no_change() {
+    let mut were_waiting = 0;
+    for step in 0..60 {
+        let (world, local) = (World::new(), TestDisk::new());
+        let mut a = world.create();
+        let root = a.root();
+        let file = save(&mut a, &root, "log", &[1; 100_000]);
+        let path = header_path(&root, &file);
+        let old = read(&world, &path);
+        let old_blocks = read(&world, &blocks_path(&file));
+        let mut b = second(&world, &local);
+        let item = b.get(&root, "log").unwrap();
+        let mut edit = b.edit_file(&root, &item).unwrap();
+        b.write(&mut edit, 0, &[2; 10]).unwrap();
+        world.disk.fail_after(step, Fault::ReadOnly);
+        let result = b.commit(&mut edit, 6, u64::MAX);
+        world.disk.resume();
+        drop(edit);
+        drop(b);
+        if result.is_ok() {
+            break;
+        }
+        bring(&world, &path, &old);
+        bring(&world, &blocks_path(&file), &old_blocks);
+        append(&mut a, &root, "log", 100_000, &[3; 200_000]);
+        // The header of the longer version is still on its way.
+        bring(&world, &path, &old);
+        let before = files(&world);
+        let key = world.identity();
+        let key = Key::Identity(&key);
+        let mut b: Test<'_> =
+            Storage::open_to_look(&world.disk, &local, &world.id(), &key).unwrap();
+        let report = look(&world, &mut b);
+        assert!(files(&world) == before);
+        let waits = report.findings.iter().any(|f| f.kind == Kind::Unfinished);
+        assert_eq!(waits, !report.is_complete);
+        were_waiting += u32::from(waits);
+        drop(b);
+        // Any other opening finishes it.
+        assert!(is_clean(&reopen(&world, &local).check(false).unwrap()) || !waits);
+    }
+    assert!(were_waiting > 0);
+}
+
 // What a human has decided to ignore.
 
 /// Two versions made at once: their paths, and header and blocks of each.
@@ -1033,7 +1185,10 @@ fn ignoring_ends_when_the_file_is_back_where_it_was_moved_to() {
         let report = a.check(false).unwrap();
         assert_eq!(kinds(&report), [Kind::Alarm], "{report:#?}");
         a.ignore(&report.findings[0]).unwrap();
-        assert_eq!(kinds(&a.check(false).unwrap()), [Kind::Ignored]);
+        let report = a.check(false).unwrap();
+        assert_eq!(kinds(&report), [Kind::Ignored, Kind::HeaderMissing]);
+        a.ignore(&report.findings[1]).unwrap();
+        assert!(is_clean(&a.check(false).unwrap()));
         bring(&world, &to, &new);
         assert!(a.check(false).unwrap().findings.is_empty());
     }
@@ -1082,7 +1237,7 @@ fn ignored_junk_does_not_keep_the_check_incomplete() {
             assert!(!report.is_complete);
             a.ignore(&report.findings[0]).unwrap();
             let report = a.check(false).unwrap();
-            assert_eq!(kinds(&report), [Kind::Ignored]);
+            assert_eq!(kinds(&report), [Kind::Ignored, Kind::HeaderMissing]);
             assert!(report.is_complete);
             // Other junk is not the same.
             bring(&world, &path, b"other junk");
@@ -1090,6 +1245,143 @@ fn ignored_junk_does_not_keep_the_check_incomplete() {
             bring(&world, &path, &good);
             assert!(a.check(false).unwrap().findings.is_empty());
             bring(&world, &path, b"junk");
+        }
+    }
+}
+
+/// To ignore what is in the place of a file is not to agree that the file is
+/// gone. It is said before, and told by itself afterwards.
+#[test]
+fn ignored_junk_does_not_hide_the_file_in_whose_place_it_is() {
+    for what in ["junk", "moved", "former member"] {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        let other = mkdir(&mut a, &root, "other");
+        let file = save(&mut a, &root, "contract", b"signed");
+        let good = read(&world, &header_path(&root, &file));
+        let own = header_path(&root, &file);
+        let path = match what {
+            "junk" => {
+                bring(&world, &own, b"junk");
+                own.clone()
+            }
+            "moved" => {
+                world.disk.remove_file(&own).unwrap();
+                let path = header_path(&other, &file);
+                bring(&world, &path, &good);
+                path
+            }
+            _ => {
+                save(&mut b, &root, "contract", b"forged");
+                a.revoke(&[bob.id()]).unwrap();
+                own.clone()
+            }
+        };
+        let report = look(&world, &mut a);
+        let found = at(&report, &path);
+        assert!(found.detail.contains(NOT_IN_PLACE), "{found:?}");
+        a.ignore(found).unwrap();
+
+        let report = look(&world, &mut a);
+        let found = at(&report, &path);
+        assert_eq!(found.kind, Kind::Ignored);
+        assert!(found.detail.contains(NOT_IN_PLACE), "{found:?}");
+        let gone = at(&report, &blocks_path(&file));
+        assert_eq!((gone.kind, gone.is_note), (Kind::HeaderMissing, false));
+        // That is another decision.
+        a.ignore(gone).unwrap();
+        let report = look(&world, &mut a);
+        assert!(is_clean(&report));
+        a.stop_ignoring(at(&report, &blocks_path(&file))).unwrap();
+
+        // Now the content goes too.
+        world.disk.remove_file(&blocks_path(&file)).unwrap();
+        let report = look(&world, &mut a);
+        let is_told = |f: &Finding| matches!(f.kind, Kind::Missing | Kind::HeaderMissing);
+        assert!(report.findings.iter().any(is_told), "{what}: {report:#?}");
+        // Its header is there, so nobody has deleted it.
+        assert_eq!(is_clean(&report), what == "junk", "{what}: {report:#?}");
+    }
+}
+
+/// A former member's version stands in the place of a directory, with all
+/// that is in it.
+#[test]
+fn ignored_entry_does_not_hide_a_directory() {
+    let (world, bob) = (World::new(), Person::new());
+    let mut a = world.create();
+    let root = a.root();
+    let mut b = bob.join(&world, &mut a);
+    let dir = mkdir(&mut a, &root, "years of work");
+    save(&mut a, &dir, "f", b"1");
+    let item = b.get(&root, "years of work").unwrap();
+    b.rename(&root, &item, &root, "years", 9).unwrap();
+    a.revoke(&[bob.id()]).unwrap();
+    let report = look(&world, &mut a);
+    assert_eq!(kinds(&report), [Kind::FormerMember]);
+    a.ignore(&report.findings[0]).unwrap();
+    let report = look(&world, &mut a);
+    let gone = at(&report, &layout::directory_path(dir.id()));
+    assert!(!gone.is_note, "{report:#?}");
+}
+
+/// What nobody known has signed can turn out to contradict what is known, once
+/// its configuration is here. That is something else to decide.
+#[test]
+fn ignoring_ends_when_the_reason_is_another() {
+    let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+    let mut a = world.create();
+    let root = a.root();
+    let mut c = second(&world, &local);
+    let file = save(&mut a, &root, "f", b"0");
+    let paths = [header_path(&root, &file), blocks_path(&file)];
+    let base = paths.each_ref().map(|path| read(&world, path));
+    let before = a.changes.store().configs().unwrap().items;
+    let mut b = bob.join(&world, &mut a);
+    let after = a.changes.store().configs().unwrap().items;
+    save(&mut b, &root, "f", b"of bob");
+    let of_b = read(&world, &paths[0]);
+    for (path, bytes) in paths.iter().zip(&base) {
+        bring(&world, path, bytes);
+    }
+    save(&mut c, &root, "f", b"mine!!");
+    let new = after.iter().find(|name| !before.contains(name)).unwrap();
+    let config = read(&world, &new.path());
+    world.disk.remove_file(&new.path()).unwrap();
+    bring(&world, &paths[0], &of_b);
+    let report = c.check(false).unwrap();
+    assert_eq!(kinds(&report), [Kind::Invalid]);
+    c.ignore(&report.findings[0]).unwrap();
+    bring(&world, &new.path(), &config);
+    c.refresh().unwrap();
+    assert_eq!(kinds(&c.check(false).unwrap()), [Kind::Alarm]);
+}
+
+/// Whoever has changed their mind is told again.
+#[test]
+fn ignoring_can_be_taken_back() {
+    let world = World::new();
+    let mut a = world.create();
+    let root = a.root();
+    let junk = save(&mut a, &root, "junk", b"1");
+    let gone = save(&mut a, &root, "gone", b"2");
+    bring(&world, &header_path(&root, &junk), b"junk");
+    world.disk.remove_file(&header_path(&root, &gone)).unwrap();
+    for _ in 0..2 {
+        let report = a.check(false).unwrap();
+        assert!(!is_clean(&report));
+        for finding in &report.findings {
+            assert!(a.stop_ignoring(finding).is_err());
+            a.ignore(finding).unwrap();
+        }
+        let ids: Vec<_> = report.findings.iter().map(Finding::id).collect();
+        let report = a.check(false).unwrap();
+        let ignored = report.findings.iter().filter(|f| f.kind == Kind::Ignored);
+        for finding in ignored {
+            assert!(ids.contains(&finding.id()) && a.ignore(finding).is_err());
+            a.stop_ignoring(finding).unwrap();
         }
     }
 }

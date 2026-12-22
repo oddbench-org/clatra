@@ -87,33 +87,57 @@ pub fn repair(storage: &mut Open, agreed: &[String]) -> Result<(), Failure> {
 /// Has this device tell something as ignored from now on, by the ids that
 /// `check` prints.
 pub fn ignore(storage: &mut Open, ids: &[String], consent: Consent) -> Result<(), Failure> {
-    let findings = storage.check(false)?.findings;
-    let mut chosen = Vec::new();
-    for id in ids {
-        let is_it = |f: &&Finding| id_of(f).is_some_and(|i| i.eq_ignore_ascii_case(id.trim()));
-        let before = chosen.len();
-        chosen.extend(findings.iter().filter(is_it));
-        if chosen.len() == before {
-            let text = "nothing was ignored: nothing with this id is there now, or it is ignored \
-                        already. `clatra check` prints the ids";
-            let mut failure = Failure::new(text);
-            failure.set_code(NOT_FOUND);
-            return Err(failure.about(id));
-        }
-    }
+    let chosen = choose(storage, ids, false)?;
     for finding in &chosen {
         eprintln!("{}", line(finding));
     }
     eprintln!(
         "This device will leave exactly this alone, until what it knows, or something newer, is \
          there again. Nothing is deleted, and what was refused is not used. Other devices are \
-         not told."
+         not told. `clatra ignore --undo ID` takes it back."
     );
     consent.ask("Type yes to ignore it:", "nothing was ignored")?;
-    for finding in chosen {
+    for finding in &chosen {
         storage.ignore(finding)?;
     }
     Ok(())
+}
+
+/// Takes [`ignore`] back.
+pub fn stop_ignoring(storage: &mut Open, ids: &[String]) -> Result<(), Failure> {
+    for finding in choose(storage, ids, true)? {
+        storage.stop_ignoring(&finding)?;
+        eprintln!("not ignored any more: {}", place(&finding));
+    }
+    Ok(())
+}
+
+/// What `check` finds under each of the ids, among what is ignored or among
+/// the rest.
+fn choose(storage: &mut Open, ids: &[String], is_ignored: bool) -> Result<Vec<Finding>, Failure> {
+    let mut findings = storage.check(false)?.findings;
+    findings.retain(|finding| (finding.kind == Kind::Ignored) == is_ignored);
+    let mut chosen = Vec::new();
+    for id in ids {
+        let is_it = |f: &&Finding| id_of(f).is_some_and(|i| i.eq_ignore_ascii_case(id.trim()));
+        let before = chosen.len();
+        chosen.extend(findings.iter().filter(is_it).cloned());
+        if chosen.len() == before {
+            let mut failure = Failure::new(match is_ignored {
+                true => {
+                    "nothing was changed: nothing with this id is ignored now. `clatra check` \
+                     prints the ids"
+                }
+                false => {
+                    "nothing was ignored: nothing with this id is there now, or it is ignored \
+                     already, which `--undo` takes back. `clatra check` prints the ids"
+                }
+            });
+            failure.set_code(NOT_FOUND);
+            return Err(failure.about(id));
+        }
+    }
+    Ok(chosen)
 }
 
 /// The storage folder, a folder for the first characters of an id, the folder

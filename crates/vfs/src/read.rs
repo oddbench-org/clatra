@@ -172,6 +172,14 @@ pub(crate) fn mismatch(e: Error) -> Error {
     }
 }
 
+/// For an entry that was asked for by its name.
+pub(crate) fn unusable(e: Error) -> Error {
+    match e {
+        Error::Format(e) => Error::Unusable(e),
+        e => e,
+    }
+}
+
 /// An entry that was read and checked, but not yet compared with the memory.
 pub(crate) type Found = (EntryFile, String, EntryMeta, [u8; 32]);
 
@@ -291,15 +299,17 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// What a human can decide to ignore instead of taking it.
     pub(crate) fn ignorable(&self, dir: &Dir, problem: &Problem) -> Option<Ignorable> {
         let hash = problem.hash?;
-        let entry = match problem.why {
+        let (reason, entry) = match problem.why {
             Why::Alarm(Alarm::Leftover) => {
                 let bytes = self
                     .changes
                     .store()
                     .read_entry(dir.id(), &problem.disk_name);
-                Some(EntryFile::decode(&bytes.ok()?).ok()?)
+                ("alarm", Some(EntryFile::decode(&bytes.ok()?).ok()?))
             }
-            Why::Alarm(_) | Why::Invalid(_) | Why::FormerMember { is_known: false } => None,
+            Why::Alarm(_) => ("alarm", None),
+            Why::Invalid(_) => ("invalid", None),
+            Why::FormerMember { is_known: false } => ("former member", None),
             _ => return None,
         };
         let file_id = entry.as_ref().map(|entry| &entry.header.file_id);
@@ -308,13 +318,15 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             &problem.disk_name,
             file_id,
             hash,
+            reason,
         ))
     }
 
     /// One entry of a directory.
     pub fn get(&mut self, dir: &Dir, name: &str) -> Result<Item, Error> {
         let (_, disk_name) = self.disk_name(dir, name)?;
-        let found = self.find(dir, &disk_name)?.ok_or(Error::NotFound)?;
+        let found = self.find(dir, &disk_name).map_err(unusable)?;
+        let found = found.ok_or(Error::NotFound)?;
         let item = match self.admit(dir, &disk_name, found) {
             // The file is now somewhere else.
             Err(Error::Alarm(Alarm::Leftover)) => {
@@ -472,7 +484,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     Ok(()) | Err(Alarm::Reused) => Err(Error::OtherBranch),
                 };
             }
-            Err(FormatError::EpochRollback) => return Err(self.judge_epoch(&bytes)?),
+            Err(FormatError::EpochRollback) => {
+                return Err(self.judge_epoch(dir, disk_name, &bytes)?);
+            }
             Err(FormatError::NotAMember) => {
                 let (found, _) = self.open_former(dir, disk_name, &bytes)?;
                 // What is older than the entry in effect is no different from
@@ -549,10 +563,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(((entry, name, meta, Sha256::digest(bytes).into()), signer))
     }
 
-    /// The core reports a newer epoch before it looks at the signature, so
-    /// that alone can be a forgery.
-    fn judge_epoch(&self, bytes: &[u8]) -> Result<Error, FormatError> {
+    /// The core reports a newer epoch before it looks at the signature and the
+    /// place, so that alone can be a forgery.
+    fn judge_epoch(&self, dir: &Dir, disk_name: &str, bytes: &[u8]) -> Result<Error, FormatError> {
         let entry = EntryFile::decode(bytes)?;
+        entry.check_place(dir.id(), disk_name, self.config.shorten_threshold)?;
         let h = &entry.header;
         let signer = self.config.members.iter().find(|m| m.id() == h.signer);
         let key = &signer.ok_or(FormatError::NotAMember)?.verifying_key;
@@ -867,7 +882,7 @@ mod tests {
         assert_eq!(listing.problems.iter().filter(invalid).count(), 4);
         let is_foreign = |p: &Problem| matches!(p.why, Why::Foreign);
         assert!(is_foreign(&listing.problems[0]) && listing.problems.len() == 5);
-        assert!(matches!(s.get(&docs, "other"), Err(Error::Format(_))));
+        assert!(matches!(s.get(&docs, "other"), Err(Error::Unusable(_))));
         assert_eq!(names(&s.list(&root).unwrap()), ["docs", "good"]);
 
         // The header came before the folder.
@@ -901,7 +916,7 @@ mod tests {
         forged.header.epoch += 1;
         store.put_entry(root.id(), name, &forged.encode()).unwrap();
         let invalid = |s: &mut crate::testing::Test<'_>| match s.get(&root, "a") {
-            Err(Error::Format(e)) => e,
+            Err(Error::Unusable(e)) => e,
             result => panic!("{result:?}"),
         };
         assert_eq!(invalid(&mut s), FormatError::BadSignature);

@@ -66,6 +66,9 @@ pub enum Error {
     NotFound,
     NotADirectory,
     NotAFile,
+    /// What is under this name is damaged, forged or not by a member. It is
+    /// neither used nor overwritten.
+    Unusable(FormatError),
     /// There is an entry with this name already.
     Exists,
     /// There are entries in the directory, perhaps some that cannot be shown.
@@ -98,7 +101,7 @@ impl fmt::Display for Error {
             Error::Io(e) => return e.fmt(f),
             Error::State(e) => return e.fmt(f),
             Error::Storage(e) => return e.fmt(f),
-            Error::Format(e) => return e.fmt(f),
+            Error::Format(e) | Error::Unusable(e) => return e.fmt(f),
             Error::TooMuchMemory { needed_kib } => {
                 let mib = needed_kib / 1024;
                 return write!(f, "wrong password, or it needs {mib} MiB of memory");

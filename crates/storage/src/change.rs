@@ -52,7 +52,7 @@ pub enum Outcome {
     /// Finished. The entry is the new one.
     Applied { dir_id: [u8; 16], name: String },
     /// Another device has changed or removed the entry meanwhile. Its version
-    /// stays; the data is kept in `path`, and a human has to decide.
+    /// stays; the sealed data is kept in `path`, and nothing reads it.
     Lost {
         dir_id: [u8; 16],
         name: String,
@@ -149,6 +149,12 @@ impl<D: Disk, L: Disk> Changes<D, L> {
             outcomes.push((file_id, self.finish(&file_id)?));
         }
         Ok(outcomes)
+    }
+
+    /// Whether [`Changes::recover`] or [`Changes::recover_groups`] has something
+    /// to do. Only looks.
+    pub fn is_unfinished(&self) -> Result<bool, Error> {
+        Ok(self.journal.has_work()?)
     }
 
     /// Keeps every change away, until dropped.

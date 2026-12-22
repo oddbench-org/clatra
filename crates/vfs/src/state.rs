@@ -294,13 +294,21 @@ impl<L: Disk> State<L> {
         for subject in &what.subjects {
             let round = self.round(subject);
             self.add_published(ignoring(subject, round));
-            self.add_published(ignored(subject, round, &what.hash));
+            self.add_published(ignored(subject, round, what));
+        }
+    }
+
+    /// The human wants to be told again. That goes for every version ignored
+    /// at the same place.
+    pub(crate) fn stop_ignoring(&mut self, what: &Ignorable) {
+        for subject in &what.subjects {
+            self.add_published(over(subject, self.round(subject)));
         }
     }
 
     pub(crate) fn is_ignored(&self, what: &Ignorable) -> bool {
         what.subjects.iter().all(|subject| {
-            let mark = ignored(subject, self.round(subject), &what.hash);
+            let mark = ignored(subject, self.round(subject), what);
             self.published.contains(&mark)
         })
     }
@@ -346,12 +354,15 @@ impl<L: Disk> State<L> {
 }
 
 /// Something that a human can decide to ignore: one version of an entry.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Ignorable {
     /// What has to be seen in order for it to end; one of them is enough.
     subjects: Vec<Subject>,
     /// Of the header file.
     pub hash: [u8; 32],
+    /// What the human was told about it. With another reason it is something
+    /// else to decide.
+    reason: &'static str,
 }
 
 impl Ignorable {
@@ -362,12 +373,14 @@ impl Ignorable {
         disk_name: &str,
         file_id: Option<&[u8; 16]>,
         hash: [u8; 32],
+        reason: &'static str,
     ) -> Ignorable {
         let place = Subject::place(dir_id, &Sha256::digest(disk_name).into());
         let file = file_id.map(Subject::file);
         Ignorable {
             subjects: [Some(place), file].into_iter().flatten().collect(),
             hash,
+            reason,
         }
     }
 
@@ -376,12 +389,13 @@ impl Ignorable {
         Ignorable {
             subjects: vec![Subject::file(&known.file_id)],
             hash: known.hash,
+            reason: "gone",
         }
     }
 }
 
 /// A place in the storage, or a file wherever it is.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Subject([u8; 32]);
 
 impl Subject {
@@ -411,10 +425,11 @@ fn ignoring(subject: &Subject, round: u64) -> [u8; 32] {
     )
 }
 
-fn ignored(subject: &Subject, round: u64, hash: &[u8; 32]) -> [u8; 32] {
+fn ignored(subject: &Subject, round: u64, what: &Ignorable) -> [u8; 32] {
+    let reason = what.reason.as_bytes();
     mark(
         "a version ignored",
-        &[&subject.0[..], &round.to_be_bytes(), hash].concat(),
+        &[&subject.0[..], &round.to_be_bytes(), &what.hash, reason].concat(),
     )
 }
 

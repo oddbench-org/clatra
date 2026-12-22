@@ -639,6 +639,20 @@ fn file_whose_content_comes_first_is_no_error_and_is_kept() {
     let said = ok(place.run(&["check"]));
     assert!(said.starts_with("ignored         b/"), "{said}");
 
+    // The human can change their mind.
+    assert!(said.contains(&format!("; id {id}")), "{said}");
+    let again = place.run(&["ignore", id, "--yes"]);
+    assert_eq!(again.status.code(), Some(5));
+    assert!(text(&again.stderr).contains("--undo"));
+    ok(place.run(&["ignore", "--undo", id]));
+    let out = place.run(&["check"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stdout).starts_with("header-missing "));
+    let again = place.run(&["ignore", "--undo", id]);
+    assert_eq!(again.status.code(), Some(5));
+    ok(place.run(&["ignore", id, "--yes"]));
+    ok(place.run(&["check"]));
+
     // Until the header is seen again.
     fs::rename(&kept, &header).unwrap();
     assert_eq!(ok(place.run(&["check"])), "");
@@ -647,6 +661,73 @@ fn file_whose_content_comes_first_is_no_error_and_is_kept() {
     assert_eq!(again.status.code(), Some(1), "{}", text(&again.stdout));
     fs::rename(&kept, &header).unwrap();
     assert_eq!(ok(place.run(&["cat", "thesis"])), "years of work");
+}
+
+/// Nothing can be read of it, so it can be neither accepted nor removed. The
+/// name is taken, and that is what the human has to know.
+#[test]
+fn damaged_entry_is_refused_with_a_way_out() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("report", b"1");
+    let header = file_of(&place, "clh");
+    fs::write(&header, b"junk").unwrap();
+    let commands: [&[&str]; 5] = [
+        &["put", "report"],
+        &["rm", "report"],
+        &["cat", "report"],
+        &["mkdir", "report"],
+        &["mv", "report", "other"],
+    ];
+    for command in commands {
+        let out = place.run(command);
+        assert_eq!(out.status.code(), Some(1), "{command:?}");
+        let why = text(&out.stderr);
+        for part in ["damaged, forged", "another name", "clatra check"] {
+            assert!(why.contains(part), "{command:?}: {why}");
+        }
+    }
+    assert_eq!(fs::read(&header).unwrap(), b"junk");
+    place.put("report 2", b"2");
+    assert_eq!(ok(place.run(&["cat", "report 2"])), "2");
+}
+
+/// A change that was interrupted waits while somebody only looks: the rest of
+/// it could cut off what another device has added since.
+#[test]
+fn looking_leaves_an_interrupted_change_alone() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("x", b"1");
+    fs::write(file_of(&place, "clh"), b"junk").unwrap();
+    let mut files = Vec::new();
+    files_in(&place.path("state"), &mut files);
+    let state = files.iter().find(|file| file.ends_with("state.log"));
+    let journal = state.unwrap().with_file_name("journal");
+    let journal = journal.join("00112233445566778899aabbccddeeff.clj");
+    fs::write(&journal, b"of an interrupted change").unwrap();
+
+    let json = place.run(&["check", "--json"]);
+    assert_eq!(json.status.code(), Some(1));
+    let json = text(&json.stdout);
+    assert!(json.contains("\"kind\":\"unfinished\""), "{json}");
+    let id = json.split("\"id\":\"").nth(1).unwrap();
+    let id = id.split('"').next().unwrap();
+    assert_eq!(place.run(&["repair"]).status.code(), Some(1));
+    ok(place.run(&["ignore", id, "--yes"]));
+    assert!(journal.exists());
+
+    // It is damaged, so it is only put aside.
+    let out = place.run(&["ls"]);
+    assert!(!journal.exists());
+    let why = text(&out.stderr);
+    assert!(!why.contains("decision"), "{why}");
+    let out = place.run(&["check"]);
+    let said = text(&out.stdout);
+    assert!(said.contains("\nkept "), "{said}");
+    // To ignore the junk was not to agree that the file is gone.
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("header-missing "), "{said}");
 }
 
 /// What a sync client leaves after a file was changed on two devices: the

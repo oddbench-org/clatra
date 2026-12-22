@@ -440,7 +440,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             a.get(&root, "forged"),
-            Err(Error::Format(FormatError::NotAMember))
+            Err(Error::Unusable(FormatError::NotAMember))
         ));
     }
 

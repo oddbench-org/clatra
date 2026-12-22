@@ -125,7 +125,8 @@ enum Command {
         yes: bool,
     },
     /// Looks over the whole storage for what is damaged, unreachable, missing
-    /// or left behind. Changes nothing in the storage.
+    /// or left behind. Changes nothing in the storage: also a change of this
+    /// device that was interrupted waits for the next other command.
     ///
     /// The exit code is 0 if there is nothing to do, also with notes such as
     /// what is left over; 1 if there is something to look at, or if not
@@ -157,12 +158,17 @@ enum Command {
     /// damaged or forged, or content whose header is gone. `check` then
     /// tells it as `ignored`, which is no error. Nothing is deleted, what was
     /// refused is still not used, and any other version is an alarm as before.
+    /// If something that this device knows is gone, that is told by itself.
     Ignore {
         #[command(flatten)]
         open: Opening,
         /// As `check` and `alarm show` print them.
         #[arg(value_name = "ID", required = true)]
         ids: Vec<String>,
+        /// Take it back: `check` tells this again, and any other version that
+        /// was ignored at the same place.
+        #[arg(long)]
+        undo: bool,
         /// Do not ask.
         #[arg(long)]
         yes: bool,
@@ -292,13 +298,24 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             commands::mv(&mut open.storage(&state, keys)?, &from, &to, consent)
         }
         Command::Check { open, json, data } => {
-            check::check(&mut open.storage(&state, keys)?, json, data)
+            check::check(&mut open.only_looking().storage(&state, keys)?, json, data)
         }
-        Command::Repair { open, yes } => check::repair(&mut open.storage(&state, keys)?, &yes),
+        Command::Repair { open, yes } => {
+            check::repair(&mut open.only_looking().storage(&state, keys)?, &yes)
+        }
         // An alarm is not silenced by whoever sits down at this device.
-        Command::Ignore { open, ids, yes } => {
+        Command::Ignore {
+            open,
+            ids,
+            undo,
+            yes,
+        } => {
             let consent = Consent::of(&open.source, yes);
-            check::ignore(&mut open.storage_by_secret(&state)?, &ids, consent)
+            let mut storage = open.only_looking().storage_by_secret(&state)?;
+            match undo {
+                true => check::stop_ignoring(&mut storage, &ids),
+                false => check::ignore(&mut storage, &ids, consent),
+            }
         }
         Command::State {
             command:

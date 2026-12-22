@@ -62,7 +62,8 @@ pub enum Notice {
     /// So many of the new entries that were being stored together were still
     /// stored, see [`crate::Group`]. There can be more that were not.
     Finished(usize),
-    /// Data of an interrupted change that waits for a decision.
+    /// A change of this device that was interrupted and could not be finished.
+    /// Its sealed data is kept, and nothing reads it.
     Kept(Outcome),
     /// The entry `name` in `dir` is older than one seen under this name before,
     /// which is gone. Usually another device did not know about that one; it
@@ -168,13 +169,26 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         let name = ConfigName::new(config.seq, &config.hash());
         store.put_config(&name, &config.encode())?;
         let state = State::create(local.clone(), DeviceState::of(&config))?;
-        Storage::start(store, local, state, config, me)
+        Storage::start(store, local, state, config, me, true)
     }
 
     /// Opens a storage this device knows. If the state is missing, go on with
     /// [`Storage::offers`].
     pub fn open(disk: D, local: L, id: &[u8; 16], key: &Key) -> Result<Storage<D, L>, Error> {
-        Storage::open_with(disk, local, id, key)
+        Storage::open_with(disk, local, id, key, true)
+    }
+
+    /// As [`Storage::open`], for somebody who only wants to look: changes that
+    /// were interrupted wait. To finish one can overwrite what another device
+    /// has stored since and has arrived only in part. A method that changes
+    /// entries still finishes them first.
+    pub fn open_to_look(
+        disk: D,
+        local: L,
+        id: &[u8; 16],
+        key: &Key,
+    ) -> Result<Storage<D, L>, Error> {
+        Storage::open_with(disk, local, id, key, false)
     }
 
     /// For a member whom nothing but their keys opens the storage for, and
@@ -230,7 +244,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             _ => Error::ConfigDamaged,
         })?;
         config.open(&payload).map_err(|_| Error::ConfigDamaged)?;
-        let storage = Storage::start(store, local, state, config, payload)?;
+        let storage = Storage::start(store, local, state, config, payload, true)?;
         // Something may have arrived in between.
         if storage.fork.is_some() || storage.behind.is_some() {
             return Err(Error::Unsettled);
@@ -244,7 +258,13 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         })
     }
 
-    fn open_with(disk: D, local: L, id: &[u8; 16], key: &Key) -> Result<Storage<D, L>, Error> {
+    fn open_with(
+        disk: D,
+        local: L,
+        id: &[u8; 16],
+        key: &Key,
+        finishing: bool,
+    ) -> Result<Storage<D, L>, Error> {
         let store = Store::new(disk);
         let mut state = State::open(local.clone(), id)?;
         let is_current = |c: &Config| c.hash() == state.device().config_hash;
@@ -272,7 +292,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         // The state vouches for the signer, but the MAC is not a part of the
         // hash it remembers.
         config.open(&me).map_err(|_| Error::ConfigDamaged)?;
-        let mut storage = Storage::start(store, local, state, config, me)?;
+        let mut storage = Storage::start(store, local, state, config, me, finishing)?;
         storage.notices.splice(0..0, notices);
         Ok(storage)
     }
@@ -320,7 +340,15 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
     /// first, see [`Offer::trust`].
     pub fn accept_offer(disk: D, local: L, offer: Offer) -> Result<Storage<D, L>, Error> {
         let state = State::create(local.clone(), DeviceState::of(&offer.config))?;
-        Storage::start(Store::new(disk), local, state, offer.config, offer.me)
+        // What an earlier state has left is not finished by a first look.
+        Storage::start(
+            Store::new(disk),
+            local,
+            state,
+            offer.config,
+            offer.me,
+            false,
+        )
     }
 
     fn start(
@@ -329,6 +357,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         state: State<L>,
         config: Config,
         me: SlotPayload,
+        finishing: bool,
     ) -> Result<Storage<D, L>, Error> {
         let dir = State::<L>::dir(&config.vault_id);
         let journal = format!("{dir}/journal");
@@ -354,7 +383,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         if storage.state.was_cut() {
             storage.notices.push(Notice::StateWasCut);
         }
-        storage.recover()?;
+        storage.recover(finishing)?;
         storage.refresh()?;
         Ok(storage)
     }
@@ -427,11 +456,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.behind.is_some()
     }
 
-    fn recover(&mut self) -> Result<(), Error> {
+    fn recover(&mut self, finishing: bool) -> Result<(), Error> {
         // Earlier ones first: what is set aside now is in both lists.
         let kept = self.changes.kept()?;
         self.notices.extend(kept.into_iter().map(Notice::Kept));
-        if let Err(e) = self.finish_changes() {
+        if !finishing {
+            self.is_unfinished = self.changes.is_unfinished()?;
+        } else if let Err(e) = self.finish_changes() {
             // Reading is still possible.
             self.notices.push(Notice::NotRecovered(e));
         }

@@ -315,6 +315,12 @@ impl EntryMemory {
         self.records.keys().filter_map(|id| self.known_file(id))
     }
 
+    /// The one of them at this place.
+    pub fn known_at(&self, dir_id: &[u8; 16], enc_name_hash: &[u8; 32]) -> Option<Known> {
+        let file_id = self.places.get(&(*dir_id, *enc_name_hash))?;
+        self.known_file(file_id)
+    }
+
     /// The same for one file.
     pub fn known_file(&self, file_id: &[u8; 16]) -> Option<Known> {
         let record = self.records.get(file_id).filter(|r| !r.superseded);

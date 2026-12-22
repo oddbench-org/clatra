@@ -13,7 +13,6 @@ use clatra_core::{
     entry::{EntryFile, EntryKind, EntryMeta, open_entry},
     fingerprint::fingerprint_groups,
     header::verify_header,
-    memory::Alarm,
     names::shorten,
     request::open_request,
 };
@@ -67,6 +66,11 @@ pub(crate) struct Searched {
 
 /// More than this is not kept: the storage decides how many there are.
 const MOST_KEPT: usize = 1 << 12;
+
+/// Said of what would hide it: a human can decide to ignore it, or it is told
+/// as a note.
+pub(crate) const NOT_IN_PLACE: &str = "a file or directory that this device knows, and that \
+                                       belongs here or has this header, is not in its place";
 
 const NOT_SEARCHED: &str = "a signed entry of this directory under a name that is not its own; \
                             its right name was not looked for, because this check has looked \
@@ -289,7 +293,7 @@ pub enum Fix {
     Safe,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Finding {
     pub kind: Kind,
     /// The path by names inside the storage, if they are known.
@@ -327,7 +331,7 @@ impl Finding {
 
 /// The path that the finding should have. With `hash`, only if the header
 /// there is still the one that proved it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct RightName {
     path: String,
     hash: Option<[u8; 32]>,
@@ -430,13 +434,17 @@ struct Scan {
     /// Files that the header of some entry names, also one that is not shown,
     /// with the paths of these headers.
     claimed: BTreeMap<[u8; 16], Vec<String>>,
-    /// Files that are not missing, see [`Storage::vouches`].
+    /// Files that are not missing, see [`Storage::vouch`].
     vouched: BTreeSet<[u8; 16]>,
+    /// Files with a header that would show that, were it in its place or used.
+    misplaced: BTreeMap<[u8; 16], String>,
     /// Directories that were read, with their paths by names.
     listed: BTreeMap<[u8; 16], String>,
-    /// Places of files under which something is that is not shown: directory
-    /// and hash of the encrypted name.
-    refused: BTreeSet<([u8; 16], [u8; 32])>,
+    /// Files this device knows in whose place, or with whose header, something
+    /// is that is refused: the finding about that, by its index, and the file.
+    instead: Vec<(usize, [u8; 16])>,
+    /// Those of them that need no finding of their own.
+    covered: BTreeSet<[u8; 16]>,
     /// Headers that are no entries, such as a copy made by a sync client or
     /// a temporary file, with the file each names. One can be all that is
     /// left of an entry, or be on its way to becoming it.
@@ -467,8 +475,10 @@ impl Scan {
             seen: BTreeSet::new(),
             claimed: BTreeMap::new(),
             vouched: BTreeSet::new(),
+            misplaced: BTreeMap::new(),
             listed: BTreeMap::new(),
-            refused: BTreeSet::new(),
+            instead: Vec::new(),
+            covered: BTreeSet::new(),
             aside: BTreeMap::new(),
             unparsed: 0,
             cased: Vec::new(),
@@ -487,6 +497,9 @@ impl Scan {
         disk_path: String,
         detail: String,
     ) -> &mut Finding {
+        if kind == Kind::Unreadable {
+            self.blind += 1;
+        }
         self.findings.push(Finding {
             kind,
             path,
@@ -563,7 +576,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             // Blocks and headers can be halfway between two versions.
             scan.blind += 1;
             let journal = format!("{}/journal", State::<L>::dir(&self.config.vault_id));
-            let detail = "changes of this device were interrupted and are not finished yet";
+            let detail = "changes of this device were interrupted and are not finished yet. To \
+                          look does not finish them, the next opening for anything else does; \
+                          that is best done when syncing is over";
             scan.add(Kind::Unfinished, None, journal, detail.into());
         }
         let top = self.changes.store().top()?;
@@ -616,8 +631,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     format!("{len} bytes that only {path} names, which is no entry")
                 }
                 None => format!(
-                    "{len} bytes that no entry names: of a file whose header is still on its way, \
-                     or left over"
+                    "{len} bytes that no entry names: of a file whose header is still on its way \
+                     or was taken away, or left over"
                 ),
             };
             let is_certain = scan.blind == 0 && scan.unparsed == 0 && aside.is_none();
@@ -629,14 +644,21 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
         for outcome in self.kept()? {
             let (path, detail) = match outcome {
-                Outcome::Lost { name, path, .. } => {
+                Outcome::Lost { dir_id, name, path } => {
                     let detail = format!(
-                        "a change of this device to {name}.clh that another device overtook; \
-                         this is its only copy"
+                        "a change of this device to {}, which something else has overtaken. It \
+                         was not stored, and no command reads it: if you still have what you \
+                         wrote, store it again. After that nothing needs this file",
+                        layout::entry_path(&dir_id, &name)
                     );
                     (path, detail)
                 }
-                Outcome::Damaged { path } => (path, "a damaged journal of changes".into()),
+                Outcome::Damaged { path } => {
+                    let detail = "a change of this device that was interrupted. Its journal is \
+                                  damaged, so it was not stored, and no command reads it. \
+                                  Nothing needs this file";
+                    (path, detail.into())
+                }
                 Outcome::Applied { .. } => continue,
             };
             scan.add(Kind::Kept, None, path, detail);
@@ -656,17 +678,18 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// whether another device has deleted it cannot be told; only that
     /// deleting takes the content too, if it was not interrupted.
     fn check_missing(&self, scan: &mut Scan) -> Result<(), Error> {
+        for (index, file_id) in std::mem::take(&mut scan.instead) {
+            if !scan.vouched.contains(&file_id) {
+                scan.findings[index].detail += &format!("; {NOT_IN_PLACE}");
+            }
+        }
         let store = self.changes.store();
         let is_certain = scan.blind == 0 && scan.unparsed == 0;
         let mut gone = BTreeMap::<_, (u64, u64)>::new();
         let mut found = Vec::new();
         for known in self.state.memory().known() {
-            let place = (known.parent_dir_id, known.enc_name_hash);
-            if scan.vouched.contains(&known.file_id) {
-                continue;
-            }
-            // What stands at its place now is told as what it is.
-            if scan.refused.contains(&place) {
+            let id = &known.file_id;
+            if scan.vouched.contains(id) || scan.covered.contains(id) {
                 continue;
             }
             let dir = scan.listed.get(&known.parent_dir_id);
@@ -686,11 +709,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                      on another device, or somebody has taken the header away"
                 );
                 if let Some(path) = scan.headers_of(&known.file_id).next() {
-                    let text = format!(
-                        "; {path} names the file, but is older than what this device has seen or \
-                         signed by nobody known here"
-                    );
-                    detail.push_str(&text);
+                    detail += &format!("; {path} names the file, but is not used");
                 }
                 found.push((known, layout::blocks_path(&known.file_id), detail));
                 continue;
@@ -699,15 +718,25 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             if let (Some(id), Some(folder)) = (known.dir_id, folder)
                 && scan.apart.contains(&id)
             {
-                // With entries in it, it is told as a detached one.
-                if scan.empty.contains(&id) {
+                // With entries in it, it is told as a detached one, if nothing
+                // was found that leads to it.
+                if scan.empty.contains(&id) || scan.held.contains(&id) {
                     let detail = format!(
-                        "the empty folder of a directory{of} that this device knows and has not \
+                        "the folder of a directory{of} that this device knows and has not \
                          deleted; its entry is not here. Either is still on its way, the entry \
                          or its deletion on another device, or somebody has taken the entry away"
                     );
                     found.push((known, folder, detail));
                 }
+                continue;
+            }
+            // Deleting begins with the header.
+            if let Some(path) = scan.misplaced.get(&known.file_id) {
+                let detail = format!(
+                    "a header of something{of} that this device knows and has not deleted; it is \
+                     not used here, and the right place is empty or taken"
+                );
+                found.push((known, path.clone(), detail));
                 continue;
             }
             // Below a directory that is gone itself, that one says it all.
@@ -732,9 +761,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             let what: Vec<_> = what.into_iter().flatten().collect();
             let detail = format!(
                 "not here any more, though this device knows it and has not deleted it: {}. It \
-                 looks like this after another device has deleted something, and also if the \
-                 folder is not given whole. If nobody has deleted anything, look into the history \
-                 of the sync service",
+                 looks like this after another device has deleted something, and just so if \
+                 somebody keeps it from this device. If nobody has deleted anything, look into \
+                 the history of the sync service",
                 what.join(" and ")
             );
             let path = match &*scan.listed[&dir_id] {
@@ -772,10 +801,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         detail: String,
         ignorable: Option<Ignorable>,
     ) -> &'a mut Finding {
-        if ignorable.as_ref().is_some_and(|i| self.state.is_ignored(i)) {
-            let detail = format!("{detail}; you have chosen to ignore this, and it is not used");
-            return scan.add(Kind::Ignored, path, disk_path, detail);
-        }
+        let (kind, detail) = match &ignorable {
+            Some(what) if self.state.is_ignored(what) => {
+                let text = "you have chosen to ignore this, and it is not used";
+                (Kind::Ignored, format!("{detail}; {text}"))
+            }
+            _ => (kind, detail),
+        };
         let finding = scan.add(kind, path, disk_path, detail);
         finding.ignorable = ignorable;
         finding
@@ -810,11 +842,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
             // A header under another name still names its blocks.
             let named = self.entry_at(&path);
-            if named.as_ref().is_some_and(|entry| self.vouches(entry)) {
-                scan.vouched.extend(named.iter().map(|e| e.header.file_id));
+            let is_nameless = layout::is_renaming(name) && layout::renamed_path(&path).is_none();
+            if let Some(entry) = &named {
+                // What is told as a note only shows nothing.
+                self.vouch(scan, entry, &path, !is_aside(&path) && !is_nameless);
             }
             let named = named.map(|entry| entry.header.file_id);
-            if layout::is_renaming(name) && layout::renamed_path(&path).is_none() {
+            if is_nameless {
                 // The place it would belong to may be in another case itself.
                 let detail = "ends like a file on its way to its name, but there is no such name";
                 scan.add(Kind::Foreign, None, path, detail.into());
@@ -1246,7 +1280,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let folder = layout::directory_path(dir.id());
         let listing = match self.list(dir) {
             Err(Error::Io(e)) => {
-                scan.blind += 1;
                 scan.add(Kind::Unreadable, Some(path.into()), folder, e.to_string());
                 return Ok(());
             }
@@ -1258,22 +1291,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             let disk_path = layout::entry_path(dir.id(), &item.disk_name);
             let file_id = item.entry.header.file_id;
             scan.claim(file_id, &disk_path);
-            // The listing has asked for more than [`Storage::vouches`] does:
-            // a member has signed it, and it is what this device knows of the
-            // file or newer. Anything else is among the problems.
+            // The listing has asked for more than [`Storage::vouch`] does.
             scan.vouched.insert(file_id);
         }
         let is_here = |problem: &Problem| !matches!(problem.why, Why::NotHere);
         if listing.problems.iter().all(is_here) {
             scan.listed.insert(*dir.id(), path.into());
-        }
-        for problem in &listing.problems {
-            // A short name is the hash of the whole one.
-            let whole = BASE64URL_NOPAD.decode(problem.disk_name.as_bytes());
-            let whole = whole.ok().and_then(|hash| hash.try_into().ok());
-            let hashes = [Some(Sha256::digest(&problem.disk_name).into()), whole];
-            let places = hashes.into_iter().flatten().map(|hash| (*dir.id(), hash));
-            scan.refused.extend(places);
         }
         for problem in listing.problems {
             let named = problem.name.as_deref().map(|name| join(path, name));
@@ -1317,9 +1340,14 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 continue;
             }
             let is_signed = !matches!(problem.why, Why::Invalid(_) | Why::Io(_));
+            let is_unseen = matches!(problem.why, Why::FormerMember { is_known: false });
+            if matches!(problem.why, Why::NewerConfig) {
+                scan.blind += 1;
+            }
             let ignorable = self.ignorable(dir, &problem);
             let mut detail = detail;
-            let behind = self.look_behind(scan, dir, &problem.disk_name, is_signed);
+            let shows = is_signed && !is_unseen;
+            let behind = self.look_behind(scan, dir, &problem.disk_name, is_signed, shows);
             match behind {
                 Behind::Plain | Behind::Signed => {}
                 Behind::Folder(dir_id) => {
@@ -1332,10 +1360,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     detail.push_str("; it may be a directory");
                 }
             }
-            if matches!(problem.why, Why::Alarm(Alarm::Leftover)) {
-                // That its newer entry is gone is what the alarm says.
-                let entry = self.entry_at(&disk_path);
-                scan.vouched.extend(entry.map(|e| e.header.file_id));
+            let known = self.known_instead(scan, dir, &problem);
+            if !problem.is_ignored {
+                scan.covered.extend(&known);
+            }
+            if ignorable.is_some() || matches!(problem.why, Why::NewerConfig) {
+                let index = scan.findings.len();
+                scan.instead.extend(known.into_iter().map(|id| (index, id)));
             }
             self.tell_refused(scan, kind, named, disk_path, detail, ignorable);
         }
@@ -1346,7 +1377,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 EntryKind::Directory => match self.enter(dir, &item) {
                     Ok(inner) => dirs.push((inner, item_path)),
                     Err(e) => {
-                        scan.blind += 1;
                         scan.add(Kind::Unreadable, Some(item_path), disk_path, e.to_string());
                     }
                 },
@@ -1380,7 +1410,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     .is_note = true;
             }
             Beside::Version(version) if version.stem.as_deref().is_some_and(is_made_of) => {
-                self.claim_entry(scan, &version.entry, disk_path);
+                self.claim_entry(scan, &version.entry, disk_path, true);
                 self.tell_version(scan, disk_path.into(), &version);
             }
             _ => return false,
@@ -1388,20 +1418,58 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         true
     }
 
-    /// Takes down that there is a header at `path` which names its file, and
-    /// whether that shows that the file is not missing.
-    fn claim_entry(&self, scan: &mut Scan, entry: &EntryFile, path: &str) {
+    /// Takes down that there is a header at `path` which names its file, see
+    /// also [`Storage::vouch`].
+    fn claim_entry(&self, scan: &mut Scan, entry: &EntryFile, path: &str, shows: bool) {
         scan.claim(entry.header.file_id, path);
-        if self.vouches(entry) {
-            scan.vouched.insert(entry.header.file_id);
+        self.vouch(scan, entry, path, shows);
+    }
+
+    /// The same for the bytes of a header under a name that is not its own.
+    fn claim_header(&self, scan: &mut Scan, bytes: &[u8], path: &str) {
+        if let Ok(entry) = EntryFile::decode(bytes) {
+            self.claim_entry(scan, &entry, path, true);
         }
     }
 
-    /// The same for the bytes of a header.
-    fn claim_header(&self, scan: &mut Scan, bytes: &[u8], path: &str) {
-        if let Ok(entry) = EntryFile::decode(bytes) {
-            self.claim_entry(scan, &entry, path);
+    /// Takes down that the file of this header is not missing, if somebody
+    /// known here has signed it for this directory and it is not older than
+    /// what this device has seen. Anybody can put a header there that names
+    /// the file. `shows` if there is a finding about the header itself that is
+    /// no note and that nobody can ignore, or if nothing is wrong with it.
+    fn vouch(&self, scan: &mut Scan, entry: &EntryFile, path: &str, shows: bool) {
+        let h = &entry.header;
+        if self.is_current(entry) {
+            match shows && layout::id_of(path) == Some(h.parent_dir_id) {
+                true => drop(scan.vouched.insert(h.file_id)),
+                false => drop(scan.misplaced.insert(h.file_id, path.into())),
+            }
         }
+    }
+
+    /// The files this device knows that a refused entry stands for: the one
+    /// that belongs at its place, and the one that its header names. An alarm
+    /// about a file in its own place says all there is to say about it.
+    fn known_instead(&self, scan: &mut Scan, dir: &Dir, problem: &Problem) -> BTreeSet<[u8; 16]> {
+        let memory = self.state.memory();
+        // A short name is the hash of the whole one.
+        let whole = BASE64URL_NOPAD.decode(problem.disk_name.as_bytes());
+        let whole = whole.ok().and_then(|hash| hash.try_into().ok());
+        let hashes = [Some(Sha256::digest(&problem.disk_name).into()), whole];
+        let here = hashes.iter().flatten();
+        let here = here.filter_map(|hash| memory.known_at(dir.id(), hash));
+        let mut known: BTreeSet<_> = here.map(|known| known.file_id).collect();
+        let path = layout::entry_path(dir.id(), &problem.disk_name);
+        if let Some(entry) = self.entry_at(&path) {
+            let file_id = entry.header.file_id;
+            let is_alarm = matches!(problem.why, Why::Alarm(_));
+            if is_alarm && known.contains(&file_id) {
+                scan.vouched.insert(file_id);
+            } else if is_alarm || self.is_current(&entry) {
+                known.extend(memory.known_file(&file_id).map(|known| known.file_id));
+            }
+        }
+        known
     }
 
     /// An entry that does not open under the name it was found: whether it is
@@ -1476,8 +1544,15 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     /// Looks into an entry that is not shown: which file it claims, and which
     /// folder is behind it. `is_signed` if a member is known to have written
-    /// its header.
-    fn look_behind(&self, scan: &mut Scan, dir: &Dir, disk_name: &str, is_signed: bool) -> Behind {
+    /// its header; for `shows` see [`Storage::vouch`].
+    fn look_behind(
+        &self,
+        scan: &mut Scan,
+        dir: &Dir,
+        disk_name: &str,
+        is_signed: bool,
+        shows: bool,
+    ) -> Behind {
         let store = self.changes.store();
         let Ok(bytes) = store.read_entry(dir.id(), disk_name) else {
             return Behind::Unknown;
@@ -1487,7 +1562,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         };
         // Also if it is forged: blocks that something names are not left over.
         let path = layout::entry_path(dir.id(), disk_name);
-        self.claim_entry(scan, &entry, &path);
+        self.claim_entry(scan, &entry, &path, shows);
         match self.open_any(dir, disk_name, &bytes) {
             Some((_, EntryMeta::Directory { dir_id, .. })) => Behind::Folder(dir_id),
             Some(_) => Behind::Plain,
@@ -1597,7 +1672,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             let dir = Dir { ids: vec![*id] };
             let found = match store.entries(id) {
                 Err(e) => {
-                    scan.blind += 1;
                     let folder = layout::directory_path(id);
                     scan.add(Kind::Unreadable, None, folder, e.to_string());
                     continue;
@@ -1618,7 +1692,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 };
                 // Blocks it names must not look unused, whatever it is.
                 let path = layout::entry_path(id, disk_name);
-                self.claim_entry(scan, &entry, &path);
+                self.claim_entry(scan, &entry, &path, true);
                 match self.open_any(&dir, disk_name, &bytes) {
                     Some((name, EntryMeta::Directory { dir_id, .. })) => {
                         if apart.contains(&dir_id) {
@@ -1719,8 +1793,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// the finding is no longer as it was shown.
     pub fn repair(&mut self, finding: &Finding) -> Result<(), Error> {
         let Some(RightName { path, hash }) = &finding.right_name else {
-            let e = io::Error::new(ErrorKind::InvalidInput, "nothing can be repaired here");
-            return Err(e.into());
+            return Err(invalid_input("nothing can be repaired here"));
         };
         let store = self.changes.store();
         let found = &finding.disk_path;
@@ -1739,15 +1812,29 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     ///
     /// It holds for exactly this version at this place, and until something
     /// that is in order has been seen there. `InvalidInput` if the finding has
-    /// no [`Finding::id`].
+    /// no [`Finding::id`] or is ignored already.
     pub fn ignore(&mut self, finding: &Finding) -> Result<(), Error> {
-        let Some(ignorable) = &finding.ignorable else {
-            let e = io::Error::new(ErrorKind::InvalidInput, "this is nothing to ignore");
-            return Err(e.into());
-        };
-        self.state.ignore(ignorable);
+        match &finding.ignorable {
+            Some(what) if finding.kind != Kind::Ignored => self.state.ignore(what),
+            _ => return Err(invalid_input("this is nothing to ignore")),
+        }
         Ok(self.state.save()?)
     }
+
+    /// Takes [`Storage::ignore`] back, also for whatever else was ignored at
+    /// the same place. `InvalidInput` if the finding is not
+    /// [`Kind::Ignored`].
+    pub fn stop_ignoring(&mut self, finding: &Finding) -> Result<(), Error> {
+        match &finding.ignorable {
+            Some(what) if finding.kind == Kind::Ignored => self.state.stop_ignoring(what),
+            _ => return Err(invalid_input("this is not ignored")),
+        }
+        Ok(self.state.save()?)
+    }
+}
+
+fn invalid_input(why: &str) -> Error {
+    io::Error::new(ErrorKind::InvalidInput, why).into()
 }
 
 /// A check in progress. However it ends, also in a panic, the device state
@@ -1776,6 +1863,7 @@ impl<D: Disk, L: Disk> Drop for Trial<'_, D, L> {
 
 #[cfg(test)]
 mod tests {
+    use clatra_core::memory::Alarm;
     use clatra_storage::testing::TestDisk;
 
     use super::*;
@@ -1931,7 +2019,8 @@ mod tests {
         store.remove_entry(root.id(), entry.disk_name()).unwrap();
         put_dir_with_id(&s, &root, "z", *dir.id());
         let report = s.check(false).unwrap();
-        assert_eq!(kinds(&report), [Kind::Alarm]);
+        // The one it had is gone.
+        assert_eq!(kinds(&report), [Kind::Alarm, Kind::HeaderMissing]);
         let expected = format!(
             "{}; a directory is behind it",
             Error::Alarm(Alarm::Conflict)
@@ -2456,6 +2545,30 @@ mod tests {
         let found: Vec<_> = found.filter(|f| f.kind == Kind::Unreadable).collect();
         assert!(!found.is_empty(), "{report:?}");
         assert!(found.iter().all(|f| f.path.as_deref() == Some("bad")));
+        assert!(!report.is_complete);
+    }
+
+    /// Whatever it is that cannot be read, the check is not a clean one.
+    #[test]
+    fn failing_read_is_never_a_clean_check() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let dir = mkdir(&mut s, &root, "dir");
+        save(&mut s, &dir, "file", &[3; 70_000]);
+        for read_data in [false, true] {
+            for count in 0.. {
+                world.disk.fail_read_after(count);
+                let report = s.check(read_data);
+                if world.disk.resume() {
+                    assert!(count > 3);
+                    break;
+                }
+                let is_clean =
+                    report.is_ok_and(|r| r.is_complete && r.findings.iter().all(|f| f.is_note));
+                assert!(!is_clean, "read {count}, {read_data}");
+            }
+        }
     }
 
     #[test]

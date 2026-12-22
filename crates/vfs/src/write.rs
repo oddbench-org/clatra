@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Content, Dir, Error, Item, Storage,
-    read::{fetch, mismatch},
+    read::{fetch, mismatch, unusable},
 };
 
 /// A file being changed. The changes are in memory until
@@ -446,7 +446,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             version: 0,
             item: None,
         };
-        let Some(found) = self.find(dir, &spot.disk_name)? else {
+        let found = self.find(dir, &spot.disk_name).map_err(unusable)?;
+        let Some(found) = found else {
             return Ok(spot);
         };
         spot.hash = Some(found.3);

@@ -73,9 +73,34 @@ pub struct Opening {
     /// password.
     #[arg(long)]
     pub no_remembered: bool,
+    /// See [`Opening::only_looking`].
+    #[arg(skip)]
+    is_only_looking: bool,
 }
 
 impl Opening {
+    /// For a command that says what is there: what was interrupted is not
+    /// finished first, see [`Storage::open_to_look`].
+    pub fn only_looking(self) -> Opening {
+        Opening {
+            is_only_looking: true,
+            ..self
+        }
+    }
+
+    fn open_known(
+        &self,
+        state: &Path,
+        id: &[u8; 16],
+        key: &Key,
+    ) -> Result<Open, clatra_vfs::Error> {
+        let (disk, local) = (RealDisk::new(&self.storage), RealDisk::new(state));
+        match self.is_only_looking {
+            true => Storage::open_to_look(disk, local, id, key),
+            false => Storage::open(disk, local, id, key),
+        }
+    }
+
     /// With a remembered identity if there is one, see [`keys`].
     pub fn storage(&self, state: &Path, keys: &dyn KeyStore) -> Result<Open, Failure> {
         self.open(state, Some(keys), false).map(Opened::usual)
@@ -178,7 +203,7 @@ impl Opening {
         let disk = RealDisk::new(&self.storage);
         let local = RealDisk::new(state);
         let mut storage = match known.as_slice() {
-            [id] => match Storage::open(disk, local, id, &key) {
+            [id] => match self.open_known(state, id, &key) {
                 // Only after `state reset`, where a human agreed to go on
                 // without what this device had seen. A state that is gone
                 // for any other reason stays an error.
@@ -225,7 +250,7 @@ impl Opening {
                      another one here."
                 );
                 let id = choose(&known.iter().copied().collect())?;
-                Storage::open(disk, local, &id, &key)?
+                self.open_known(state, &id, &key)?
             }
         };
         place::bind(state, &self.storage, &storage.config().vault_id)?;
@@ -269,8 +294,7 @@ impl Opening {
                 return Ok(None);
             }
         };
-        let disk = RealDisk::new(&self.storage);
-        match Storage::open(disk, RealDisk::new(state), id, &Key::Identity(&identity)) {
+        match self.open_known(state, id, &Key::Identity(&identity)) {
             Ok(storage) => Ok(Some(storage)),
             Err(clatra_vfs::Error::WrongKey | clatra_vfs::Error::Revoked) => {
                 eprintln!(
@@ -588,7 +612,10 @@ fn describe(config: &Config, notice: &Notice) -> String {
             "an import was interrupted; {count} of its last files and directories were stored \
              now. Run the same import again to have the rest"
         ),
-        Notice::Kept(outcome) => format!("waits for a decision: {}", outcome_text(outcome)),
+        Notice::Kept(outcome) => {
+            let text = outcome_text(outcome);
+            format!("a change of this device was not stored: {text}; `clatra check` says more")
+        }
         Notice::Reused { name, .. } => format!(
             "warning: '{}' is older than an entry seen under this name before. \
              Usually another device did not know about that one; it can also be an old file put back.",

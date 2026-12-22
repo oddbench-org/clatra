@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     disk::{Disk, NodeKind, none_failed_since},
+    group::LIST_EXT,
     layout::is_name,
 };
 
@@ -243,6 +244,19 @@ impl<L: Disk> Journal<L> {
         }
         found.sort();
         Ok(found)
+    }
+
+    /// Whether something waits to be finished: a sealed journal, or the list
+    /// of a group. One that is empty was done.
+    pub fn has_work(&self) -> io::Result<bool> {
+        for (name, kind) in self.disk.list(&self.dir)? {
+            let is_work = name.ends_with(SEALED_EXT) || name.ends_with(LIST_EXT);
+            let path = format!("{}/{name}", self.dir);
+            if kind == NodeKind::File && is_work && self.disk.len(&path)? > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Paths of the journals set aside.

@@ -111,10 +111,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         is_signed.then_some(signer)
     }
 
-    /// Whether this header shows that its file is not missing: somebody known
-    /// here has signed it, and it is not older than what this device has
-    /// seen. Anybody can put a header there that names the file.
-    pub(crate) fn vouches(&self, entry: &EntryFile) -> bool {
+    /// Whether somebody known here has signed this header, and it is not older
+    /// than what this device has seen of its file.
+    pub(crate) fn is_current(&self, entry: &EntryFile) -> bool {
         let known = self.state.memory().known_file(&entry.header.file_id);
         known.is_none_or(|known| entry.header.version >= known.version)
             && self.signer_of(entry).is_some()

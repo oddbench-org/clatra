@@ -111,6 +111,11 @@ impl From<Error> for Failure {
                 "{error}: what is there contradicts what this device has seen, and is not \
                  used. `clatra alarm show PATH` says what is known and how to go on"
             ),
+            Error::Unusable(_) => format!(
+                "what is under this name is damaged, forged or not by a member known here \
+                 ({error}). It is neither used nor replaced, so the name stays taken: use \
+                 another name for something new. `clatra check` says more"
+            ),
             Error::TooManySlots => {
                 format!("{error}: somebody may have added them to keep this device busy")
             }
