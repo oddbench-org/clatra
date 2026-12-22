@@ -4,6 +4,7 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +86,15 @@ pub trait Disk {
         Ok(false)
     }
 
+    /// How many full flushes have failed so far, through this or any other
+    /// disk of the same drive. Such a failure can take with it what was only
+    /// pushed, and the next flush does not tell. So whoever pushes asks
+    /// before and after: the one that failed may have been told to somebody
+    /// else, or to nobody. A disk that can push has to count.
+    fn failed_flushes(&self) -> usize {
+        0
+    }
+
     /// Locks a file made for this, against other programs and this one;
     /// `WouldBlock` if it is locked already. The end of the program frees it,
     /// the file itself stays.
@@ -142,6 +152,9 @@ impl<D: Disk + ?Sized> Disk for &D {
     }
     fn can_push(&self) -> io::Result<bool> {
         (**self).can_push()
+    }
+    fn failed_flushes(&self) -> usize {
+        (**self).failed_flushes()
     }
     fn lock(&self, path: &str) -> io::Result<Lock> {
         (**self).lock(path)
@@ -221,7 +234,7 @@ impl RealDisk {
     fn hand_over(&self, file: &File) -> io::Result<()> {
         match self.is_flushed_with_root(file)? {
             true => Ok(rustix::io::retry_on_intr(|| rustix::fs::fsync(file))?),
-            false => file.sync_all(),
+            false => flush(file),
         }
     }
 
@@ -246,6 +259,17 @@ impl RealDisk {
             Ok(_) => Err(ErrorKind::AlreadyExists.into()),
         }
     }
+}
+
+/// Of this program. Which drive it was is not worth knowing: then nothing
+/// that waits for a flush is trusted.
+static FAILED_FLUSHES: AtomicUsize = AtomicUsize::new(0);
+
+/// Every full flush goes through here.
+fn flush(file: &File) -> io::Result<()> {
+    file.sync_all().inspect_err(|_| {
+        FAILED_FLUSHES.fetch_add(1, Ordering::SeqCst);
+    })
 }
 
 /// `Unsupported` on exFAT and FAT32, among others.
@@ -333,7 +357,7 @@ impl Disk for RealDisk {
             // `sync_dir` can do nothing there. Flushing the file also flushes
             // the journal of the file system with the new name. A folder
             // cannot be opened for that.
-            OpenOptions::new().write(true).open(to)?.sync_all()?;
+            flush(&OpenOptions::new().write(true).open(to)?)?;
         }
         Ok(())
     }
@@ -353,7 +377,7 @@ impl Disk for RealDisk {
 
     fn sync(&self, path: &str) -> io::Result<()> {
         // Windows flushes only a file opened for writing.
-        self.writer(path)?.sync_all()
+        flush(&self.writer(path)?)
     }
 
     fn sync_dir(&self, path: &str) -> io::Result<()> {
@@ -361,7 +385,7 @@ impl Disk for RealDisk {
         // Windows cannot flush a directory, see `rename`. A new or removed name
         // may be lost there, but not out of order.
         if cfg!(unix) {
-            File::open(full)?.sync_all()?;
+            flush(&File::open(full)?)?;
         }
         Ok(())
     }
@@ -379,6 +403,10 @@ impl Disk for RealDisk {
     #[cfg(target_vendor = "apple")]
     fn can_push(&self) -> io::Result<bool> {
         is_apfs(&File::open(&self.root)?)
+    }
+
+    fn failed_flushes(&self) -> usize {
+        FAILED_FLUSHES.load(Ordering::SeqCst)
     }
 
     fn lock(&self, path: &str) -> io::Result<Lock> {
@@ -504,6 +532,28 @@ mod tests {
             io::Error::from(rustix::io::Errno::NOTSUP).kind(),
             ErrorKind::Unsupported
         );
+    }
+
+    /// `/dev/null` cannot be flushed. The count goes for all disks: they can
+    /// lie on one drive.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn failed_flushes_are_counted() {
+        let dir = TempDir::new();
+        let (disk, devices) = (RealDisk::new(dir.path()), RealDisk::new("/dev"));
+        let before = disk.failed_flushes();
+        disk.create("f", b"1").unwrap();
+        disk.sync("f").unwrap();
+        disk.sync_dir("").unwrap();
+        disk.push("f").unwrap();
+        // There is nothing to flush here.
+        disk.sync("missing").unwrap_err();
+        disk.push_dir("missing").unwrap_err();
+        assert_eq!(disk.failed_flushes(), before);
+        devices.sync_dir("null").unwrap_err();
+        assert_eq!(disk.failed_flushes(), before + 1);
+        devices.push_dir("null").unwrap_err();
+        assert_eq!(disk.failed_flushes(), before + 2);
     }
 
     /// Every Mac has this second volume of APFS, and `/dev` is a file system

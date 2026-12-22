@@ -514,6 +514,59 @@ mod tests {
         interrupt(true, false);
     }
 
+    /// The storage and the state lie on one drive. A flush of the state that
+    /// fails is made good for the state, but not for what the group has
+    /// written before.
+    #[test]
+    fn one_failed_step_makes_no_false_report() {
+        for is_local in [false, true] {
+            let mut failed = 0;
+            for step in 0..LIMIT {
+                let world = World::with_push();
+                let mut s = world.create();
+                let root = s.root();
+                s.create_dir(&root, "there", 1).unwrap();
+                world.disk.settle();
+                world.local.settle();
+                let broken = if is_local { &world.local } else { &world.disk };
+                s.hold_saves();
+                broken.fail_after(step, Fault::Once);
+                let mut group = Group::default();
+                let mut reported = Vec::new();
+                for name in ["a", "b", "there", "c"] {
+                    // As an import looks at a directory that is there.
+                    if name == "there" {
+                        let _ = s.get(&root, name);
+                        continue;
+                    }
+                    if let Ok(true) = s.add_file(&mut group, &root, name, b"1", 1, name) {
+                        reported.push(name);
+                    }
+                }
+                for not_stored in s.store_group(group) {
+                    failed += 1;
+                    reported.retain(|name| !not_stored.entries.contains(name));
+                }
+                drop(s);
+                let is_over = broken.resume();
+                for seed in 0..12 {
+                    world.disk.restart(seed);
+                    world.local.restart(seed);
+                    let found = all(&mut world.open());
+                    for name in &reported {
+                        let at = format!("local {is_local}, step {step}, seed {seed}");
+                        assert_eq!(found.get(*name).map(String::as_str), Some("1"), "{at}");
+                    }
+                }
+                if is_over {
+                    assert!(failed > 0 && reported.len() == 3);
+                    break;
+                }
+                assert!(step + 1 < LIMIT, "it never ends");
+            }
+        }
+    }
+
     #[test]
     fn what_is_there_is_not_put_in_a_group() {
         let world = World::with_push();

@@ -50,6 +50,8 @@ const MAX_LIST_LEN: u64 = 16 << 20;
 #[must_use]
 pub struct Group {
     members: Vec<Member>,
+    /// [`Disk::failed_flushes`] before anything of it was pushed.
+    failed_before: usize,
 }
 
 impl Group {
@@ -248,7 +250,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
             file_id: place.file_id,
             sealed_len,
         };
-        let claim = self.claim_free(place)?;
+        let claim = self.claim_free(group, place)?;
         if self.stored_len(&blocks).map_err(Error::Io)? > 0 {
             return Err(Error::ExtraBlocks.into());
         }
@@ -288,14 +290,17 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         dir_id: &[u8; 16],
         header: Vec<u8>,
     ) -> Result<(), Error> {
-        let claim = self.claim_free(place)?;
+        let claim = self.claim_free(group, place)?;
         // The folder is the last thing it makes.
         self.store.create_directory_with(dir_id, Names::Later)?;
         group.add(place, Content::Folder(*dir_id), header, claim);
         Ok(())
     }
 
-    fn claim_free(&self, place: &Place<'_>) -> Result<Claim, Error> {
+    fn claim_free(&self, group: &mut Group, place: &Place<'_>) -> Result<Claim, Error> {
+        if group.is_empty() {
+            group.failed_before = self.store.disk().failed_flushes();
+        }
         if place.current.is_some() {
             return Err(Error::Changed);
         }
@@ -319,15 +324,15 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         group: Group,
         reserve: impl FnOnce() -> Result<(), E>,
     ) -> Result<Vec<Result<(), Error>>, E> {
-        let members = group.members;
-        if members.is_empty() {
+        if group.is_empty() {
             return Ok(Vec::new());
         }
+        let members = &group.members;
         let stored = reserve().and_then(|()| {
-            let (mut results, list) = self.prepare(&members)?;
+            let (mut results, list) = self.prepare(&group)?;
             let items: Vec<_> = members.iter().map(|m| &m.item).collect();
             if let Err(e) = self.give_names(&items, &mut results) {
-                self.store_again(&members, &mut results, &e);
+                self.store_again(members, &mut results, &e);
             }
             // It does no harm if this fails or comes back after a power loss.
             let _ = self.journal.disk.remove_file(&list);
@@ -346,8 +351,8 @@ impl<D: Disk, L: Disk> Changes<D, L> {
 
     /// Everything between the versions and the names. An error of one entry
     /// is in its result; the other thing returned is the path of the list.
-    fn prepare(&self, members: &[Member]) -> Result<(Vec<Result<bool, Error>>, String), Error> {
-        let disk = self.store.disk();
+    fn prepare(&self, group: &Group) -> Result<(Vec<Result<bool, Error>>, String), Error> {
+        let (members, disk) = (&group.members, self.store.disk());
         let write = |member: &Member| {
             let aside = member.item.aside();
             disk.create(&aside, &member.header)?;
@@ -367,7 +372,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
                 }
             }
         }
-        self.store.sync_pushed()?;
+        self.sync_pushed(group.failed_before)?;
         let items: Vec<_> = members.iter().map(|m| &m.item).collect();
         for_ready(&items, &mut results, |_| Ok(false));
         // Not earlier: what is in the list is taken for whole and flushed.
@@ -392,12 +397,26 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     /// Gives their names to those that have not failed, and flushes them. The
     /// results tell whether it was done now and not before.
     fn give_names(&self, items: &[&Item], results: &mut [Result<bool, Error>]) -> io::Result<()> {
+        let failed_before = self.store.disk().failed_flushes();
         for_ready(items, results, |item| self.give_name(item));
         let named = items.iter().zip(results).filter(|(_, r)| r.is_ok());
         for dir in BTreeSet::from_iter(named.map(|(item, _)| item.dir())) {
             self.store.disk().push_dir(&dir)?;
         }
-        self.store.sync_pushed()
+        self.sync_pushed(failed_before)
+    }
+
+    /// Makes sure of everything that was pushed to the storage since
+    /// [`Disk::failed_flushes`] was `failed_before`. If it is more now, some
+    /// of that can be lost although this flush succeeds.
+    fn sync_pushed(&self, failed_before: usize) -> io::Result<()> {
+        self.store.sync_pushed()?;
+        if self.store.disk().failed_flushes() != failed_before {
+            return Err(io::Error::other(
+                "the drive failed to store something meanwhile, so this may be lost too",
+            ));
+        }
+        Ok(())
     }
 
     fn give_name(&self, item: &Item) -> Result<bool, Error> {
@@ -727,7 +746,7 @@ mod tests {
                 e.add(&c, &mut group).unwrap();
             }
             self.reserve().unwrap();
-            c.prepare(&group.members).unwrap().1
+            c.prepare(&group).unwrap().1
         }
 
         /// Whatever the list says, no content goes away.
@@ -1060,7 +1079,7 @@ mod tests {
                 e.add(&c, &mut group).unwrap();
             }
             world.disk.fail_after(step, Fault::Once);
-            let prepared = c.prepare(&group.members);
+            let prepared = c.prepare(&group);
             if world.disk.resume() {
                 assert!(partly > 0);
                 return;
@@ -1414,9 +1433,54 @@ mod tests {
         fn can_push(&self) -> io::Result<bool> {
             self.disk.can_push()
         }
+        fn failed_flushes(&self) -> usize {
+            self.disk.failed_flushes()
+        }
         fn lock(&self, path: &str) -> io::Result<Lock> {
             self.disk.lock(path)
         }
+    }
+
+    /// Something else on the drive is flushed in between, that fails, and
+    /// nobody tells the group.
+    #[test]
+    fn hidden_failure_of_another_flush_makes_no_false_report() {
+        for step in 0..LIMIT {
+            let world = World::new();
+            let meddler = Meddler {
+                disk: &world.disk,
+                left: Cell::new(Some(step)),
+                act: RefCell::new(Box::new(|_| {
+                    world.local.fail_after(0, Fault::Once);
+                    world.local.sync_dir("").unwrap_err();
+                })),
+            };
+            let c = Changes::new(Store::new(&meddler), &world.local, JOURNAL);
+            let reported = store_all(&c, || world.reserve());
+            let is_over = meddler.left.get().is_some();
+            for seed in 0..SEEDS {
+                world.disk.restart(seed);
+                world.local.restart(seed);
+                world.recover().unwrap();
+                world.check(&reported, false, &format!("step {step}, seed {seed}"));
+            }
+            if is_over {
+                assert!(step > 30 && reported == ALL);
+                return;
+            }
+        }
+        panic!("it never ends");
+    }
+
+    #[test]
+    fn failure_before_a_group_is_none_of_its_business() {
+        let world = World::new();
+        world.local.fail_after(0, Fault::Once);
+        world.local.sync_dir("").unwrap_err();
+        world.disk.fail_after(0, Fault::Once);
+        world.disk.sync_dir("").unwrap_err();
+        assert_eq!(world.store(), ALL);
+        world.check(&ALL, true, "stored");
     }
 
     /// A header has its name for a moment before the last flush, and that can

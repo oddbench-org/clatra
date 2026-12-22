@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -44,8 +44,11 @@ struct State {
     fault: Option<(usize, Fault)>,
     /// Reads left until one fails.
     read_fault: Option<usize>,
-    /// Shared by the disks of one device.
+    /// Shared by the disks of one device, as is the next one.
     is_off: Arc<AtomicBool>,
+    failed_flushes: Arc<AtomicUsize>,
+    /// How many of these this disk has suffered from.
+    seen_failures: usize,
     /// Held as long as the [`Lock`] with the other end exists.
     locks: BTreeMap<String, Weak<()>>,
     /// Names that differ only in the case of ASCII letters are the same, as
@@ -122,6 +125,8 @@ impl TestDisk {
             fault: None,
             read_fault: None,
             is_off: Arc::default(),
+            failed_flushes: Arc::default(),
+            seen_failures: 0,
             locks: BTreeMap::new(),
             ignores_case: false,
             syncs: 0,
@@ -138,11 +143,18 @@ impl TestDisk {
         disk
     }
 
-    /// Another disk of the same device: a power loss stops both.
+    /// Another disk of the same device: a power loss stops both. A flush that
+    /// fails takes with it what was pushed to either of them. One that
+    /// succeeds makes sure of nothing in the other: that could as well lie on
+    /// a device of its own.
     pub fn beside(&self) -> TestDisk {
-        let disk = TestDisk::new();
-        disk.state().can_push = self.state().can_push;
-        disk.state().is_off = Arc::clone(&self.state().is_off);
+        let (disk, ours) = (TestDisk::new(), self.state());
+        let mut state = disk.state();
+        state.can_push = ours.can_push;
+        state.is_off = Arc::clone(&ours.is_off);
+        state.failed_flushes = Arc::clone(&ours.failed_flushes);
+        state.seen_failures = ours.seen_failures;
+        drop(state);
         disk
     }
 
@@ -203,7 +215,13 @@ impl TestDisk {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0.lock().expect("no test panics while holding it")
+        let mut state = self.0.lock().expect("no test panics while holding it");
+        let failures = state.failed_flushes.load(Ordering::Relaxed);
+        if failures != state.seen_failures {
+            state.seen_failures = failures;
+            state.nodes.iter_mut().for_each(Node::drop_pushed);
+        }
+        state
     }
 
     fn powered(&self) -> io::Result<MutexGuard<'_, State>> {
@@ -283,8 +301,8 @@ impl TestDisk {
         let (mut state, is_broken) = self.changing()?;
         let index = find(&state, path)?;
         if is_broken {
-            // Nobody knows what became of the rest either.
-            state.nodes.iter_mut().for_each(Node::drop_pushed);
+            // Nobody knows what became of the rest of the device either.
+            state.failed_flushes.fetch_add(1, Ordering::Relaxed);
             state.nodes[index].drop_writes();
         } else {
             state.nodes.iter_mut().for_each(Node::flush_pushed);
@@ -712,6 +730,10 @@ impl Disk for TestDisk {
     fn can_push(&self) -> io::Result<bool> {
         Ok(self.state().can_push)
     }
+
+    fn failed_flushes(&self) -> usize {
+        self.state().seen_failures
+    }
 }
 
 #[cfg(test)]
@@ -759,6 +781,29 @@ mod tests {
             disk.sync("flushed").unwrap();
         });
         assert_eq!(pushed, 0);
+    }
+
+    #[test]
+    fn flush_beside_can_only_do_harm() {
+        let [flushed, pushed, _] = left(|disk| disk.beside().sync_dir("").unwrap());
+        assert!(flushed == 64 && pushed < 64, "{pushed}");
+        let [flushed, pushed, _] = left(|disk| {
+            let other = disk.beside();
+            other.fail_after(0, Fault::Once);
+            other.sync_dir("").unwrap_err();
+            disk.sync("flushed").unwrap();
+        });
+        assert_eq!((flushed, pushed), (64, 0));
+        // What is pushed after that is safe with the next flush.
+        let [_, pushed, _] = left(|disk| {
+            let other = disk.beside();
+            other.fail_after(0, Fault::Once);
+            other.sync_dir("").unwrap_err();
+            disk.write_at("pushed", 0, b"1234").unwrap();
+            disk.push("pushed").unwrap();
+            disk.sync("flushed").unwrap();
+        });
+        assert_eq!(pushed, 64);
     }
 
     #[test]
