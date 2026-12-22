@@ -679,6 +679,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// has accepted. Nothing in the format is left of a deleted entry, so
     /// whether another device has deleted it cannot be told; only that
     /// deleting takes the content too, if it was not interrupted.
+    ///
+    /// Each is told by itself, or with the directory it was in: by a directory
+    /// that is told here and not ignored, or is there and cannot be listed. Only
+    /// one that nothing is left of is not told if another file has its place:
+    /// that is how every file looks that somebody has deleted and made anew.
     fn check_missing(&self, scan: &mut Scan) -> Result<(), Error> {
         for (index, file_id) in std::mem::take(&mut scan.instead) {
             if !scan.accepted.contains(&file_id) {
@@ -687,11 +692,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         let store = self.changes.store();
         let is_certain = scan.blind == 0 && scan.unparsed == 0;
-        let mut gone = BTreeMap::<_, (u64, u64)>::new();
         let mut found = Vec::new();
+        // Directories that are there or told by themselves.
+        let mut told = BTreeSet::new();
+        // What nothing is left of, by the directory it was in: the number of
+        // files, and the directories.
+        let mut lost = BTreeMap::<_, (u64, Vec<[u8; 16]>)>::new();
         for known in self.state.memory().known() {
             let id = &known.file_id;
             if scan.accepted.contains(id) || scan.alarmed.contains(id) {
+                told.extend(known.dir_id);
                 continue;
             }
             let signed = scan.signed.get(id);
@@ -709,8 +719,17 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 file_id: known.file_id,
                 sealed_len: self.sealed_len()?,
             };
-            let why = "there is no header in its place that is accepted. One is still on its way, \
-                       or the deletion on another device, or somebody has taken it away";
+            let why = match known.is_replaced {
+                false => {
+                    "there is no header in its place that is accepted. One is still on its way, \
+                     or the deletion on another device, or somebody has taken it away"
+                }
+                true => {
+                    "another one has its place by now, and no header of this one is accepted. If \
+                     another device has moved it, the header is still on its way or somebody has \
+                     taken it away; if it was deleted, the rest of that is still on its way"
+                }
+            };
             if let Ok(len) = store.blocks_len(&blocks) {
                 let detail = format!(
                     "{len} bytes of a file{of} that this device knows and has not deleted; \
@@ -738,16 +757,48 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 found.push((known, path.clone(), detail));
                 continue;
             }
-            // Below a directory that is gone itself, that one says it all.
-            if dir.is_some() {
-                let (files, dirs) = gone.entry(known.parent_dir_id).or_default();
+            if !known.is_replaced {
+                let (files, dirs) = lost.entry(known.parent_dir_id).or_default();
                 match known.dir_id {
-                    Some(_) => *dirs += 1,
+                    Some(id) => dirs.push(id),
                     None => *files += 1,
                 }
             }
         }
-        for (dir_id, (files, dirs)) in gone {
+        let found = found.into_iter().map(|(known, path, detail)| {
+            // For somebody who knows that it was deleted: if that was
+            // interrupted on another device, the rest stays for ever.
+            let ignorable = Ignorable::gone(&known);
+            if !self.state.is_ignored(&ignorable) {
+                told.extend(known.dir_id);
+            }
+            (ignorable, path, detail)
+        });
+        let found: Vec<_> = found.collect();
+
+        let mut gone = Vec::new();
+        let inner: BTreeSet<_> = lost.values().flat_map(|(_, dirs)| dirs).copied().collect();
+        let outer: Vec<_> = lost
+            .keys()
+            .filter(|id| !inner.contains(*id))
+            .copied()
+            .collect();
+        for dir_id in outer {
+            let (files, dirs) = lost.remove(&dir_id).expect("it is one of them");
+            if scan.listed.contains_key(&dir_id) || !told.contains(&dir_id) {
+                gone.push((dir_id, files, dirs.len() as u64));
+            }
+            // Either way that says it for all that was in these.
+            let mut below = dirs;
+            while let Some(dir_id) = below.pop() {
+                below.extend(lost.remove(&dir_id).into_iter().flat_map(|(_, dirs)| dirs));
+            }
+        }
+        // Left are directories that were in each other, and what was in them.
+        let left = lost.into_iter();
+        gone.extend(left.map(|(dir_id, (files, dirs))| (dir_id, files, dirs.len() as u64)));
+
+        for (dir_id, files, dirs) in gone {
             let count = |n: u64, one: &str, many: &str| match n {
                 0 => None,
                 1 => Some(format!("1 {one}")),
@@ -758,25 +809,25 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 count(dirs, "directory", "directories"),
             ];
             let what: Vec<_> = what.into_iter().flatten().collect();
+            let path = scan.listed.get(&dir_id).map(|path| match &**path {
+                "" => "/".to_string(),
+                path => path.to_string(),
+            });
+            let of = match path {
+                Some(_) => "",
+                None => ", in a directory that is not here either",
+            };
             let detail = format!(
-                "not here any more, though this device knows it and has not deleted it: {}. It \
-                 looks like this after another device has deleted something, and just so if \
+                "not here any more, though this device knows it and has not deleted it: {}{of}. \
+                 It looks like this after another device has deleted something, and just so if \
                  somebody keeps it from this device. If nobody has deleted anything, look into \
                  the history of the sync service",
                 what.join(" and ")
             );
-            let path = match &*scan.listed[&dir_id] {
-                "" => "/".to_string(),
-                path => path.to_string(),
-            };
             let folder = layout::directory_path(&dir_id);
-            scan.add(Kind::Missing, Some(path), folder, detail)
-                .is_certain = is_certain;
+            scan.add(Kind::Missing, path, folder, detail).is_certain = is_certain;
         }
-        for (known, path, detail) in found {
-            // For somebody who knows that it was deleted: if that was
-            // interrupted on another device, the rest stays for ever.
-            let ignorable = Ignorable::gone(&known);
+        for (ignorable, path, detail) in found {
             self.tell_refused(
                 scan,
                 Kind::HeaderMissing,
@@ -985,6 +1036,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             (EntryKind::Directory, _) => {
                 scan.blind += 1;
                 detail.push_str("; a directory is behind it");
+                if kind == Kind::Tmp {
+                    // Then the name it was to get is there, and opens it.
+                    let hint = "; if it is of an import that was stopped, run the same import \
+                                again: that finishes it";
+                    detail.push_str(hint);
+                }
             }
             (EntryKind::Symlink, _) => {}
         }
@@ -1712,11 +1769,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             scan.add(Kind::Cycle, None, folder, detail);
         }
 
+        let known = self.state.memory().known();
+        let known: BTreeSet<_> = known.filter_map(|known| known.dir_id).collect();
         for (id, (count, files)) in entries {
             if parents.contains_key(&id) || scan.held.contains(&id) {
                 continue;
             }
-            let is_known = self.state.memory().parent_of(&id).is_some();
+            let is_known = known.contains(&id);
             let disk_path = layout::directory_path(&id);
             if count == 0 {
                 // Of a directory this device knows it is told with that.

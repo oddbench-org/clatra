@@ -315,6 +315,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             .relocate(&old_place, &new_place, &bytes, replaced.as_ref());
         let mut saved = Ok(());
         if matches!(moved, Ok(()) | Err(clatra_storage::Error::Partial(_))) {
+            if let Some(old) = &spot.item {
+                self.state.removed(&old.entry.header.file_id);
+            }
             saved = self.remember(&entry, &meta);
         }
         moved?;

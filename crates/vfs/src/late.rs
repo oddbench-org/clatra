@@ -12,7 +12,7 @@ use clatra_storage::{
 };
 
 use crate::{
-    Dir, Error, Finding, Fix, Item, Key, Kind, Report, Storage, UNFINISHED, Why,
+    Dir, Error, Finding, Fix, Group, Item, Key, Kind, Report, Storage, UNFINISHED, Why,
     check::NOT_IN_PLACE,
     state::State,
     testing::{Person, Test, World},
@@ -642,6 +642,16 @@ fn file_deleted_here_is_not_missed() {
     a.rename(&root, &moved, &root, "to", 6).unwrap();
     let report = look(&world, &mut a);
     assert!(report.findings.is_empty(), "{report:#?}");
+
+    // Moving another file over it deletes it too; the sync client brings its
+    // content back.
+    let old = a.get(&root, "to").unwrap();
+    let content = read(&world, &blocks_path(&old));
+    let new = save(&mut a, &root, "new", b"z");
+    a.rename(&root, &new, &root, "to", 7).unwrap();
+    bring(&world, &blocks_path(&old), &content);
+    let report = look(&world, &mut a);
+    assert_eq!(kinds(&report), [Kind::OrphanBlocks], "{report:#?}");
 }
 
 /// While something is not here, what looks missing may be behind it.
@@ -1579,6 +1589,234 @@ fn whatever_is_in_its_place_or_beside_it_what_is_gone_is_told() {
         }
     }
     assert!(count > 500, "{count}");
+}
+
+/// An import is killed at each step of storing a directory with a file. Its
+/// temporary header is all that is there of the directory then.
+#[test]
+fn killed_import_says_that_running_it_again_finishes_it() {
+    let mut hints = 0;
+    for step in 0..40 {
+        let world = World::with_push();
+        let read = |s: &mut Test<'_>| {
+            let root = s.root();
+            let mut group = Group::default();
+            let dir = s.add_dir(&mut group, &root, "photos", 1, "dir").unwrap();
+            let dir = dir.unwrap();
+            s.add_file(&mut group, &dir, "one", b"1", 1, "one").unwrap();
+            group
+        };
+        let mut a = world.create();
+        let group = read(&mut a);
+        world.disk.fail_after(step, Fault::PowerLoss);
+        a.store_group(group);
+        // As if only the program had ended: what was written stays.
+        world.disk.settle();
+        world.disk.restart(1);
+        drop(a);
+        let mut a = world.open();
+        let root = a.root();
+        let report = look(&world, &mut a);
+        if a.get(&root, "photos").is_ok() {
+            continue;
+        }
+        let is_hint = |f: &&Finding| f.detail.contains("run the same import again");
+        let count = report.findings.iter().filter(is_hint).count();
+        assert_eq!(count == 0, report.is_complete, "{step}: {report:#?}");
+        hints += count;
+        let group = read(&mut a);
+        assert!(a.store_group(group).is_empty());
+        assert!(is_clean(&look(&world, &mut a)), "{step}");
+    }
+    assert!(hints > 0);
+}
+
+/// Another device gives a file another name and makes a new one of the old
+/// name, as programs do that rotate logs. The one with the new name is not
+/// here, so nothing names the content.
+#[test]
+fn file_replaced_elsewhere_is_told_while_its_content_is_there() {
+    let (world, of_a, of_b) = (World::new(), TestDisk::new(), TestDisk::new());
+    let mut first = world.create();
+    let root = first.root();
+    let mut a = second(&world, &of_a);
+    let file = save(&mut first, &root, "log", b"years of work");
+    a.list(&root).unwrap();
+    let mut b = second(&world, &of_b);
+    let item = b.get(&root, "log").unwrap();
+    let moved = b.rename(&root, &item, &root, "log.1", 9).unwrap();
+    save(&mut b, &root, "log", b"new");
+    assert!(look(&world, &mut a).findings.is_empty());
+
+    let path = header_path(&root, &moved);
+    let header = read(&world, &path);
+    world.disk.remove_file(&path).unwrap();
+    for is_listed in [false, true] {
+        if is_listed {
+            a.list(&root).unwrap();
+            drop(a);
+            a = reopen(&world, &of_a);
+        }
+        let report = look(&world, &mut a);
+        assert_eq!(kinds(&report), [Kind::HeaderMissing], "{report:#?}");
+        assert!(!is_clean(&report));
+        a.ignore(at(&report, &blocks_path(&file))).unwrap();
+        let report = look(&world, &mut a);
+        assert_eq!(kinds(&report), [Kind::Ignored]);
+        a.stop_ignoring(&report.findings[0]).unwrap();
+    }
+    // Without it this is what every file looks like that another device has
+    // replaced or deleted.
+    let content = read(&world, &blocks_path(&file));
+    world.disk.remove_file(&blocks_path(&file)).unwrap();
+    assert!(look(&world, &mut a).findings.is_empty());
+    bring(&world, &blocks_path(&file), &content);
+    assert_eq!(kinds(&look(&world, &mut a)), [Kind::HeaderMissing]);
+    bring(&world, &path, &header);
+    assert!(look(&world, &mut a).findings.is_empty());
+    a.list(&root).unwrap();
+
+    // This device has deleted it: the content is only left over then, also
+    // with a new file of that name.
+    let item = a.get(&root, "log.1").unwrap();
+    a.remove(&root, &item).unwrap();
+    save(&mut a, &root, "log.1", b"another");
+    bring(&world, &blocks_path(&file), &content);
+    assert_eq!(kinds(&look(&world, &mut a)), [Kind::OrphanBlocks]);
+}
+
+/// The same with a directory. What was in it is told with it, and by itself
+/// when nothing is left that would tell the directory.
+#[test]
+fn directory_replaced_elsewhere_does_not_hide_what_was_in_it() {
+    let (world, of_a, of_b) = (World::new(), TestDisk::new(), TestDisk::new());
+    let mut first = world.create();
+    let root = first.root();
+    let dir = mkdir(&mut first, &root, "years");
+    let mut files = Vec::new();
+    for name in ["one", "two", "three"] {
+        files.push((dir.clone(), save(&mut first, &dir, name, b"work")));
+    }
+    let inner = mkdir(&mut first, &dir, "inner");
+    files.push((inner.clone(), save(&mut first, &inner, "four", b"work")));
+    let mut a = second(&world, &of_a);
+    for dir in [&root, &dir, &inner] {
+        a.list(dir).unwrap();
+    }
+    let mut b = second(&world, &of_b);
+    let item = b.get(&root, "years").unwrap();
+    let moved = b.rename(&root, &item, &root, "old", 9).unwrap();
+    mkdir(&mut b, &root, "years");
+    assert!(look(&world, &mut a).findings.is_empty());
+
+    world.disk.remove_file(&header_path(&root, &moved)).unwrap();
+    let folder = layout::directory_path(dir.id());
+    let report = look(&world, &mut a);
+    let told = |report: &Report, path: &str| {
+        let is_it = |f: &&Finding| f.disk_path == path && f.kind == Kind::HeaderMissing;
+        report.findings.iter().filter(is_it).count()
+    };
+    assert_eq!(told(&report, &folder), 1, "{report:#?}");
+
+    // Its headers and their content too, but not its folder.
+    for (dir, file) in &files {
+        world.disk.remove_file(&header_path(dir, file)).unwrap();
+        world.disk.remove_file(&blocks_path(file)).unwrap();
+    }
+    let inner_folder = layout::directory_path(inner.id());
+    for (name, _) in world.disk.list(&folder).unwrap() {
+        world.disk.remove_file(&format!("{folder}/{name}")).unwrap();
+    }
+    world.disk.remove_dir(&inner_folder).unwrap();
+    let report = look(&world, &mut a);
+    assert_eq!(kinds(&report), [Kind::HeaderMissing], "{report:#?}");
+    assert_eq!(told(&report, &folder), 1);
+
+    // To ignore that is not to agree to the loss of what was in it.
+    a.ignore(&report.findings[0]).unwrap();
+    let report = look(&world, &mut a);
+    assert_eq!(kinds(&report), [Kind::Missing, Kind::Ignored]);
+    let text = &at(&report, &folder).detail;
+    assert!(
+        text.contains(": 3 files or links and 1 directory"),
+        "{text}"
+    );
+
+    world.disk.remove_dir(&folder).unwrap();
+    for is_listed in [false, true] {
+        if is_listed {
+            a.list(&root).unwrap();
+            drop(a);
+            a = reopen(&world, &of_a);
+        }
+        let report = look(&world, &mut a);
+        assert_eq!(kinds(&report), [Kind::Missing], "{report:#?}");
+        let text = &at(&report, &folder).detail;
+        assert!(
+            text.contains(": 3 files or links and 1 directory"),
+            "{text}"
+        );
+    }
+}
+
+/// A directory is ignored as gone, and what is left of its content goes only
+/// later.
+#[test]
+fn ignored_directory_does_not_hide_a_later_loss_below_it() {
+    let world = World::new();
+    let mut a = world.create();
+    let root = a.root();
+    let dir = mkdir(&mut a, &root, "years");
+    let file = save(&mut a, &dir, "f", b"x");
+    let item = a.get(&root, "years").unwrap();
+    world.disk.remove_file(&header_path(&root, &item)).unwrap();
+    world.disk.remove_file(&header_path(&dir, &file)).unwrap();
+    let folder = layout::directory_path(dir.id());
+    let report = look(&world, &mut a);
+    let [of_dir, of_file] = [&folder, &blocks_path(&file)].map(|path| at(&report, path));
+    assert_eq!([of_dir, of_file].map(|f| f.kind), [Kind::HeaderMissing; 2]);
+    a.ignore(of_dir).unwrap();
+    world.disk.remove_file(&blocks_path(&file)).unwrap();
+    let report = look(&world, &mut a);
+    assert_eq!(
+        kinds(&report),
+        [Kind::Missing, Kind::Ignored],
+        "{report:#?}"
+    );
+    assert!(report.findings.iter().all(|f| f.disk_path == folder));
+
+    // Without its folder the directory is gone like anything that was deleted,
+    // and says it for what was in it.
+    world.disk.remove_dir(&folder).unwrap();
+    let report = look(&world, &mut a);
+    assert_eq!(kinds(&report), [Kind::Missing], "{report:#?}");
+    assert_eq!(report.findings[0].path.as_deref(), Some("/"));
+}
+
+/// Two directories that this device has seen in each other: none of the two
+/// can say it for the other.
+#[test]
+fn directories_in_each_other_do_not_hide_their_loss() {
+    let (world, local) = (World::new(), TestDisk::new());
+    let mut a = world.create();
+    let root = a.root();
+    let one = mkdir(&mut a, &root, "one");
+    let two = mkdir(&mut a, &root, "two");
+    let mut b = second(&world, &local);
+    let of_a = a.get(&root, "one").unwrap();
+    let of_b = b.get(&root, "two").unwrap();
+    a.rename(&root, &of_a, &two, "one", 1).unwrap();
+    b.rename(&root, &of_b, &one, "two", 1).unwrap();
+    a.list(&one).unwrap();
+    for dir in [&one, &two] {
+        let folder = layout::directory_path(dir.id());
+        for (name, _) in world.disk.list(&folder).unwrap() {
+            world.disk.remove_file(&format!("{folder}/{name}")).unwrap();
+        }
+        world.disk.remove_dir(&folder).unwrap();
+    }
+    let report = look(&world, &mut a);
+    assert_eq!(kinds(&report), [Kind::Missing; 2], "{report:#?}");
 }
 
 /// A former member's version stands in the place of a directory, with all
