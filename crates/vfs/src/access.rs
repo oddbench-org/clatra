@@ -171,6 +171,38 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
     /// Opens a storage this device knows. If the state is missing, go on with
     /// [`Storage::offers`].
     pub fn open(disk: D, local: L, id: &[u8; 16], key: &Key) -> Result<Storage<D, L>, Error> {
+        Storage::open_with(disk, local, id, key, false)
+    }
+
+    /// As [`Storage::open`], for somebody whom nothing but their keys opens
+    /// the storage for, with the password of a branch this device has left.
+    /// That is where [`Storage::choose_branch`] leaves a member who set
+    /// their only password in the branch that was left, until they set one
+    /// here: the versions of that branch are still in the folder, and the
+    /// password leads to the keys there.
+    ///
+    /// Only for a password, and only while this member has no other way in:
+    /// otherwise a password or a recovery key that was replaced or removed
+    /// would open the storage again. `WrongKey` for everything else.
+    pub fn open_after_left(
+        disk: D,
+        local: L,
+        id: &[u8; 16],
+        key: &Key,
+    ) -> Result<Storage<D, L>, Error> {
+        if !matches!(key, Key::Password { .. }) {
+            return Err(Error::WrongKey);
+        }
+        Storage::open_with(disk, local, id, key, true)
+    }
+
+    fn open_with(
+        disk: D,
+        local: L,
+        id: &[u8; 16],
+        key: &Key,
+        after_left: bool,
+    ) -> Result<Storage<D, L>, Error> {
         let store = Store::new(disk);
         let mut state = State::open(local.clone(), id)?;
         let is_current = |c: &Config| c.hash() == state.device().config_hash;
@@ -179,16 +211,33 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         available.retain(|config| config.vault_id == *id);
         let current = available.iter().find(|c| is_current(c)).cloned();
         let config = current.ok_or(Error::ConfigMissing)?;
-        let identity = match unlock([&config], key) {
-            // The password may have been changed on another device.
-            Err(error @ (Error::WrongKey | Error::TooMuchMemory { .. })) => {
-                let newer = successors(state.device(), &config, &available);
-                unlock(&newer, key).map_err(|e| match e {
-                    Error::TooManySlots => e,
-                    _ => error,
-                })?
+        let identity = match after_left {
+            true => {
+                let rejected = &state.device().rejected;
+                let left = crate::branches::left_versions(rejected, &available);
+                let identity = unlock(left, key)?;
+                // Whoever the password leads to: only somebody who has
+                // nothing else here.
+                let id = identity.id();
+                let mine = config.members.iter().find(|m| m.id() == id);
+                let only_keys =
+                    |m: &Member| m.slots.iter().all(|s| matches!(s, Slot::Recipient { .. }));
+                if !mine.is_some_and(only_keys) {
+                    return Err(Error::WrongKey);
+                }
+                identity
             }
-            identity => identity?,
+            false => match unlock([&config], key) {
+                // The password may have been changed on another device.
+                Err(error @ (Error::WrongKey | Error::TooMuchMemory { .. })) => {
+                    let newer = successors(state.device(), &config, &available);
+                    unlock(&newer, key).map_err(|e| match e {
+                        Error::TooManySlots => e,
+                        _ => error,
+                    })?
+                }
+                identity => identity?,
+            },
         };
         let (config, notices) = catch_up(&mut state, config, &available, &identity)?;
         let me = payload(&config, identity).map_err(|e| match e {

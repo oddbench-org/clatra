@@ -377,15 +377,6 @@ pub fn fingerprint(kem: &KemPublicKey, vk: &VerifyingKey) -> String {
     fingerprint_groups(&fingerprint_bytes(kem, vk))
 }
 
-/// A way in of this member out of another version of the configuration,
-/// for the root of `me`. The password or key behind it is not needed: what
-/// it wraps are the member's keys, which do not change with the root.
-pub fn carry_slot(suite: Suite, slot: &Slot, me: &SlotPayload) -> Slot {
-    let mut slot = slot.clone();
-    slot.set_root(seal_root(suite, &me.identity.kem.public_key(), &me.root));
-    slot
-}
-
 pub(crate) fn seal_root(suite: Suite, pk: &KemPublicKey, root: &Secret<32>) -> SealedRoot {
     let mut randomness = Zeroizing::new([0; x_wing::ENCAPSULATION_RANDOMNESS_SIZE]);
     fill_random(&mut *randomness);

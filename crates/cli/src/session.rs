@@ -61,17 +61,30 @@ pub struct Opening {
 impl Opening {
     /// With a remembered identity if there is one, see [`keys`].
     pub fn storage(&self, state: &Path, keys: &dyn KeyStore) -> Result<Open, Failure> {
-        self.open(state, Some(keys))
+        self.open(state, Some(keys), false)
     }
 
     /// For what changes who has access: always with the password or the
     /// recovery key. Otherwise whoever sits down at a device that remembers
     /// could set a password of their own, or put out the other members.
     pub fn storage_by_secret(&self, state: &Path) -> Result<Open, Failure> {
-        self.open(state, None)
+        self.open(state, None, false)
     }
 
-    fn open(&self, state: &Path, keys: Option<&dyn KeyStore>) -> Result<Open, Failure> {
+    /// As [`Opening::storage_by_secret`], and for somebody whom
+    /// `fork choose` left with nothing but their keys, with the password of
+    /// the branch that was left: see [`Storage::open_after_left`]. Only for
+    /// the command that then sets a password.
+    pub fn storage_by_secret_or_left(&self, state: &Path) -> Result<Open, Failure> {
+        self.open(state, None, true)
+    }
+
+    fn open(
+        &self,
+        state: &Path,
+        keys: Option<&dyn KeyStore>,
+        after_left: bool,
+    ) -> Result<Open, Failure> {
         place::prepare(state, &self.storage)?;
         let signer = self.signer.as_deref().map(parse_signer).transpose()?;
         let mut ids = storage_ids(&self.storage)?;
@@ -168,6 +181,11 @@ impl Opening {
                     // stays, so that an interrupted run can be repeated.
                     clear_reset_mark(state, id)?;
                     opened
+                }
+                // Read once: a password on a descriptor is gone after that.
+                Err(clatra_vfs::Error::WrongKey) if after_left => {
+                    let (disk, local) = (RealDisk::new(&self.storage), RealDisk::new(state));
+                    Storage::open_after_left(disk, local, id, &key)?
                 }
                 opened => {
                     let opened = opened?;

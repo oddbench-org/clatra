@@ -718,3 +718,70 @@ fn path_can_be_given_as_it_was_printed() {
     assert_eq!(ok(place.run("alice", &["cat", shown])), "by bob");
     assert_eq!(ok(place.run("alice", &["cat", name])), "by bob");
 }
+
+/// Alice has a recovery key and removes it while Carol revokes Bob. In the
+/// branch where it was removed it opens nothing, though the other branch,
+/// which is left and still in the folder, has it.
+#[test]
+fn recovery_key_removed_in_the_branch_that_is_taken_stays_removed() {
+    let place = Place::new();
+    let bob = fingerprint_link(&place.add("bob"));
+    place.add("carol");
+    let key = ok(place.run("alice", &["recovery-key", "new"]));
+    place.secret("key password", key.trim());
+    ok(place.run("carol", &["ls"]));
+    let held = place.unsynced(|| {
+        said(place.run("alice", &["recovery-key", "remove", "--yes"]));
+    });
+    said(place.run("carol", &["members", "revoke", &bob, "--yes"]));
+    place.sync(held);
+
+    let shown = said(place.run("alice", &["fork", "show"]));
+    let own = shown
+        .lines()
+        .find(|l| l.starts_with("branch ") && l.contains("this device is on it"));
+    let own = own.unwrap().split("id ").nth(1).unwrap();
+    let own = own.split_whitespace().next().unwrap().to_owned();
+    said(place.run("alice", &["fork", "choose", &own, "--yes"]));
+    let with_key = |args: &[&str]| place.run_in("storage", "alice", "key", args);
+    assert_eq!(code(&with_key(&["ls", "--recovery"])), 3);
+    // Nor through the command that lets somebody in who has nothing else.
+    assert_eq!(
+        code(&with_key(&["fork", "choose", &own, "--yes", "--recovery"])),
+        3
+    );
+    ok(place.run("alice", &["ls"]));
+}
+
+/// The other way round: the branch where she removed it is left. The
+/// removal is void then, so the key opens the storage, and that is said
+/// with what to run again.
+#[test]
+fn recovery_key_removed_in_the_branch_that_is_left_is_said_to_be_back() {
+    let place = Place::new();
+    let bob = fingerprint_link(&place.add("bob"));
+    place.add("carol");
+    let key = ok(place.run("alice", &["recovery-key", "new"]));
+    place.secret("key password", key.trim());
+    ok(place.run("carol", &["ls"]));
+    let held = place.unsynced(|| {
+        said(place.run("alice", &["recovery-key", "remove", "--yes"]));
+    });
+    said(place.run("carol", &["members", "revoke", &bob, "--yes"]));
+    place.sync(held);
+
+    let shown = said(place.run("alice", &["fork", "show"]));
+    let chosen = said(place.run("alice", &["fork", "choose", &other_branch(&shown), "--yes"]));
+    assert!(
+        chosen.contains("you removed a recovery key in a branch that was left"),
+        "{chosen}"
+    );
+    assert!(
+        chosen.contains("run `clatra recovery-key remove` again"),
+        "{chosen}"
+    );
+    ok(place.run_in("storage", "alice", "key", &["ls", "--recovery"]));
+    said(place.run("alice", &["recovery-key", "remove", "--yes"]));
+    let out = place.run_in("storage", "alice", "key", &["ls", "--recovery"]);
+    assert_eq!(code(&out), 3);
+}

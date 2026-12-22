@@ -4,13 +4,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use clatra_core::{
     config::{Config, Member},
     entry::EntryMeta,
     fingerprint::fingerprint_groups,
     history::{Branch, Change, Fork as Waiting},
-    slots::Slot,
+    slots::{Argon2Params, Slot, SlotPayload, seal_password_slot, seal_recovery_slot},
+    types::{FormatError, Secret, Suite},
 };
 use clatra_vfs::{Dir, Error, Item, OldEntries, OwnChange, Problem, UNFINISHED};
 use data_encoding::HEXLOWER;
@@ -18,14 +19,110 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
-    access::{prints, sign_known},
+    access::{Cost, KEY_LOST, new_recovery, prints, sign_known, void},
     check::quote,
-    commands::{CHUNK, parent},
+    commands::{CHUNK, parent, print_recovery},
     failure::{Failure, NOT_FOUND},
     names::escape,
-    secret::Consent,
+    secret::{Consent, NewSource},
     session::{Open, Opening, member, parse_signer},
 };
+
+/// For a member whose password is only in the branch that is left, as
+/// after a `join finish` at the wrong moment: a password for the branch that
+/// is taken. Not needed otherwise.
+#[derive(Args)]
+pub struct OwnAccess {
+    #[command(flatten)]
+    new: NewSource,
+    #[command(flatten)]
+    cost: Cost,
+    /// With a new password, make a recovery key too. At a terminal this is
+    /// the default.
+    #[arg(long, conflicts_with = "no_recovery_key")]
+    recovery_key: bool,
+    /// Make no recovery key with a new password.
+    #[arg(long)]
+    no_recovery_key: bool,
+}
+
+/// A new password and recovery key, made ready before anything is chosen.
+struct NewWays {
+    password: Zeroizing<String>,
+    params: Argon2Params,
+    recovery: Option<Secret<32>>,
+    interactive: bool,
+}
+
+/// Everything that needs the human or can fail, first. Nobody is asked at a
+/// terminal when the password comes from a file.
+fn new_ways(open: &Opening, own: &OwnAccess) -> Result<NewWays, Failure> {
+    let interactive = open.source.is_interactive();
+    if !interactive && own.new.is_interactive() {
+        return Err(Failure::new(
+            "in the branch that is taken nothing but your keys opens the storage for you, so \
+             you need a password there: give it with --new-password-file or \
+             --new-password-fd. Nothing was chosen",
+        ));
+    }
+    let with_recovery = match (own.recovery_key, own.no_recovery_key) {
+        (true, _) => true,
+        (_, true) => false,
+        _ if interactive => true,
+        _ => {
+            return Err(Failure::new(
+                "without a terminal, choose --recovery-key or --no-recovery-key for the new \
+                 password. Nothing was chosen",
+            ));
+        }
+    };
+    let params = own.cost.params(&[])?;
+    let password = own.new.password(&open.source)?;
+    let recovery = match with_recovery {
+        true => Some(new_recovery(interactive)?),
+        false => None,
+    };
+    Ok(NewWays {
+        password,
+        params,
+        recovery,
+        interactive,
+    })
+}
+
+/// Nothing is taken from the branch that was left: whatever is in a slot
+/// there, another member could have put it.
+fn set_ways(storage: &mut Open, ways: &NewWays) -> Result<(), Failure> {
+    let suite = Suite::from_id(storage.config().suite_id)?;
+    let params = ways.params.clone();
+    let slots = |me: &SlotPayload| -> Result<Vec<Slot>, FormatError> {
+        let mut slots = vec![seal_password_slot(suite, &ways.password, None, params, me)?];
+        if let Some(key) = &ways.recovery {
+            slots.push(seal_recovery_slot(suite, key, me));
+        }
+        Ok(slots)
+    };
+    let was_shown = ways.recovery.is_some() && ways.interactive;
+    storage.replace_slots(slots).map_err(|e| {
+        void(e, was_shown, false).with(
+            "The branch is taken, but your new password is NOT stored, and nothing but your \
+             keys opens the storage for you there. Run the same `clatra fork choose` again, \
+             with the password you opened it with now: that works as long as the versions of \
+             the branch that was left are in the folder, so nobody must run `clatra fork \
+             clean` before",
+        )
+    })?;
+    if let Some(key) = &ways.recovery
+        && !ways.interactive
+    {
+        print_recovery(key, KEY_LOST)?;
+    }
+    eprintln!(
+        "Your new password is in place. The password and the recovery key you had in the \
+         branch that was left are void in this one."
+    );
+    Ok(())
+}
 
 #[derive(Subcommand)]
 pub enum Fork {
@@ -62,6 +159,8 @@ pub enum Fork {
         /// another branch removes whoever signed it.
         #[arg(long)]
         yes: bool,
+        #[command(flatten)]
+        own: OwnAccess,
     },
     /// Starts a new key epoch after a branch was left, and carries over the
     /// changes of access made there that you name. Needed before files of
@@ -628,17 +727,6 @@ fn tell_own(changes: &[OwnChange], at: Own, people: &BTreeMap<[u8; 32], &Member>
     }
 }
 
-/// What is still to be told once a password was carried over: that has
-/// settled what was one's own, and nothing of what others did about this
-/// member.
-fn not_settled(dropped: &[OwnChange]) -> Vec<OwnChange> {
-    let settled = |change: &OwnChange| {
-        use OwnChange::{Password, RecoveryKey, RecoveryKeyRemoved};
-        matches!(change, Password | RecoveryKey | RecoveryKeyRemoved)
-    };
-    dropped.iter().filter(|c| !settled(c)).copied().collect()
-}
-
 /// Whether nothing but the keys themselves opens the storage.
 fn only_keys(slots: &[Slot]) -> bool {
     slots.iter().all(|s| matches!(s, Slot::Recipient { .. }))
@@ -661,8 +749,25 @@ fn kept_against(fork: &Waiting, index: usize) -> Vec<[u8; 32]> {
         .collect()
 }
 
-pub fn choose(storage: &mut Open, given: &str, consent: Consent) -> Result<(), Failure> {
+pub fn choose(
+    storage: &mut Open,
+    given: &str,
+    consent: Consent,
+    open: &Opening,
+    own: &OwnAccess,
+) -> Result<(), Failure> {
     let me = storage.own_id();
+    // Where a run that was stopped between taking a branch and storing the
+    // new password has left this member.
+    if storage.fork().is_none() && only_keys(storage.own_slots()) {
+        eprintln!(
+            "A branch was taken before, and the run was stopped before your new password was \
+             stored. Nothing but your keys opens the storage for you now; this run goes on \
+             from there."
+        );
+        let ways = new_ways(open, own)?;
+        return set_ways(storage, &ways);
+    }
     let fork = storage.fork().cloned().ok_or_else(no_fork)?;
     let index = find_branch(&fork, given)?;
     let is_own = fork.own == Some(index);
@@ -698,6 +803,29 @@ pub fn choose(storage: &mut Open, given: &str, consent: Consent) -> Result<(), F
             fork.ancestor.seq
         );
     }
+    // A member whose password is only in the branch that is left, as after
+    // a `join finish` at the wrong moment, would be left with nothing but
+    // the keys this run holds. They set a new one, and everything about it
+    // is settled before the branch is taken.
+    let nothing_there = |config: &Config| {
+        let mine = config.members.iter().find(|m| m.id() == me);
+        mine.is_none_or(|mine| only_keys(&mine.slots))
+    };
+    let needs_password = !is_own
+        && !only_keys(storage.own_slots())
+        && fork.branches[index].configs.iter().all(nothing_there);
+    let ways = match needs_password {
+        true => {
+            eprintln!(
+                "YOUR OWN ACCESS: in this branch nothing but your keys opens the storage for \
+                 you. The password and the recovery key you have are of the branch that is \
+                 left, and void in this one. You set a new password now; it is stored right \
+                 after the branch is taken."
+            );
+            Some(new_ways(open, own)?)
+        }
+        false => None,
+    };
     // Staying where the device is, with nobody's removal undone, is what it
     // does anyway. Everything else is a decision about somebody's access.
     if !is_own || disputed || !kept.is_empty() {
@@ -708,11 +836,7 @@ pub fn choose(storage: &mut Open, given: &str, consent: Consent) -> Result<(), F
     for other in (0..fork.branches.len()).filter(|other| *other != index) {
         dropped.extend(storage.own_changes_in(other)?);
     }
-    let dropped: Vec<_> = dropped.into_iter().collect();
-    // Not what is there now: another member can have put something else
-    // there, and a later version of one's own has it too.
-    let before = storage.own_signed_slots()?;
-    let had_more = !only_keys(storage.own_slots());
+    let mut dropped: Vec<_> = dropped.into_iter().collect();
     match storage.choose_branch(index) {
         Err(Error::SignedByRevoked) => {
             return Err(Failure::from(Error::SignedByRevoked).with(
@@ -731,39 +855,17 @@ pub fn choose(storage: &mut Open, given: &str, consent: Consent) -> Result<(), F
         }
         chosen => chosen?,
     }
-    // Somebody who set their first password in the branch that was left has
-    // no way in here but the keys this run holds, and they are gone with it.
-    let people = people(&fork);
-    if !only_keys(storage.own_slots()) {
-        tell_own(&dropped, Own::Left, &people);
-    } else if before.iter().any(|s| matches!(s, Slot::Password { .. })) {
-        let kept = storage.keep_own_slots(&before);
-        kept.map_err(|e| {
-            Failure::from(e).with(
-                "The branch was taken, but your password could not be carried over, and \
-                 nothing else opens the storage for you here. Run `clatra fork choose` again \
-                 if it still shows the fork; otherwise ask a member to remove you and add \
-                 you again",
-            )
-        })?;
-        eprintln!(
-            "Your password and recovery key were set in the branch that was left. They were \
-             carried over as you signed them: without them nothing would open the storage \
-             for you."
-        );
-        let open = not_settled(&dropped);
-        tell_own(&open, Own::Left, &people);
-    } else {
-        tell_own(&dropped, Own::Left, &people);
-        if had_more {
-            eprintln!(
-                "WARNING: NOTHING OPENS THE STORAGE FOR YOU IN THIS BRANCH but the keys this \
-                 run holds. A password was there in the branch that was left, but not in a \
-                 version you signed, so it was not carried over. Ask a member to remove you \
-                 and add you again."
-            );
-        }
+    if only_keys(storage.own_slots()) {
+        // Not foreseen only if the branch grew meanwhile.
+        let ways = match ways {
+            Some(ways) => ways,
+            None => new_ways(open, own)?,
+        };
+        set_ways(storage, &ways)?;
+        // Said just now, and there is nothing to run again.
+        dropped.retain(|change| *change != OwnChange::Password);
     }
+    tell_own(&dropped, Own::Left, &people(&fork));
     eprintln!(
         "This device is on branch {} now, at version {}. Next: `clatra fork changes`.",
         branch_id(&fork.branches[index]),
@@ -1222,27 +1324,5 @@ fn copy(
             return Ok(new);
         }
         eprintln!("    {} of {}", megabytes(offset), megabytes(size));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn carrying_a_password_over_does_not_hide_what_others_did() {
-        let by_other = OwnChange::ByOther { signer: [1; 32] };
-        let (added, removed) = (
-            OwnChange::Added { by: [2; 32] },
-            OwnChange::Removed { by: [3; 32] },
-        );
-        let own = [
-            OwnChange::Password,
-            OwnChange::RecoveryKey,
-            OwnChange::RecoveryKeyRemoved,
-        ];
-        let all: Vec<_> = own.into_iter().chain([by_other, added, removed]).collect();
-        assert_eq!(not_settled(&all), [by_other, added, removed]);
-        assert!(not_settled(&own).is_empty());
     }
 }

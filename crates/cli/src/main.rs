@@ -390,9 +390,15 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             }
             // What decides about the access of others is never done with
             // remembered keys, and neither is what rewrites the storage.
-            fork::Fork::Choose { open, branch, yes } => {
+            fork::Fork::Choose {
+                open,
+                branch,
+                yes,
+                own,
+            } => {
                 let consent = Consent::of(&open.source, yes);
-                fork::choose(&mut open.storage_by_secret(&state)?, &branch, consent)
+                let storage = &mut open.storage_by_secret_or_left(&state)?;
+                fork::choose(storage, &branch, consent, &open, &own)
             }
             fork::Fork::Merge {
                 open,
