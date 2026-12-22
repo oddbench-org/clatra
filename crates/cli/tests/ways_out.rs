@@ -785,3 +785,17 @@ fn recovery_key_removed_in_the_branch_that_is_left_is_said_to_be_back() {
     let out = place.run_in("storage", "alice", "key", &["ls", "--recovery"]);
     assert_eq!(code(&out), 3);
 }
+
+/// A member can give one entry the very name another one is printed as.
+/// Then the printed path means neither.
+#[test]
+fn path_as_printed_is_refused_when_two_entries_are_printed_so() {
+    let place = Place::new();
+    place.put("alice", "x\u{202e}y", b"one");
+    place.put("alice", "x\\u{202e}y", b"two");
+    let out = place.run("alice", &["cat", "x\\u{202e}y"]);
+    assert_eq!(code(&out), 1);
+    let told = text(&out.stderr);
+    assert!(told.contains("2 entries are printed as"), "{told}");
+    assert_eq!(ok(place.run("alice", &["cat", "x\u{202e}y"])), "one");
+}

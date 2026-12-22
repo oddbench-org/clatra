@@ -285,46 +285,69 @@ pub fn why_text(why: &Why) -> String {
     }
 }
 
-/// The directory a path is in, and its last name.
+/// The directory a path is in, and its last name. For what is there: a name
+/// can be given as it was printed.
 pub fn parent(storage: &mut Open, path: &str) -> Result<(Dir, String), Failure> {
+    parent_of(storage, path, true)
+}
+
+/// As [`parent`], for a name that is made: it is taken as it is given, and
+/// never for an entry that is only printed like it.
+fn parent_of_new(storage: &mut Open, path: &str) -> Result<(Dir, String), Failure> {
+    parent_of(storage, path, false)
+}
+
+fn parent_of(storage: &mut Open, path: &str, is_there: bool) -> Result<(Dir, String), Failure> {
     let path = path.trim_matches('/');
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     if name.is_empty() {
         return Err(Failure::new("give a path inside the storage"));
     }
-    let dir = match storage.find_dir(dir) {
-        Err(Error::NotFound) if dir.contains("\\u{") => find_dir_as_shown(storage, dir)?,
-        found => found?,
+    let dir = match dir.contains("\\u{") {
+        true => find_dir_as_shown(storage, dir)?,
+        false => storage.find_dir(dir)?,
     };
     // A name with characters that are shown as escapes can be given as it
-    // was printed. The name as it is goes first.
-    if name.contains("\\u{") && matches!(storage.get(&dir, name), Err(Error::NotFound)) {
+    // was printed.
+    if is_there && name.contains("\\u{") {
         let listing = storage.list(&dir)?;
         let items = listing.items.iter().map(|item| item.name.as_str());
         let problems = listing.problems.iter().filter_map(|p| p.name.as_deref());
-        let mut shown = items.chain(problems).filter(|real| escape(real) == name);
-        if let (Some(real), None) = (shown.next(), shown.next()) {
+        if let Some(real) = only_shown_as(items.chain(problems), name)? {
             return Ok((dir, real.to_owned()));
         }
     }
     Ok((dir, name.to_owned()))
 }
 
+/// The one name that is printed as `shown`. A member can give one entry the
+/// name that another is printed as, so two of them are not chosen between.
+fn only_shown_as<'a>(
+    names: impl Iterator<Item = &'a str>,
+    shown: &str,
+) -> Result<Option<&'a str>, Failure> {
+    let mut found: Vec<_> = names.filter(|real| escape(real) == shown).collect();
+    found.dedup();
+    match found.as_slice() {
+        [] => Ok(None),
+        [real] => Ok(Some(real)),
+        _ => Err(Failure::new(format!(
+            "{} entries are printed as {shown}, and the path does not say which one is meant",
+            found.len()
+        ))),
+    }
+}
+
 /// As [`Storage::find_dir`], with names as [`escape`] prints them.
-fn find_dir_as_shown(storage: &mut Open, path: &str) -> Result<Dir, Error> {
+fn find_dir_as_shown(storage: &mut Open, path: &str) -> Result<Dir, Failure> {
     let mut dir = storage.root();
     for name in path.split('/').filter(|name| !name.is_empty()) {
-        let item = match storage.get(&dir, name) {
-            Err(Error::NotFound) => {
-                let items = storage.list(&dir)?.items;
-                let mut shown = items.into_iter().filter(|item| escape(&item.name) == name);
-                match (shown.next(), shown.next()) {
-                    (Some(item), None) => item,
-                    _ => return Err(Error::NotFound),
-                }
-            }
-            item => item?,
+        let items = match name.contains("\\u{") {
+            true => storage.list(&dir)?.items,
+            false => Vec::new(),
         };
+        let real = only_shown_as(items.iter().map(|item| item.name.as_str()), name)?;
+        let item = storage.get(&dir, real.unwrap_or(name))?;
         dir = storage.enter(&dir, &item)?;
     }
     Ok(dir)
@@ -352,7 +375,7 @@ pub fn copy_out(storage: &Open, item: &Item, to: &mut impl Write) -> Result<(), 
 }
 
 pub fn put(storage: &mut Open, path: &str, file: Option<&Path>) -> Result<(), Failure> {
-    let (dir, name) = parent(storage, path)?;
+    let (dir, name) = parent_of_new(storage, path)?;
     not_reserved(&name)?;
     match file {
         Some(file) => {
@@ -504,7 +527,7 @@ pub fn not_reserved(name: &str) -> Result<(), Failure> {
 }
 
 pub fn mkdir(storage: &mut Open, path: &str) -> Result<(), Failure> {
-    let (dir, name) = parent(storage, path)?;
+    let (dir, name) = parent_of_new(storage, path)?;
     not_reserved(&name)?;
     storage.create_dir(&dir, &name, now())?;
     Ok(())
@@ -522,7 +545,7 @@ pub fn mv(storage: &mut Open, from: &str, to: &str, consent: Consent) -> Result<
     let item = storage.get(&from_dir, &name)?;
     let (to_dir, to_name) = match storage.find_dir(to) {
         Ok(dir) => (dir, name),
-        Err(Error::NotFound | Error::NotADirectory) => parent(storage, to)?,
+        Err(Error::NotFound | Error::NotADirectory) => parent_of_new(storage, to)?,
         Err(e) => return Err(e.into()),
     };
     not_reserved(&to_name)?;
