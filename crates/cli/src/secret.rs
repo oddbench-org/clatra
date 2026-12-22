@@ -249,6 +249,44 @@ fn first_line(from: impl Read) -> Result<Zeroizing<String>, Failure> {
     Ok(Zeroizing::new(text.to_owned()))
 }
 
+/// How a command may get the consent of the human, for whatever cannot be
+/// undone. One rule for all of them: `--yes`, or a typed yes at the terminal
+/// if the command is run by a human, which it is not when the password comes
+/// from a file or a descriptor. A script is never asked: a terminal it
+/// happens to have is not its reader.
+#[derive(Clone, Copy)]
+pub struct Consent {
+    pub yes: bool,
+    pub interactive: bool,
+}
+
+impl Consent {
+    pub fn of(source: &Source, yes: bool) -> Consent {
+        Consent {
+            yes,
+            interactive: source.is_interactive(),
+        }
+    }
+
+    /// `refusal` is what was not done, as the error says it.
+    pub fn ask(self, question: &str, refusal: &str) -> Result<(), Failure> {
+        if self.yes {
+            return Ok(());
+        }
+        let typed = match self.interactive {
+            true => ask(question)?,
+            false => None,
+        };
+        match typed {
+            Some(typed) if typed.eq_ignore_ascii_case("yes") => Ok(()),
+            Some(_) => Err(Failure::new(refusal)),
+            None => Err(Failure::new(format!(
+                "{refusal}: nobody to ask. Repeat with --yes if this is what you want"
+            ))),
+        }
+    }
+}
+
 /// Asks the human at the terminal, with echo. `None` without a terminal.
 pub fn ask(question: &str) -> Result<Option<String>, Failure> {
     let Some((mut input, mut output)) = terminal() else {

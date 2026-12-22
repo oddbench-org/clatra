@@ -256,14 +256,18 @@ pub fn ls(storage: &mut Open, path: &str, null: bool) -> Result<(), Failure> {
     match alarms.count() {
         0 => Ok(()),
         n => Err(Failure::alarm(format!(
-            "{n} entries contradict what this device has seen"
+            "{n} entries contradict what this device has seen; the others are listed. `clatra \
+             alarm show PATH` says what is known about one"
         ))),
     }
 }
 
 pub fn why_text(why: &Why) -> String {
     match why {
-        Why::Alarm(alarm) => format!("ALARM, {}", Error::Alarm(*alarm)),
+        Why::Alarm(alarm) => format!(
+            "ALARM, {}; it is not used. Look at it with `clatra alarm show`",
+            Error::Alarm(*alarm)
+        ),
         Why::Invalid(e) => format!("damaged, forged or not by a member ({e:?})"),
         Why::NewerConfig => "written with a configuration that has not arrived yet".into(),
         Why::FormerMember { is_known: true } => {

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod access;
+mod alarm;
 mod check;
 mod commands;
 mod failure;
@@ -22,7 +23,7 @@ use std::{path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
 
-use crate::{failure::Failure, keys::KeyStore, session::Opening};
+use crate::{failure::Failure, keys::KeyStore, secret::Consent, session::Opening};
 
 #[derive(Parser)]
 #[command(
@@ -116,7 +117,8 @@ enum Command {
     },
     /// Tidies up what `check` finds. Names in another case get their own
     /// back. Whatever would be deleted is asked about first, each file on
-    /// its own.
+    /// its own. For an alarm that means deleting the version that is in
+    /// the folder, for every device: see `alarm` first.
     Repair {
         #[command(flatten)]
         open: Opening,
@@ -124,6 +126,13 @@ enum Command {
         /// Without a terminal nothing else is deleted.
         #[arg(long, value_name = "KIND", value_delimiter = ',')]
         yes: Vec<String>,
+    },
+    /// An entry that contradicts what this device has seen, as after a
+    /// file was changed on two devices at once: look at the version that is
+    /// there, and take it if it is the right one.
+    Alarm {
+        #[command(subcommand)]
+        command: alarm::Command,
     },
     /// Keeps your keys for this storage in the key store of this device,
     /// so that it opens without the password here. They are guarded by
@@ -232,6 +241,20 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             check::check(&mut open.storage(&state, keys)?, json, data)
         }
         Command::Repair { open, yes } => check::repair(&mut open.storage(&state, keys)?, &yes),
+        Command::Alarm { command } => match command {
+            alarm::Command::Show { open, path } => {
+                alarm::show(&mut open.storage(&state, keys)?, &path)
+            }
+            alarm::Command::Cat { open, path } => {
+                alarm::cat(&mut open.storage(&state, keys)?, &path)
+            }
+            // What this device takes for true is not changed by whoever
+            // sits down at it.
+            alarm::Command::Accept { open, path, yes } => {
+                let consent = Consent::of(&open.source, yes);
+                alarm::accept(&mut open.storage_by_secret(&state)?, &path, consent)
+            }
+        },
         Command::Members { command } => match command {
             access::Members::List { open, json, words } => {
                 access::list(&open.storage(&state, keys)?, json, words)
@@ -305,7 +328,7 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             // What decides about the access of others is never done with
             // remembered keys, and neither is what rewrites the storage.
             fork::Fork::Choose { open, branch, yes } => {
-                let consent = fork::Consent::of(&open, yes);
+                let consent = Consent::of(&open.source, yes);
                 fork::choose(&mut open.storage_by_secret(&state)?, &branch, consent)
             }
             fork::Fork::Merge {
@@ -315,7 +338,7 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
                 admit_disputed,
                 yes,
             } => {
-                let consent = fork::Consent::of(&open, yes);
+                let consent = Consent::of(&open.source, yes);
                 let storage = &mut open.storage_by_secret(&state)?;
                 fork::merge(storage, &remove, &admit, admit_disputed, consent)
             }
@@ -329,7 +352,7 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
                 although_removed,
             ),
             fork::Fork::Clean { open, yes } => {
-                let consent = fork::Consent::of(&open, yes);
+                let consent = Consent::of(&open.source, yes);
                 fork::clean(&mut open.storage_by_secret(&state)?, consent)
             }
         },

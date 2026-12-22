@@ -731,7 +731,7 @@ pub fn fingerprint(storage: &Open, qr: Option<Qr>) -> Result<(), Failure> {
 }
 
 /// A time of a request, in UTC to the minute.
-fn time(ms: u64) -> String {
+pub fn time(ms: u64) -> String {
     let minutes = ms / 60_000;
     let (days, minute_of_day) = (minutes / 1440, minutes % 1440);
     // Days since 1970 to a date of the calendar, by the era of 400 years

@@ -94,6 +94,10 @@ impl From<Error> for Failure {
                 "{error}; nothing was done. Look at `members list` and repeat if it is as you \
                  expect"
             ),
+            Error::Alarm(_) => format!(
+                "{error}: what is there contradicts what this device has seen, and is not \
+                 used. `clatra alarm show PATH` says what is known and how to go on"
+            ),
             Error::TooManySlots => {
                 format!("{error}: somebody may have added them to keep this device busy")
             }

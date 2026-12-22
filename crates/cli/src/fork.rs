@@ -22,7 +22,7 @@ use crate::{
     commands::{CHUNK, parent},
     failure::{Failure, NOT_FOUND},
     names::escape,
-    secret,
+    secret::Consent,
     session::{Open, Opening, member, parse_signer},
 };
 
@@ -522,42 +522,6 @@ fn left_damaged(error: Error) -> Failure {
     }
 }
 
-/// Whether the human agrees: by `--yes`, or at the terminal if the command
-/// is run by a human, which it is not when the password comes from a file.
-/// A script is never asked: a terminal it happens to have is not its reader.
-fn agreed(consent: Consent, question: &str, refusal: &str) -> Result<(), Failure> {
-    if consent.yes {
-        return Ok(());
-    }
-    let typed = match consent.interactive {
-        true => secret::ask(question)?,
-        false => None,
-    };
-    match typed {
-        Some(typed) if typed.eq_ignore_ascii_case("yes") => Ok(()),
-        Some(_) => Err(Failure::new(refusal)),
-        None => Err(Failure::new(format!(
-            "{refusal}: nobody to ask. Repeat with --yes if this is what you want"
-        ))),
-    }
-}
-
-/// How a command may get the consent of the human.
-#[derive(Clone, Copy)]
-pub struct Consent {
-    pub yes: bool,
-    pub interactive: bool,
-}
-
-impl Consent {
-    pub fn of(open: &Opening, yes: bool) -> Consent {
-        Consent {
-            yes,
-            interactive: open.source.is_interactive(),
-        }
-    }
-}
-
 /// Members whom another branch removes and this one keeps.
 fn kept_against(fork: &Waiting, index: usize) -> Vec<[u8; 32]> {
     let here = &fork.branches[index].removed;
@@ -616,7 +580,7 @@ pub fn choose(storage: &mut Open, given: &str, consent: Consent) -> Result<(), F
     // does anyway. Everything else is a decision about somebody's access.
     if !is_own || disputed || !kept.is_empty() {
         let question = format!("Type yes to take branch {}:", index + 1);
-        agreed(consent, &question, "nothing was chosen")?;
+        consent.ask(&question, "nothing was chosen")?;
     }
     match storage.choose_branch(index) {
         Err(Error::SignedByRevoked) => {
@@ -695,7 +659,7 @@ pub fn merge(
         count(left, "change", "changes")
     );
     if !remove.is_empty() || !admit.is_empty() {
-        agreed(consent, "Type yes to go on:", "nothing was changed")?;
+        consent.ask("Type yes to go on:", "nothing was changed")?;
     }
     match storage.merge_fork(&remove, &admit) {
         Err(Error::NotFound) => {
@@ -878,7 +842,7 @@ pub fn clean(storage: &mut Open, consent: Consent) -> Result<(), Failure> {
              adopt` since? Ask them over another channel before you go on."
         );
     }
-    agreed(consent, "Type yes to delete them:", "nothing was deleted")?;
+    consent.ask("Type yes to delete them:", "nothing was deleted")?;
     match storage.remove_left_branches() {
         Err(Error::NotEmpty) => Err(Failure::new(
             "something written in a branch that was left has arrived meanwhile; nothing was \

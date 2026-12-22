@@ -180,6 +180,12 @@ impl EntryMemory {
         record.map(|r| r.place)
     }
 
+    /// The version of the entry of a file that this device saw last, if it
+    /// has seen one.
+    pub fn version_of(&self, file_id: &[u8; 16]) -> Option<u64> {
+        self.records.get(file_id).map(|record| record.version)
+    }
+
     /// Whether the header file with this hash is the entry in effect, as far as
     /// this device knows. Check it before changing an entry: an old one may
     /// have been put back, or the file was moved and this is only a trace.

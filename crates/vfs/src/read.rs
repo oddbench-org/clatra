@@ -56,6 +56,22 @@ impl Item {
     pub fn version(&self) -> u64 {
         self.entry.header.version
     }
+
+    /// The id of the member who signed it.
+    pub fn signer(&self) -> &[u8; 32] {
+        &self.entry.header.signer
+    }
+}
+
+/// An entry that is not used because of [`Why::Alarm`], for a human to look
+/// at before [`Storage::accept`].
+#[derive(Debug)]
+pub struct Refused {
+    /// As it is in the storage. Its content can be read like any other.
+    pub item: Item,
+    pub alarm: Alarm,
+    /// The version of this file that the device saw last, if any.
+    pub seen_version: Option<u64>,
 }
 
 /// Something in a directory that is not shown as an entry.
@@ -311,6 +327,37 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     pub fn read(&self, content: &Content, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
         let fetch = fetch(self.changes.store(), content.blocks, content.plain_len);
         content.file.read(offset, len, fetch).map_err(mismatch)
+    }
+
+    /// What is behind a [`Why::Alarm`]: the entry that is there, signed by a
+    /// member, and what this device knows of the file. Nothing is remembered.
+    /// `Changed` if it is no longer the one that was shown, `NotFound` if
+    /// nothing is wrong with it any more.
+    pub fn refused(&self, dir: &Dir, problem: &Problem) -> Result<Refused, Error> {
+        let found = self.find(dir, &problem.disk_name)?.ok_or(Error::NotFound)?;
+        if problem.hash != Some(found.3) {
+            return Err(clatra_storage::Error::Changed.into());
+        }
+        let (entry, name, meta, hash) = found;
+        let memory = self.state.memory();
+        let alarm = match memory.check(&entry, &meta) {
+            Err(Alarm::Leftover) => self.judge_leftover(dir, &problem.disk_name)?,
+            Err(alarm) => Some(alarm),
+            Ok(()) => None,
+        };
+        let seen_version = memory.version_of(&entry.header.file_id);
+        Ok(Refused {
+            item: Item {
+                name,
+                meta,
+                is_reused: false,
+                disk_name: problem.disk_name.clone(),
+                entry,
+                hash,
+            },
+            alarm: alarm.ok_or(Error::NotFound)?,
+            seen_version,
+        })
     }
 
     /// Uses an entry that was refused with [`Why::Alarm`], after a human has
