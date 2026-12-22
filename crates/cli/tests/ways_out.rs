@@ -176,15 +176,6 @@ impl Place {
             fs::write(self.path("storage").join("config").join(name), bytes).unwrap();
         }
     }
-
-    /// A copy of the folder as somebody has it who never received the
-    /// versions of the configuration after `known`.
-    fn stale_copy(&self, to: &str, known: &BTreeSet<String>) {
-        copy_dir(&self.path("storage"), &self.path(to));
-        for name in self.versions(to).difference(known) {
-            fs::remove_file(self.path(to).join("config").join(name)).unwrap();
-        }
-    }
 }
 
 impl Drop for Place {
@@ -238,16 +229,6 @@ fn ok(out: Output) -> String {
 fn refused(out: Output) -> (i32, String) {
     assert!(!out.status.success(), "{}", text(&out.stdout));
     (out.status.code().unwrap(), text(&out.stderr))
-}
-
-/// The id of the branch `fork show` marks with these words.
-fn branch_with(shown: &str, mark: &str) -> String {
-    let line = shown
-        .lines()
-        .find(|l| l.starts_with("branch ") && l.contains(mark));
-    let line = line.unwrap_or_else(|| panic!("no branch with '{mark}' in:\n{shown}"));
-    let id = line.split("id ").nth(1).unwrap();
-    id.split_whitespace().next().unwrap().to_owned()
 }
 
 fn code(out: &Output) -> i32 {
@@ -413,4 +394,94 @@ fn another_file_under_the_name_is_shown_as_a_possible_rollback() {
     // The human may still know better.
     said(place.run("alice", &["alarm", "accept", "notes.txt", "--yes"]));
     assert_eq!(place.cat("alice", "notes.txt"), b"made elsewhere");
+}
+
+/// The other branch of the fork that `fork show` prints.
+fn other_branch(shown: &str) -> String {
+    let other = shown
+        .lines()
+        .find(|l| l.starts_with("branch ") && !l.contains("this device is on it"));
+    let id = other.unwrap().split("id ").nth(1).unwrap();
+    id.split_whitespace().next().unwrap().to_owned()
+}
+
+/// `recovery-key new` says the key is in place. If another member changes
+/// the access at the same time and that branch is taken, the key opens
+/// nothing: every step of the fork says so, and what to run again.
+#[test]
+fn recovery_key_of_a_branch_that_is_left_is_said_to_be_void() {
+    let place = Place::new();
+    let bob = fingerprint_link(&place.add("bob"));
+    place.add("carol");
+    ok(place.run("alice", &["ls"]));
+    ok(place.run("carol", &["ls"]));
+    let mut key = String::new();
+    let held = place.unsynced(|| {
+        let out = place.run("alice", &["recovery-key", "new"]);
+        assert!(text(&out.stderr).contains("The recovery key is in place"));
+        key = ok(out);
+    });
+    said(place.run("carol", &["members", "revoke", &bob, "--yes"]));
+    place.sync(held);
+    place.secret("key password", key.trim());
+
+    let shown = said(place.run("alice", &["fork", "show"]));
+    let own = "YOUR OWN ACCESS: you made a recovery key in this branch";
+    assert!(shown.contains(own), "{shown}");
+    let id = other_branch(&shown);
+    let chosen = said(place.run("alice", &["fork", "choose", &id, "--yes"]));
+    let changes = said(place.run("alice", &["fork", "changes"]));
+    for said in [&chosen, &changes] {
+        let left = "YOUR OWN ACCESS: you made a recovery key in a branch that was left";
+        assert!(said.contains(left), "{said}");
+        assert!(
+            said.contains("run `clatra recovery-key new` again"),
+            "{said}"
+        );
+    }
+    assert!(!changes.contains("Nothing is left"), "{changes}");
+    let json = ok(place.run("alice", &["fork", "changes", "--json"]));
+    assert!(
+        json.contains("\"own_access\":[\"recovery-key-new\"]"),
+        "{json}"
+    );
+    let out = place.run_in("storage", "alice", "key", &["ls", "--recovery"]);
+    assert_eq!(code(&out), 3, "{}", text(&out.stderr));
+    // Done again, it holds.
+    let key = ok(place.run("alice", &["recovery-key", "new"]));
+    place.secret("key password", key.trim());
+    ok(place.run_in("storage", "alice", "key", &["ls", "--recovery"]));
+}
+
+#[test]
+fn password_changed_in_a_branch_that_is_left_is_said_to_be_the_old_one() {
+    let place = Place::new();
+    let bob = fingerprint_link(&place.add("bob"));
+    place.add("carol");
+    ok(place.run("alice", &["ls"]));
+    ok(place.run("carol", &["ls"]));
+    place.secret("new password", "another one altogether");
+    let new = place.path("new password");
+    let held = place.unsynced(|| {
+        let change = ["password", "--new-password-file", new.to_str().unwrap()];
+        said(place.run("alice", &[&change[..], &["--argon-memory", "64"]].concat()));
+    });
+    said(place.run("carol", &["members", "revoke", &bob, "--yes"]));
+    place.sync(held);
+
+    let shown = said(place.run_in("storage", "alice", "new", &["fork", "show"]));
+    let own = "YOUR OWN ACCESS: your password was set or changed in this branch";
+    assert!(shown.contains(own), "{shown}");
+    let choose = ["fork", "choose", &other_branch(&shown), "--yes"];
+    let chosen = said(place.run_in("storage", "alice", "new", &choose));
+    assert!(
+        chosen.contains("the password from before is in effect"),
+        "{chosen}"
+    );
+    assert!(chosen.contains("run `clatra password` again"), "{chosen}");
+    assert_eq!(code(&place.run_in("storage", "alice", "new", &["ls"])), 3);
+    ok(place.run("alice", &["ls"]));
+    // Carol, who changed nothing of her own, is told nothing of the kind.
+    let carol = said(place.run("carol", &["fork", "show"]));
+    assert!(!carol.contains("YOUR OWN ACCESS"), "{carol}");
 }

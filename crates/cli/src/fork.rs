@@ -10,8 +10,9 @@ use clatra_core::{
     entry::EntryMeta,
     fingerprint::fingerprint_groups,
     history::{Branch, Change, Fork as Waiting},
+    slots::Slot,
 };
-use clatra_vfs::{Dir, Error, Item, OldEntries, Problem, UNFINISHED};
+use clatra_vfs::{Dir, Error, Item, OldEntries, OwnChange, Problem, UNFINISHED};
 use data_encoding::HEXLOWER;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -327,6 +328,7 @@ pub fn show(storage: &Open, json: bool) -> Result<(), Failure> {
     );
     for index in 0..count {
         print_branch(fork, index, &me);
+        tell_own(&storage.own_changes_in(index)?, Own::InBranch);
     }
     println!(
         "The format records no time for a version, only its number. Ask the signers what they \
@@ -426,6 +428,7 @@ pub fn changes(storage: &mut Open, branch: Option<&str>, json: bool) -> Result<(
         }
         for index in chosen {
             print_branch(fork, index, &me);
+            tell_own(&storage.own_changes_in(index)?, Own::InBranch);
         }
         println!(
             "What was written in a branch can be listed only once it was left: its files do \
@@ -438,6 +441,7 @@ pub fn changes(storage: &mut Open, branch: Option<&str>, json: bool) -> Result<(
         return Err(no_fork());
     }
     let open = storage.open_changes().map_err(left_damaged)?;
+    let own = storage.own_changes_left()?;
     let mut old = storage.old_entries()?;
     let paths = Paths(std::mem::take(&mut old.paths));
     let changed = open.additions.iter().chain(&open.removals);
@@ -462,19 +466,22 @@ pub fn changes(storage: &mut Open, branch: Option<&str>, json: bool) -> Result<(
         };
         println!(
             "{{\"waits\":false,\"added\":[{}],\"removed\":[{}],\"written\":[{}],\
-             \"written_by_others\":[{}],\"unread\":{}}}",
+             \"written_by_others\":[{}],\"unread\":{},\"own_access\":[{}]}}",
             changes(&open.additions),
             changes(&open.removals),
             quoted(&written),
             quoted(&outsiders),
-            old.unread
+            old.unread,
+            own_json(&own)
         );
         return Ok(());
     }
     let nothing = open.additions.is_empty()
         && open.removals.is_empty()
         && written.is_empty()
-        && outsiders.is_empty();
+        && outsiders.is_empty()
+        && own.is_empty();
+    tell_own(&own, Own::Left);
     if nothing {
         println!("Nothing is left of a branch that was left.");
     }
@@ -519,6 +526,63 @@ fn left_damaged(error: Error) -> Failure {
              in use: wait for syncing",
         ),
         error => error.into(),
+    }
+}
+
+fn own_json(changes: &[OwnChange]) -> String {
+    let name = |change: &OwnChange| match change {
+        OwnChange::Password => "\"password\"",
+        OwnChange::RecoveryKey => "\"recovery-key-new\"",
+        OwnChange::RecoveryKeyRemoved => "\"recovery-key-removed\"",
+        OwnChange::Keys => "\"keys\"",
+    };
+    let names: Vec<_> = changes.iter().map(name).collect();
+    names.join(",")
+}
+
+/// Where a change of one's own ways in is: in a branch that can still be
+/// taken, or in one that was left.
+#[derive(Clone, Copy, PartialEq)]
+enum Own {
+    InBranch,
+    Left,
+}
+
+/// A change of the password or the recovery key is signed like any other,
+/// and is gone with its branch. Nothing else tells: the command that made it
+/// said it was done.
+fn tell_own(changes: &[OwnChange], at: Own) {
+    for change in changes {
+        let (what, then) = match change {
+            OwnChange::Password => (
+                "your password was set or changed",
+                "the password from before is in effect, if there was one: run `clatra password` \
+                 again",
+            ),
+            OwnChange::RecoveryKey => (
+                "you made a recovery key",
+                "that key opens nothing: run `clatra recovery-key new` again, and destroy the \
+                 one you wrote down",
+            ),
+            OwnChange::RecoveryKeyRemoved => (
+                "you removed a recovery key",
+                "that key opens the storage again: run `clatra recovery-key remove` again",
+            ),
+            OwnChange::Keys => (
+                "your keys were added or replaced",
+                "this branch does not know them: see `clatra identity replace`, or ask to be \
+                 added again",
+            ),
+        };
+        match at {
+            Own::InBranch => eprintln!(
+                "  YOUR OWN ACCESS: {what} in this branch. If another branch is taken, {then}."
+            ),
+            Own::Left => eprintln!(
+                "YOUR OWN ACCESS: {what} in a branch that was left. It is not in effect here \
+                 unless you did it again since; if not, {then}."
+            ),
+        }
     }
 }
 
@@ -582,6 +646,12 @@ pub fn choose(storage: &mut Open, given: &str, consent: Consent) -> Result<(), F
         let question = format!("Type yes to take branch {}:", index + 1);
         consent.ask(&question, "nothing was chosen")?;
     }
+    let mut dropped = BTreeSet::new();
+    for other in (0..fork.branches.len()).filter(|other| *other != index) {
+        dropped.extend(storage.own_changes_in(other)?);
+    }
+    let dropped: Vec<_> = dropped.into_iter().collect();
+    let before = storage.own_slots().to_vec();
     match storage.choose_branch(index) {
         Err(Error::SignedByRevoked) => {
             return Err(Failure::from(Error::SignedByRevoked).with(
@@ -589,7 +659,36 @@ pub fn choose(storage: &mut Open, given: &str, consent: Consent) -> Result<(), F
                  has accepted, so it is not taken. Nothing was chosen",
             ));
         }
+        Err(Error::Revoked) => {
+            return Err(Failure::from(Error::Revoked).with(
+                "The keys of this device are known only in the branch it is on: you were \
+                 added there, or replaced your keys there. Nothing was chosen. Either take \
+                 your own branch and carry the changes of the other over with `clatra fork \
+                 merge`, or ask a member who is in the other branch to take it and to let \
+                 you in again with `clatra fork merge --admit`",
+            ));
+        }
         chosen => chosen?,
+    }
+    // Somebody who set their first password in the branch that was left has
+    // no way in here but the keys this run holds, and they are gone with it.
+    let only_keys = |slots: &[Slot]| slots.iter().all(|s| matches!(s, Slot::Recipient { .. }));
+    if only_keys(storage.own_slots()) && !only_keys(&before) {
+        let kept = storage.keep_own_slots(&before);
+        kept.map_err(|e| {
+            Failure::from(e).with(
+                "The branch was taken, but your password could not be carried over, and \
+                 nothing else opens the storage for you here. Run `clatra fork choose` again \
+                 if it still shows the fork; otherwise ask a member to remove you and add \
+                 you again",
+            )
+        })?;
+        eprintln!(
+            "Your password and recovery key were set in the branch that was left. They were \
+             carried over as they were: without them nothing would open the storage for you."
+        );
+    } else {
+        tell_own(&dropped, Own::Left);
     }
     eprintln!(
         "This device is on branch {} now, at version {}. Next: `clatra fork changes`.",

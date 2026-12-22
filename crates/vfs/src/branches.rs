@@ -10,7 +10,8 @@ use clatra_core::{
     file::File,
     history::{Fork, OpenChanges, choose_branch, fork_at, merge_fork, open_changes},
     memory::Alarm,
-    slots::{Identity, SlotPayload},
+    slots::{Identity, Slot, SlotPayload, carry_slot},
+    types::Suite,
 };
 use clatra_storage::{BlockFile, Place, disk::Disk, layout::ConfigName};
 
@@ -40,6 +41,21 @@ pub struct OldEntries {
     /// the root: names joined by `/`, and one at the end unless it is the
     /// root.
     pub paths: BTreeMap<[u8; 16], String>,
+}
+
+/// Something this member changed about their own ways in, in a branch that
+/// is not followed: it is not in effect, and nothing else says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OwnChange {
+    /// A password was set or changed. The one from before is in effect, or
+    /// none.
+    Password,
+    /// A recovery key was made: it opens nothing.
+    RecoveryKey,
+    /// A recovery key was removed: it opens the storage again.
+    RecoveryKeyRemoved,
+    /// The keys of this device were added or replaced there.
+    Keys,
 }
 
 /// Versions of the configuration in the branches this device has left.
@@ -294,6 +310,86 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         self.refresh()?;
         Ok(left.len())
+    }
+
+    /// What this member changed about their own ways in, in branch `index` of
+    /// [`Storage::fork`]. It is lost if another branch is taken.
+    pub fn own_changes_in(&self, index: usize) -> Result<Vec<OwnChange>, Error> {
+        let fork = self.fork.as_ref().ok_or(Error::NotFound)?;
+        let branch = fork.branches.get(index).ok_or(Error::NotFound)?;
+        let available = configs(self.changes.store())?;
+        Ok(self.own_changes(branch.configs.iter(), &available, false))
+    }
+
+    /// As [`Storage::own_changes_in`], for all the branches this device has
+    /// left, as long as their versions are in the storage. A change that was
+    /// made again since is still listed: from the files it cannot be told.
+    /// What [`Storage::keep_own_slots`] carried over is not.
+    pub fn own_changes_left(&self) -> Result<Vec<OwnChange>, Error> {
+        let available = configs(self.changes.store())?;
+        let left = left_versions(&self.state.device().rejected, &available);
+        Ok(self.own_changes(left.into_iter(), &available, true))
+    }
+
+    fn own_changes<'a>(
+        &self,
+        versions: impl Iterator<Item = &'a Config>,
+        available: &[Config],
+        is_left: bool,
+    ) -> Vec<OwnChange> {
+        let by_hash: BTreeMap<_, _> = available.iter().map(|c| (c.hash(), c)).collect();
+        let me = self.me.identity.id();
+        let mine = |c: &'a Config| c.members.iter().find(|m| m.id() == me);
+        // What a slot wraps stays the same when the root changes, so a
+        // rotation by somebody else is no change of one's own.
+        let wrapped = |slots: &[Slot], is_recovery: bool| -> BTreeSet<Vec<u8>> {
+            let of = |slot: &Slot| match slot {
+                Slot::Recovery { wrapped, .. } if is_recovery => Some(wrapped.clone()),
+                Slot::Password { wrapped, .. } | Slot::Keyfile { wrapped, .. } if !is_recovery => {
+                    Some(wrapped.clone())
+                }
+                _ => None,
+            };
+            slots.iter().filter_map(of).collect()
+        };
+        let mut found = BTreeSet::new();
+        for config in versions {
+            let Some(before) = config.prev_hash.and_then(|h| by_hash.get(&h).copied()) else {
+                continue;
+            };
+            let (old, new) = match (before.members.iter().find(|m| m.id() == me), mine(config)) {
+                (None, None) => continue,
+                (Some(old), Some(new)) => (old, new),
+                _ => {
+                    found.insert(OwnChange::Keys);
+                    continue;
+                }
+            };
+            // What was carried over as it was is in effect.
+            let now = |is_recovery| wrapped(self.own_slots(), is_recovery);
+            let passwords = wrapped(&new.slots, false);
+            let is_kept = is_left && passwords == now(false);
+            if wrapped(&old.slots, false) != passwords && !is_kept {
+                found.insert(OwnChange::Password);
+            }
+            let (old, new) = (wrapped(&old.slots, true), wrapped(&new.slots, true));
+            let is_kept = is_left && new == now(true);
+            if !new.is_subset(&old) && !is_kept {
+                found.insert(OwnChange::RecoveryKey);
+            } else if new != old && !is_kept {
+                found.insert(OwnChange::RecoveryKeyRemoved);
+            }
+        }
+        found.into_iter().collect()
+    }
+
+    /// Puts ways in of this member, as [`Storage::own_slots`] gave them in
+    /// another branch, in place of the ones there are now. For a member whose
+    /// only password was set in a branch that was then left: the keys held
+    /// while the storage is open are the last thing that opens it for them.
+    pub fn keep_own_slots(&mut self, slots: &[Slot]) -> Result<(), Error> {
+        let suite = Suite::from_id(self.config.suite_id)?;
+        self.change_slots(|me, _| Ok(slots.iter().map(|s| carry_slot(suite, s, me)).collect()))
     }
 
     /// Everybody removed in a version between `ancestor` and the current one.

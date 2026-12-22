@@ -69,7 +69,7 @@ impl World {
     /// password file if the command opens the storage.
     fn run(&self, state: &str, password: Option<&str>, args: &[&str]) -> Result<(), Failure> {
         let words = match args[0] {
-            "members" | "join" | "recovery-key" | "identity" => 2,
+            "members" | "join" | "recovery-key" | "identity" | "fork" => 2,
             _ => 1,
         };
         let (storage, state) = (self.path("storage"), self.path(state));
@@ -588,4 +588,54 @@ fn keys_are_remembered_when_joining_if_asked() {
     world.bob(&["ls"]).unwrap();
     world.run("bob", Some("wrong"), &["ls"]).unwrap();
     assert!(!world.is_pending());
+}
+
+/// Bob sets his password while Alice changes the access on another device,
+/// and her branch is the one that is taken. His password was only in his
+/// branch, and the keys of the request are gone from the key store: without
+/// carrying the password over nothing would open the storage for him.
+#[test]
+fn password_of_a_new_member_outlives_the_branch_it_was_set_in() {
+    let world = World::new();
+    let bob = world.bob_asks();
+    world
+        .alice(&["members", "add", &fingerprint_link(&bob)])
+        .unwrap();
+    let alice = world.alice_print(Some(&bob));
+    let config = world.root.join("storage/config");
+    let names = || -> std::collections::BTreeSet<_> {
+        let files = fs::read_dir(&config).unwrap();
+        files.map(|file| file.unwrap().file_name()).collect()
+    };
+    let before = names();
+    world
+        .finish(&fingerprint_link(&alice), &["--no-recovery-key"])
+        .unwrap();
+    assert!(!world.is_pending());
+    // His version has not reached Alice when she replaces her keys.
+    let held: Vec<_> = names().difference(&before).cloned().collect();
+    assert_eq!(held.len(), 1);
+    let kept = fs::read(config.join(&held[0])).unwrap();
+    fs::remove_file(config.join(&held[0])).unwrap();
+    let new = world.path("alice password");
+    let replace = ["identity", "replace", "--new-password-file", &new];
+    world
+        .alice(&[&replace[..], &["--argon-memory", "64"]].concat())
+        .unwrap();
+    fs::write(config.join(&held[0]), kept).unwrap();
+
+    world.bob(&["fork", "show"]).unwrap();
+    // The branch of Alice starts with the other version of that number:
+    // its id is the start of the name of the file.
+    let own = held[0].to_str().unwrap();
+    let (seq, _) = own.split_once('-').unwrap();
+    let all = names();
+    let mut first = all.iter().map(|name| name.to_str().unwrap());
+    let first = first.find(|name| name.starts_with(&format!("{seq}-")) && *name != own);
+    let other = first.unwrap().split_once('-').unwrap().1[..8].to_owned();
+    world.bob(&["fork", "choose", &other, "--yes"]).unwrap();
+    // A new run, with nothing but the password.
+    world.bob(&["ls"]).unwrap();
+    world.bob(&["fork", "changes"]).unwrap();
+    world.alice(&["ls"]).unwrap();
 }
