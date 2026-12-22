@@ -338,8 +338,10 @@ pub fn sign_known(storage: &mut Open) -> Result<(), Failure> {
         eprintln!(
             "These are signed by a former member, and this device has not seen them before the \
              revocation. A former member can still make such files, so look at each: is it what \
-             you expect there? Then accept it with `sign-again --confirm PATH`, or delete it \
-             with `rm`. What is inside such a directory is not listed yet."
+             you expect there? Then accept it with `sign-again --confirm PATH`. To reject a \
+             file instead, `clatra repair` asks about each and deletes it for every device \
+             (`--yes former-member` for all of them); a directory is not deleted that way. \
+             What is inside such a directory is not listed yet."
         );
         for path in &left {
             println!("{path}");

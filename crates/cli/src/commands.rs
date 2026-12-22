@@ -274,7 +274,9 @@ pub fn why_text(why: &Why) -> String {
             "signed by a former member before the revocation; sign it again".into()
         }
         Why::FormerMember { is_known: false } => {
-            "signed by a former member; a human has to look at it".into()
+            "signed by a former member, and not seen here before the revocation; look at it, then \
+             `sign-again --confirm` or `repair`"
+                .into()
         }
         Why::OtherBranch => "written in a branch of the configuration that was left".into(),
         Why::Io(e) => format!("cannot be read: {e}"),

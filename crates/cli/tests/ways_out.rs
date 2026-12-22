@@ -485,3 +485,41 @@ fn password_changed_in_a_branch_that_is_left_is_said_to_be_the_old_one() {
     let carol = said(place.run("carol", &["fork", "show"]));
     assert!(!carol.contains("YOUR OWN ACCESS"), "{carol}");
 }
+
+/// What a former member wrote and this device has not seen before the
+/// revocation is either vouched for or rejected. Rejecting deletes, so it
+/// asks; afterwards nothing of it is in the way.
+#[test]
+fn unseen_entry_of_a_former_member_can_be_rejected() {
+    let place = Place::new();
+    let bob = fingerprint_link(&place.add("bob"));
+    place.put("alice", "seen.txt", b"written by alice");
+    place.put("bob", "unseen.txt", b"written by bob");
+    let revoked = said(place.run("alice", &["members", "revoke", &bob, "--yes"]));
+    assert!(!revoked.contains("with `rm`"), "{revoked}");
+    assert!(revoked.contains("clatra repair"), "{revoked}");
+    let (rc, why) = refused(place.run("alice", &["rm", "unseen.txt"]));
+    assert_eq!(rc, 1, "{why}");
+
+    // Not without consent.
+    let out = place.run("alice", &["repair"]);
+    assert_eq!(code(&out), 1);
+    let skipped = text(&out.stdout);
+    assert!(skipped.contains("skipped   former-member"), "{skipped}");
+    assert!(skipped.contains("sign-again --confirm"), "{skipped}");
+    assert_eq!(code(&place.run("alice", &["check"])), 1);
+
+    // What cannot be read holds up the tidying after a fork too.
+    let (_, why) = refused(place.run("alice", &["fork", "clean", "--yes"]));
+    assert!(why.contains("could not be looked into"), "{why}");
+
+    let out = place.run("alice", &["repair", "--yes", "former-member"]);
+    let repaired = text(&out.stdout);
+    assert!(repaired.contains("repaired  former-member"), "{repaired}");
+    // Its blocks are a finding of their own, as after any deletion by
+    // `repair`.
+    said(place.run("alice", &["repair", "--yes", "orphan-blocks"]));
+    ok(place.run("alice", &["check"]));
+    assert_eq!(ok(place.run("alice", &["ls"])).trim(), "16  seen.txt");
+    said(place.run("alice", &["fork", "clean", "--yes"]));
+}

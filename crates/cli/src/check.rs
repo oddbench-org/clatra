@@ -128,6 +128,10 @@ fn warning(kind: Kind) -> &'static str {
              the one this device saw is not there to come back. First see `clatra alarm show \
              PATH`: `clatra alarm accept PATH` keeps it instead."
         }
+        Kind::FormerMember => {
+            "\n          Deleting rejects what the former member wrote, for every device. If it \
+             is what you expect there, keep it instead with `clatra sign-again --confirm PATH`."
+        }
         _ => "",
     }
 }
