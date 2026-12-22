@@ -328,7 +328,11 @@ pub fn show(storage: &Open, json: bool) -> Result<(), Failure> {
     );
     for index in 0..count {
         print_branch(fork, index, &me);
-        tell_own(&storage.own_changes_in(index)?, Own::InBranch);
+        tell_own(
+            &storage.own_changes_in(index)?,
+            Own::InBranch,
+            &people(fork),
+        );
     }
     println!(
         "The format records no time for a version, only its number. Ask the signers what they \
@@ -428,7 +432,11 @@ pub fn changes(storage: &mut Open, branch: Option<&str>, json: bool) -> Result<(
         }
         for index in chosen {
             print_branch(fork, index, &me);
-            tell_own(&storage.own_changes_in(index)?, Own::InBranch);
+            tell_own(
+                &storage.own_changes_in(index)?,
+                Own::InBranch,
+                &people(fork),
+            );
         }
         println!(
             "What was written in a branch can be listed only once it was left: its files do \
@@ -481,7 +489,7 @@ pub fn changes(storage: &mut Open, branch: Option<&str>, json: bool) -> Result<(
         && written.is_empty()
         && outsiders.is_empty()
         && own.is_empty();
-    tell_own(&own, Own::Left);
+    tell_own(&own, Own::Left, &people);
     if nothing {
         println!("Nothing is left of a branch that was left.");
     }
@@ -534,7 +542,9 @@ fn own_json(changes: &[OwnChange]) -> String {
         OwnChange::Password => "\"password\"",
         OwnChange::RecoveryKey => "\"recovery-key-new\"",
         OwnChange::RecoveryKeyRemoved => "\"recovery-key-removed\"",
-        OwnChange::Keys => "\"keys\"",
+        OwnChange::ByOther { .. } => "\"changed-by-another-member\"",
+        OwnChange::Added { .. } => "\"added\"",
+        OwnChange::Removed { .. } => "\"removed\"",
     };
     let names: Vec<_> = changes.iter().map(name).collect();
     names.join(",")
@@ -550,8 +560,18 @@ enum Own {
 
 /// A change of the password or the recovery key is signed like any other,
 /// and is gone with its branch. Nothing else tells: the command that made it
-/// said it was done.
-fn tell_own(changes: &[OwnChange], at: Own) {
+/// said it was done. Only what this person signed is theirs to do again;
+/// the same change under another name is a warning.
+fn tell_own(changes: &[OwnChange], at: Own, people: &BTreeMap<[u8; 32], &Member>) {
+    let name = |id: &[u8; 32]| name_of(people, id);
+    let place = match at {
+        Own::InBranch => "in this branch",
+        Own::Left => "in a branch that was left",
+    };
+    let indent = match at {
+        Own::InBranch => "  ",
+        Own::Left => "",
+    };
     for change in changes {
         let (what, then) = match change {
             OwnChange::Password => (
@@ -568,11 +588,33 @@ fn tell_own(changes: &[OwnChange], at: Own) {
                 "you removed a recovery key",
                 "that key opens the storage again: run `clatra recovery-key remove` again",
             ),
-            OwnChange::Keys => (
-                "your keys were added or replaced",
-                "this branch does not know them: see `clatra identity replace`, or ask to be \
-                 added again",
-            ),
+            OwnChange::ByOther { signer } => {
+                eprintln!(
+                    "{indent}WARNING, YOUR OWN ACCESS: {place} your password or recovery key \
+                     was changed by a version that you did not sign. Its signer is {}. No \
+                     program of the storage does that: ask them over another channel, and if \
+                     they did not mean it, their keys are in other hands.",
+                    name(signer)
+                );
+                continue;
+            }
+            OwnChange::Added { by } => {
+                eprintln!(
+                    "{indent}YOUR OWN ACCESS: the keys of this device became a member {place}, \
+                     in a version signed by {}. A branch without that version does not know \
+                     them.",
+                    name(by)
+                );
+                continue;
+            }
+            OwnChange::Removed { by } => {
+                eprintln!(
+                    "{indent}YOUR OWN ACCESS: the keys of this device are removed {place}, in \
+                     a version signed by {}.",
+                    name(by)
+                );
+                continue;
+            }
         };
         match at {
             Own::InBranch => eprintln!(
@@ -651,7 +693,8 @@ pub fn choose(storage: &mut Open, given: &str, consent: Consent) -> Result<(), F
         dropped.extend(storage.own_changes_in(other)?);
     }
     let dropped: Vec<_> = dropped.into_iter().collect();
-    let before = storage.own_slots().to_vec();
+    // Not what is there now: another member can have changed it since.
+    let before = storage.own_signed_slots()?.unwrap_or_default();
     match storage.choose_branch(index) {
         Err(Error::SignedByRevoked) => {
             return Err(Failure::from(Error::SignedByRevoked).with(
@@ -688,7 +731,7 @@ pub fn choose(storage: &mut Open, given: &str, consent: Consent) -> Result<(), F
              carried over as they were: without them nothing would open the storage for you."
         );
     } else {
-        tell_own(&dropped, Own::Left);
+        tell_own(&dropped, Own::Left, &people(&fork));
     }
     eprintln!(
         "This device is on branch {} now, at version {}. Next: `clatra fork changes`.",
