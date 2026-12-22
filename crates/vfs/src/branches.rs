@@ -73,6 +73,26 @@ pub struct LeftVersions {
     /// What was written under them is not shown by [`Storage::old_entries`]:
     /// only somebody who was a member there can take it over.
     pub closed: Vec<(u64, [u8; 32])>,
+    /// Members whom nothing but their keys opens the storage for, while
+    /// one of these versions holds another way in of theirs: a password set
+    /// in a branch that was left. Until they have set a new one, see
+    /// [`Storage::open_after_left`], deleting the versions locks them out.
+    pub waiting: Vec<[u8; 32]>,
+}
+
+/// See [`LeftVersions::waiting`].
+fn waiting(current: &Config, left: &[&Config]) -> Vec<[u8; 32]> {
+    let is_recipient = |slot: &Slot| matches!(slot, Slot::Recipient { .. });
+    let has_way = |id: &[u8; 32]| {
+        let members = left.iter().flat_map(|config| &config.members);
+        let mut theirs = members.filter(|m| m.id() == *id);
+        theirs.any(|m| !m.slots.iter().all(is_recipient))
+    };
+    let only_keys = current
+        .members
+        .iter()
+        .filter(|m| m.slots.iter().all(is_recipient));
+    only_keys.map(|m| m.id()).filter(has_way).collect()
 }
 
 impl<D: Disk, L: Disk> Storage<D, L> {
@@ -301,7 +321,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// there could not be looked into. A device still on such
     /// a branch can no longer open the storage, so ask first whether all of
     /// them have moved. Returns how many versions were deleted.
-    pub fn remove_left_branches(&mut self) -> Result<usize, Error> {
+    ///
+    /// `OnlyWayIn` with the members of [`LeftVersions::waiting`] that are not
+    /// in `given_up`, if there are any: nobody is locked out by the way.
+    pub fn remove_left_branches(&mut self, given_up: &[[u8; 32]]) -> Result<usize, Error> {
         self.settle()?;
         let old = self.old_entries()?;
         if !old.other_branch.is_empty() || !old.outsiders.is_empty() || old.unread > 0 {
@@ -309,6 +332,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         let available = configs(self.changes.store())?;
         let mut left = left_versions(&self.state.device().rejected, &available);
+        let mut needed = waiting(&self.config, &left);
+        needed.retain(|id| !given_up.contains(id));
+        if !needed.is_empty() {
+            return Err(Error::OnlyWayIn(needed));
+        }
         left.sort_by_key(|c| std::cmp::Reverse(c.seq));
         let store = self.changes.store();
         for config in &left {
@@ -368,6 +396,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(LeftVersions {
             all: left.len(),
             closed: closed.map(|c| (c.seq, c.signer)).collect(),
+            waiting: waiting(&self.config, &left),
         })
     }
 
@@ -932,6 +961,54 @@ mod tests {
         }
     }
 
+    /// Bob's only password is in a branch that was left. Deleting its
+    /// versions would lock him out, so that is refused until he has set a
+    /// new one, or until it is said that he is given up.
+    #[test]
+    fn left_versions_stay_while_they_are_the_only_way_in_of_a_member() {
+        use clatra_core::{
+            config::replace_slots,
+            slots::{Argon2Params, seal_password_slot},
+        };
+        for returns in [true, false] {
+            let (world, bob) = (World::new(), Person::new());
+            let mut a = world.create();
+            let mut b = bob.join(&world, &mut a);
+            let base = a.config().clone();
+            let suite = Suite::from_id(base.suite_id).unwrap();
+            let params = |salt| Argon2Params {
+                m_kib: Argon2Params::MIN_M_KIB,
+                t: Argon2Params::MIN_T,
+                p: 1,
+                salt: [salt; 16],
+            };
+            let slot = seal_password_slot(suite, "of the left one", None, params(1), &b.me);
+            let by_b = replace_slots(&base, &b.me, vec![slot.unwrap()]).unwrap();
+            let (by_a, _) = rotate(&base, &a.me, &[]).unwrap();
+            put_config(&world, &by_b);
+            put_config(&world, &by_a);
+            b.refresh().unwrap();
+            b.choose_branch(branch_of(&b, &by_a)).unwrap();
+            a.refresh().unwrap();
+            a.choose_branch(branch_of(&a, &by_a)).unwrap();
+
+            assert_eq!(a.left_versions().unwrap().waiting, [bob.id()]);
+            let refused = a.remove_left_branches(&[]);
+            assert!(matches!(refused, Err(Error::OnlyWayIn(who)) if who == [bob.id()]));
+            if returns {
+                b.set_first_ways(|me| {
+                    Ok(vec![seal_password_slot(suite, "new", None, params(2), me)?])
+                })
+                .unwrap();
+                a.refresh().unwrap();
+                assert!(a.left_versions().unwrap().waiting.is_empty());
+                assert_eq!(a.remove_left_branches(&[]).unwrap(), 1);
+            } else {
+                assert_eq!(a.remove_left_branches(&[bob.id()]).unwrap(), 1);
+            }
+        }
+    }
+
     #[test]
     fn left_branch_is_merged_and_its_entries_taken_over() {
         let (world, bob, carol) = (World::new(), Person::new(), Person::new());
@@ -972,7 +1049,7 @@ mod tests {
         // Carol's removal is in the chosen branch already.
         let open = a.open_changes().unwrap();
         assert!(open.additions.is_empty() && open.removals.is_empty());
-        assert!(matches!(a.remove_left_branches(), Err(Error::NotEmpty)));
+        assert!(matches!(a.remove_left_branches(&[]), Err(Error::NotEmpty)));
         a.merge_fork(&[], &[]).unwrap();
         assert_eq!(a.config().epoch, 2);
 
@@ -993,8 +1070,8 @@ mod tests {
         let old = a.old_entries().unwrap();
         assert!(old.other_branch.is_empty() && old.past.is_empty());
 
-        assert_eq!(a.remove_left_branches().unwrap(), 1);
-        assert_eq!(a.remove_left_branches().unwrap(), 0);
+        assert_eq!(a.remove_left_branches(&[]).unwrap(), 1);
+        assert_eq!(a.remove_left_branches(&[]).unwrap(), 0);
         b.refresh().unwrap();
         assert_eq!(read(&mut b, &dir, "inner"), b"2");
         assert!(b.list(&root).unwrap().problems.is_empty());
@@ -1155,7 +1232,7 @@ mod tests {
             world
                 .disk
                 .fail_after(step, clatra_storage::testing::Fault::Once);
-            let result = a.remove_left_branches();
+            let result = a.remove_left_branches(&[]);
             assert!(has(&by_b) || !has(&last_of_b), "step {step}");
             if let Ok(count) = result {
                 assert!(count > 0 && !has(&by_b) && !has(&last_of_b));
@@ -1339,7 +1416,7 @@ mod tests {
             "{notices:?}"
         );
         assert_eq!(read(&mut a, &root, "x"), b"new");
-        assert!(a.remove_left_branches().unwrap() > 0);
+        assert!(a.remove_left_branches(&[]).unwrap() > 0);
     }
 
     #[test]
@@ -1366,7 +1443,7 @@ mod tests {
         let old = a.old_entries().unwrap();
         assert!(old.other_branch.is_empty());
         assert_eq!(old.outsiders.len(), 1);
-        assert!(matches!(a.remove_left_branches(), Err(Error::NotEmpty)));
+        assert!(matches!(a.remove_left_branches(&[]), Err(Error::NotEmpty)));
         a.merge_fork(&[], &[dave.id()]).unwrap();
         let old = a.old_entries().unwrap();
         let (dir, problem) = &old.other_branch[0];
@@ -1376,7 +1453,7 @@ mod tests {
         let (dir, problem) = &old.other_branch[0];
         a.adopt(dir, problem, u64::MAX).unwrap();
         assert_eq!(read(&mut a, &inner, "by bob"), b"2");
-        assert!(a.remove_left_branches().unwrap() > 0);
+        assert!(a.remove_left_branches(&[]).unwrap() > 0);
     }
 
     #[test]

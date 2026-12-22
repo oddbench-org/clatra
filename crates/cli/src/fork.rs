@@ -256,6 +256,10 @@ pub enum Fork {
         /// Do not ask.
         #[arg(long)]
         yes: bool,
+        /// Delete also what is the only way in of this member, who will
+        /// not return to set a new password. Can be given several times.
+        #[arg(long, value_name = "FINGERPRINT")]
+        lock_out: Vec<String>,
     },
 }
 
@@ -1085,7 +1089,7 @@ pub fn adopt(storage: &mut Open, chosen: &[String], although: bool) -> Result<()
     Ok(())
 }
 
-pub fn clean(storage: &mut Open, consent: Consent) -> Result<(), Failure> {
+pub fn clean(storage: &mut Open, consent: Consent, lock_out: &[String]) -> Result<(), Failure> {
     if storage.fork().is_some() {
         return Err(Failure::new(
             "a fork waits for a choice: `clatra fork choose` first. Nothing was deleted",
@@ -1131,6 +1135,42 @@ pub fn clean(storage: &mut Open, consent: Consent) -> Result<(), Failure> {
         eprintln!("There is nothing to delete.");
         return Ok(());
     }
+    // Somebody whose only password is in a version that is left gets in
+    // through it once more, to set a new one. Nobody is locked out by the
+    // way, also not by a device that never showed the fork.
+    let mut given_up = Vec::new();
+    for text in lock_out {
+        let print = parse_signer(text)?;
+        let members = storage.config().members.iter();
+        let ids = members.filter(|m| prints(m) == print).map(|m| m.id());
+        given_up.extend(ids.filter(|id| left.waiting.contains(id)));
+    }
+    let needed: Vec<_> = left
+        .waiting
+        .iter()
+        .filter(|id| !given_up.contains(id))
+        .collect();
+    if !needed.is_empty() {
+        let names: Vec<_> = needed
+            .iter()
+            .map(|id| member(storage.config(), id))
+            .collect();
+        return Err(Failure::new(format!(
+            "the branches that were left are kept: they hold the only password of {}, who is a \
+             member here and has none in this branch yet. They have to run `clatra fork choose` \
+             on their device and set a new password; then run this again. Nothing was deleted. \
+             If they will not return, give their fingerprint with --lock-out: afterwards \
+             nothing but their keys opens the storage for them, and if they have not kept those \
+             they can only be removed and asked to join again",
+            names.join(", ")
+        )));
+    }
+    for id in &given_up {
+        eprintln!(
+            "LOCKING OUT {}: the only password they have is in what is deleted.",
+            member(storage.config(), id)
+        );
+    }
     eprintln!(
         "This deletes {} of the configuration, of the branches that were left. A device that \
          is still on such a branch cannot open the storage afterwards: ask whether every \
@@ -1158,7 +1198,7 @@ pub fn clean(storage: &mut Open, consent: Consent) -> Result<(), Failure> {
         );
     }
     consent.ask("Type yes to delete them:", "nothing was deleted")?;
-    match storage.remove_left_branches() {
+    match storage.remove_left_branches(&given_up) {
         Err(Error::NotEmpty) => Err(Failure::new(
             "something written in a branch that was left has arrived meanwhile; nothing was \
              deleted. See `clatra fork changes`",

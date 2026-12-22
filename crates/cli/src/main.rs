@@ -424,9 +424,13 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
                 &paths,
                 although_removed,
             ),
-            fork::Fork::Clean { open, yes } => {
+            fork::Fork::Clean {
+                open,
+                yes,
+                lock_out,
+            } => {
                 let consent = Consent::of(&open.source, yes);
-                fork::clean(&mut open.storage_by_secret(&state)?, consent)
+                fork::clean(&mut open.storage_by_secret(&state)?, consent, &lock_out)
             }
         },
         Command::Reencrypt { open, path } => {

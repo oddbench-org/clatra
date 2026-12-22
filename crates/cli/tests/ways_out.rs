@@ -799,3 +799,103 @@ fn path_as_printed_is_refused_when_two_entries_are_printed_so() {
     assert!(told.contains("2 entries are printed as"), "{told}");
     assert_eq!(ok(place.run("alice", &["cat", "x\u{202e}y"])), "one");
 }
+
+/// Bob finishes joining while Alice changes something: his password is only
+/// in his branch. Returns the id of Alice's branch as Bob sees it.
+fn joined_in_a_branch(place: &Place) -> (String, [u8; 20]) {
+    ok(place.run("alice", &["ls"]));
+    let bob = place.add("bob");
+    let config = place.path("storage").join("config");
+    let name = place
+        .versions("storage")
+        .into_iter()
+        .find(|n| n.starts_with("2-"))
+        .unwrap();
+    let held = fs::read(config.join(&name)).unwrap();
+    fs::remove_file(config.join(&name)).unwrap();
+    let out = place.run("alice", &["recovery-key", "new"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    fs::write(config.join(&name), held).unwrap();
+    let shown = place.run("bob", &["fork", "show"]);
+    (text(&shown.stdout), bob)
+}
+
+/// Half of the time Bob's branch wins by itself: try until it does not.
+fn bob_loses() -> (Place, String, String) {
+    loop {
+        let place = Place::new();
+        let (shown, bob) = joined_in_a_branch(&place);
+        if shown.contains("branch 2") {
+            return (place, other_branch(&shown), fingerprint_groups(&bob));
+        }
+    }
+}
+
+fn bob_takes_the_branch_and_stops(place: &Place) {
+    let ids = fs::read_dir(place.path("bob")).unwrap();
+    let ids = ids.map(|e| e.unwrap().file_name().into_string().unwrap());
+    let id: Vec<String> = ids.filter(|name| name.len() == 32).collect();
+    let id: [u8; 16] = data_encoding::HEXLOWER
+        .decode(id[0].as_bytes())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let key = Key::Password {
+        password: "the own one of bob",
+        keyfile: None,
+        max_memory_kib: 1 << 20,
+        max_attempts: USUAL_ATTEMPTS,
+    };
+    let disk = RealDisk::new(place.path("storage"));
+    let mut bob = Storage::open(disk, RealDisk::new(place.path("bob")), &id, &key).unwrap();
+    let fork = bob.fork().cloned().unwrap();
+    let other = (0..fork.branches.len())
+        .find(|i| Some(*i) != fork.own)
+        .unwrap();
+    bob.choose_branch(other).unwrap();
+}
+
+const NEW: [&str; 3] = ["--no-recovery-key", "--argon-memory", "64"];
+
+/// The command with which Bob takes Alice's branch and sets a password.
+fn choose_with_new(place: &Place, id: &[&str]) -> Output {
+    place.secret("bobnew password", "a new one for bob");
+    let new = place.path("bobnew password");
+    let file = ["--new-password-file", new.to_str().unwrap()];
+    let args = [&["fork", "choose"], id, &["--yes"], &file[..], &NEW[..]].concat();
+    place.run("bob", &args)
+}
+
+/// Alice's device never showed a fork: her branch won by itself. Cleaning
+/// there must not delete the only password Bob has.
+#[test]
+fn clean_does_not_lock_out_who_has_not_set_a_new_password() {
+    let (place, id, bob) = bob_loses();
+    bob_takes_the_branch_and_stops(&place);
+    let (rc, told) = refused(place.run("alice", &["fork", "clean", "--yes"]));
+    assert_eq!(rc, 1, "{told}");
+    assert!(
+        told.contains(&bob) && told.contains("clatra fork choose"),
+        "{told}"
+    );
+    assert!(told.contains("--lock-out"), "{told}");
+    // He gets in, and then nothing holds the cleaning back.
+    said(choose_with_new(&place, &[&id]));
+    let cleaned = said(place.run("alice", &["fork", "clean", "--yes"]));
+    assert!(cleaned.contains("Deleted 1 version"), "{cleaned}");
+    ok(place.run_in("storage", "bob", "bobnew", &["ls"]));
+}
+
+/// Of somebody who will not return it is said so, by fingerprint.
+#[test]
+fn clean_locks_out_only_who_is_named() {
+    let (place, id, bob) = bob_loses();
+    bob_takes_the_branch_and_stops(&place);
+    let clean = ["fork", "clean", "--yes", "--lock-out", &bob];
+    let cleaned = said(place.run("alice", &clean));
+    assert!(
+        cleaned.contains("LOCKING OUT") && cleaned.contains("Deleted 1 version"),
+        "{cleaned}"
+    );
+    assert_eq!(code(&choose_with_new(&place, &[&id])), 3);
+}
