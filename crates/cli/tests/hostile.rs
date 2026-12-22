@@ -37,8 +37,12 @@ impl Place {
 
     fn run_in(&self, storage: &str, args: &[&str], input: &[u8]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
-        // `kept` has commands of its own.
-        let names = if args[0] == "kept" { 2 } else { 1 };
+        // These have commands of their own.
+        let names = if ["kept", "alarm"].contains(&args[0]) {
+            2
+        } else {
+            1
+        };
         let (names, rest) = args.split_at(names);
         command.args(names);
         command.arg("--storage").arg(self.path(storage));
@@ -800,4 +804,80 @@ fn what_was_deleted_can_be_put_back() {
     ok(place.run(&["kept", "empty", "--yes"]));
     assert_eq!(ok(place.run(&["kept", "list"])), "");
     assert_eq!(place.run(&["kept", "restore", id]).status.code(), Some(5));
+}
+
+/// The version of another device was deleted because of an alarm, and then
+/// that of this device came back: the content of both goes by one name. What
+/// was deleted can still be read, and half of it is not called whole.
+#[test]
+fn rejected_version_can_be_put_back_with_its_content() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("report", b"draft");
+    copy_tree(&place.path("storage"), &place.path("base"));
+    copy_tree(&place.path("state"), &place.path("state-other"));
+    place.put("report", b"version of B");
+    let swap = |a: &str, b: &str| {
+        fs::rename(place.path(a), place.path("swap")).unwrap();
+        fs::rename(place.path(b), place.path(a)).unwrap();
+        fs::rename(place.path("swap"), place.path(b)).unwrap();
+    };
+    swap("storage", "base");
+    swap("state", "state-other");
+    place.put("report", b"version of A");
+    // B wins; A does not want that.
+    let ours = "base";
+    swap("storage", ours);
+    let out = place.run(&["repair", "--yes", "alarm"]);
+    let said = ok(out);
+    let line = said.lines().find(|line| line.contains("kept as ")).unwrap();
+    let ids = line.rsplit_once("; kept as ").unwrap().1;
+    let (blocks, header) = ids.split_once(" and ").unwrap();
+    // A device that was off brings the version of A.
+    swap("storage", ours);
+    assert_eq!(ok(place.run(&["cat", "report"])), "version of A");
+    assert_eq!(ok(place.run(&["check", "--data"])), "");
+
+    ok(place.run(&["mv", "report", "report of A"]));
+    let half = place.run(&["kept", "restore", header]);
+    assert_eq!(half.status.code(), Some(1), "{}", text(&half.stdout));
+    let why = text(&half.stderr);
+    assert!(why.contains("its content is not here"), "{why}");
+    assert!(why.contains(&format!("kept here as {blocks}")), "{why}");
+    let refused = place.run(&["kept", "restore", blocks]);
+    assert_eq!(refused.status.code(), Some(1));
+    let refused = text(&refused.stderr);
+    assert!(refused.contains("something else is there"), "{refused}");
+
+    ok(place.run(&["rm", "report of A"]));
+    ok(place.run(&["kept", "restore", blocks, header]));
+    let shown = place.run(&["alarm", "cat", "report"]);
+    assert_eq!(
+        text(&shown.stdout),
+        "version of B",
+        "{}",
+        text(&shown.stderr)
+    );
+}
+
+/// Also what never reached the storage is not deleted for good.
+#[test]
+fn change_that_could_not_be_made_can_be_put_back() {
+    let place = Place::new();
+    place.create("storage");
+    let state = fs::read_dir(place.path("state")).unwrap();
+    let state = state.map(|entry| entry.unwrap().path());
+    let journal = state.map(|path| path.join("journal")).find(|j| j.exists());
+    let change = journal.unwrap().join("0011223344556677.lost");
+    fs::write(&change, "a change").unwrap();
+    let said = ok(place.run(&["repair", "--yes", "kept"]));
+    assert!(!change.exists());
+    let first = said.lines().next().unwrap();
+    let id = first.rsplit_once("; kept as ").unwrap().1;
+    assert_eq!(ok(place.run(&["check"])), "");
+    let list = ok(place.run(&["kept", "list"]));
+    assert!(list.contains(".lost (on this device"), "{list}");
+    ok(place.run(&["kept", "restore", id]));
+    assert_eq!(fs::read(&change).unwrap(), b"a change");
+    assert!(text(&place.run(&["check"]).stdout).starts_with("kept "));
 }

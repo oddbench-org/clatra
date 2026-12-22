@@ -200,8 +200,6 @@ fn ask(text: &str, finding: &Finding) -> Result<bool, Failure> {
         return Ok(false);
     }
     let after = match finding.kind {
-        // The human empties this as they empty what was kept.
-        Kind::Kept => " It is gone for good then.",
         Kind::LeftoverFolder => "",
         _ => " This device keeps a copy.",
     };

@@ -1,4 +1,5 @@
-//! What a repair has taken out of the folder of the storage.
+//! What a repair has deleted, in the folder of the storage or in the local
+//! data of this device.
 //!
 //! What is certainly not needed cannot always be told: a sync client brings
 //! things in any order. So nothing with content is deleted there before it
@@ -13,6 +14,7 @@ use std::io::{self, ErrorKind};
 
 use clatra_core::entry::EntryFile;
 use clatra_storage::{
+    MAX_ENTRY_LEN,
     disk::{Disk, NodeKind},
     layout,
 };
@@ -29,7 +31,8 @@ use crate::{
 const FOLDER: &str = "kept";
 const EXT: &str = ".clk";
 const DRAFT: &str = "draft.new";
-const MAGIC: &[u8; 16] = b"clatra-kept-0001";
+/// For a file of the storage, and for one of the local data.
+const MAGICS: [&[u8; 16]; 2] = [b"clatra-kept-0001", b"clatra-lost-0001"];
 /// The magic, the time, the offset, the length of the content and that of
 /// the path.
 const HEAD_LEN: usize = 16 + 8 + 8 + 8 + 4;
@@ -38,12 +41,16 @@ const MAX_PATH_LEN: usize = 1 << 12;
 /// How much is copied at once.
 const PART: u64 = 1 << 20;
 
-/// A file, or the end of one, that was in the folder of the storage.
+/// A file, or the end of one, that a repair has deleted, or that belongs to
+/// one that it has deleted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeptFile {
     pub id: String,
     /// Where it was. `None` if the record is damaged.
     pub path: Option<String>,
+    /// The path is in the local data of this device, and not in the folder of
+    /// the storage: data of a change that could not be made.
+    pub is_local: bool,
     /// What was before this byte stayed there: only the end was cut off.
     pub offset: u64,
     pub len: u64,
@@ -53,6 +60,41 @@ pub struct KeptFile {
 impl KeptFile {
     fn content_at(&self) -> u64 {
         (HEAD_LEN + self.path.as_ref().map_or(0, String::len)) as u64
+    }
+
+    /// How long the file was.
+    pub(crate) fn end(&self) -> u64 {
+        self.offset + self.len
+    }
+}
+
+/// What has to be kept before a repair goes on.
+pub(crate) struct Taken {
+    path: String,
+    offset: u64,
+    is_local: bool,
+}
+
+impl Taken {
+    pub fn whole(path: impl Into<String>) -> Taken {
+        Taken::end(path, 0)
+    }
+
+    /// What comes at `offset` and after it.
+    pub fn end(path: impl Into<String>, offset: u64) -> Taken {
+        Taken {
+            path: path.into(),
+            offset,
+            is_local: false,
+        }
+    }
+
+    /// Of the local data of this device.
+    pub fn local(path: impl Into<String>) -> Taken {
+        Taken {
+            is_local: true,
+            ..Taken::whole(path)
+        }
     }
 }
 
@@ -89,6 +131,7 @@ impl<L: Disk> Shelf<'_, L> {
         self.head(id, whole).unwrap_or(KeptFile {
             id: id.into(),
             path: None,
+            is_local: false,
             offset: 0,
             len: whole,
             kept_ms: 0,
@@ -98,7 +141,8 @@ impl<L: Disk> Shelf<'_, L> {
     fn head(&self, id: &str, whole: u64) -> Option<KeptFile> {
         let file = self.path(id);
         let head = self.disk.read_at(&file, 0, HEAD_LEN).ok()?;
-        let rest = head.strip_prefix(MAGIC)?;
+        let (magic, rest) = head.split_first_chunk()?;
+        let kind = MAGICS.iter().position(|known| *known == magic)?;
         let number = |at: usize| Some(u64::from_be_bytes(rest[at..at + 8].try_into().ok()?));
         let path_len = u32::from_be_bytes(rest[24..].try_into().ok()?) as usize;
         if path_len > MAX_PATH_LEN {
@@ -108,6 +152,7 @@ impl<L: Disk> Shelf<'_, L> {
         let kept = KeptFile {
             id: id.into(),
             path: Some(String::from_utf8(path).ok()?),
+            is_local: kind == 1,
             kept_ms: number(0)?,
             offset: number(8)?,
             len: number(16)?,
@@ -116,14 +161,15 @@ impl<L: Disk> Shelf<'_, L> {
         (rest.checked_sub(HASH_LEN)? == kept.len).then_some(kept)
     }
 
-    /// Copies what is at `path` from `offset` on. It is flushed when this
-    /// returns; after an error nothing is left of it.
-    fn keep(&self, from: &impl Disk, path: &str, offset: u64, now: u64) -> io::Result<KeptFile> {
-        let len = from.len(path)?.checked_sub(offset);
+    /// Copies a file. The copy is flushed when this returns; after an error
+    /// nothing is left of it.
+    fn keep(&self, from: &impl Disk, what: &Taken, now: u64) -> io::Result<KeptFile> {
+        let len = from.len(&what.path)?.checked_sub(what.offset);
         let mut kept = KeptFile {
             id: String::new(),
-            path: Some(path.into()),
-            offset,
+            path: Some(what.path.clone()),
+            is_local: what.is_local,
+            offset: what.offset,
             len: len.ok_or(ErrorKind::UnexpectedEof)?,
             kept_ms: now,
         };
@@ -162,7 +208,7 @@ impl<L: Disk> Shelf<'_, L> {
         if path.len() > MAX_PATH_LEN {
             return Err(ErrorKind::InvalidFilename.into());
         }
-        let mut head = MAGIC.to_vec();
+        let mut head = MAGICS[usize::from(kept.is_local)].to_vec();
         for number in [kept.kept_ms, kept.offset, kept.len] {
             head.extend(number.to_be_bytes());
         }
@@ -194,7 +240,7 @@ impl<L: Disk> Shelf<'_, L> {
     /// Whether exactly this is at its path.
     fn is_there(&self, kept: &KeptFile, at: &impl Disk) -> io::Result<bool> {
         let path = kept.path.as_deref().unwrap_or_default();
-        let is_as_long = at.len(path)? == kept.offset + kept.len;
+        let is_as_long = at.len(path)? == kept.end();
         Ok(is_as_long && self.compare(kept, at, kept.len, |there, kept| there == kept)?)
     }
 
@@ -320,12 +366,92 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// Writes a kept file to where it was. Nothing is overwritten:
     /// `AlreadyExists` if something else is there. It is not trusted for
     /// having been here: the next look judges it like any other file. It
-    /// also stays kept, see [`Storage::forget_kept`].
+    /// also stays kept, see [`Storage::forget_kept`]. A file of the storage
+    /// is a header and its content; see [`Storage::lacks`] when both should
+    /// be back.
     pub fn put_back(&mut self, id: &str) -> Result<KeptFile, Error> {
         self.finish_changes()?;
         let kept = self.kept_file(id)?;
-        self.shelf().put_back(&kept, self.changes.store().disk())?;
+        let shelf = self.shelf();
+        match kept.is_local {
+            true => shelf.put_back(&kept, shelf.disk)?,
+            false => shelf.put_back(&kept, self.changes.store().disk())?,
+        }
         Ok(kept)
+    }
+
+    /// What is not here of the file that a kept one belongs to, once it was
+    /// put back: its content if this is a header, a header that signs it if
+    /// this is content. `None` if nothing is lacking.
+    pub fn lacks(&self, kept: &KeptFile) -> Result<Option<String>, Error> {
+        let all = Budget::new(true);
+        let path = match &kept.path {
+            Some(path) if !kept.is_local => path,
+            _ => return Ok(None),
+        };
+        let files = files_in_name(path);
+        let lacks = if let Some(entry) = self.entry_at(path) {
+            match self.blocks_that_fit(&entry, &all) {
+                Ok(None) => Some(format!(
+                    "its content is not here, or not all of it{}",
+                    self.tell_kept(&entry, &self.kept_files()?, &all)
+                )),
+                _ => None,
+            }
+        } else if files.is_empty() {
+            None
+        } else {
+            let mut is_signed = false;
+            for file_id in files {
+                let headers = self.headers_naming(&file_id, true, None)?.0;
+                is_signed |= headers.iter().any(|h| self.fits(h, path, &all) == Ok(true));
+            }
+            let text = "no header that signs this content is here, so it cannot be read yet";
+            (!is_signed).then(|| text.into())
+        };
+        all.error()?;
+        Ok(lacks)
+    }
+
+    /// The content that a header signs, wherever a sync client has put it, as
+    /// far as it is here.
+    pub(crate) fn content_of(&self, path: &str) -> Result<Option<Taken>, Error> {
+        let entry = match self.changes.store().disk().read(path, MAX_ENTRY_LEN) {
+            // It is no header.
+            Err(e) if e.kind() == ErrorKind::FileTooLarge => None,
+            bytes => EntryFile::decode(&bytes?).ok(),
+        };
+        let Some(entry) = entry.filter(|entry| !entry.leaves.is_empty()) else {
+            return Ok(None);
+        };
+        let all = Budget::new(true);
+        let found = self.blocks_that_fit(&entry, &all).unwrap_or_default();
+        // Not known is not the same as not there.
+        all.error()?;
+        Ok(found.map(Taken::whole))
+    }
+
+    /// Says so if this device has kept the content of an entry that is not in
+    /// the storage.
+    pub(crate) fn tell_kept(
+        &self,
+        entry: &EntryFile,
+        kept: &[KeptFile],
+        budget: &Budget,
+    ) -> String {
+        let Some(kept) = self.kept_for(entry, kept, budget) else {
+            return String::new();
+        };
+        let path = kept.path.as_deref().unwrap_or_default();
+        let is_free = kept.offset > 0 || self.changes.store().disk().len(path).is_err();
+        let when = match is_free {
+            true => String::new(),
+            false => format!(" once what is at {path} now is gone"),
+        };
+        format!(
+            "; it is kept here as {} since a repair, and can be put back{when}",
+            kept.id
+        )
     }
 
     /// Deletes a kept file for good, after a human has agreed.
@@ -339,12 +465,15 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         kept.find(|kept| kept.id == id).ok_or(Error::NotFound)
     }
 
-    /// Calls `remove`, which deletes `what` in the folder of the storage:
-    /// paths, and where in the file it begins. All of it is kept before, or
-    /// nothing is deleted.
+    /// Calls `remove`, which deletes `what` or a part of it. All of it is
+    /// kept before, or nothing is deleted.
+    ///
+    /// A sync client can add to a file after it was compared with its copy,
+    /// so `remove` has to look at the length once more, right before it
+    /// deletes it.
     pub(crate) fn keeping(
         &mut self,
-        what: &[(String, u64)],
+        what: &[Taken],
         remove: impl FnOnce(&mut Self) -> Result<(), Error>,
     ) -> Result<Vec<KeptFile>, Error> {
         let mut kept = Vec::new();
@@ -354,16 +483,23 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             return Ok(kept);
         };
         // What is still there needs no copy.
-        let disk = self.changes.store().disk();
         for kept in &kept {
-            if self.shelf().is_there(kept, disk).unwrap_or(false) {
+            if self.is_still_there(kept).unwrap_or(false) {
                 let _ = self.shelf().remove(&kept.id);
             }
         }
         Err(e)
     }
 
-    fn keep_all(&self, what: &[(String, u64)], kept: &mut Vec<KeptFile>) -> Result<(), Error> {
+    fn is_still_there(&self, kept: &KeptFile) -> io::Result<bool> {
+        let shelf = self.shelf();
+        match kept.is_local {
+            true => shelf.is_there(kept, shelf.disk),
+            false => shelf.is_there(kept, self.changes.store().disk()),
+        }
+    }
+
+    fn keep_all(&self, what: &[Taken], kept: &mut Vec<KeptFile>) -> Result<(), Error> {
         let (disk, shelf) = (self.changes.store().disk(), self.shelf());
         let not_kept = |e: io::Error| {
             let text = format!(
@@ -371,18 +507,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             );
             Error::Io(io::Error::new(e.kind(), text))
         };
-        for (path, offset) in what {
-            kept.push(
-                shelf
-                    .keep(disk, path, *offset, now_ms())
-                    .map_err(not_kept)?,
-            );
+        for what in what {
+            let copy = match what.is_local {
+                true => shelf.keep(shelf.disk, what, now_ms()),
+                false => shelf.keep(disk, what, now_ms()),
+            };
+            kept.push(copy.map_err(not_kept)?);
         }
-        // A sync client may have written to one while it was copied. Between
-        // this look and the deletion it still can: file systems do not let
-        // the two be one action.
+        // A sync client may have written to one while it was copied.
         for kept in kept {
-            if !shelf.is_there(kept, disk).map_err(not_kept)? {
+            if !self.is_still_there(kept).map_err(not_kept)? {
                 return Err(clatra_storage::Error::Changed.into());
             }
         }
@@ -402,7 +536,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let own = layout::blocks_path(&file_id);
         kept.iter().find(|kept| {
             let path = kept.path.as_deref().unwrap_or_default();
-            if !files_in_name(path).contains(&file_id) {
+            if kept.is_local || !files_in_name(path).contains(&file_id) {
                 return false;
             }
             let read = |offset: u64, len: usize| {
@@ -420,7 +554,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             };
             // Too much to read now: the length says enough to look at it.
             matches!(
-                self.signs(entry, kept.offset + kept.len, read, budget),
+                self.signs(entry, kept.end(), read, budget),
                 Ok(true) | Err(NotRead)
             )
         })
@@ -461,7 +595,7 @@ mod tests {
         assert_eq!(shelf.list().unwrap(), []);
         for content in [content(), b"small".to_vec(), Vec::new()] {
             storage.create(PATH, &content).unwrap();
-            let kept = shelf.keep(&storage, PATH, 0, 7).unwrap();
+            let kept = shelf.keep(&storage, &Taken::whole(PATH), 7).unwrap();
             assert!(shelf.is_there(&kept, &storage).unwrap());
             assert_eq!(shelf.list().unwrap(), std::slice::from_ref(&kept));
             assert_eq!((kept.len, kept.kept_ms), (content.len() as u64, 7));
@@ -484,7 +618,7 @@ mod tests {
         let (storage, local) = disks();
         let shelf = shelf(&local);
         storage.create(PATH, b"signed and more").unwrap();
-        let kept = shelf.keep(&storage, PATH, 6, 7).unwrap();
+        let kept = shelf.keep(&storage, &Taken::end(PATH, 6), 7).unwrap();
         let at = |content: &[u8]| {
             storage.remove_file(PATH).unwrap();
             storage.create(PATH, content).unwrap();
@@ -512,7 +646,7 @@ mod tests {
         let (storage, local) = disks();
         let shelf = shelf(&local);
         storage.create(PATH, b"old").unwrap();
-        let kept = shelf.keep(&storage, PATH, 0, 7).unwrap();
+        let kept = shelf.keep(&storage, &Taken::whole(PATH), 7).unwrap();
         storage.remove_file(PATH).unwrap();
         storage.create(PATH, b"new one").unwrap();
         let refused = shelf.put_back(&kept, &storage).unwrap_err();
@@ -526,7 +660,7 @@ mod tests {
         let (storage, local) = disks();
         let shelf = shelf(&local);
         storage.create(PATH, b"content").unwrap();
-        let kept = shelf.keep(&storage, PATH, 0, 7).unwrap();
+        let kept = shelf.keep(&storage, &Taken::whole(PATH), 7).unwrap();
         storage.remove_file(PATH).unwrap();
         let file = shelf.path(&kept.id);
         let at = kept.content_at();
@@ -556,7 +690,7 @@ mod tests {
                     let shelf = shelf(&local);
                     storage.create(PATH, b"content").unwrap();
                     local.fail_after(step, fault);
-                    let result = shelf.keep(&storage, PATH, 0, 7);
+                    let result = shelf.keep(&storage, &Taken::whole(PATH), 7);
                     is_unbroken = local.resume();
                     if fault == Fault::PowerLoss {
                         local.restart(seed);
@@ -572,7 +706,7 @@ mod tests {
                         assert!(shelf.is_there(kept, &storage).unwrap());
                     }
                     // What a crash has left is not in the way.
-                    shelf.keep(&storage, PATH, 0, 8).unwrap();
+                    shelf.keep(&storage, &Taken::whole(PATH), 8).unwrap();
                 }
                 if is_unbroken {
                     assert!(step > 3);
@@ -591,7 +725,7 @@ mod tests {
                 let (storage, local) = disks();
                 let shelf = shelf(&local);
                 storage.create(PATH, b"content").unwrap();
-                let kept = shelf.keep(&storage, PATH, 0, 7).unwrap();
+                let kept = shelf.keep(&storage, &Taken::whole(PATH), 7).unwrap();
                 storage.remove_file(PATH).unwrap();
                 storage.settle();
                 storage.fail_after(step, Fault::PowerLoss);

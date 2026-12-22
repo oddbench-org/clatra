@@ -245,6 +245,12 @@ impl<D: Disk> Store<D> {
     /// that is ever deleted this way. Neither is one on its way to its own
     /// name, see [`Store::restore_name`].
     pub fn remove_other(&self, path: &str) -> io::Result<()> {
+        self.remove_other_as_long(path, None).map(drop)
+    }
+
+    /// As [`Store::remove_other`]. With `len` a file is deleted only if it is
+    /// that long right before; `false` if it is not.
+    pub fn remove_other_as_long(&self, path: &str, len: Option<u64>) -> io::Result<bool> {
         let dir = parent(path);
         let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
         let is_listed = self.others_in(dir)?.iter().any(|other| other == path);
@@ -261,10 +267,12 @@ impl<D: Disk> Store<D> {
         let nodes = self.disk.list(dir)?;
         match nodes.iter().find(|(node, _)| node == name) {
             Some((_, NodeKind::Directory)) => self.disk.remove_dir(path)?,
+            Some(_) if len.is_some() && self.disk.len(path).ok() != len => return Ok(false),
             Some(_) => self.disk.remove_file(path)?,
             None => return Err(ErrorKind::NotFound.into()),
         }
-        self.sync_parent(path)
+        self.sync_parent(path)?;
+        Ok(true)
     }
 
     /// Gives a file or a folder of the format its name back. `found` differs

@@ -208,12 +208,15 @@ impl<L: Disk> State<L> {
 
     /// See [`EntryMemory::observe`].
     pub fn observe(&mut self, entry: &EntryFile, meta: &EntryMeta) -> Result<(), Alarm> {
-        self.memory.observe(entry, meta)
+        self.memory.observe(entry, meta)?;
+        self.end_rejection(&entry.header.file_id);
+        Ok(())
     }
 
     /// See [`EntryMemory::accept`].
     pub fn accept(&mut self, entry: &EntryFile, meta: &EntryMeta) {
         self.memory.accept(entry, meta);
+        self.end_rejection(&entry.header.file_id);
     }
 
     /// See [`EntryMemory::removed`].
@@ -293,23 +296,43 @@ impl<L: Disk> State<L> {
 
     /// Remembers that a human has had a version of this file deleted that
     /// contradicts the one this device knows. What is known stays: that one
-    /// coming back is no alarm. But that no header is there needs no telling.
+    /// coming back is no alarm. But until then no header is there, by the will
+    /// of the human, and that needs no telling.
     pub(crate) fn reject(&mut self, file_id: &[u8; 16]) {
-        if let Some(mark) = self.rejection(file_id) {
-            self.add_published(mark);
+        if let Some([rejected, _]) = self.rejection(file_id) {
+            self.add_published(rejected);
         }
     }
 
-    /// Whether [`State::reject`] was called for the file, and no newer
-    /// version of it was seen since.
+    /// Whether [`State::reject`] was called for the file, and since then this
+    /// device has seen neither the version it knew in its place again nor a
+    /// newer one. Every way of using an entry leads through
+    /// [`State::observe`], which ends it; [`State::save`] makes that last.
     pub(crate) fn is_rejected(&self, file_id: &[u8; 16]) -> bool {
-        let mark = self.rejection(file_id);
-        mark.is_some_and(|mark| self.published.contains(&mark))
+        let marks = self.rejection(file_id);
+        marks.is_some_and(|[rejected, _]| self.published.contains(&rejected))
     }
 
-    fn rejection(&self, file_id: &[u8; 16]) -> Option<[u8; 32]> {
+    /// Call when the version that is known is in its place.
+    fn end_rejection(&mut self, file_id: &[u8; 16]) {
+        if self.is_rejected(file_id)
+            && let Some([_, over]) = self.rejection(file_id)
+        {
+            self.add_published(over);
+        }
+    }
+
+    /// The marks for a rejection and for its end, the first that has not
+    /// ended: marks are never taken away, so each is used once. They are made
+    /// of the known version too, so a newer one ends the rejection by itself.
+    fn rejection(&self, file_id: &[u8; 16]) -> Option<[[u8; 32]; 2]> {
         let known = self.memory.known_file(file_id)?;
-        Some(mark(REJECTED, &[&file_id[..], &known.hash].concat()))
+        let marks = |count: u64| {
+            let of = [&file_id[..], &known.hash, &count.to_be_bytes()].concat();
+            [REJECTED, REJECTION_OVER].map(|what| mark(what, &of))
+        };
+        let mut all = (0..).map(marks);
+        all.find(|[_, over]| !self.published.contains(over))
     }
 
     /// Call for every signed entry before its header is stored: after a crash
@@ -322,6 +345,7 @@ impl<L: Disk> State<L> {
 
 const MEMBER: &str = "a member seen";
 const REJECTED: &str = "another version rejected";
+const REJECTION_OVER: &str = "the known version is back";
 
 /// What this device remembers about a member or a file, as a hash that is
 /// kept among those of the configurations made here: a hash of something else than a

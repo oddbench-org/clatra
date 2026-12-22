@@ -1,5 +1,4 @@
-//! What `repair` has deleted in the folder of a storage, and this device
-//! still has.
+//! What `repair` has deleted, and this device still has.
 
 use std::{
     io::{self, Write},
@@ -29,7 +28,9 @@ pub enum Command {
     /// Puts it back to where it was, for every device. Nothing is ever
     /// overwritten. It is not trusted for having been here: it is judged
     /// like any file that a sync client brings, so what was refused before
-    /// is refused again. It also stays kept.
+    /// is refused again. It also stays kept. A file is a header and its
+    /// content, each with an id of its own: it is an error if one of them is
+    /// put back and the other is not there.
     Restore {
         #[command(flatten)]
         open: Opening,
@@ -59,6 +60,7 @@ pub fn list(storage: &Open, state: &Path) -> Result<(), Failure> {
             None => ("?".into(), "damaged: it cannot be put back".into()),
         };
         let part = match file.offset {
+            0 if file.is_local => " (on this device, never in the storage)".into(),
             0 => String::new(),
             offset => format!(" (its end, from byte {offset} on)"),
         };
@@ -77,13 +79,29 @@ pub fn list(storage: &Open, state: &Path) -> Result<(), Failure> {
 }
 
 pub fn restore(storage: &mut Open, ids: &[String]) -> Result<(), Failure> {
+    let mut restored = Vec::new();
     for id in ids {
         let file = storage.put_back(id).map_err(|e| failure(e, id))?;
         let path = file.path.as_deref().unwrap_or_default();
         println!("restored  {}", escape(path));
+        restored.push(file);
     }
     eprintln!("See `clatra check` for what it is now. It also stays kept: `clatra kept empty`.");
-    Ok(())
+    // Only now: one of them can be the other half of another one.
+    let mut halves = 0;
+    for file in &restored {
+        if let Some(what) = storage.lacks(file)? {
+            eprintln!("! {}: {what}", file.id);
+            halves += 1;
+        }
+    }
+    match halves {
+        0 => Ok(()),
+        n => Err(Failure::new(format!(
+            "{n} of {} put back, but only as a half that cannot be read",
+            restored.len()
+        ))),
+    }
 }
 
 pub fn empty(

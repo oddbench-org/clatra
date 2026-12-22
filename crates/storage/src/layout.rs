@@ -265,10 +265,14 @@ pub fn is_of_a_sync_client(name: &str) -> bool {
         "@eadir",
     ];
     let lower = name.to_ascii_lowercase();
+    // iCloud puts a dot in front of a name, which can begin with `_` itself.
+    // No name of the format begins with a dot.
+    let is_placeholder = lower.ends_with(".icloud") && !lower.starts_with("._.");
     NAMES.contains(&&*lower)
-        || ["._", ".sync_"]
-            .iter()
-            .any(|start| lower.starts_with(start))
+        || !is_placeholder
+            && ["._", ".sync_"]
+                .iter()
+                .any(|start| lower.starts_with(start))
 }
 
 /// Whether a folder in the folder of the storage has the name of one of the
@@ -505,6 +509,16 @@ mod tests {
         }
         for name in ["notes.txt", "d", ".hidden", "sync", ".syncthing.x.tmp"] {
             assert!(!is_of_a_sync_client(name), "{name:?}");
+        }
+        // A name of the format can begin with `_`, and then its placeholder
+        // looks like a file that macOS leaves beside another one.
+        for (name, is_other) in [
+            ("._x.clh.icloud", false),
+            (".sync_x.clh.icloud", false),
+            ("._.x.clh.icloud", true),
+            ("._x.clh", true),
+        ] {
+            assert_eq!(is_of_a_sync_client(name), is_other, "{name:?}");
         }
         for name in [
             ".syncthing.x.clh.tmp",

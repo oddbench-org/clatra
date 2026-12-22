@@ -1,9 +1,11 @@
 //! Tests of `check` and `repair` while a sync client is still at work: what
 //! is not here yet, and what it has put aside, must never be deleted.
 
+use std::{cell::Cell, io};
+
 use clatra_core::entry::EntryFile;
 use clatra_storage::{
-    disk::Disk,
+    disk::{Disk, Lock, NodeKind},
     layout,
     testing::{Fault, TestDisk},
 };
@@ -1116,6 +1118,57 @@ fn nothing_is_missing_after_a_version_was_rejected() {
     assert_eq!(at(&report, &paths[1]).kind, Kind::HeaderMissing);
 }
 
+/// What was rejected is over once the version this device knows is in place
+/// again, whoever saw it there: if it is taken away then, that is told.
+#[test]
+fn rejection_ends_when_the_known_version_is_back() {
+    for what in ["list", "get", "check"] {
+        for has_blocks in [true, false] {
+            let world = World::new();
+            let mut a = world.create();
+            let root = a.root();
+            let local = TestDisk::new();
+            let mut b = second(&world, &local);
+            let (paths, of_a, of_b) = two_versions(&world, &mut a, &mut b);
+            let key = world.identity();
+            // It can happen more than once.
+            for round in 0..3 {
+                for (path, bytes) in paths.iter().zip(&of_a) {
+                    bring(&world, path, bytes);
+                }
+                let report = b.check(false).unwrap();
+                b.repair(at(&report, &paths[0])).unwrap();
+                let report = b.check(false).unwrap();
+                let kinds: Vec<_> = report.findings.iter().map(|f| f.kind).collect();
+                assert_eq!(kinds, [Kind::OrphanBlocks], "{what}, round {round}");
+                for (path, bytes) in paths.iter().zip(&of_b) {
+                    bring(&world, path, bytes);
+                }
+                match what {
+                    "list" => drop(b.list(&root).unwrap()),
+                    "get" => drop(b.get(&root, "report").unwrap()),
+                    _ => assert!(b.check(false).unwrap().findings.is_empty()),
+                }
+                // Another run of the program.
+                drop(b);
+                let key = Key::Identity(&key);
+                b = Storage::<_, &TestDisk>::open(&world.disk, &local, &world.id(), &key).unwrap();
+                world.disk.remove_file(&paths[0]).unwrap();
+                if !has_blocks {
+                    world.disk.remove_file(&paths[1]).unwrap();
+                }
+                let kind = match has_blocks {
+                    true => Kind::HeaderMissing,
+                    false => Kind::Missing,
+                };
+                let report = check_after_waiting(&mut b);
+                let kinds: Vec<_> = report.findings.iter().map(|f| f.kind).collect();
+                assert_eq!(kinds, [kind], "{what}, round {round}");
+            }
+        }
+    }
+}
+
 /// Another device has stored the whole file and given it its name; the
 /// deletion of the old name is still on its way.
 #[test]
@@ -1210,9 +1263,10 @@ fn nothing_is_missing_after_a_revocation() {
 /// What was written in the other branch is told as that.
 #[test]
 fn nothing_is_missing_in_a_fork() {
-    let (world, bob) = (World::new(), Person::new());
+    let (world, bob, carol) = (World::new(), Person::new(), Person::new());
     let mut a = world.create();
     let root = a.root();
+    carol.add(&mut a).unwrap();
     let mut b = bob.join(&world, &mut a);
     save(&mut a, &root, "before", b"0");
     b.list(&root).unwrap();
@@ -1223,7 +1277,9 @@ fn nothing_is_missing_in_a_fork() {
         configs.collect::<std::collections::BTreeMap<_, _>>()
     };
     let base = configs();
-    Person::new().add(&mut a).unwrap();
+    // If both only added somebody, the hashes would decide which one wins.
+    // Nobody but a human decides about a removal.
+    a.revoke(&[carol.id()]).unwrap();
     let mut of_a = configs();
     of_a.retain(|path, _| !base.contains_key(path));
     for path in of_a.keys() {
@@ -1280,6 +1336,165 @@ fn file_is_not_its_own_copy() {
 }
 
 // What a repair has deleted is kept.
+
+/// A disk on which a sync client puts `bytes` at `path` just before one of
+/// the times that anything is read or listed.
+struct Busy<'a> {
+    disk: &'a TestDisk,
+    path: String,
+    bytes: Vec<u8>,
+    left: Cell<Option<usize>>,
+}
+
+impl Busy<'_> {
+    fn tick(&self) {
+        let left = self.left.take();
+        if left == Some(0) {
+            let _ = self.disk.remove_file(&self.path);
+            self.disk.create(&self.path, &self.bytes).unwrap();
+        }
+        self.left.set(left.and_then(|left| left.checked_sub(1)));
+    }
+}
+
+impl Disk for Busy<'_> {
+    fn read(&self, path: &str, limit: u64) -> io::Result<Vec<u8>> {
+        self.tick();
+        self.disk.read(path, limit)
+    }
+
+    fn read_at(&self, path: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.tick();
+        self.disk.read_at(path, offset, len)
+    }
+
+    fn list(&self, dir: &str) -> io::Result<Vec<(String, NodeKind)>> {
+        self.tick();
+        self.disk.list(dir)
+    }
+
+    fn len(&self, path: &str) -> io::Result<u64> {
+        self.disk.len(path)
+    }
+
+    fn create_dir(&self, path: &str) -> io::Result<()> {
+        self.disk.create_dir(path)
+    }
+
+    fn create(&self, path: &str, content: &[u8]) -> io::Result<()> {
+        self.disk.create(path, content)
+    }
+
+    fn write_at(&self, path: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.disk.write_at(path, offset, bytes)
+    }
+
+    fn set_len(&self, path: &str, len: u64) -> io::Result<()> {
+        self.disk.set_len(path, len)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.disk.rename(from, to)
+    }
+
+    fn remove_file(&self, path: &str) -> io::Result<()> {
+        self.disk.remove_file(path)
+    }
+
+    fn remove_dir(&self, path: &str) -> io::Result<()> {
+        self.disk.remove_dir(path)
+    }
+
+    fn sync(&self, path: &str) -> io::Result<()> {
+        self.disk.sync(path)
+    }
+
+    fn sync_dir(&self, path: &str) -> io::Result<()> {
+        self.disk.sync_dir(path)
+    }
+
+    fn lock(&self, path: &str) -> io::Result<Lock> {
+        self.disk.lock(path)
+    }
+}
+
+/// More of the content arrives while the repair is at work: it is never
+/// deleted without being kept.
+#[test]
+fn what_arrives_during_a_repair_is_not_lost() {
+    let kinds = [
+        Kind::UploadPart,
+        Kind::ExtraBlocks,
+        Kind::OrphanBlocks,
+        Kind::ConflictCopy,
+    ];
+    for kind in kinds {
+        for step in 0.. {
+            let world = World::new();
+            let mut a = world.create();
+            let root = a.root();
+            let name = match kind {
+                Kind::UploadPart => format!("{UNFINISHED}00"),
+                _ => "log".into(),
+            };
+            let file = save(&mut a, &root, &name, &[1; 65_536]);
+            let mut path = blocks_path(&file);
+            let header = read(&world, &header_path(&root, &file));
+            match kind {
+                Kind::ExtraBlocks => {
+                    append(&mut a, &root, &name, 65_536, &[2; 70_000]);
+                    bring(&world, &header_path(&root, &file), &header);
+                }
+                Kind::OrphanBlocks => {
+                    let path = header_path(&root, &file);
+                    world.disk.remove_file(&path).unwrap();
+                }
+                Kind::ConflictCopy => {
+                    let bytes = read(&world, &path);
+                    path = conflicted(&path);
+                    bring(&world, &path, &bytes);
+                }
+                _ => {}
+            }
+            let longer = [&read(&world, &path)[..], &[3; 100]].concat();
+            let busy = Busy {
+                disk: &world.disk,
+                path: path.clone(),
+                bytes: longer.clone(),
+                left: Cell::new(None),
+            };
+            let local = TestDisk::new();
+            let key = world.identity();
+            let key = Key::Identity(&key);
+            let offers = Storage::<_, &TestDisk>::offers(&world.disk, &key, None);
+            let offer = offers.unwrap().remove(0);
+            let mut b = Storage::accept_offer(&busy, &local, offer).unwrap();
+            let start = now_ms();
+            for time in [start, start + MOST_AT_ONCE_MS] {
+                b.check_at(false, time).unwrap();
+            }
+            let report = b.check_at(false, start + PERIOD_MS).unwrap();
+            let finding = report.findings.iter().find(|f| f.kind == kind).unwrap();
+            assert_eq!(finding.fix(), Fix::Consent, "{finding:?}");
+            busy.left.set(Some(step));
+            let result = b.repair(finding);
+            if busy.left.take().is_some() {
+                result.unwrap();
+                assert!(step > 5);
+                break;
+            }
+            let is_there = || world.disk.read(&path, 1 << 30).ok().as_ref() == Some(&longer);
+            if let Ok(kept) = &result {
+                // It came before anything was copied.
+                assert!(!is_there(), "{kind:?}, step {step}");
+                for kept in kept {
+                    b.put_back(&kept.id).unwrap();
+                }
+            }
+            assert!(is_there(), "{kind:?}, step {step}: {result:?}");
+        }
+    }
+}
 
 /// A storage with something of every kind that a repair deletes, and a device
 /// that is offered all of it.
@@ -1360,12 +1575,19 @@ fn everything_a_repair_deletes_can_be_put_back() {
     let offered = report.findings.iter().filter(|f| f.fix() == Fix::Consent);
     let mut kinds = std::collections::BTreeSet::new();
     let mut kept = Vec::new();
+    let mut only_copied = Vec::new();
     for finding in offered {
         kinds.insert(finding.kind);
         let mut now = c.repair(finding).unwrap();
         assert!(!now.is_empty(), "{finding:?}");
+        if matches!(finding.kind, Kind::Alarm | Kind::FormerMember) && now.len() == 2 {
+            only_copied.extend(now[0].path.clone());
+        }
         kept.append(&mut now);
     }
+    // The content of the entry by the former member. That of the older
+    // version was replaced long ago.
+    assert_eq!(only_copied.len(), 1);
     let expected = [
         Kind::Tmp,
         Kind::Foreign,
@@ -1382,7 +1604,8 @@ fn everything_a_repair_deletes_can_be_put_back() {
     assert_eq!(c.kept_files().unwrap().len(), kept.len());
     for kept in &kept {
         let path = kept.path.as_ref().unwrap();
-        assert!(left.get(path) != before.get(path), "{path} is still there");
+        let is_there = left.get(path) == before.get(path);
+        assert_eq!(is_there, only_copied.contains(path), "{path}");
         assert_eq!(c.put_back(&kept.id).unwrap(), *kept);
     }
     assert!(files(&world) == before);
@@ -1561,6 +1784,65 @@ fn kept_end_is_named_when_its_header_comes() {
     assert_eq!(load(&mut b, &root, "log").unwrap().len(), 135_536);
 }
 
+/// The version that this device knows takes the place of a rejected one, its
+/// content too. So the content of the rejected one is kept with its header.
+#[test]
+fn rejected_version_is_kept_with_its_content() {
+    let world = World::new();
+    let mut a = world.create();
+    let root = a.root();
+    let local = TestDisk::new();
+    let mut b = second(&world, &local);
+    let (paths, of_a, of_b) = two_versions(&world, &mut a, &mut b);
+    for (path, bytes) in paths.iter().zip(&of_a) {
+        bring(&world, path, bytes);
+    }
+    let report = b.check(false).unwrap();
+    let kept = b.repair(at(&report, &paths[0])).unwrap();
+    let kept_paths: Vec<_> = kept
+        .iter()
+        .map(|kept| kept.path.as_ref().unwrap())
+        .collect();
+    assert_eq!(kept_paths, [&paths[1], &paths[0]]);
+    // It stays in the storage, where another entry can need it.
+    assert_eq!(read(&world, &paths[1]), of_a[1]);
+    for (path, bytes) in paths.iter().zip(&of_b) {
+        bring(&world, path, bytes);
+    }
+    for kept in &kept {
+        assert!(b.put_back(&kept.id).is_err());
+    }
+    let item = b.get(&root, "report").unwrap();
+    b.remove(&root, &item).unwrap();
+    for kept in &kept {
+        b.put_back(&kept.id).unwrap();
+    }
+    for (path, bytes) in paths.iter().zip(&of_a) {
+        assert_eq!(read(&world, path), *bytes);
+    }
+}
+
+/// Data of a change that could not be made is the only copy too.
+#[test]
+fn change_that_could_not_be_made_is_kept_too() {
+    let world = World::new();
+    let mut a = world.create();
+    let state = crate::state::State::<&TestDisk>::dir(a.root().id());
+    let journal = format!("{state}/journal/00.lost");
+    world.local.create(&journal, b"a change").unwrap();
+    let report = a.check(false).unwrap();
+    let kept = a.repair(at(&report, &journal)).unwrap();
+    assert_eq!(a.kept_files().unwrap(), kept);
+    assert_eq!(kept.len(), 1);
+    assert!(a.check(false).unwrap().findings.is_empty());
+    let before = files(&world);
+    a.put_back(&kept[0].id).unwrap();
+    assert_eq!(world.local.read(&journal, 99).unwrap(), b"a change");
+    assert!(files(&world) == before, "it was never in the storage");
+    let report = a.check(false).unwrap();
+    assert_eq!(at(&report, &journal).kind, Kind::Kept);
+}
+
 /// Putting back is no way around the checks: what was refused is refused.
 #[test]
 fn nothing_is_trusted_for_having_been_kept() {
@@ -1583,6 +1865,8 @@ fn nothing_is_trusted_for_having_been_kept() {
     for kind in [Kind::FormerMember, Kind::Alarm] {
         let finding = report.findings.iter().find(|f| f.kind == kind).unwrap();
         let kept = c.repair(finding).unwrap();
+        let header = kept.last().unwrap();
+        assert_eq!(header.path.as_ref(), Some(&finding.disk_path));
         let listed = |c: &mut Test<'_>| {
             let listing = c.list(&root).unwrap();
             let names = listing.problems.iter().map(|p| p.disk_name.clone());
@@ -1592,7 +1876,7 @@ fn nothing_is_trusted_for_having_been_kept() {
             refused.iter().any(is_it)
         };
         assert!(!listed(&mut c));
-        c.put_back(&kept[0].id).unwrap();
+        c.put_back(&header.id).unwrap();
         assert!(listed(&mut c), "{kind:?}");
         let again = c.check(false).unwrap();
         assert_eq!(at(&again, &finding.disk_path).kind, kind);

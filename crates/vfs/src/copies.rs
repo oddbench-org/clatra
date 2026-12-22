@@ -6,7 +6,10 @@
 //! be under names that are not of the format. They are recognised by what is
 //! in them.
 
-use std::{cell::Cell, io};
+use std::{
+    cell::{Cell, RefCell},
+    io::{self, ErrorKind},
+};
 
 use clatra_core::{
     blocks::sealed_block_len,
@@ -32,7 +35,11 @@ use crate::{
 /// How much may be read to compare contents. A check that was not asked to
 /// read the files must not take hours over one large copy, or over many that
 /// somebody has put there.
-pub(crate) struct Budget(Cell<u64>);
+pub(crate) struct Budget {
+    left: Cell<u64>,
+    /// The first time that something could not be read.
+    error: RefCell<Option<io::Error>>,
+}
 
 /// More would have to be read than the [`Budget`] allows.
 #[derive(Debug, PartialEq, Eq)]
@@ -40,15 +47,34 @@ pub(crate) struct NotRead;
 
 impl Budget {
     pub fn new(read_data: bool) -> Budget {
-        Budget(Cell::new(match read_data {
+        let left = match read_data {
             true => u64::MAX,
             false => 1 << 30,
-        }))
+        };
+        Budget {
+            left: Cell::new(left),
+            error: RefCell::new(None),
+        }
+    }
+
+    /// What cannot be read is taken for something that does not fit. Ask here
+    /// before acting on that.
+    pub fn error(&self) -> io::Result<()> {
+        self.error.take().map_or(Ok(()), Err)
+    }
+
+    fn note<T>(&self, result: io::Result<T>) -> Option<T> {
+        match result {
+            Ok(value) => return Some(value),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => drop(self.error.borrow_mut().get_or_insert(e)),
+        }
+        None
     }
 
     fn take(&self, len: u64) -> Result<(), NotRead> {
-        let left = self.0.get().checked_sub(len).ok_or(NotRead)?;
-        self.0.set(left);
+        let left = self.left.get().checked_sub(len).ok_or(NotRead)?;
+        self.left.set(left);
         Ok(())
     }
 }
@@ -229,7 +255,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     ) -> Result<bool, NotRead> {
         let disk = self.changes.store().disk();
         // An empty file needs no blocks.
-        let len = disk.len(path).unwrap_or(0);
+        let len = budget.note(disk.len(path)).unwrap_or(0);
         self.signs(entry, len, |at, len| disk.read_at(path, at, len), budget)
     }
 
@@ -254,8 +280,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             };
             let len = len + overhead;
             budget.take(len)?;
-            match read(offset, len as usize) {
-                Ok(block) if leaf_hash(&block) == *leaf => offset += len,
+            match budget.note(read(offset, len as usize)) {
+                Some(block) if leaf_hash(&block) == *leaf => offset += len,
                 _ => return Ok(false),
             }
         }
@@ -275,7 +301,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             return Ok(Some(own));
         }
         let folder = own.rsplit_once('/').map_or("", |(folder, _)| folder);
-        let names = self.changes.store().disk().list(folder);
+        let names = budget.note(self.changes.store().disk().list(folder));
         for (name, _) in names.unwrap_or_default() {
             let path = format!("{folder}/{name}");
             if files_in_name(&path).contains(&file_id) && self.fits(entry, &path, budget)? {

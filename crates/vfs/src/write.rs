@@ -3,7 +3,7 @@
 //! The order of every change: sign, write down that the version is used, store,
 //! remember, save what is remembered.
 
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 
 use clatra_core::{
     blocks::{BLOCK_SIZE, sealed_block_len},
@@ -326,6 +326,18 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     ///
     /// After `Partial` the entry is gone, but its blocks can be left.
     pub fn remove(&mut self, dir: &Dir, item: &Item) -> Result<(), Error> {
+        self.remove_as_long(dir, item, None)
+    }
+
+    /// The same, but only as long as `stored` bytes of its blocks are there:
+    /// with more, `Changed`, or `Partial` if they came at the last moment, and
+    /// then the blocks stay.
+    pub(crate) fn remove_as_long(
+        &mut self,
+        dir: &Dir,
+        item: &Item,
+        stored: Option<u64>,
+    ) -> Result<(), Error> {
         check_parent(dir, item)?;
         self.finish_changes()?;
         self.check_current(&item.entry.header.file_id, &item.hash)?;
@@ -338,7 +350,19 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             self.clear_traces(&inner)?;
         }
         let blocks = self.blocks_of(item)?;
-        let removed = self.changes.delete(&place_of(dir, item), blocks.as_ref());
+        let place = place_of(dir, item);
+        let removed = match (&blocks, stored) {
+            (Some(blocks), Some(stored)) => {
+                self.check_stored(blocks, stored)?;
+                self.changes.delete(&place, None).and_then(|()| {
+                    let removed = self.check_stored(blocks, stored);
+                    let store = self.changes.store();
+                    let removed = removed.and_then(|()| Ok(store.remove_blocks(blocks)?));
+                    removed.map_err(|e| clatra_storage::Error::Partial(Box::new(e)))
+                })
+            }
+            (blocks, _) => self.changes.delete(&place, blocks.as_ref()),
+        };
         let mut saved = Ok(());
         if matches!(removed, Ok(()) | Err(clatra_storage::Error::Partial(_))) {
             self.state.removed(&item.entry.header.file_id);
@@ -399,7 +423,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// Cuts off what is stored after the signed content of a file. That is
     /// left by an interrupted write, or belongs to a newer version whose header
     /// has not arrived: do this only when syncing is over or a human agrees.
-    pub fn cut_extra(&mut self, dir: &Dir, item: &Item) -> Result<(), Error> {
+    /// `stored` is how long the blocks were then; `Changed` if they are not.
+    pub fn cut_extra(&mut self, dir: &Dir, item: &Item, stored: u64) -> Result<(), Error> {
         check_parent(dir, item)?;
         self.finish_changes()?;
         self.check_current(&item.entry.header.file_id, &item.hash)?;
@@ -408,12 +433,33 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if current.3 != item.hash {
             return Err(clatra_storage::Error::Changed.into());
         }
-        let store = self.changes.store();
         let len = stored_len(&blocks, item.entry.header.plain_len);
-        match store.cut_blocks(&blocks, len) {
+        self.check_stored(&blocks, stored)?;
+        match self.changes.store().cut_blocks(&blocks, len) {
             // An empty file needs none.
             Err(e) if e.kind() == ErrorKind::NotFound && len == 0 => Ok(()),
             result => Ok(result?),
+        }
+    }
+
+    /// How much is stored of the blocks of a file. An empty one needs none.
+    pub(crate) fn stored(&self, blocks: &BlockFile) -> io::Result<u64> {
+        match self.changes.store().blocks_len(blocks) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
+            len => len,
+        }
+    }
+
+    /// For right before a deletion. After it a sync client can still write:
+    /// file systems do not let the look and the deletion be one action.
+    pub(crate) fn check_stored(
+        &self,
+        blocks: &BlockFile,
+        stored: u64,
+    ) -> Result<(), clatra_storage::Error> {
+        match self.stored(blocks)? == stored {
+            true => Ok(()),
+            false => Err(clatra_storage::Error::Changed),
         }
     }
 
@@ -832,7 +878,7 @@ mod tests {
         assert!(is_changed(a.commit(&mut first, 1, MAX).err()));
         assert!(is_changed(a.remove(&root, &old).err()));
         assert!(is_changed(a.rename(&root, &old, &root, "y", 1).err()));
-        assert!(is_changed(a.cut_extra(&root, &old).err()));
+        assert!(is_changed(a.cut_extra(&root, &old, 0).err()));
         assert_eq!(load(&mut a, &root, "x").unwrap(), b"from b");
         assert_eq!(names(&mut a, &root), ["x"]);
     }
@@ -1026,7 +1072,12 @@ mod tests {
             result,
             Err(Error::Storage(clatra_storage::Error::ExtraBlocks))
         ));
-        s.cut_extra(&root, &item).unwrap();
+        // More of it than was agreed to.
+        assert!(matches!(
+            s.cut_extra(&root, &item, len),
+            Err(Error::Storage(clatra_storage::Error::Changed))
+        ));
+        s.cut_extra(&root, &item, len + 5).unwrap();
         assert_eq!(world.disk.len(&path).unwrap(), len);
         let item = save(&mut s, &root, "a", b"more").unwrap();
         world.disk.set_len(&path, 3).unwrap();
@@ -1730,7 +1781,7 @@ mod tests {
             let len = world.disk.len(&path).ok();
             let results = [
                 s.remove(&root, shown),
-                s.cut_extra(&root, shown),
+                s.cut_extra(&root, shown, 0),
                 s.rename(&root, shown, &root, "b", 1).map(drop),
             ];
             for result in results {
