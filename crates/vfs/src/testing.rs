@@ -108,22 +108,30 @@ pub fn put_dir(s: &Test<'_>, parent: &Dir, name: &str, version: u64) -> Dir {
     let mut dir_id = [0; 16];
     dir_id.copy_from_slice(&Secret::<32>::random().expose()[..16]);
     s.changes.store().create_directory(&dir_id).unwrap();
-    put(s, parent, name, dir_id, dir_id, version);
+    put_dir_entry(s, parent, name, dir_id, dir_id, version);
     let item = s.find_item(parent, name);
     s.enter(parent, &item).unwrap()
 }
 
 /// A header for a directory that may exist already.
 pub fn put_dir_with_id(s: &Test<'_>, parent: &Dir, name: &str, dir_id: [u8; 16]) {
-    put(s, parent, name, [0xee; 16], dir_id, 1);
+    put_dir_entry(s, parent, name, [0xee; 16], dir_id, 1);
 }
 
 /// A directory whose entry and content have the same id.
 pub fn put_dir_at(s: &Test<'_>, parent: &Dir, name: &str, id: [u8; 16], version: u64) {
-    put(s, parent, name, id, id, version);
+    put_dir_entry(s, parent, name, id, id, version);
 }
 
-fn put(s: &Test<'_>, dir: &Dir, name: &str, file_id: [u8; 16], dir_id: [u8; 16], version: u64) {
+/// An entry of a directory, whatever its ids say.
+pub fn put_dir_entry(
+    s: &Test<'_>,
+    dir: &Dir,
+    name: &str,
+    file_id: [u8; 16],
+    dir_id: [u8; 16],
+    version: u64,
+) {
     let (enc_name, disk_name) = s.disk_name(dir, name).unwrap();
     let cfg = &s.config;
     let suite = Suite::from_id(cfg.suite_id).unwrap();

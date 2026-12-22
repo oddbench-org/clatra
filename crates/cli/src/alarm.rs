@@ -95,6 +95,10 @@ fn describe(storage: &Open, path: &str, refused: &Refused) {
         EntryMeta::Symlink { target, .. } => eprintln!("  link to    {}", escape(target)),
     }
     eprintln!("{}", meaning(refused.cause));
+    // Not only the first rule that is broken decides.
+    if let Some(bar) = refused.bar.filter(|bar| *bar != refused.cause) {
+        eprintln!("{}", meaning(bar));
+    }
 }
 
 /// Each cause in its own words: what looks like two devices writing at once
@@ -146,7 +150,7 @@ fn meaning(cause: Cause) -> String {
 pub fn show(storage: &mut Open, path: &str) -> Result<(), Failure> {
     let (_, _, refused) = find(storage, path)?;
     describe(storage, path, &refused);
-    match refused.cause.can_be_accepted() {
+    match refused.bar.is_none() {
         true => eprintln!(
             "To read it: `clatra alarm cat PATH`. To use it from now on: `clatra alarm accept \
              PATH`, which deletes nothing. To delete it instead, for every device: `clatra \
@@ -167,7 +171,7 @@ pub fn cat(storage: &mut Open, path: &str) -> Result<(), Failure> {
 pub fn accept(storage: &mut Open, path: &str, consent: Consent) -> Result<(), Failure> {
     let (dir, problem, refused) = find(storage, path)?;
     describe(storage, path, &refused);
-    if !refused.cause.can_be_accepted() {
+    if refused.bar.is_some() {
         return Err(Failure::alarm("nothing was accepted: this cannot be").about(path));
     }
     eprintln!(

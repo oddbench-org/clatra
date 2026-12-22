@@ -74,6 +74,9 @@ pub struct Refused {
     pub cause: Cause,
     /// The highest version this device has seen under this name, 0 if none.
     pub version_at_place: u64,
+    /// Why [`Storage::accept`] does not take it, if so. That does not follow
+    /// from the cause, which is only the first rule that is broken.
+    pub bar: Option<Cause>,
 }
 
 /// Something in a directory that is not shown as an entry.
@@ -351,6 +354,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             Err(cause) => Some(cause),
             Ok(()) => None,
         };
+        let bar = memory.can_accept(&entry, &meta).err();
         let header = &entry.header;
         let version_at_place = memory.version_at(&header.parent_dir_id, &header.enc_name_hash);
         Ok(Refused {
@@ -364,6 +368,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             },
             cause: cause.ok_or(Error::NotFound)?,
             version_at_place,
+            bar,
         })
     }
 
@@ -371,16 +376,14 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// decided so on what [`Storage::refused`] says. `Changed` if it is no
     /// longer the one that was shown: the hash of the header file is compared,
     /// and the header signs the content. The alarm again if
-    /// [`Cause::can_be_accepted`] says no.
+    /// [`Refused::bar`] says that it cannot be taken.
     pub fn accept(&mut self, dir: &Dir, problem: &Problem) -> Result<(), Error> {
         let found = self.find(dir, &problem.disk_name)?.ok_or(Error::NotFound)?;
         if problem.hash != Some(found.3) {
             return Err(clatra_storage::Error::Changed.into());
         }
-        if let Err(cause) = self.state.memory().explain(&found.0, &found.2)
-            && !cause.can_be_accepted()
-        {
-            return Err(Error::Alarm(cause.alarm()));
+        if let Err(bar) = self.state.memory().can_accept(&found.0, &found.2) {
+            return Err(Error::Alarm(bar.alarm()));
         }
         let signer = found.0.header.signer;
         if self.config.members.iter().all(|m| m.id() != signer) {
@@ -601,7 +604,7 @@ mod tests {
     use clatra_core::config::rotate;
 
     use super::*;
-    use crate::testing::{World, put_dir, put_dir_at, put_dir_with_id, put_file};
+    use crate::testing::{World, put_dir, put_dir_at, put_dir_entry, put_dir_with_id, put_file};
 
     fn names(listing: &Listing) -> Vec<&str> {
         listing.items.iter().map(|i| &i.name[..]).collect()
@@ -677,6 +680,32 @@ mod tests {
         assert_eq!((cause, at_place), (Cause::DirectoryTaken, 0));
         assert!(matches!(accepted, Err(Error::Alarm(Alarm::Conflict))));
         assert_eq!(names(&s.list(&root).unwrap()), ["a"]);
+    }
+
+    /// The check names the first rule that is broken. Whether an entry may
+    /// be taken does not depend on which one that is.
+    #[test]
+    fn entry_for_a_directory_of_another_is_not_accepted_whatever_is_shown() {
+        for (version, shown) in [(3, Cause::SameVersion), (2, Cause::Older { seen: 3 })] {
+            let world = World::new();
+            let mut s = world.create();
+            let root = s.root();
+            put_dir_at(&s, &root, "a", [1; 16], 3);
+            put_dir_at(&s, &root, "b", [2; 16], 1);
+            s.list(&root).unwrap();
+            // The entry `a`, now for the directory behind `b`.
+            put_dir_entry(&s, &root, "a", [1; 16], [2; 16], version);
+            let listing = s.list(&root).unwrap();
+            let problem = &listing.problems[0];
+            let refused = s.refused(&root, problem).unwrap();
+            assert_eq!(refused.cause, shown);
+            assert_eq!(refused.bar, Some(Cause::DirectoryTaken));
+            let before = s.state.memory().clone();
+            let accepted = s.accept(&root, problem);
+            assert!(matches!(accepted, Err(Error::Alarm(Alarm::Conflict))));
+            assert_eq!(*s.state.memory(), before);
+            assert_eq!(names(&s.list(&root).unwrap()), ["b"]);
+        }
     }
 
     #[test]

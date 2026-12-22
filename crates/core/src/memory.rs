@@ -80,14 +80,6 @@ impl Cause {
             Cause::Reused => Alarm::Reused,
         }
     }
-
-    /// Whether a human may take the entry after looking at it. Not what no
-    /// program of the storage writes: a version far ahead would use up the
-    /// versions of the file, and a second entry of a directory would give it
-    /// two places in the tree.
-    pub fn can_be_accepted(self) -> bool {
-        !matches!(self, Cause::FarAhead { .. } | Cause::DirectoryTaken)
-    }
 }
 
 /// Directory id and hash of the encrypted name.
@@ -184,6 +176,30 @@ impl EntryMemory {
                 Some(_) => Cause::OtherFile { at_place },
                 None => Cause::Reused,
             });
+        }
+        Ok(())
+    }
+
+    /// Whether a human may take an entry that [`EntryMemory::check`]
+    /// refuses, after looking at it; otherwise the rule that bars it. That
+    /// is asked apart from the cause the check gives, which is only the
+    /// first rule broken: an entry at a version this device saw can also
+    /// name a directory of another entry. What no program of the storage
+    /// writes is not taken: a version far ahead would use up the versions of
+    /// the file, and a second entry of a directory would give it two places
+    /// in the tree.
+    pub fn can_accept(&self, entry: &EntryFile, meta: &EntryMeta) -> Result<(), Cause> {
+        let id = entry.header.file_id;
+        let record = Record::of(entry, meta);
+        let at_place = self.version_at(&record.place.0, &record.place.1);
+        let known = self.records.get(&id);
+        let latest = known.map_or(at_place, |k| k.version.max(at_place));
+        if record.version.saturating_sub(latest) > MAX_STEP {
+            return Err(Cause::FarAhead { latest });
+        }
+        let owner = record.dir_id.and_then(|dir| self.directories.get(&dir));
+        if owner.is_some_and(|owner| *owner != id) {
+            return Err(Cause::DirectoryTaken);
         }
         Ok(())
     }
