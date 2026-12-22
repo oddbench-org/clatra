@@ -8,10 +8,10 @@ The name comes from the Latin *clatra*, "lattice": the post-quantum algorithms C
 
 ## Features
 
-- **One encrypted file per file.** A storage is an ordinary folder that any sync client can handle file by file. File names and timestamps are hidden; with padding on, exact sizes are hidden too.
-- **Integrity across the whole storage.** Every entry is signed, and each device remembers what it has seen. A rolled-back, replaced or reused file raises an alarm instead of being shown as valid.
+- **File by file.** A storage is an ordinary folder that any sync client can handle file by file. File names and the times of your files are encrypted; with padding on, exact sizes are hidden too. The sync service still sees how many files there are, when and how often each changes, the length of names and which member wrote it, and it can probably work out how folders are nested.
+- **Integrity across the whole storage.** Every entry is signed, and each device remembers what it has seen. A file that this device has seen before and that is then rolled back, replaced or reused raises an alarm instead of being shown as valid. A new device has nothing to compare with yet, and a file that is deleted or held back raises no alarm: keep a backup.
 - **Sharing without a server.** Members are added by their public keys. Key exchange is hybrid post-quantum (X-Wing: ML-KEM-768 + X25519); signatures combine ML-DSA-65 and Ed25519.
-- **Revocation.** Removing a member starts a new key epoch. Files written afterwards are closed to the former member, and anything the former member signed is checked again before it is trusted.
+- **Revocation.** Removing a member starts a new key epoch. The contents of files written afterwards are closed to the former member; names are not, for whoever can still reach the folder. Anything the former member signed is checked again before it is trusted.
 - **Several ways to unlock.** Passwords (Argon2id, optionally with a key file), recovery keys and device keys.
 - **Crash safety.** Changes go through a local journal, so a power loss or a half-synced folder never leaves a file that looks valid but is not.
 - **No network code.** The libraries make no network requests and collect no telemetry.
@@ -34,7 +34,7 @@ Clatra implements no cryptographic primitives of its own: it uses the [RustCrypt
 | Path | Contents |
 | --- | --- |
 | `crates/core` | The storage format: keys, configuration, entries, blocks, history. No I/O. |
-| `crates/format-ref` | A second, independent implementation of the format, used to check the first. |
+| `crates/format-ref` | A second copy of the format code, used to catch slips in the first. It shares its design and libraries, so it is not an independent check. |
 | `crates/storage` | The layout of a storage on disk and crash-safe writing. No keys. |
 | `crates/vfs` | Files and directories of an open storage: reading, writing, access management. |
 | `crates/cli` | `clatra`, the command line client: files and folders, members and invitations, checking and repairing. |
@@ -115,7 +115,7 @@ cargo test --workspace
 
 On Linux the command line client needs `libdbus-1-dev` and `pkg-config` to build, and the binary links the libdbus of the system: that is how it reaches the key store.
 
-The CI also runs `cargo clippy`, a build with the minimum Rust version, and [`cargo deny`](https://github.com/EmbarkStudios/cargo-deny). `cargo deny` checks licences and advisories, and makes sure that no network crates are pulled in.
+The CI also runs `cargo clippy`, a build with the minimum Rust version, and [`cargo deny`](https://github.com/EmbarkStudios/cargo-deny). `cargo deny` checks licences and advisories, and bans the usual network crates by name.
 
 ## Security
 
