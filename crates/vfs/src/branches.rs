@@ -559,8 +559,11 @@ mod tests {
     };
 
     use super::*;
+    use clatra_storage::testing::TestDisk;
+
     use crate::{
         Key,
+        state::State,
         testing::{Person, Test, World, put_config},
     };
 
@@ -730,22 +733,95 @@ mod tests {
         let open = |key: &Key| Storage::open(&world.disk, &bob.local, &id, key);
         let after_left = |key: &Key| Storage::open_after_left(&world.disk, &bob.local, &id, key);
         let wrong = |opened: Result<Test<'_>, Error>| matches!(opened, Err(Error::WrongKey));
+        let refused = |opened: Result<_, Error>| {
+            matches!(
+                opened.map(|_: crate::AfterLeft<_, _>| ()),
+                Err(Error::WrongKey)
+            )
+        };
         assert!(wrong(open(&password("of the left one"))));
         assert!(wrong(open(&Key::Recovery(&recovery))));
         // Not with a recovery key, which may have been removed since, and
         // not with another password.
-        assert!(wrong(after_left(&Key::Recovery(&recovery))));
-        assert!(wrong(after_left(&password("another"))));
-        let mut b = after_left(&password("of the left one")).unwrap();
+        assert!(refused(after_left(&Key::Recovery(&recovery))));
+        assert!(refused(after_left(&password("another"))));
+        let b = after_left(&password("of the left one")).unwrap();
+        let slots =
+            |me: &SlotPayload| Ok(vec![seal_password_slot(suite, "new", None, params(2), me)?]);
+        let b = b.set_ways(slots).unwrap();
         assert_eq!(b.own_id(), bob.id());
-        b.replace_slots(|me| Ok(vec![seal_password_slot(suite, "new", None, params(2), me)?]))
-            .unwrap();
         drop(b);
         // He has a way in now, so the branch that was left gives none.
-        assert!(wrong(after_left(&password("of the left one"))));
+        assert!(refused(after_left(&password("of the left one"))));
         assert!(wrong(open(&password("of the left one"))));
         assert!(wrong(open(&Key::Recovery(&recovery))));
         open(&password("new")).unwrap();
+    }
+
+    /// The password of the branch that was left is good for nothing once
+    /// its owner has another way in, also if this device has not seen that
+    /// yet; nor while a newer fork waits. Then nothing is changed here.
+    #[test]
+    fn void_password_does_not_open_once_a_new_one_is_in_the_folder() {
+        use clatra_core::{
+            config::replace_slots,
+            slots::{Argon2Params, seal_password_slot},
+        };
+        use clatra_storage::disk::Disk;
+        for with_fork in [false, true] {
+            let (world, bob) = (World::new(), Person::new());
+            let mut a = world.create();
+            let mut b = bob.join(&world, &mut a);
+            let base = a.config().clone();
+            let suite = Suite::from_id(base.suite_id).unwrap();
+            let params = |salt| Argon2Params {
+                m_kib: Argon2Params::MIN_M_KIB,
+                t: Argon2Params::MIN_T,
+                p: 1,
+                salt: [salt; 16],
+            };
+            let slot = seal_password_slot(suite, "of the left one", None, params(1), &b.me);
+            let by_b = replace_slots(&base, &b.me, vec![slot.unwrap()]).unwrap();
+            let (by_a, root) = rotate(&base, &a.me, &[]).unwrap();
+            put_config(&world, &by_b);
+            b.refresh().unwrap();
+            put_config(&world, &by_a);
+            b.refresh().unwrap();
+            b.choose_branch(branch_of(&b, &by_a)).unwrap();
+            drop(b);
+            // What another device does meanwhile, in the branch that was
+            // taken.
+            let me = |root: &clatra_core::Secret<32>, identity: &Identity| SlotPayload {
+                root: clatra_core::Secret::from_bytes(*root.expose()),
+                identity: Identity::from_seed(&identity.seed()),
+            };
+            if with_fork {
+                let alice = me(&root, &world.identity());
+                for _ in 0..2 {
+                    put_config(&world, &rotate(&by_a, &alice, &[]).unwrap().0);
+                }
+            } else {
+                let bob = me(&root, &bob.identity);
+                let slot = seal_password_slot(suite, "new", None, params(2), &bob).unwrap();
+                put_config(&world, &replace_slots(&by_a, &bob, vec![slot]).unwrap());
+            }
+
+            let log = format!("{}/state.log", State::<&TestDisk>::dir(&base.vault_id));
+            let before = bob.local.read(&log, u64::MAX).unwrap();
+            let key = Key::Password {
+                password: "of the left one",
+                keyfile: None,
+                max_memory_kib: 1 << 20,
+                max_attempts: crate::USUAL_ATTEMPTS,
+            };
+            let opened =
+                Storage::open_after_left(&world.disk, &bob.local, &base.vault_id, &key).map(|_| ());
+            match with_fork {
+                true => assert!(matches!(opened, Err(Error::Unsettled)), "fork"),
+                false => assert!(matches!(opened, Err(Error::WrongKey)), "new password"),
+            }
+            assert_eq!(bob.local.read(&log, u64::MAX).unwrap(), before);
+        }
     }
 
     #[test]

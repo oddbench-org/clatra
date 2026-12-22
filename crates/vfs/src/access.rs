@@ -171,38 +171,74 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
     /// Opens a storage this device knows. If the state is missing, go on with
     /// [`Storage::offers`].
     pub fn open(disk: D, local: L, id: &[u8; 16], key: &Key) -> Result<Storage<D, L>, Error> {
-        Storage::open_with(disk, local, id, key, false)
+        Storage::open_with(disk, local, id, key)
     }
 
-    /// As [`Storage::open`], for somebody whom nothing but their keys opens
-    /// the storage for, with the password of a branch this device has left.
-    /// That is where [`Storage::choose_branch`] leaves a member who set
-    /// their only password in the branch that was left, until they set one
-    /// here: the versions of that branch are still in the folder, and the
-    /// password leads to the keys there.
+    /// For a member whom nothing but their keys opens the storage for, and
+    /// whose keys are held nowhere: opens it with the password of a branch
+    /// this device has left, for nothing but setting new ways in, see
+    /// [`AfterLeft`]. That is where [`Storage::choose_branch`] leaves
+    /// somebody who set their only password in the branch that was left, if
+    /// the run stops before a new one is stored: the versions of that branch
+    /// are still in the folder, and the password leads to the keys there.
     ///
-    /// Only for a password, and only while this member has no other way in:
-    /// otherwise a password or a recovery key that was replaced or removed
-    /// would open the storage again. `WrongKey` for everything else.
+    /// Only for a password, never for a recovery key, and only if this
+    /// member has no other way in. That is asked of the configuration in
+    /// effect once everything in the folder is followed, not of the one this
+    /// device remembers: a new password may have been set on another device.
+    /// `WrongKey` then, and `Unsettled` if what is newer cannot be followed,
+    /// behind a fork or a gap. Nothing is saved in either case.
     pub fn open_after_left(
         disk: D,
         local: L,
         id: &[u8; 16],
         key: &Key,
-    ) -> Result<Storage<D, L>, Error> {
+    ) -> Result<AfterLeft<D, L>, Error> {
         if !matches!(key, Key::Password { .. }) {
             return Err(Error::WrongKey);
         }
-        Storage::open_with(disk, local, id, key, true)
+        let store = Store::new(disk);
+        let state = State::open(local.clone(), id)?;
+        let mut available = configs(&store)?;
+        available.retain(|config| config.vault_id == *id);
+        let is_current = |c: &Config| c.hash() == state.device().config_hash;
+        let config = available.iter().find(|c| is_current(c)).cloned();
+        let config = config.ok_or(Error::ConfigMissing)?;
+        // Every version up to the one in effect, each verified against the
+        // one before, as following them would do.
+        let newer = match find_update(state.device(), &config, &available) {
+            Ok(Update::UpToDate) => Vec::new(),
+            Ok(Update::Advance(versions)) => versions,
+            Ok(Update::Fork(_)) | Err(_) => return Err(Error::Unsettled),
+        };
+        let rejected = &state.device().rejected;
+        let left = crate::branches::left_versions(rejected, &available);
+        let identity = unlock(left, key)?;
+        let me = identity.id();
+        let only_keys = |config: &Config| {
+            let mine = config.members.iter().find(|m| m.id() == me);
+            mine.is_some_and(|mine| mine.slots.iter().all(is_recipient))
+        };
+        if !std::iter::once(&config).chain(&newer).all(only_keys) {
+            return Err(Error::WrongKey);
+        }
+        let payload = payload(&config, identity).map_err(|e| match e {
+            FormatError::NotAMember => Error::WrongKey,
+            _ => Error::ConfigDamaged,
+        })?;
+        config.open(&payload).map_err(|_| Error::ConfigDamaged)?;
+        let storage = Storage::start(store, local, state, config, payload)?;
+        // Something may have arrived in between.
+        if storage.fork.is_some() || storage.behind.is_some() {
+            return Err(Error::Unsettled);
+        }
+        if !storage.own_slots().iter().all(is_recipient) {
+            return Err(Error::WrongKey);
+        }
+        Ok(AfterLeft { storage })
     }
 
-    fn open_with(
-        disk: D,
-        local: L,
-        id: &[u8; 16],
-        key: &Key,
-        after_left: bool,
-    ) -> Result<Storage<D, L>, Error> {
+    fn open_with(disk: D, local: L, id: &[u8; 16], key: &Key) -> Result<Storage<D, L>, Error> {
         let store = Store::new(disk);
         let mut state = State::open(local.clone(), id)?;
         let is_current = |c: &Config| c.hash() == state.device().config_hash;
@@ -211,33 +247,16 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         available.retain(|config| config.vault_id == *id);
         let current = available.iter().find(|c| is_current(c)).cloned();
         let config = current.ok_or(Error::ConfigMissing)?;
-        let identity = match after_left {
-            true => {
-                let rejected = &state.device().rejected;
-                let left = crate::branches::left_versions(rejected, &available);
-                let identity = unlock(left, key)?;
-                // Whoever the password leads to: only somebody who has
-                // nothing else here.
-                let id = identity.id();
-                let mine = config.members.iter().find(|m| m.id() == id);
-                let only_keys =
-                    |m: &Member| m.slots.iter().all(|s| matches!(s, Slot::Recipient { .. }));
-                if !mine.is_some_and(only_keys) {
-                    return Err(Error::WrongKey);
-                }
-                identity
+        let identity = match unlock([&config], key) {
+            // The password may have been changed on another device.
+            Err(error @ (Error::WrongKey | Error::TooMuchMemory { .. })) => {
+                let newer = successors(state.device(), &config, &available);
+                unlock(&newer, key).map_err(|e| match e {
+                    Error::TooManySlots => e,
+                    _ => error,
+                })?
             }
-            false => match unlock([&config], key) {
-                // The password may have been changed on another device.
-                Err(error @ (Error::WrongKey | Error::TooMuchMemory { .. })) => {
-                    let newer = successors(state.device(), &config, &available);
-                    unlock(&newer, key).map_err(|e| match e {
-                        Error::TooManySlots => e,
-                        _ => error,
-                    })?
-                }
-                identity => identity?,
-            },
+            identity => identity?,
         };
         let (config, notices) = catch_up(&mut state, config, &available, &identity)?;
         let me = payload(&config, identity).map_err(|e| match e {
@@ -332,6 +351,34 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         storage.recover()?;
         storage.refresh()?;
         Ok(storage)
+    }
+}
+
+fn is_recipient(slot: &Slot) -> bool {
+    matches!(slot, Slot::Recipient { .. })
+}
+
+/// A storage opened by [`Storage::open_after_left`], with a password that is
+/// void in the branch this device follows. It is good for one thing: setting
+/// the ways in of its owner. Only that gives the storage itself.
+pub struct AfterLeft<D, L> {
+    storage: Storage<D, L>,
+}
+
+impl<D: Disk, L: Disk> AfterLeft<D, L> {
+    /// What the new slots are sealed with.
+    pub fn suite_id(&self) -> u16 {
+        self.storage.config.suite_id
+    }
+
+    /// As [`Storage::replace_slots`]. On an error nothing is set, and the
+    /// storage is not given.
+    pub fn set_ways(
+        mut self,
+        slots: impl FnOnce(&SlotPayload) -> Result<Vec<Slot>, FormatError>,
+    ) -> Result<Storage<D, L>, Error> {
+        self.storage.replace_slots(slots)?;
+        Ok(self.storage)
     }
 }
 

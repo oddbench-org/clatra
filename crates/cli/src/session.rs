@@ -27,6 +27,23 @@ use crate::{
 };
 
 pub type Open = Storage<RealDisk, RealDisk>;
+pub type OpenAfterLeft = clatra_vfs::AfterLeft<RealDisk, RealDisk>;
+
+/// What [`Opening::storage_by_secret_or_left`] gives.
+pub enum Opened {
+    Usual(Open),
+    /// With a password that is void here: only new ways in can be set.
+    AfterLeft(OpenAfterLeft),
+}
+
+impl Opened {
+    fn usual(self) -> Open {
+        match self {
+            Opened::Usual(storage) => storage,
+            Opened::AfterLeft(_) => unreachable!("only where it was asked for"),
+        }
+    }
+}
 
 /// How to open a storage.
 #[derive(Args)]
@@ -61,21 +78,21 @@ pub struct Opening {
 impl Opening {
     /// With a remembered identity if there is one, see [`keys`].
     pub fn storage(&self, state: &Path, keys: &dyn KeyStore) -> Result<Open, Failure> {
-        self.open(state, Some(keys), false)
+        self.open(state, Some(keys), false).map(Opened::usual)
     }
 
     /// For what changes who has access: always with the password or the
     /// recovery key. Otherwise whoever sits down at a device that remembers
     /// could set a password of their own, or put out the other members.
     pub fn storage_by_secret(&self, state: &Path) -> Result<Open, Failure> {
-        self.open(state, None, false)
+        self.open(state, None, false).map(Opened::usual)
     }
 
     /// As [`Opening::storage_by_secret`], and for somebody whom
     /// `fork choose` left with nothing but their keys, with the password of
     /// the branch that was left: see [`Storage::open_after_left`]. Only for
     /// the command that then sets a password.
-    pub fn storage_by_secret_or_left(&self, state: &Path) -> Result<Open, Failure> {
+    pub fn storage_by_secret_or_left(&self, state: &Path) -> Result<Opened, Failure> {
         self.open(state, None, true)
     }
 
@@ -84,7 +101,7 @@ impl Opening {
         state: &Path,
         keys: Option<&dyn KeyStore>,
         after_left: bool,
-    ) -> Result<Open, Failure> {
+    ) -> Result<Opened, Failure> {
         place::prepare(state, &self.storage)?;
         let signer = self.signer.as_deref().map(parse_signer).transpose()?;
         let mut ids = storage_ids(&self.storage)?;
@@ -142,7 +159,7 @@ impl Opening {
             place::bind(state, &self.storage, id)?;
             clear_reset_mark(state, id)?;
             report(&mut storage);
-            return Ok(storage);
+            return Ok(Opened::Usual(storage));
         }
         let password;
         let recovery;
@@ -185,7 +202,9 @@ impl Opening {
                 // Read once: a password on a descriptor is gone after that.
                 Err(clatra_vfs::Error::WrongKey) if after_left => {
                     let (disk, local) = (RealDisk::new(&self.storage), RealDisk::new(state));
-                    Storage::open_after_left(disk, local, id, &key)?
+                    let opened = Storage::open_after_left(disk, local, id, &key)?;
+                    place::bind(state, &self.storage, id)?;
+                    return Ok(Opened::AfterLeft(opened));
                 }
                 opened => {
                     let opened = opened?;
@@ -208,7 +227,7 @@ impl Opening {
         };
         place::bind(state, &self.storage, &storage.config().vault_id)?;
         report(&mut storage);
-        Ok(storage)
+        Ok(Opened::Usual(storage))
     }
 
     /// `None` if nothing is remembered, or if it does not open the storage

@@ -13,7 +13,7 @@ pub mod state;
 mod testing;
 mod write;
 
-pub use access::{Key, Notice, Offer, Storage, USUAL_ATTEMPTS};
+pub use access::{AfterLeft, Key, Notice, Offer, Storage, USUAL_ATTEMPTS};
 pub use branches::{LeftVersions, OldEntries, OwnChange};
 pub use check::{Finding, Fix, Kind, Report, UNFINISHED};
 pub use error::Error;

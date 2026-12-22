@@ -397,8 +397,12 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
                 own,
             } => {
                 let consent = Consent::of(&open.source, yes);
-                let storage = &mut open.storage_by_secret_or_left(&state)?;
-                fork::choose(storage, &branch, consent, &open, &own)
+                match open.storage_by_secret_or_left(&state)? {
+                    session::Opened::Usual(mut storage) => {
+                        fork::choose(&mut storage, &branch, consent, &open, &own)
+                    }
+                    session::Opened::AfterLeft(storage) => fork::finish(storage, &open, &own),
+                }
             }
             fork::Fork::Merge {
                 open,

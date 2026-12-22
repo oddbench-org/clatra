@@ -90,38 +90,69 @@ fn new_ways(open: &Opening, own: &OwnAccess) -> Result<NewWays, Failure> {
     })
 }
 
-/// Nothing is taken from the branch that was left: whatever is in a slot
-/// there, another member could have put it.
-fn set_ways(storage: &mut Open, ways: &NewWays) -> Result<(), Failure> {
-    let suite = Suite::from_id(storage.config().suite_id)?;
-    let params = ways.params.clone();
-    let slots = |me: &SlotPayload| -> Result<Vec<Slot>, FormatError> {
-        let mut slots = vec![seal_password_slot(suite, &ways.password, None, params, me)?];
-        if let Some(key) = &ways.recovery {
+impl NewWays {
+    /// Nothing is taken from the branch that was left: whatever is in a
+    /// slot there, another member could have put it.
+    fn slots(&self, suite: Suite, me: &SlotPayload) -> Result<Vec<Slot>, FormatError> {
+        let params = self.params.clone();
+        let mut slots = vec![seal_password_slot(suite, &self.password, None, params, me)?];
+        if let Some(key) = &self.recovery {
             slots.push(seal_recovery_slot(suite, key, me));
         }
         Ok(slots)
-    };
-    let was_shown = ways.recovery.is_some() && ways.interactive;
-    storage.replace_slots(slots).map_err(|e| {
-        void(e, was_shown, false).with(
+    }
+
+    /// What a run is told that could not store them.
+    fn not_stored(&self, error: Error) -> Failure {
+        let was_shown = self.recovery.is_some() && self.interactive;
+        void(error, was_shown, false).with(
             "The branch is taken, but your new password is NOT stored, and nothing but your \
              keys opens the storage for you there. Run the same `clatra fork choose` again, \
              with the password you opened it with now: that works as long as the versions of \
              the branch that was left are in the folder, so nobody must run `clatra fork \
              clean` before",
         )
-    })?;
-    if let Some(key) = &ways.recovery
-        && !ways.interactive
-    {
-        print_recovery(key, KEY_LOST)?;
     }
+
+    fn stored(&self) -> Result<(), Failure> {
+        if let Some(key) = &self.recovery
+            && !self.interactive
+        {
+            print_recovery(key, KEY_LOST)?;
+        }
+        eprintln!(
+            "Your new password is in place. The password and the recovery key you had in the \
+             branch that was left are void in this one."
+        );
+        Ok(())
+    }
+}
+
+fn set_ways(storage: &mut Open, ways: &NewWays) -> Result<(), Failure> {
+    let suite = Suite::from_id(storage.config().suite_id)?;
+    let set = storage.replace_slots(|me| ways.slots(suite, me));
+    set.map_err(|e| ways.not_stored(e))?;
+    ways.stored()
+}
+
+/// Where a run that was stopped between taking a branch and storing the new
+/// password has left this member: the password of the branch that was left
+/// opened the storage, for this and nothing else.
+pub fn finish(
+    storage: crate::session::OpenAfterLeft,
+    open: &Opening,
+    own: &OwnAccess,
+) -> Result<(), Failure> {
     eprintln!(
-        "Your new password is in place. The password and the recovery key you had in the \
-         branch that was left are void in this one."
+        "A branch was taken before, and the run was stopped before your new password was \
+         stored. Nothing but your keys opens the storage for you now; this run goes on from \
+         there."
     );
-    Ok(())
+    let ways = new_ways(open, own)?;
+    let suite = Suite::from_id(storage.suite_id())?;
+    let set = storage.set_ways(|me| ways.slots(suite, me));
+    set.map_err(|e| ways.not_stored(e))?;
+    ways.stored()
 }
 
 #[derive(Subcommand)]
@@ -757,17 +788,6 @@ pub fn choose(
     own: &OwnAccess,
 ) -> Result<(), Failure> {
     let me = storage.own_id();
-    // Where a run that was stopped between taking a branch and storing the
-    // new password has left this member.
-    if storage.fork().is_none() && only_keys(storage.own_slots()) {
-        eprintln!(
-            "A branch was taken before, and the run was stopped before your new password was \
-             stored. Nothing but your keys opens the storage for you now; this run goes on \
-             from there."
-        );
-        let ways = new_ways(open, own)?;
-        return set_ways(storage, &ways);
-    }
     let fork = storage.fork().cloned().ok_or_else(no_fork)?;
     let index = find_branch(&fork, given)?;
     let is_own = fork.own == Some(index);
