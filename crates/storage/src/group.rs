@@ -39,7 +39,7 @@ use crate::{
 };
 
 const MAGIC: &[u8; 16] = b"clatra-group-01\n";
-const LIST_EXT: &str = ".clg";
+pub(crate) const LIST_EXT: &str = ".clg";
 /// A list of thousands of entries; nobody writes that many.
 const MAX_LIST_LEN: u64 = 16 << 20;
 

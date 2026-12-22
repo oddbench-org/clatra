@@ -288,13 +288,13 @@ fn file_changed_on_two_devices_is_looked_at_and_accepted() {
     assert_eq!(fs::read(to.join("other.txt")).unwrap(), b"untouched");
     assert!(!to.join("notes.txt").exists());
     assert_eq!(place.cat("alice", "other.txt"), b"untouched");
-    // Deleting is not the first thing that is offered, and it is said what
-    // it deletes.
+    // `repair` leaves it, and says where to go on.
     let out = place.run("alice", &["repair"]);
     assert_eq!(code(&out), 4);
-    let skipped = text(&out.stdout);
-    assert!(skipped.contains("for every device"), "{skipped}");
-    assert!(skipped.contains("clatra alarm accept"), "{skipped}");
+    let left = text(&out.stdout);
+    assert!(left.starts_with("left      alarm "), "{left}");
+    let on = text(&out.stderr);
+    assert!(on.contains("clatra alarm show"), "{on}");
 
     let shown = said(place.run("alice", &["alarm", "show", "notes.txt"]));
     let me = fingerprint_groups(&place.alice());
@@ -339,13 +339,19 @@ fn file_changed_on_two_devices_is_looked_at_and_accepted() {
 }
 
 #[test]
-fn old_version_put_back_is_told_apart_and_can_be_deleted_knowingly() {
+fn old_version_put_back_is_told_apart_and_can_be_ignored() {
     let place = Place::new();
     place.put("alice", "notes.txt", b"old");
     copy_dir(&place.path("storage"), &place.path("before"));
+    place.put("alice", "notes.txt", b"newer");
+    copy_dir(&place.path("storage"), &place.path("between"));
     place.put("alice", "notes.txt", b"new");
-    fs::remove_dir_all(place.path("storage")).unwrap();
-    copy_dir(&place.path("before"), &place.path("storage"));
+    copy_dir(&place.path("storage"), &place.path("after"));
+    let put_back = |from: &str| {
+        fs::remove_dir_all(place.path("storage")).unwrap();
+        copy_dir(&place.path(from), &place.path("storage"));
+    };
+    put_back("before");
 
     let shown = said(place.run("alice", &["alarm", "show", "notes.txt"]));
     assert!(
@@ -353,7 +359,7 @@ fn old_version_put_back_is_told_apart_and_can_be_deleted_knowingly() {
         "{shown}"
     );
     assert!(
-        shown.contains("ROLLBACK. It is version 2 that this device saw"),
+        shown.contains("ROLLBACK. It is version 3 that this device saw"),
         "{shown}"
     );
     assert!(!shown.contains("ordinary conflict"), "{shown}");
@@ -361,13 +367,51 @@ fn old_version_put_back_is_told_apart_and_can_be_deleted_knowingly() {
         ok(place.run("alice", &["alarm", "cat", "notes.txt"])),
         "old"
     );
-    // The other way out, which says what it does.
-    let gone = said(place.run("alice", &["repair", "--yes", "alarm"]));
-    assert!(
-        gone.contains("deleted the version that was in the folder"),
-        "{gone}"
-    );
-    assert_eq!(code(&place.run("alice", &["cat", "notes.txt"])), 5);
+    // The other way out: this device leaves exactly this version alone.
+    let id = shown_id(&shown);
+    assert!(shown.contains(&format!("clatra ignore {id}")), "{shown}");
+    let (rc, why) = refused(place.run("alice", &["ignore", &id]));
+    assert_eq!(rc, 1);
+    assert!(why.contains("nothing was ignored"), "{why}");
+    let (rc, _) = refused(place.run("alice", &["ignore", "00112233445566778899aabbccddeeff"]));
+    assert_eq!(rc, 5);
+    assert_eq!(code(&place.run("alice", &["check"])), 4);
+    let before = files_in(&place.path("storage"));
+    said(place.run("alice", &["ignore", &id, "--yes"]));
+    // That the version this device saw is not there is another matter.
+    let out = place.run("alice", &["check"]);
+    let told = text(&out.stdout);
+    assert_eq!(code(&out), 1, "{told}");
+    assert!(told.starts_with("ignored         notes.txt: "), "{told}");
+    let gone = told.split("\nheader-missing ").nth(1).unwrap();
+    let gone = gone.split("; id ").nth(1).unwrap().trim();
+    said(place.run("alice", &["ignore", gone, "--yes"]));
+    ok(place.run("alice", &["check"]));
+    ok(place.run("alice", &["repair"]));
+    let listed = place.run("alice", &["ls"]);
+    assert_eq!(code(&listed), 0);
+    assert!(text(&listed.stderr).contains("ignored"));
+    assert_eq!(files_in(&place.path("storage")), before);
+    // It is not trusted for that.
+    assert_eq!(code(&place.run("alice", &["cat", "notes.txt"])), 4);
+    let to = place.path("out");
+    let out = place.run("alice", &["export", "", to.to_str().unwrap()]);
+    assert_eq!(code(&out), 1, "{}", text(&out.stderr));
+    assert!(!to.join("notes.txt").exists());
+
+    // Another false version is an alarm as before.
+    put_back("between");
+    assert_eq!(code(&place.run("alice", &["check"])), 4);
+    assert_eq!(code(&place.run("alice", &["ls"])), 4);
+    put_back("before");
+    ok(place.run("alice", &["check"]));
+    // And so is the same one, once the right one was there again.
+    put_back("after");
+    assert_eq!(ok(place.run("alice", &["check"])), "");
+    put_back("before");
+    assert_eq!(code(&place.run("alice", &["check"])), 4);
+    put_back("after");
+    assert_eq!(place.cat("alice", "notes.txt"), b"new");
 }
 
 /// A device that never saw the file makes one under its name, and the
@@ -577,40 +621,43 @@ fn password_changed_in_a_branch_that_is_left_is_said_to_be_the_old_one() {
 }
 
 /// What a former member wrote and this device has not seen before the
-/// revocation is either vouched for or rejected. Rejecting deletes, so it
-/// asks; afterwards nothing of it is in the way.
+/// revocation is either vouched for or left alone. It stays refused then, and
+/// is no finding for ever.
 #[test]
-fn unseen_entry_of_a_former_member_can_be_rejected() {
+fn unseen_entry_of_a_former_member_can_be_ignored() {
     let place = Place::new();
     let bob = fingerprint_link(&place.add("bob"));
     place.put("alice", "seen.txt", b"written by alice");
     place.put("bob", "unseen.txt", b"written by bob");
     let revoked = said(place.run("alice", &["members", "revoke", &bob, "--yes"]));
     assert!(!revoked.contains("with `rm`"), "{revoked}");
-    assert!(revoked.contains("clatra repair"), "{revoked}");
+    assert!(revoked.contains("clatra ignore"), "{revoked}");
     let (rc, why) = refused(place.run("alice", &["rm", "unseen.txt"]));
     assert_eq!(rc, 1, "{why}");
 
-    // Not without consent.
     let out = place.run("alice", &["repair"]);
     assert_eq!(code(&out), 1);
-    let skipped = text(&out.stdout);
-    assert!(skipped.contains("skipped   former-member"), "{skipped}");
-    assert!(skipped.contains("sign-again --confirm"), "{skipped}");
-    assert_eq!(code(&place.run("alice", &["check"])), 1);
+    let left = text(&out.stdout);
+    assert!(left.starts_with("left      former-member"), "{left}");
+    let on = text(&out.stderr);
+    assert!(on.contains("sign-again --confirm"), "{on}");
 
     // What cannot be read holds up the tidying after a fork too.
     let (_, why) = refused(place.run("alice", &["fork", "clean", "--yes"]));
     assert!(why.contains("could not be looked into"), "{why}");
 
-    let out = place.run("alice", &["repair", "--yes", "former-member"]);
-    let repaired = text(&out.stdout);
-    assert!(repaired.contains("repaired  former-member"), "{repaired}");
-    // Its blocks are a finding of their own, as after any deletion by
-    // `repair`.
-    said(place.run("alice", &["repair", "--yes", "orphan-blocks"]));
-    ok(place.run("alice", &["check"]));
+    let id = left.split("; id ").nth(1).unwrap().trim();
+    said(place.run("alice", &["ignore", id, "--yes"]));
+    let told = ok(place.run("alice", &["check"]));
+    assert!(told.starts_with("ignored         unseen.txt: "), "{told}");
+    let again = said(place.run("alice", &["sign-again"]));
+    assert!(!again.contains("unseen.txt"), "{again}");
     assert_eq!(ok(place.run("alice", &["ls"])).trim(), "16  seen.txt");
+    refused(place.run("alice", &["cat", "unseen.txt"]));
+    // The human can still change their mind.
+    said(place.run("alice", &["sign-again", "--confirm", "unseen.txt"]));
+    assert_eq!(place.cat("alice", "unseen.txt"), b"written by bob");
+    assert_eq!(ok(place.run("alice", &["check"])), "");
     said(place.run("alice", &["fork", "clean", "--yes"]));
 }
 
@@ -758,7 +805,7 @@ fn nothing_that_cannot_be_undone_is_done_without_consent() {
 }
 
 /// Names that begin like the hidden ones of uploads in parts are not given
-/// to anything else: `export` would leave it out, and `repair` delete it.
+/// to anything else: `export` would leave it out.
 #[test]
 fn names_kept_for_uploads_are_refused() {
     let place = Place::new();

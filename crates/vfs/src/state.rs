@@ -13,13 +13,13 @@ use std::{
 use clatra_core::{
     config::DeviceState,
     entry::{EntryFile, EntryMeta},
-    memory::{Alarm, EntryMemory},
+    memory::{Alarm, EntryMemory, Known},
 };
 use clatra_storage::{
     Log,
     disk::{Disk, Lock},
 };
-use data_encoding::HEXLOWER;
+use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 
 const LOG: &str = "state.log";
 const LOCK: &str = "lock";
@@ -202,12 +202,15 @@ impl<L: Disk> State<L> {
 
     /// See [`EntryMemory::observe`].
     pub fn observe(&mut self, entry: &EntryFile, meta: &EntryMeta) -> Result<(), Alarm> {
-        self.memory.observe(entry, meta)
+        self.memory.observe(entry, meta)?;
+        self.end_ignoring(entry);
+        Ok(())
     }
 
     /// See [`EntryMemory::accept`].
     pub fn accept(&mut self, entry: &EntryFile, meta: &EntryMeta) {
         self.memory.accept(entry, meta);
+        self.end_ignoring(entry);
     }
 
     /// See [`EntryMemory::removed`].
@@ -284,6 +287,58 @@ impl<L: Disk> State<L> {
     pub fn has_member(&self, member_id: &[u8; 32]) -> bool {
         self.published.contains(&mark(MEMBER, member_id))
     }
+
+    /// Remembers that a human has decided to ignore this. That is only for
+    /// telling it: whether an entry is used never depends on it.
+    pub(crate) fn ignore(&mut self, what: &Ignorable) {
+        for subject in &what.subjects {
+            let round = self.round(subject);
+            self.add_published(ignoring(subject, round));
+            self.add_published(ignored(subject, round, what));
+        }
+    }
+
+    /// The human wants to be told again. That goes for every version ignored
+    /// at the same place.
+    pub(crate) fn stop_ignoring(&mut self, what: &Ignorable) {
+        for subject in &what.subjects {
+            self.add_published(over(subject, self.round(subject)));
+        }
+    }
+
+    pub(crate) fn is_ignored(&self, what: &Ignorable) -> bool {
+        what.subjects.iter().all(|subject| {
+            let mark = ignored(subject, self.round(subject), what);
+            self.published.contains(&mark)
+        })
+    }
+
+    /// Call when this entry is in order: whatever was ignored at its place or
+    /// of its file would be news again.
+    fn end_ignoring(&mut self, entry: &EntryFile) {
+        for subject in [
+            Subject::place_of(entry),
+            Subject::file(&entry.header.file_id),
+        ] {
+            // Most often nothing was ever ignored.
+            if self.published.contains(&ignoring(&subject, 0)) {
+                let round = self.round(&subject);
+                if self.published.contains(&ignoring(&subject, round)) {
+                    self.add_published(over(&subject, round));
+                }
+            }
+        }
+    }
+
+    /// Marks are never taken away, so each time that something is ignored has
+    /// marks of its own, and one for its end: this is the first that has not
+    /// ended.
+    fn round(&self, subject: &Subject) -> u64 {
+        let mut rounds = 0..;
+        let is_open = |round: &u64| !self.published.contains(&over(subject, *round));
+        rounds.find(is_open).expect("the marks are finite")
+    }
+
     /// Call for every signed entry before its header is stored: after a crash
     /// its version will not be used for something else.
     pub fn reserve(&mut self, entry: &EntryFile) -> Result<(), Error> {
@@ -298,12 +353,99 @@ impl<L: Disk> State<L> {
     }
 }
 
+/// Something that a human can decide to ignore: one version of an entry.
+#[derive(Clone, Debug)]
+pub(crate) struct Ignorable {
+    /// What has to be seen in order for it to end; one of them is enough.
+    subjects: Vec<Subject>,
+    /// Of the header file.
+    pub hash: [u8; 32],
+    /// What the human was told about it. With another reason it is something
+    /// else to decide.
+    reason: &'static str,
+}
+
+impl Ignorable {
+    /// An entry under this name on the disk that is refused. With `file_id`
+    /// because the newer entry of this file is gone from another place.
+    pub fn refused(
+        dir_id: &[u8; 16],
+        disk_name: &str,
+        file_id: Option<&[u8; 16]>,
+        hash: [u8; 32],
+        reason: &'static str,
+    ) -> Ignorable {
+        let place = Subject::place(dir_id, &Sha256::digest(disk_name).into());
+        let file = file_id.map(Subject::file);
+        Ignorable {
+            subjects: [Some(place), file].into_iter().flatten().collect(),
+            hash,
+            reason,
+        }
+    }
+
+    /// The entry of a file that is not there any more.
+    pub fn gone(known: &Known) -> Ignorable {
+        Ignorable {
+            subjects: vec![Subject::file(&known.file_id)],
+            hash: known.hash,
+            reason: "gone",
+        }
+    }
+}
+
+/// A place in the storage, or a file wherever it is.
+#[derive(Clone, Debug)]
+struct Subject([u8; 32]);
+
+impl Subject {
+    /// By the hash of the name on the disk, which is there also if the entry
+    /// cannot be read.
+    fn place(dir_id: &[u8; 16], name_hash: &[u8; 32]) -> Subject {
+        Subject(mark("a place", &[&dir_id[..], name_hash].concat()))
+    }
+
+    fn place_of(entry: &EntryFile) -> Subject {
+        let h = &entry.header;
+        // See `shorten`.
+        let short = |_: &String| Sha256::digest(BASE64URL_NOPAD.encode(&h.enc_name_hash)).into();
+        let name_hash = entry.long_name.as_ref().map_or(h.enc_name_hash, short);
+        Subject::place(&h.parent_dir_id, &name_hash)
+    }
+
+    fn file(file_id: &[u8; 16]) -> Subject {
+        Subject(mark("a file", file_id))
+    }
+}
+
+fn ignoring(subject: &Subject, round: u64) -> [u8; 32] {
+    mark(
+        "something ignored",
+        &[&subject.0[..], &round.to_be_bytes()].concat(),
+    )
+}
+
+fn ignored(subject: &Subject, round: u64, what: &Ignorable) -> [u8; 32] {
+    let reason = what.reason.as_bytes();
+    mark(
+        "a version ignored",
+        &[&subject.0[..], &round.to_be_bytes(), &what.hash, reason].concat(),
+    )
+}
+
+fn over(subject: &Subject, round: u64) -> [u8; 32] {
+    mark(
+        "ignoring over",
+        &[&subject.0[..], &round.to_be_bytes()].concat(),
+    )
+}
+
 const MEMBER: &str = "a member seen";
 
-/// What this device remembers about a member, as a hash that is kept among
-/// those of the configurations made here: a hash of something else than a
-/// configuration never equals one of those, and the records stay as they
-/// were.
+/// What this device remembers about a member or an entry, as a hash that is
+/// kept among those of the configurations made here: a hash of something else
+/// than a configuration never equals one of those, and the records stay as
+/// they were.
 fn mark(what: &str, of: &[u8]) -> [u8; 32] {
     let hash = Sha256::new()
         .chain_update("clatra local state: ")

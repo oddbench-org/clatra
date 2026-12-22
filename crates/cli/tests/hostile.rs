@@ -401,8 +401,10 @@ fn check_tells_by_its_exit_code_how_bad_it_is() {
 
     copy_tree(&place.path("storage"), &place.path("kept"));
     let (copy, _) = litter(&place);
+    // What is only left over, and what nobody can remove, is no error: it
+    // would be one for ever.
     let found = place.run(&["check"]);
-    assert_eq!(found.status.code(), Some(1));
+    assert_eq!(found.status.code(), Some(0), "{}", text(&found.stderr));
     let lines = text(&found.stdout);
     assert!(
         lines.contains("foreign         notes (conflicted copy).txt"),
@@ -411,6 +413,17 @@ fn check_tells_by_its_exit_code_how_bad_it_is() {
     assert!(lines.contains("orphan-blocks   b/ab/"), "{lines}");
     // Looking deletes nothing.
     assert!(copy.exists());
+
+    // Something to look at: the content of a file this device knows is there,
+    // and its header is not.
+    let header = file_of(&place, "clh");
+    let aside = place.path("header");
+    fs::rename(&header, &aside).unwrap();
+    let found = place.run(&["check"]);
+    assert_eq!(found.status.code(), Some(1), "{}", text(&found.stderr));
+    let lines = text(&found.stdout);
+    assert!(lines.contains("header-missing  b/"), "{lines}");
+    fs::rename(&aside, &header).unwrap();
 
     place.put("x", b"new");
     fs::remove_dir_all(place.path("storage")).unwrap();
@@ -429,7 +442,7 @@ fn check_gives_one_object_to_scripts() {
     fs::write(place.path("storage/a \"b\".txt"), "x").unwrap();
     litter(&place);
     let found = place.run(&["check", "--json"]);
-    assert_eq!(found.status.code(), Some(1));
+    assert_eq!(found.status.code(), Some(0));
     let json = text(&found.stdout);
     assert_eq!(json.lines().count(), 1, "{json}");
     assert!(
@@ -443,50 +456,50 @@ fn check_gives_one_object_to_scripts() {
     );
     assert!(json.contains("\"disk_path\":\"a \\\"b\\\".txt\""), "{json}");
     assert!(json.contains("\"kind\":\"orphan-blocks\""), "{json}");
-    assert_eq!(
-        json.matches("\"certain\":true,\"repair\":\"consent\"}")
-            .count(),
-        3,
-        "{json}"
-    );
+    let left = "\"certain\":true,\"note\":true,\"repair\":\"none\",\"id\":null}";
+    assert_eq!(json.matches(left).count(), 3, "{json}");
 }
 
+/// The one file of the storage with this extension.
+fn file_of(place: &Place, extension: &str) -> PathBuf {
+    let mut files = Vec::new();
+    files_in(&place.path("storage"), &mut files);
+    files.retain(|file| file.extension().is_some_and(|ext| ext == extension));
+    let is_ours = |file: &PathBuf| fs::metadata(file).unwrap().len() > 4;
+    files.retain(is_ours);
+    assert_eq!(files.len(), 1, "{files:?}");
+    files.remove(0)
+}
+
+/// `repair` has deleted healthy files before, each time that it was taught to
+/// tell them from what is left over. Now it does not try to.
 #[test]
-fn repair_without_consent_deletes_nothing() {
+fn repair_deletes_nothing_whatever_is_agreed_to() {
     let place = Place::new();
     place.create("storage");
     place.put("x", b"1");
-    let (copy, blocks) = litter(&place);
-    let out = place.run(&["repair"]);
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
-    let said = text(&out.stdout);
-    assert_eq!(said.matches("skipped ").count(), 2, "{said}");
-    assert!(
-        said.contains("--yes foreign") && said.contains("--yes orphan-blocks"),
-        "{said}"
-    );
-    assert!(copy.exists() && blocks.exists());
-    // No word agrees to everything.
-    let out = place.run(&["repair", "--yes", "all"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(text(&out.stderr).contains("no kind of finding"));
-    assert!(copy.exists() && blocks.exists());
-}
-
-#[test]
-fn repair_deletes_only_the_kinds_agreed_to() {
-    let place = Place::new();
-    place.create("storage");
-    place.put("x", b"1");
-    let (copy, blocks) = litter(&place);
-    let out = place.run(&["repair", "--yes", "foreign"]);
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
-    assert!(text(&out.stdout).contains("repaired  foreign"));
-    assert!(!copy.exists() && blocks.exists());
     litter(&place);
-    ok(place.run(&["repair", "--yes", "orphan-blocks,foreign"]));
-    assert!(!copy.exists() && !blocks.exists());
-    assert_eq!(ok(place.run(&["check"])), "");
+    fs::write(place.path("storage/d/0011223344556677.tmp"), "x").unwrap();
+    let empty = place.path(&format!("storage/d/ab/{}", "cd".repeat(15)));
+    fs::create_dir_all(&empty).unwrap();
+    let mut before = Vec::new();
+    files_in(&place.path("storage"), &mut before);
+
+    let out = place.run(&["repair"]);
+    let said = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{said}{}", text(&out.stderr));
+    assert_eq!(said.matches("left      ").count(), 4, "{said}");
+    for kinds in ["foreign", "orphan-blocks,tmp", "leftover-folder", "all"] {
+        let out = place.run(&["repair", "--yes", kinds]);
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out.stdout));
+        let why = text(&out.stderr);
+        assert!(why.contains("deletes nothing any more"), "{why}");
+        assert!(why.contains("clatra ignore"), "{why}");
+    }
+    let mut after = Vec::new();
+    files_in(&place.path("storage"), &mut after);
+    assert_eq!(before, after);
+    assert!(empty.exists());
     assert_eq!(ok(place.run(&["cat", "x"])), "1");
 }
 
@@ -579,33 +592,207 @@ fn folder_in_another_case_gets_its_name_back_with_what_is_in_it() {
 }
 
 #[test]
-fn foreign_in_a_leftover_folder_needs_its_own_consent() {
-    let place = Place::new();
-    place.create("storage");
-    let folder = place.path(&format!("storage/d/ab/{}", "cd".repeat(15)));
-    fs::create_dir_all(&folder).unwrap();
-    let copy = folder.join("thesis (conflicted copy).clh");
-    fs::write(&copy, "x").unwrap();
-    let out = place.run(&["repair", "--yes", "leftover-folder"]);
-    assert!(copy.exists());
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        text(&out.stderr).contains("agreed to"),
-        "{}",
-        text(&out.stderr)
-    );
-    place.run(&["repair", "--yes", "leftover-folder,foreign"]);
-    assert!(!folder.exists());
-}
-
-#[test]
 fn sync_client_files_are_not_litter() {
     let place = Place::new();
     place.create("storage");
     fs::create_dir(place.path("storage/.stfolder")).unwrap();
     fs::write(place.path("storage/.DS_Store"), "x").unwrap();
+    assert_eq!(ok(place.run(&["check"])), "");
+    assert_eq!(ok(place.run(&["repair"])), "");
+}
+
+/// The blocks of a new file come to another device before its header.
+#[test]
+fn file_whose_content_comes_first_is_no_error_and_is_kept() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("thesis", b"years of work");
+    let header = file_of(&place, "clh");
+    let kept = place.path("header");
+    fs::rename(&header, &kept).unwrap();
+
+    // A device that has never seen the file.
+    fs::remove_dir_all(place.path("state")).unwrap();
+    ok(place.run(&["ls"]));
+    let said = ok(place.run(&["check"]));
+    assert!(said.starts_with("orphan-blocks "), "{said}");
+    assert!(said.contains("still on its way"), "{said}");
+    ok(place.run(&["repair"]));
+    fs::rename(&kept, &header).unwrap();
+    assert_eq!(ok(place.run(&["cat", "thesis"])), "years of work");
+    assert_eq!(ok(place.run(&["check"])), "");
+
+    // This one knows the file now, and says so.
+    fs::rename(&header, &kept).unwrap();
+    let out = place.run(&["repair"]);
+    let said = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.starts_with("left      header-missing "), "{said}");
+
+    // Another device was interrupted while it deleted the file: that would
+    // stay so for ever.
+    let json = text(&place.run(&["check", "--json"]).stdout);
+    let id = json.split("\"id\":\"").nth(1).unwrap();
+    let id = id.split('"').next().unwrap();
+    let ignored = place.run(&["ignore", id, "--yes"]);
+    ok(ignored);
+    let said = ok(place.run(&["check"]));
+    assert!(said.starts_with("ignored         b/"), "{said}");
+
+    // The human can change their mind.
+    assert!(said.contains(&format!("; id {id}")), "{said}");
+    let again = place.run(&["ignore", id, "--yes"]);
+    assert_eq!(again.status.code(), Some(5));
+    assert!(text(&again.stderr).contains("--undo"));
+    ok(place.run(&["ignore", "--undo", id]));
     let out = place.run(&["check"]);
-    place.run(&["repair", "--yes", "foreign"]);
-    assert!(place.path("storage/.stfolder").exists());
-    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stdout).starts_with("header-missing "));
+    let again = place.run(&["ignore", "--undo", id]);
+    assert_eq!(again.status.code(), Some(5));
+    ok(place.run(&["ignore", id, "--yes"]));
+    ok(place.run(&["check"]));
+
+    // Until the header is seen again.
+    fs::rename(&kept, &header).unwrap();
+    assert_eq!(ok(place.run(&["check"])), "");
+    fs::rename(&header, &kept).unwrap();
+    let again = place.run(&["check"]);
+    assert_eq!(again.status.code(), Some(1), "{}", text(&again.stdout));
+    fs::rename(&kept, &header).unwrap();
+    assert_eq!(ok(place.run(&["cat", "thesis"])), "years of work");
+}
+
+/// Nothing can be read of it, so it can be neither accepted nor removed. The
+/// name is taken, and that is what the human has to know.
+#[test]
+fn damaged_entry_is_refused_with_a_way_out() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("report", b"1");
+    let header = file_of(&place, "clh");
+    fs::write(&header, b"junk").unwrap();
+    let commands: [&[&str]; 5] = [
+        &["put", "report"],
+        &["rm", "report"],
+        &["cat", "report"],
+        &["mkdir", "report"],
+        &["mv", "report", "other"],
+    ];
+    for command in commands {
+        let out = place.run(command);
+        assert_eq!(out.status.code(), Some(1), "{command:?}");
+        let why = text(&out.stderr);
+        for part in ["damaged, forged", "another name", "clatra check"] {
+            assert!(why.contains(part), "{command:?}: {why}");
+        }
+    }
+    assert_eq!(fs::read(&header).unwrap(), b"junk");
+    place.put("report 2", b"2");
+    assert_eq!(ok(place.run(&["cat", "report 2"])), "2");
+}
+
+/// A change that was interrupted waits while somebody only looks: the rest of
+/// it could cut off what another device has added since.
+#[test]
+fn looking_leaves_an_interrupted_change_alone() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("x", b"1");
+    fs::write(file_of(&place, "clh"), b"junk").unwrap();
+    let mut files = Vec::new();
+    files_in(&place.path("state"), &mut files);
+    let state = files.iter().find(|file| file.ends_with("state.log"));
+    let journal = state.unwrap().with_file_name("journal");
+    let journal = journal.join("00112233445566778899aabbccddeeff.clj");
+    fs::write(&journal, b"of an interrupted change").unwrap();
+
+    let json = place.run(&["check", "--json"]);
+    assert_eq!(json.status.code(), Some(1));
+    let json = text(&json.stdout);
+    assert!(json.contains("\"kind\":\"unfinished\""), "{json}");
+    let id = json.split("\"id\":\"").nth(1).unwrap();
+    let id = id.split('"').next().unwrap();
+    assert_eq!(place.run(&["repair"]).status.code(), Some(1));
+    ok(place.run(&["ignore", id, "--yes"]));
+    assert!(journal.exists());
+
+    // It is damaged, so it is only put aside.
+    let out = place.run(&["ls"]);
+    assert!(!journal.exists());
+    let why = text(&out.stderr);
+    assert!(!why.contains("decision"), "{why}");
+    let out = place.run(&["check"]);
+    let said = text(&out.stdout);
+    assert!(said.contains("\nkept "), "{said}");
+    // To ignore the junk was not to agree that the file is gone.
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("header-missing "), "{said}");
+}
+
+/// What a sync client leaves after a file was changed on two devices: the
+/// other version is there in two halves.
+#[test]
+fn both_halves_of_a_conflict_are_told_and_kept() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("report", b"first version");
+    copy_tree(&place.path("storage"), &place.path("base"));
+    place.put("report", b"version of B.");
+    copy_tree(&place.path("storage"), &place.path("other"));
+    fs::remove_dir_all(place.path("storage")).unwrap();
+    copy_tree(&place.path("base"), &place.path("storage"));
+    fs::remove_dir_all(place.path("state")).unwrap();
+    place.put("report", b"version of A.");
+
+    let mut files = Vec::new();
+    files_in(&place.path("other"), &mut files);
+    let mut copies = Vec::new();
+    for file in files {
+        let inner = file.strip_prefix(place.path("other")).unwrap();
+        let ours = place.path("storage").join(inner);
+        let theirs = fs::read(&file).unwrap();
+        if fs::read(&ours).unwrap() != theirs {
+            let ext = inner.extension().unwrap().to_str().unwrap();
+            let copy = ours.with_extension(format!("sync-conflict-20261222-1.{ext}"));
+            fs::write(&copy, theirs).unwrap();
+            copies.push(copy);
+        }
+    }
+    assert_eq!(copies.len(), 2, "{copies:?}");
+    let out = place.run(&["repair"]);
+    let said = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert_eq!(
+        said.matches("left      conflict-copy ").count(),
+        2,
+        "{said}"
+    );
+    assert!(
+        said.contains("conflict-copy   report: another version"),
+        "{said}"
+    );
+    assert!(!said.contains("not a file of the storage"), "{said}");
+    assert!(copies.iter().all(|copy| copy.exists()));
+}
+
+/// Deleted on another device: no error.
+#[test]
+fn file_deleted_elsewhere_is_told_without_an_error() {
+    let place = Place::new();
+    place.create("storage");
+    place.put("draft", b"1");
+    place.put("kept", b"2");
+    copy_tree(&place.path("state"), &place.path("state-here"));
+    ok(place.run(&["rm", "draft"]));
+    fs::remove_dir_all(place.path("state")).unwrap();
+    fs::rename(place.path("state-here"), place.path("state")).unwrap();
+    let out = place.run(&["check"]);
+    let said = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{said}{}", text(&out.stderr));
+    assert!(said.starts_with("missing         /: "), "{said}");
+    assert!(
+        said.contains(": 1 file or link. It looks like this after"),
+        "{said}"
+    );
 }

@@ -17,8 +17,8 @@ use clatra_storage::{BlockFile, Outcome, Place, Signed, Via, disk::Disk};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Content, Dir, Error, Item, Problem, Storage,
-    read::{fetch, mismatch},
+    Content, Dir, Error, Item, Storage,
+    read::{fetch, mismatch, unusable},
 };
 
 /// A file being changed. The changes are in memory until
@@ -315,6 +315,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             .relocate(&old_place, &new_place, &bytes, replaced.as_ref());
         let mut saved = Ok(());
         if matches!(moved, Ok(()) | Err(clatra_storage::Error::Partial(_))) {
+            if let Some(old) = &spot.item {
+                self.state.removed(&old.entry.header.file_id);
+            }
             saved = self.remember(&entry, &meta);
         }
         moved?;
@@ -355,62 +358,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(())
     }
 
-    /// Deletes the header of an entry that cannot be used, after a human has
-    /// decided so. Blocks stay: they can belong to another entry. `Changed` if
-    /// it is no longer the one that was shown.
-    pub fn discard(&mut self, dir: &Dir, problem: &Problem) -> Result<(), Error> {
-        self.finish_changes()?;
-        let Some(hash) = problem.hash else {
-            return Err(Error::NotFound);
-        };
-        let store = self.changes.store();
-        let bytes = store.read_entry(dir.id(), &problem.disk_name)?;
-        let entry = EntryFile::decode(&bytes);
-        let file_id = entry.map_or([0; 16], |e| e.header.file_id);
-        let place = Place {
-            dir_id: *dir.id(),
-            name: &problem.disk_name,
-            current: Some(hash),
-            file_id,
-        };
-        let removed = self.changes.delete(&place, None);
-        let is_gone = matches!(removed, Ok(()) | Err(clatra_storage::Error::Partial(_)));
-        if is_gone && self.state.memory().is_current(&file_id, &hash) {
-            self.state.removed(&file_id);
-            self.state.save()?;
-        }
-        Ok(removed?)
-    }
-
-    /// Cuts off what is stored after the signed content of a file. That is
-    /// left by an interrupted write, or belongs to a newer version whose header
-    /// has not arrived: do this only when syncing is over or a human agrees.
-    pub fn cut_extra(&mut self, dir: &Dir, item: &Item) -> Result<(), Error> {
-        check_parent(dir, item)?;
-        self.finish_changes()?;
-        self.check_current(&item.entry.header.file_id, &item.hash)?;
-        let blocks = self.blocks_of(item)?.ok_or(Error::NotAFile)?;
-        let current = self.find(dir, &item.disk_name)?.ok_or(Error::NotFound)?;
-        if current.3 != item.hash {
-            return Err(clatra_storage::Error::Changed.into());
-        }
-        let store = self.changes.store();
-        let len = stored_len(&blocks, item.entry.header.plain_len);
-        match store.cut_blocks(&blocks, len) {
-            // An empty file needs none.
-            Err(e) if e.kind() == ErrorKind::NotFound && len == 0 => Ok(()),
-            result => Ok(result?),
-        }
-    }
-
     /// Data of changes that could not be made and wait for a human.
     pub fn kept(&self) -> Result<Vec<Outcome>, Error> {
         Ok(self.changes.kept()?)
-    }
-
-    /// Deletes what [`Storage::kept`] returned under this path.
-    pub fn remove_kept(&self, path: &str) -> Result<(), Error> {
-        Ok(self.changes.remove_kept(path)?)
     }
 
     /// Stores the header of a new directory or link.
@@ -499,7 +449,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             version: 0,
             item: None,
         };
-        let Some(found) = self.find(dir, &spot.disk_name)? else {
+        let found = self.find(dir, &spot.disk_name).map_err(unusable)?;
+        let Some(found) = found else {
             return Ok(spot);
         };
         spot.hash = Some(found.3);
@@ -818,7 +769,6 @@ mod tests {
         assert!(is_changed(a.commit(&mut first, 1, MAX).err()));
         assert!(is_changed(a.remove(&root, &old).err()));
         assert!(is_changed(a.rename(&root, &old, &root, "y", 1).err()));
-        assert!(is_changed(a.cut_extra(&root, &old).err()));
         assert_eq!(load(&mut a, &root, "x").unwrap(), b"from b");
         assert_eq!(names(&mut a, &root), ["x"]);
     }
@@ -1012,8 +962,7 @@ mod tests {
             result,
             Err(Error::Storage(clatra_storage::Error::ExtraBlocks))
         ));
-        s.cut_extra(&root, &item).unwrap();
-        assert_eq!(world.disk.len(&path).unwrap(), len);
+        world.disk.set_len(&path, len).unwrap();
         let item = save(&mut s, &root, "a", b"more").unwrap();
         world.disk.set_len(&path, 3).unwrap();
         let mut edit = s.edit_file(&root, &item).unwrap();
@@ -1808,7 +1757,6 @@ mod tests {
             let len = world.disk.len(&path).ok();
             let results = [
                 s.remove(&root, shown),
-                s.cut_extra(&root, shown),
                 s.rename(&root, shown, &root, "b", 1).map(drop),
             ];
             for result in results {

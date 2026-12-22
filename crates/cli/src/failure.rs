@@ -6,8 +6,10 @@ use clatra_core::types::FormatError;
 use clatra_vfs::Error;
 use data_encoding::HEXLOWER;
 
-/// Exit codes. 2 is a mistake in the command line, as `clap` reports it.
+/// Exit codes.
 pub const GENERAL: u8 = 1;
+/// A mistake in the command line, as `clap` reports it.
+pub const USAGE: u8 = 2;
 pub const WRONG_KEY: u8 = 3;
 pub const ALARM: u8 = 4;
 pub const NOT_FOUND: u8 = 5;
@@ -108,6 +110,11 @@ impl From<Error> for Failure {
             Error::Alarm(_) => format!(
                 "{error}: what is there contradicts what this device has seen, and is not \
                  used. `clatra alarm show PATH` says what is known and how to go on"
+            ),
+            Error::Unusable(_) => format!(
+                "what is under this name is damaged, forged or not by a member known here \
+                 ({error}). It is neither used nor replaced, so the name stays taken: use \
+                 another name for something new. `clatra check` says more"
             ),
             Error::TooManySlots => {
                 format!("{error}: somebody may have added them to keep this device busy")

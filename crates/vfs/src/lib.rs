@@ -4,8 +4,11 @@
 mod access;
 mod branches;
 mod check;
+mod copies;
 mod error;
 mod group;
+#[cfg(test)]
+mod late;
 mod members;
 mod read;
 mod requests;

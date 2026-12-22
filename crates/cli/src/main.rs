@@ -124,9 +124,14 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
-    /// Looks over the whole storage for what is damaged, unreachable or left
-    /// behind. Changes nothing, neither in the storage nor in what this device
-    /// remembers of it.
+    /// Looks over the whole storage for what is damaged, unreachable, missing
+    /// or left behind. Changes nothing in the storage: also a change of this
+    /// device that was interrupted waits for the next other command.
+    ///
+    /// The exit code is 0 if there is nothing to do, also with notes such as
+    /// what is left over; 1 if there is something to look at, or if not
+    /// everything could be read; 4 if something contradicts what this device
+    /// has seen.
     Check {
         #[command(flatten)]
         open: Opening,
@@ -138,17 +143,36 @@ enum Command {
         #[arg(long)]
         data: bool,
     },
-    /// Tidies up what `check` finds. Names in another case get their own
-    /// back. Whatever would be deleted is asked about first, each file on
-    /// its own. For an alarm that means deleting the version that is in
-    /// the folder, for every device: see `alarm` first.
+    /// Gives files and folders their names back that `check` found in another
+    /// case, and lists the rest. Deletes nothing: what is only left over
+    /// cannot be told for certain from what is still arriving.
     Repair {
         #[command(flatten)]
         open: Opening,
-        /// Kinds of findings, as `check` names them, to delete without asking.
-        /// Without a terminal nothing else is deleted.
-        #[arg(long, value_name = "KIND", value_delimiter = ',')]
+        /// Not taken any more.
+        #[arg(long, value_name = "KIND", hide = true)]
         yes: Vec<String>,
+    },
+    /// Has this device leave something alone that you have looked at: a
+    /// version behind an alarm, a file of a former member, one that is
+    /// damaged or forged, or content whose header is gone. `check` then
+    /// tells it as `ignored`, which is no error. Nothing is deleted, what was
+    /// refused is still not used, and any other version is an alarm as before.
+    /// If the version that this device knows is not there, `check` goes on
+    /// telling that by itself, and it can be ignored too.
+    Ignore {
+        #[command(flatten)]
+        open: Opening,
+        /// As `check` and `alarm show` print them.
+        #[arg(value_name = "ID", required = true)]
+        ids: Vec<String>,
+        /// Take it back: `check` tells this again, and any other version that
+        /// was ignored at the same place.
+        #[arg(long)]
+        undo: bool,
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
     },
     /// What this device remembers about a storage.
     State {
@@ -275,11 +299,24 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             commands::mv(&mut open.storage(&state, keys)?, &from, &to, consent)
         }
         Command::Check { open, json, data } => {
-            check::check(&mut open.storage(&state, keys)?, json, data)
+            check::check(&mut open.only_looking().storage(&state, keys)?, json, data)
         }
         Command::Repair { open, yes } => {
-            let interactive = open.source.is_interactive();
-            check::repair(&mut open.storage(&state, keys)?, &yes, interactive)
+            check::repair(&mut open.only_looking().storage(&state, keys)?, &yes)
+        }
+        // An alarm is not silenced by whoever sits down at this device.
+        Command::Ignore {
+            open,
+            ids,
+            undo,
+            yes,
+        } => {
+            let consent = Consent::of(&open.source, yes);
+            let mut storage = open.only_looking().storage_by_secret(&state)?;
+            match undo {
+                true => check::stop_ignoring(&mut storage, &ids),
+                false => check::ignore(&mut storage, &ids, consent),
+            }
         }
         Command::State {
             command:

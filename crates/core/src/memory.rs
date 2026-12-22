@@ -122,8 +122,34 @@ struct Record {
     place: Place,
     /// For a directory, the id of its content.
     dir_id: Option<[u8; 16]>,
-    /// Deleted by this device, or another file was seen at its place.
-    superseded: bool,
+    /// `None` while the entry is in effect.
+    end: Option<End>,
+}
+
+/// Why an entry is not in effect any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// This device has deleted it.
+    Deleted,
+    /// Another file was seen at its place. The file itself can be anywhere.
+    Replaced,
+}
+
+/// An entry this device has not deleted, see [`EntryMemory::known`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Known {
+    pub file_id: [u8; 16],
+    pub version: u64,
+    /// SHA-256 of the header file.
+    pub hash: [u8; 32],
+    /// The directory in which it was seen last.
+    pub parent_dir_id: [u8; 16],
+    pub enc_name_hash: [u8; 32],
+    /// For a directory, the id of its content.
+    pub dir_id: Option<[u8; 16]>,
+    /// Another file was seen at its place since: it was deleted there, or it
+    /// has another place that this device has not seen.
+    pub is_replaced: bool,
 }
 
 /// Latest entries seen, by file id.
@@ -189,7 +215,7 @@ impl EntryMemory {
         let mut causes = Vec::new();
         if let Some(known) = known {
             let seen = known.version;
-            if known.superseded && record.version <= seen {
+            if known.end.is_some() && record.version <= seen {
                 causes.push(Cause::Gone { seen });
             }
             if record.version < seen {
@@ -289,8 +315,38 @@ impl EntryMemory {
     /// the encrypted name. After [`Alarm::Leftover`] look there; if it is gone,
     /// warn about a rollback.
     pub fn place_of(&self, file_id: &[u8; 16]) -> Option<([u8; 16], [u8; 32])> {
-        let record = self.records.get(file_id).filter(|r| !r.superseded);
+        let record = self.records.get(file_id).filter(|r| r.end.is_none());
         record.map(|r| r.place)
+    }
+
+    /// Every entry that this device has seen and not deleted itself. That one
+    /// is not in the storage any more says nothing about why: nothing is left
+    /// of an entry that another device has deleted, and one that was withheld
+    /// or has not arrived looks the same. So does one whose place another file
+    /// has taken: a file can be moved away before that.
+    pub fn known(&self) -> impl Iterator<Item = Known> {
+        self.records.keys().filter_map(|id| self.known_file(id))
+    }
+
+    /// The one of them that is in effect at this place.
+    pub fn known_at(&self, dir_id: &[u8; 16], enc_name_hash: &[u8; 32]) -> Option<Known> {
+        let file_id = self.places.get(&(*dir_id, *enc_name_hash))?;
+        self.known_file(file_id)
+    }
+
+    /// The same for one file.
+    pub fn known_file(&self, file_id: &[u8; 16]) -> Option<Known> {
+        let record = self.records.get(file_id);
+        let record = record.filter(|r| r.end != Some(End::Deleted));
+        record.map(|r| Known {
+            file_id: *file_id,
+            version: r.version,
+            hash: r.hash,
+            parent_dir_id: r.place.0,
+            enc_name_hash: r.place.1,
+            dir_id: r.dir_id,
+            is_replaced: r.end.is_some(),
+        })
     }
 
     /// Whether the header file with this hash is the entry in effect, as far as
@@ -298,7 +354,7 @@ impl EntryMemory {
     /// have been put back, or the file was moved and this is only a trace.
     pub fn is_current(&self, file_id: &[u8; 16], hash: &[u8; 32]) -> bool {
         let record = self.records.get(file_id);
-        record.is_some_and(|r| !r.superseded && r.hash == *hash)
+        record.is_some_and(|r| r.end.is_none() && r.hash == *hash)
     }
 
     /// The directory in which the entry of the directory `dir_id` was last
@@ -321,10 +377,15 @@ impl EntryMemory {
         self.remember(entry.header.file_id, record);
     }
 
-    /// Call when this device deletes an entry.
+    /// Call when this device deletes an entry, also to put another one in its
+    /// place, and before [`EntryMemory::accept`] of that one.
     pub fn removed(&mut self, file_id: &[u8; 16]) {
-        if let Some(record) = self.records.get_mut(file_id).filter(|r| !r.superseded) {
-            record.superseded = true;
+        self.end(file_id, End::Deleted);
+    }
+
+    fn end(&mut self, file_id: &[u8; 16], end: End) {
+        if let Some(record) = self.records.get_mut(file_id).filter(|r| r.end.is_none()) {
+            record.end = Some(end);
             self.changed.files.insert(*file_id);
             let (place, dir_id) = (record.place, record.dir_id);
             self.forget_position(file_id, &place, dir_id);
@@ -342,7 +403,7 @@ impl EntryMemory {
             self.forget_position(&id, &place, dir_id);
         }
         if let Some(occupant) = self.places.get(&record.place).copied() {
-            self.removed(&occupant);
+            self.end(&occupant, End::Replaced);
         }
         self.places.insert(record.place, id);
         let version = self.versions.entry(record.place).or_default();
@@ -405,15 +466,21 @@ impl EntryMemory {
     ) -> Vec<u8> {
         let records = self.records.iter().filter(|(id, _)| has_file(id));
         let records = records.map(|(id, r)| {
-            Value::Array(vec![
+            let mut fields = vec![
                 cbor::bytes(id),
                 r.version.into(),
                 cbor::bytes(&r.hash),
                 cbor::bytes(&r.place.0),
                 cbor::bytes(&r.place.1),
                 r.dir_id.map_or(Value::Null, |d| cbor::bytes(&d)),
-                r.superseded.into(),
-            ])
+                r.end.is_some().into(),
+            ];
+            // Without this it can be either, in a memory that was saved before
+            // the two were told apart.
+            if r.end == Some(End::Replaced) {
+                fields.push(true.into());
+            }
+            Value::Array(fields)
         });
         let of_places = |versions: &BTreeMap<Place, u64>| {
             let versions = versions.iter().filter(|(place, _)| has_place(place));
@@ -451,7 +518,7 @@ impl EntryMemory {
             memory.add(part)?;
         }
         for (id, record) in &memory.records {
-            let taken = !record.superseded
+            let taken = record.end.is_none()
                 && (memory.places.insert(record.place, *id).is_some()
                     || record
                         .dir_id
@@ -480,13 +547,19 @@ impl EntryMemory {
         }
         let records = decode_map(f.nested()?, |f| {
             let id = f.array()?;
-            let record = Record {
+            let mut record = Record {
                 version: f.int()?,
                 hash: f.array()?,
                 place: (f.array()?, f.array()?),
                 dir_id: f.optional_array()?,
-                superseded: f.bool()?,
+                end: f.bool()?.then_some(End::Deleted),
             };
+            if !f.is_empty() {
+                if !f.bool()? || record.end.is_none() {
+                    return Err(FormatError::Malformed);
+                }
+                record.end = Some(End::Replaced);
+            }
             Ok((id, record))
         })?;
         let version_at = |f: &mut Fields| Ok(((f.array()?, f.array()?), f.int()?));
@@ -530,7 +603,7 @@ impl Record {
                 EntryMeta::Directory { dir_id, .. } => Some(*dir_id),
                 _ => None,
             },
-            superseded: false,
+            end: None,
         }
     }
 }
@@ -822,7 +895,7 @@ mod tests {
         assert!(changed(&|r| r.dir_id = Some([7; 16])));
         assert!(!changed(&|r| {
             r.place = place;
-            r.superseded = true;
+            r.end = Some(End::Replaced);
         }));
         // The same records in the other order.
         let one = |e: &EntryFile| {
@@ -844,6 +917,53 @@ mod tests {
         assert!(join([&r1, &r2], [&v1, &v2]));
         assert!(!join([&r2, &r1], [&v1, &v2]));
         assert!(!join([&r1, &r2], [&v2, &v1]));
+    }
+
+    /// A file whose place another one has is known until this device deletes
+    /// it, also after the memory was saved.
+    #[test]
+    fn replaced_file_is_still_known() {
+        let mut memory = EntryMemory::default();
+        memory.observe(&entry(1, 1, 1), &FILE).unwrap();
+        memory.observe(&entry(2, 1, 2), &FILE).unwrap();
+        memory.mark_saved();
+        let before = memory.encode();
+        memory.observe(&entry(3, 2, 1), &FILE).unwrap();
+        memory.removed(&[2; 16]);
+        // It is not in effect any more, so there is nothing to delete.
+        memory.removed(&[1; 16]);
+        let changes = memory.changes().unwrap();
+        let restored = EntryMemory::restore([&before[..], &changes]).unwrap();
+        assert!(restored == EntryMemory::decode(&memory.encode()).unwrap());
+        let known = |memory: &EntryMemory| {
+            let known = memory.known().map(|k| (k.file_id[0], k.is_replaced));
+            known.collect::<Vec<_>>()
+        };
+        assert_eq!(known(&restored), [(1, true), (3, false)]);
+        assert_eq!(restored.place_of(&[1; 16]), None);
+        // It turns up at another place.
+        memory.observe(&entry(1, 2, 3), &FILE).unwrap();
+        assert_eq!(known(&memory), [(1, false), (3, false)]);
+
+        // A memory that was saved without the difference says less.
+        let end = |fields: &[bool]| {
+            let mut one = EntryMemory::default();
+            one.observe(&entry(1, 1, 1), &FILE).unwrap();
+            let bytes = one.encode();
+            let list = bytes.iter().position(|b| *b == 0x87).unwrap();
+            let last = bytes[list..].iter().position(|b| *b == 0xf6).unwrap() + list + 1;
+            let mut changed = bytes.clone();
+            changed[list] = 0x86 + fields.len() as u8;
+            let fields = fields.iter().map(|is_set| 0xf4 + u8::from(*is_set));
+            changed.splice(last..=last, fields);
+            EntryMemory::decode(&changed).map(|memory| known(&memory))
+        };
+        assert_eq!(end(&[false]), Ok(vec![(1, false)]));
+        assert_eq!(end(&[true]), Ok(vec![]));
+        assert_eq!(end(&[true, true]), Ok(vec![(1, true)]));
+        for bad in [&[true, false][..], &[false, true], &[true, true, true]] {
+            assert_eq!(end(bad), Err(FormatError::Malformed));
+        }
     }
 
     #[test]
