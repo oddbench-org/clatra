@@ -746,7 +746,8 @@ mod tests {
     }
 
     /// Something else on the drive is flushed at any moment, that fails, and
-    /// nobody tells whoever writes a file.
+    /// nobody tells whoever writes a file. After an error and a power loss
+    /// there has to be one whole version too.
     #[test]
     fn failed_flush_elsewhere_makes_no_false_report() {
         type Act = fn(&Test<'_>) -> Result<(), Error>;
@@ -775,9 +776,9 @@ mod tests {
                     c.recover().unwrap();
                     let (header, content) = (entry(&c, 1).unwrap(), content(&c));
                     let at = format!("act {n}, step {step}, seed {seed}, done {done}");
-                    if done {
-                        assert_eq!((&*header, &*content), (NEW, new), "{at}");
-                    }
+                    let is_old = header == CUT && content.starts_with(b"aaaabbbb");
+                    let is_new = header == NEW && content == new;
+                    assert!(is_new || (is_old && !done), "{at}: {header:?} {content:?}");
                     assert!(done || !is_over, "{at}");
                 }
                 if is_over {

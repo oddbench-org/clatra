@@ -5,7 +5,7 @@ use std::io::{self, ErrorKind};
 use data_encoding::HEXLOWER;
 
 use crate::{
-    disk::{Disk, NodeKind},
+    disk::{Disk, NodeKind, none_failed_since},
     layout::{self, BLOCKS, CONFIGS, ConfigName, DIRECTORIES, REQUESTS},
 };
 
@@ -374,10 +374,12 @@ impl<D: Disk> Store<D> {
         getrandom::fill(&mut random).map_err(io::Error::other)?;
         // Short, because the name of an entry can be as long as is allowed.
         let aside = format!("{dir}/{}.tmp", HEXLOWER.encode(&random));
+        let failed_before = self.disk.failed_flushes();
         let written = self
             .disk
             .create(&aside, bytes)
             .and_then(|()| self.disk.sync(&aside))
+            .and_then(|()| none_failed_since(&self.disk, failed_before))
             .and_then(|()| self.disk.rename(&aside, path));
         if let Err(e) = written {
             // Only tidying: the first error matters.

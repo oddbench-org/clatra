@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Error,
-    disk::{Disk, NodeKind},
+    disk::{Disk, NodeKind, none_failed_since},
 };
 
 const MAGIC: &[u8; 16] = b"clatra-records-1";
@@ -155,15 +155,20 @@ impl<D: Disk> Log<D> {
         if !self.unsure.is_empty() {
             // Separately: only one record at a time may be in danger.
             let start = self.len - self.unsure.len() as u64;
-            self.disk.write_at(&self.path, start, &self.unsure)?;
-            self.disk.sync(&self.path)?;
+            self.write(start, &self.unsure)?;
             self.unsure.clear();
         }
-        self.disk.write_at(&self.path, self.len, &record)?;
-        self.disk.sync(&self.path)?;
+        self.write(self.len, &record)?;
         self.len += record.len() as u64;
         self.last = hash;
         Ok(())
+    }
+
+    fn write(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let failed_before = self.disk.failed_flushes();
+        self.disk.write_at(&self.path, offset, bytes)?;
+        self.disk.sync(&self.path)?;
+        none_failed_since(&self.disk, failed_before)
     }
 
     fn rewrite(&mut self, content: &[u8]) -> io::Result<()> {
@@ -176,10 +181,12 @@ impl<D: Disk> Log<D> {
         let bytes = [&MAGIC[..], &record].concat();
         check_len(bytes.len() as u64)?;
         let temp = format!("{}/{}{TEMP_EXT}", self.dir, HEXLOWER.encode(name));
+        let failed_before = self.disk.failed_flushes();
         let placed = self
             .disk
             .create(&temp, &bytes)
             .and_then(|()| self.disk.sync(&temp))
+            .and_then(|()| none_failed_since(&self.disk, failed_before))
             .and_then(|()| self.disk.rename(&temp, &self.path));
         if let Err(e) = placed {
             let _ = self.disk.remove_file(&temp);
@@ -314,7 +321,7 @@ mod tests {
 
     #[test]
     fn record_that_was_not_flushed_is_not_built_upon() {
-        for step in 0..4 {
+        for (step, second) in (0..4).flat_map(|n| [(n, Fault::PowerLoss), (n, Fault::Elsewhere)]) {
             for seed in 0..40 {
                 let disk = disk();
                 let mut log = create(&disk);
@@ -324,17 +331,17 @@ mod tests {
                 assert!(log.append(b"2").is_err());
                 let (mut log, records) = Log::open(&disk, DIR, "log").unwrap();
                 assert_eq!(records.iter().count(), 3);
-                // Once more, also with a power loss on the way.
-                disk.fail_after(step, Fault::PowerLoss);
+                // Once more, also with a second fault on the way.
+                disk.fail_after(step, second);
                 let mut sure = log.add(b"3", || b"0123".to_vec()).is_ok();
-                if disk.resume() {
+                if disk.resume() || second == Fault::Elsewhere {
                     sure &= log.add(b"4", || panic!("adding is enough")).is_ok();
                     assert!(sure);
                 }
                 disk.restart(seed);
                 let (text, _) = read(&disk).unwrap();
                 assert!("01234".starts_with(&text) && text.len() >= 2, "{text}");
-                assert!(!sure || text == "01234", "{step} {seed}: {text}");
+                assert!(!sure || text == "01234", "{second:?} {step} {seed}: {text}");
             }
         }
     }
@@ -364,7 +371,7 @@ mod tests {
 
     #[test]
     fn power_loss_keeps_everything_that_was_confirmed() {
-        for fault in [Fault::PowerLoss, Fault::Once] {
+        for fault in [Fault::PowerLoss, Fault::Once, Fault::Elsewhere] {
             for step in 0.. {
                 let mut is_reached = false;
                 for seed in 0..40 {
@@ -405,15 +412,17 @@ mod tests {
 
     #[test]
     fn new_file_is_whole_after_a_power_loss() {
-        for step in 0..4 {
+        for (step, fault) in (0..4).flat_map(|n| [(n, Fault::PowerLoss), (n, Fault::Elsewhere)]) {
             for seed in 0..40 {
                 let disk = disk();
                 create(&disk);
-                disk.fail_after(step, Fault::PowerLoss);
-                assert!(Log::create(&disk, DIR, "log", b"new").is_err());
+                disk.fail_after(step, fault);
+                let is_made = Log::create(&disk, DIR, "log", b"new").is_ok();
+                assert!(!is_made || fault == Fault::Elsewhere);
                 disk.restart(seed);
                 let (text, is_cut) = read(&disk).unwrap();
-                assert!(!is_cut && (text == "0" || text == "new"), "{text}");
+                let is_right = text == "new" || (text == "0" && !is_made);
+                assert!(!is_cut && is_right, "{fault:?} {step} {seed}: {text}");
                 // Nothing is left of the attempt.
                 assert_eq!(disk.list(DIR).unwrap().len(), 1);
             }
