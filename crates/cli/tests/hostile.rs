@@ -310,7 +310,32 @@ fn refused_state_directory_is_not_left_in_the_storage() {
 fn interrupted_upload_is_told_apart_and_not_exported() {
     let place = Place::new();
     place.create("storage");
-    place.put(".clatra-part-0011223344556677", b"half");
+    // What a `put` leaves that was stopped: the program itself gives nobody
+    // such a name.
+    let (name, key) = (
+        ".clatra-part-0011223344556677",
+        clatra_vfs::Key::Password {
+            password: "correct horse",
+            keyfile: None,
+            max_memory_kib: 1 << 20,
+            max_attempts: clatra_vfs::USUAL_ATTEMPTS,
+        },
+    );
+    let states = fs::read_dir(place.path("state")).unwrap();
+    let ids = states.map(|e| e.unwrap().file_name().into_string().unwrap());
+    let id: Vec<String> = ids.filter(|name| name.len() == 32).collect();
+    let id = data_encoding::HEXLOWER.decode(id[0].as_bytes()).unwrap();
+    let disk = clatra_storage::disk::RealDisk::new(place.path("storage"));
+    let local = clatra_storage::disk::RealDisk::new(place.path("state"));
+    let mut storage =
+        clatra_vfs::Storage::open(disk, local, &id.try_into().unwrap(), &key).unwrap();
+    let root = storage.root();
+    let mut edit = storage.create_file(&root, name).unwrap();
+    storage.write(&mut edit, 0, b"half").unwrap();
+    storage.commit(&mut edit, 1, u64::MAX).unwrap();
+    drop(storage);
+    let refused = place.run_in("storage", &["put", name], b"half");
+    assert_eq!(refused.status.code(), Some(1));
     place.put("whole", b"1");
     let out = place.run(&["ls"]);
     assert_eq!(ok(out), "           1  whole\n");

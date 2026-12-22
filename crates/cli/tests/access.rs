@@ -275,14 +275,14 @@ fn recovery_key_is_made_anew_and_removed() {
     // The password is as it was.
     assert_eq!(ok(place.run(&["cat", "x"])), "kept");
 
-    let out = place.run(&["recovery-key", "remove"]);
+    let out = place.run(&["recovery-key", "remove", "--yes"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(text(&out.stderr).contains("loses everything"));
     assert_eq!(
         refused(place.run_as("state", "second", &["ls", "--recovery"])).0,
         3
     );
-    let (_, said) = refused(place.run(&["recovery-key", "remove"]));
+    let (_, said) = refused(place.run(&["recovery-key", "remove", "--yes"]));
     assert!(said.contains("no recovery key"), "{said}");
     let listed = ok(place.run(&["members", "list"]));
     assert!(listed.contains("opens with  password\n"), "{listed}");
@@ -447,6 +447,7 @@ fn identity_is_replaced_with_a_new_password_and_key() {
         "replace",
         "--new-password-file",
         new.to_str().unwrap(),
+        "--yes",
     ]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     let said = text(&out.stderr);

@@ -94,6 +94,21 @@ impl From<Error> for Failure {
                 "{error}; nothing was done. Look at `members list` and repeat if it is as you \
                  expect"
             ),
+            Error::State(clatra_vfs::state::Error::Damaged) => format!(
+                "{error}, so this device cannot tell what it has seen of the storage. If a \
+                 backup of the state directory exists, put it back. Otherwise `clatra state \
+                 reset` puts the damaged data aside and starts anew"
+            ),
+            Error::State(clatra_vfs::state::Error::Missing) => format!(
+                "{error}: this device knew the storage, and what it remembered of it is gone. \
+                 Without that an old state of the storage would not be noticed, so nothing is \
+                 opened. If a backup of the state directory exists, put it back. Otherwise \
+                 `clatra state reset` lets this device start anew, after asking"
+            ),
+            Error::Alarm(_) => format!(
+                "{error}: what is there contradicts what this device has seen, and is not \
+                 used. `clatra alarm show PATH` says what is known and how to go on"
+            ),
             Error::TooManySlots => {
                 format!("{error}: somebody may have added them to keep this device busy")
             }

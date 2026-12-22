@@ -988,7 +988,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 ),
                 Why::FormerMember { is_known: false } => (
                     Kind::FormerMember,
-                    "signed by a former member; a human has to look at it".into(),
+                    "signed by a former member, and not seen here before the revocation; a human \
+                     has to look at it, then sign it again or delete it"
+                        .into(),
                 ),
                 Why::OtherBranch => (Kind::OtherBranch, Error::OtherBranch.to_string()),
                 Why::Io(e) => (Kind::Unreadable, e.to_string()),
@@ -1011,14 +1013,18 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 }
             }
             // Deleting the entry of a directory would cut off all that is in
-            // it, so only what is known to be none is offered.
-            let target = match (kind, behind) {
-                (Kind::Alarm | Kind::Invalid, Behind::Plain) if problem.hash.is_some() => {
-                    Target::Refused {
-                        dir: dir.clone(),
-                        problem,
-                    }
-                }
+            // it, so only what is known to be none is offered. Of a former
+            // member only what this device cannot vouch for: the rest is
+            // signed again, not deleted.
+            let is_offered = matches!(
+                problem.why,
+                Why::Alarm(_) | Why::Invalid(_) | Why::FormerMember { is_known: false }
+            );
+            let target = match behind {
+                Behind::Plain if is_offered && problem.hash.is_some() => Target::Refused {
+                    dir: dir.clone(),
+                    problem,
+                },
                 _ => Target::None,
             };
             scan.push(kind, named, disk_path, detail, target);

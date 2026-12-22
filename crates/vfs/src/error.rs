@@ -70,6 +70,12 @@ pub enum Error {
     Exists,
     /// There are entries in the directory, perhaps some that cannot be shown.
     NotEmpty,
+    /// Accepting this entry takes a consent that was not given, see
+    /// [`crate::Storage::accept`].
+    ConsentNeeded,
+    /// These members get in only through a version that was to be deleted,
+    /// see [`crate::LeftVersions::waiting`].
+    OnlyWayIn(Vec<[u8; 32]>),
     /// The folder of the directory is not here yet, so nobody knows what is in
     /// it.
     DirectoryMissing,
@@ -123,6 +129,8 @@ impl fmt::Display for Error {
             Error::NotAFile => "not a file",
             Error::Exists => "there is something with this name already",
             Error::NotEmpty => "the directory is not empty",
+            Error::ConsentNeeded => "this can be a rollback, and that was not agreed to",
+            Error::OnlyWayIn(_) => "a member gets in only through a version that was left",
             Error::DirectoryMissing => "the directory is not here yet",
             Error::Alarm(Alarm::Rollback) => "an older version was put back",
             Error::Alarm(Alarm::Conflict) => "two versions contradict each other",

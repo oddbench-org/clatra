@@ -13,12 +13,12 @@ pub mod state;
 mod testing;
 mod write;
 
-pub use access::{Key, Notice, Offer, Storage, USUAL_ATTEMPTS};
-pub use branches::{LeftVersions, OldEntries};
+pub use access::{AfterLeft, Key, Notice, Offer, Storage, USUAL_ATTEMPTS};
+pub use branches::{LeftVersions, OldEntries, OwnChange};
 pub use check::{Finding, Fix, Kind, Report, UNFINISHED};
 pub use error::Error;
 pub use members::SignedAgain;
-pub use read::{Content, Dir, Item, Listing, Problem, Why};
+pub use read::{Content, Dir, Item, Listing, Problem, Refused, Why};
 pub use requests::{
     Asking, Asks, MOST_READ, Requests, leave_request, own_request, withdraw_request,
 };

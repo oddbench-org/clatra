@@ -24,7 +24,7 @@ use crate::{
     fork,
     names::escape,
     place,
-    secret::{self, Source},
+    secret::{self, Consent, Source},
     session::{Open, report},
 };
 
@@ -256,21 +256,27 @@ pub fn ls(storage: &mut Open, path: &str, null: bool) -> Result<(), Failure> {
     match alarms.count() {
         0 => Ok(()),
         n => Err(Failure::alarm(format!(
-            "{n} entries contradict what this device has seen"
+            "{n} entries contradict what this device has seen; the others are listed. `clatra \
+             alarm show PATH` says what is known about one"
         ))),
     }
 }
 
 pub fn why_text(why: &Why) -> String {
     match why {
-        Why::Alarm(alarm) => format!("ALARM, {}", Error::Alarm(*alarm)),
+        Why::Alarm(alarm) => format!(
+            "ALARM, {}; it is not used. Look at it with `clatra alarm show`",
+            Error::Alarm(*alarm)
+        ),
         Why::Invalid(e) => format!("damaged, forged or not by a member ({e:?})"),
         Why::NewerConfig => "written with a configuration that has not arrived yet".into(),
         Why::FormerMember { is_known: true } => {
             "signed by a former member before the revocation; sign it again".into()
         }
         Why::FormerMember { is_known: false } => {
-            "signed by a former member; a human has to look at it".into()
+            "signed by a former member, and not seen here before the revocation; look at it, then \
+             `sign-again --confirm` or `repair`"
+                .into()
         }
         Why::OtherBranch => "written in a branch of the configuration that was left".into(),
         Why::Io(e) => format!("cannot be read: {e}"),
@@ -279,14 +285,72 @@ pub fn why_text(why: &Why) -> String {
     }
 }
 
-/// The directory a path is in, and its last name.
+/// The directory a path is in, and its last name. For what is there: a name
+/// can be given as it was printed.
 pub fn parent(storage: &mut Open, path: &str) -> Result<(Dir, String), Failure> {
+    parent_of(storage, path, true)
+}
+
+/// As [`parent`], for a name that is made: it is taken as it is given, and
+/// never for an entry that is only printed like it.
+fn parent_of_new(storage: &mut Open, path: &str) -> Result<(Dir, String), Failure> {
+    parent_of(storage, path, false)
+}
+
+fn parent_of(storage: &mut Open, path: &str, is_there: bool) -> Result<(Dir, String), Failure> {
     let path = path.trim_matches('/');
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     if name.is_empty() {
         return Err(Failure::new("give a path inside the storage"));
     }
-    Ok((storage.find_dir(dir)?, name.to_owned()))
+    let dir = match dir.contains("\\u{") {
+        true => find_dir_as_shown(storage, dir)?,
+        false => storage.find_dir(dir)?,
+    };
+    // A name with characters that are shown as escapes can be given as it
+    // was printed.
+    if is_there && name.contains("\\u{") {
+        let listing = storage.list(&dir)?;
+        let items = listing.items.iter().map(|item| item.name.as_str());
+        let problems = listing.problems.iter().filter_map(|p| p.name.as_deref());
+        if let Some(real) = only_shown_as(items.chain(problems), name)? {
+            return Ok((dir, real.to_owned()));
+        }
+    }
+    Ok((dir, name.to_owned()))
+}
+
+/// The one name that is printed as `shown`. A member can give one entry the
+/// name that another is printed as, so two of them are not chosen between.
+fn only_shown_as<'a>(
+    names: impl Iterator<Item = &'a str>,
+    shown: &str,
+) -> Result<Option<&'a str>, Failure> {
+    let mut found: Vec<_> = names.filter(|real| escape(real) == shown).collect();
+    found.dedup();
+    match found.as_slice() {
+        [] => Ok(None),
+        [real] => Ok(Some(real)),
+        _ => Err(Failure::new(format!(
+            "{} entries are printed as {shown}, and the path does not say which one is meant",
+            found.len()
+        ))),
+    }
+}
+
+/// As [`Storage::find_dir`], with names as [`escape`] prints them.
+fn find_dir_as_shown(storage: &mut Open, path: &str) -> Result<Dir, Failure> {
+    let mut dir = storage.root();
+    for name in path.split('/').filter(|name| !name.is_empty()) {
+        let items = match name.contains("\\u{") {
+            true => storage.list(&dir)?.items,
+            false => Vec::new(),
+        };
+        let real = only_shown_as(items.iter().map(|item| item.name.as_str()), name)?;
+        let item = storage.get(&dir, real.unwrap_or(name))?;
+        dir = storage.enter(&dir, &item)?;
+    }
+    Ok(dir)
 }
 
 pub fn cat(storage: &mut Open, path: &str) -> Result<(), Failure> {
@@ -311,7 +375,8 @@ pub fn copy_out(storage: &Open, item: &Item, to: &mut impl Write) -> Result<(), 
 }
 
 pub fn put(storage: &mut Open, path: &str, file: Option<&Path>) -> Result<(), Failure> {
-    let (dir, name) = parent(storage, path)?;
+    let (dir, name) = parent_of_new(storage, path)?;
+    not_reserved(&name)?;
     match file {
         Some(file) => {
             let (mut opened, mtime) = open_regular(file, true)?;
@@ -412,6 +477,10 @@ fn put_in_parts(
     mtime_ms: i64,
 ) -> Result<Item, Failure> {
     let mut edit = storage.create_file(dir, name)?;
+    // Its header first, empty: whatever is stored before the next one then
+    // belongs to a file that has a name, which `repair` finds as an
+    // interrupted upload and removes with its blocks.
+    storage.commit(&mut edit, mtime_ms, u64::MAX)?;
     let mut offset = 0u64;
     loop {
         storage.write(&mut edit, offset, &part)?;
@@ -445,8 +514,21 @@ fn fill(from: &mut impl Read, into: &mut Zeroizing<Vec<u8>>) -> Result<bool, Fai
     Ok(ended)
 }
 
+/// Names that begin like the hidden ones of uploads in parts are kept for
+/// them: `export` leaves such an entry out and `repair` offers to delete it.
+pub fn not_reserved(name: &str) -> Result<(), Failure> {
+    match name.starts_with(UNFINISHED) {
+        true => Err(Failure::new(format!(
+            "names that begin with {UNFINISHED} are kept for uploads that are under way"
+        ))
+        .about(name)),
+        false => Ok(()),
+    }
+}
+
 pub fn mkdir(storage: &mut Open, path: &str) -> Result<(), Failure> {
-    let (dir, name) = parent(storage, path)?;
+    let (dir, name) = parent_of_new(storage, path)?;
+    not_reserved(&name)?;
     storage.create_dir(&dir, &name, now())?;
     Ok(())
 }
@@ -458,14 +540,27 @@ pub fn rm(storage: &mut Open, path: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-pub fn mv(storage: &mut Open, from: &str, to: &str) -> Result<(), Failure> {
+pub fn mv(storage: &mut Open, from: &str, to: &str, consent: Consent) -> Result<(), Failure> {
     let (from_dir, name) = parent(storage, from)?;
     let item = storage.get(&from_dir, &name)?;
     let (to_dir, to_name) = match storage.find_dir(to) {
         Ok(dir) => (dir, name),
-        Err(Error::NotFound | Error::NotADirectory) => parent(storage, to)?,
+        Err(Error::NotFound | Error::NotADirectory) => parent_of_new(storage, to)?,
         Err(e) => return Err(e.into()),
     };
+    not_reserved(&to_name)?;
+    // A file at the new place is replaced, and nothing brings it back.
+    match storage.get(&to_dir, &to_name) {
+        Ok(there) if there.disk_name() == item.disk_name() && to_dir.id() == from_dir.id() => {}
+        Ok(there) if !matches!(there.meta, EntryMeta::Directory { .. }) => {
+            eprintln!(
+                "{} is there already, and would be replaced: its content is gone then.",
+                escape(&to_name)
+            );
+            consent.ask("Type yes to replace it:", "nothing was moved")?;
+        }
+        _ => {}
+    }
     storage.rename(&from_dir, &item, &to_dir, &to_name, now())?;
     Ok(())
 }

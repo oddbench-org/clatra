@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod access;
+mod alarm;
 mod check;
 mod commands;
 mod failure;
@@ -18,11 +19,11 @@ mod secret;
 mod session;
 mod tree;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{io::IsTerminal, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
 
-use crate::{failure::Failure, keys::KeyStore, session::Opening};
+use crate::{failure::Failure, keys::KeyStore, secret::Consent, session::Opening};
 
 #[derive(Parser)]
 #[command(
@@ -36,6 +37,26 @@ struct Cli {
     state_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Subcommand)]
+enum StateCommand {
+    /// Puts damaged local data about a storage aside, so that this device
+    /// starts anew as one that never knew it. An old state of the storage
+    /// that was put back before will then not be noticed. Only if the
+    /// program says that the local data is damaged.
+    Reset {
+        /// The folder of the storage.
+        #[arg(short = 's', long, value_name = "DIR")]
+        storage: PathBuf,
+        /// The id of the storage that is meant, if the folder holds more
+        /// than one.
+        #[arg(long, value_name = "ID")]
+        storage_id: Option<String>,
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -99,6 +120,9 @@ enum Command {
         from: String,
         /// New path; into it if it is a directory.
         to: String,
+        /// Replace a file that is at the new path without asking.
+        #[arg(long)]
+        yes: bool,
     },
     /// Looks over the whole storage for what is damaged, unreachable or left
     /// behind. Changes nothing, neither in the storage nor in what this device
@@ -116,7 +140,8 @@ enum Command {
     },
     /// Tidies up what `check` finds. Names in another case get their own
     /// back. Whatever would be deleted is asked about first, each file on
-    /// its own.
+    /// its own. For an alarm that means deleting the version that is in
+    /// the folder, for every device: see `alarm` first.
     Repair {
         #[command(flatten)]
         open: Opening,
@@ -124,6 +149,18 @@ enum Command {
         /// Without a terminal nothing else is deleted.
         #[arg(long, value_name = "KIND", value_delimiter = ',')]
         yes: Vec<String>,
+    },
+    /// What this device remembers about a storage.
+    State {
+        #[command(subcommand)]
+        command: StateCommand,
+    },
+    /// An entry that contradicts what this device has seen, as after a
+    /// file was changed on two devices at once: look at the version that is
+    /// there, and take it if it is the right one.
+    Alarm {
+        #[command(subcommand)]
+        command: alarm::Command,
     },
     /// Keeps your keys for this storage in the key store of this device,
     /// so that it opens without the password here. They are guarded by
@@ -225,13 +262,59 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
         }
         Command::Mkdir { open, path } => commands::mkdir(&mut open.storage(&state, keys)?, &path),
         Command::Rm { open, path } => commands::rm(&mut open.storage(&state, keys)?, &path),
-        Command::Mv { open, from, to } => {
-            commands::mv(&mut open.storage(&state, keys)?, &from, &to)
+        Command::Mv {
+            open,
+            from,
+            to,
+            yes,
+        } => {
+            let consent = Consent::of(&open.source, yes);
+            commands::mv(&mut open.storage(&state, keys)?, &from, &to, consent)
         }
         Command::Check { open, json, data } => {
             check::check(&mut open.storage(&state, keys)?, json, data)
         }
-        Command::Repair { open, yes } => check::repair(&mut open.storage(&state, keys)?, &yes),
+        Command::Repair { open, yes } => {
+            let interactive = open.source.is_interactive();
+            check::repair(&mut open.storage(&state, keys)?, &yes, interactive)
+        }
+        Command::State {
+            command:
+                StateCommand::Reset {
+                    storage,
+                    storage_id,
+                    yes,
+                },
+        } => {
+            // No password is read, so only somebody at the keyboard is
+            // asked.
+            let consent = Consent {
+                yes,
+                interactive: std::io::stdin().is_terminal(),
+            };
+            session::reset_state(&state, &storage, storage_id.as_deref(), consent)
+        }
+        Command::Alarm { command } => match command {
+            alarm::Command::Show { open, path } => {
+                alarm::show(&mut open.storage(&state, keys)?, &path)
+            }
+            alarm::Command::Cat { open, path } => {
+                alarm::cat(&mut open.storage(&state, keys)?, &path)
+            }
+            // What this device takes for true is not changed by whoever
+            // sits down at it.
+            alarm::Command::Accept {
+                open,
+                path,
+                id,
+                yes,
+                rollback,
+            } => {
+                let consent = Consent::of(&open.source, yes);
+                let storage = &mut open.storage_by_secret(&state)?;
+                alarm::accept(storage, &path, id.as_deref(), consent, rollback)
+            }
+        },
         Command::Members { command } => match command {
             access::Members::List { open, json, words } => {
                 access::list(&open.storage(&state, keys)?, json, words)
@@ -253,7 +336,10 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
                 open,
                 fingerprints,
                 yes,
-            } => access::revoke(&mut open.storage_by_secret(&state)?, &fingerprints, yes),
+            } => {
+                let consent = Consent::of(&open.source, yes);
+                access::revoke(&mut open.storage_by_secret(&state)?, &fingerprints, consent)
+            }
         },
         Command::Join { command } => match command {
             join::Join::Request {
@@ -284,8 +370,9 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             access::RecoveryKey::New { open } => {
                 access::recovery_new(&mut open.storage_by_secret(&state)?, &open)
             }
-            access::RecoveryKey::Remove { open } => {
-                access::recovery_remove(&mut open.storage_by_secret(&state)?)
+            access::RecoveryKey::Remove { open, yes } => {
+                let consent = Consent::of(&open.source, yes);
+                access::recovery_remove(&mut open.storage_by_secret(&state)?, consent)
             }
         },
         Command::Identity { command } => match command {
@@ -295,7 +382,13 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             }
         },
         Command::SignAgain { open, confirm } => {
-            access::sign_again(&mut open.storage(&state, keys)?, &confirm)
+            // Vouching for what a former member wrote is a decision of the
+            // member, not of whoever sits at a device that remembers.
+            let mut storage = match confirm.is_empty() {
+                true => open.storage(&state, keys)?,
+                false => open.storage_by_secret(&state)?,
+            };
+            access::sign_again(&mut storage, &confirm)
         }
         Command::Fork { command } => match command {
             fork::Fork::Show { open, json } => fork::show(&open.storage(&state, keys)?, json),
@@ -304,9 +397,19 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             }
             // What decides about the access of others is never done with
             // remembered keys, and neither is what rewrites the storage.
-            fork::Fork::Choose { open, branch, yes } => {
-                let consent = fork::Consent::of(&open, yes);
-                fork::choose(&mut open.storage_by_secret(&state)?, &branch, consent)
+            fork::Fork::Choose {
+                open,
+                branch,
+                yes,
+                own,
+            } => {
+                let consent = Consent::of(&open.source, yes);
+                match open.storage_by_secret_or_left(&state)? {
+                    session::Opened::Usual(mut storage) => {
+                        fork::choose(&mut storage, branch.as_deref(), consent, &open, &own)
+                    }
+                    session::Opened::AfterLeft(storage) => fork::finish(storage, &open, &own),
+                }
             }
             fork::Fork::Merge {
                 open,
@@ -315,7 +418,7 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
                 admit_disputed,
                 yes,
             } => {
-                let consent = fork::Consent::of(&open, yes);
+                let consent = Consent::of(&open.source, yes);
                 let storage = &mut open.storage_by_secret(&state)?;
                 fork::merge(storage, &remove, &admit, admit_disputed, consent)
             }
@@ -328,9 +431,13 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
                 &paths,
                 although_removed,
             ),
-            fork::Fork::Clean { open, yes } => {
-                let consent = fork::Consent::of(&open, yes);
-                fork::clean(&mut open.storage_by_secret(&state)?, consent)
+            fork::Fork::Clean {
+                open,
+                yes,
+                lock_out,
+            } => {
+                let consent = Consent::of(&open.source, yes);
+                fork::clean(&mut open.storage_by_secret(&state)?, consent, &lock_out)
             }
         },
         Command::Reencrypt { open, path } => {
@@ -549,7 +656,7 @@ mod tests {
         let (_, old) = device.item();
         device.secret("new", "another password");
         let new = device.path("new");
-        let args = ["identity", "replace", "--new-password-file", &new];
+        let args = ["identity", "replace", "--new-password-file", &new, "--yes"];
         device.run("password", &args).unwrap();
         let (_, kept) = device.item();
         assert_ne!(old, kept);
@@ -721,13 +828,14 @@ mod tests {
         let changes: [&[&str]; 5] = [
             &["password", "--new-password-file", &new],
             &["recovery-key", "new"],
-            &["recovery-key", "remove"],
+            &["recovery-key", "remove", "--yes"],
             &[
                 "identity",
                 "replace",
                 "--new-password-file",
                 &new,
                 "--no-recovery-key",
+                "--yes",
             ],
             &["members", "revoke", &bob, "--yes"],
         ];
@@ -789,6 +897,38 @@ mod tests {
         *device.keys.is_broken.borrow_mut() = true;
         assert!(device.run("password", &["remember"]).is_err());
         assert!(!device.is_marked());
+    }
+
+    /// After `state reset` a device that remembers its keys opens the
+    /// storage too: the consent was given, and the password is asked.
+    #[test]
+    fn state_reset_is_honoured_on_a_device_that_remembers() {
+        let device = Device::new();
+        device.run("password", &["remember"]).unwrap();
+        let state = PathBuf::from(device.path("state"));
+        let id = fs::read_dir(&state).unwrap().find_map(|e| {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            (name.len() == 32).then_some(name)
+        });
+        let log = state.join(id.unwrap()).join("state.log");
+        fs::remove_file(&log).unwrap();
+        // Without the consent it stays an error, remembered keys or not.
+        assert!(device.run("password", &["ls"]).is_err());
+        let (storage, dir) = (device.path("storage"), device.path("state"));
+        let reset = [
+            "clatra",
+            "state",
+            "reset",
+            "--storage",
+            &storage,
+            "--state-dir",
+            &dir,
+            "--yes",
+        ];
+        run(Cli::try_parse_from(reset).unwrap(), &device.keys).unwrap();
+        device.run("password", &["ls"]).unwrap();
+        assert!(log.exists());
+        device.run("password", &["ls"]).unwrap();
     }
 
     /// Touches the login keychain of whoever runs it, so only on request:

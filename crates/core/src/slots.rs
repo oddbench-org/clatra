@@ -153,6 +153,27 @@ pub enum Slot {
     },
 }
 
+/// See [`Slot::way`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SlotWay {
+    Password {
+        cost: [u32; 3],
+        salt: [u8; 16],
+        wrapped: Vec<u8>,
+    },
+    Recovery(Vec<u8>),
+    Keyfile(Vec<u8>),
+    /// The keys themselves: nothing of it outlives a rotation.
+    Recipient,
+}
+
+impl SlotWay {
+    /// Whether it is a recovery key, and not what is used day by day.
+    pub fn is_recovery(&self) -> bool {
+        matches!(self, SlotWay::Recovery(_))
+    }
+}
+
 impl Slot {
     pub(crate) fn has_valid_shape(&self, suite: Suite) -> bool {
         let (identity, root) = match self {
@@ -164,6 +185,28 @@ impl Slot {
         identity.is_none_or(|w| w.len() == sealed_len(suite, 96))
             && root.kem_ct.len() == x_wing::CIPHERTEXT_SIZE
             && root.wrapped.len() == sealed_len(suite, 32)
+    }
+
+    /// Everything of the slot but the sealed root, which changes with every
+    /// rotation: its kind, the way from the password to the key, and what is
+    /// wrapped. Two slots are the same way in only if this is equal; with
+    /// another salt or kind the same password opens nothing. Every field is
+    /// named, so that a new one cannot be left out.
+    pub fn way(&self) -> SlotWay {
+        match self {
+            Slot::Password {
+                params: Argon2Params { m_kib, t, p, salt },
+                wrapped,
+                root: _,
+            } => SlotWay::Password {
+                cost: [*m_kib, *t, *p],
+                salt: *salt,
+                wrapped: wrapped.clone(),
+            },
+            Slot::Recovery { wrapped, root: _ } => SlotWay::Recovery(wrapped.clone()),
+            Slot::Keyfile { wrapped, root: _ } => SlotWay::Keyfile(wrapped.clone()),
+            Slot::Recipient { root: _ } => SlotWay::Recipient,
+        }
     }
 
     pub(crate) fn set_root(&mut self, new: SealedRoot) {

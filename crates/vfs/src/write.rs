@@ -1813,7 +1813,12 @@ mod tests {
         let result = s.commit(&mut edit, 1, MAX);
         assert!(matches!(result, Err(Error::Alarm(Alarm::Leftover))));
         let listing = s.list(&root).unwrap();
-        s.accept(&root, &listing.problems[0]).unwrap();
+        s.accept(
+            &root,
+            &listing.problems[0],
+            clatra_core::memory::Acceptance::PossibleRollback,
+        )
+        .unwrap();
         let result = s.commit(&mut edit, 1, MAX);
         assert!(matches!(
             result,

@@ -10,7 +10,10 @@ use clatra_core::entry::EntryMeta;
 use clatra_vfs::{Dir, Error, Item, Why};
 
 use crate::{
-    commands::{UNFINISHED, copy_out, ms_of, now, open_regular, put_file, system_time, why_text},
+    commands::{
+        UNFINISHED, copy_out, ms_of, not_reserved, now, open_regular, put_file, system_time,
+        why_text,
+    },
     failure::ALARM,
     failure::Failure,
     names::{escape, local_names},
@@ -89,6 +92,7 @@ fn import_one(
     name: &str,
     failed: &mut u32,
 ) -> Result<(), Failure> {
+    not_reserved(name)?;
     // Links are not followed: they could lead anywhere.
     let meta = fs::symlink_metadata(path)?;
     let mtime = meta.modified().ok().map(ms_of);

@@ -38,7 +38,9 @@ pub fn check(storage: &mut Open, json: bool, data: bool) -> Result<(), Failure> 
     verdict(report.findings.iter().map(|f| f.kind), report.is_complete)
 }
 
-pub fn repair(storage: &mut Open, yes: &[String]) -> Result<(), Failure> {
+/// `interactive` unless the password comes from a file: then nobody is
+/// asked, as everywhere.
+pub fn repair(storage: &mut Open, yes: &[String], interactive: bool) -> Result<(), Failure> {
     let agreed = kinds(yes)?;
     let mut report = storage.check(false)?;
     // Names first, and from the outside in: what is in a folder under a name
@@ -75,13 +77,20 @@ pub fn repair(storage: &mut Open, yes: &[String]) -> Result<(), Failure> {
             left.push(finding.kind);
             continue;
         }
-        if !agreed.contains(&finding.kind) && !ask(&text)? {
+        let is_asked = interactive && !agreed.contains(&finding.kind);
+        if !agreed.contains(&finding.kind) && !(is_asked && ask(&text, finding.kind)?) {
             let name = finding.kind.name();
-            println!("skipped   {text} (to delete it, agree at a terminal or give --yes {name})");
+            println!(
+                "skipped   {text} (to delete it, agree at a terminal or give --yes {name}){}",
+                warning(finding.kind)
+            );
             left.push(finding.kind);
             continue;
         }
         match storage.repair(finding) {
+            Ok(()) if finding.kind == Kind::Alarm => {
+                println!("repaired  {text} (deleted the version that was in the folder)");
+            }
             Ok(()) => println!("repaired  {text}"),
             Err(e) => {
                 eprintln!("! {}: {e}", place(finding));
@@ -114,13 +123,29 @@ fn kinds(names: &[String]) -> Result<Vec<Kind>, Failure> {
     names.iter().map(parse).collect()
 }
 
+/// What deleting means where it is not plain from the finding.
+fn warning(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Alarm => {
+            "\n          Deleting removes the version that is in the folder, for every device; \
+             the one this device saw is not there to come back. First see `clatra alarm show \
+             PATH`: `clatra alarm accept PATH` keeps it instead."
+        }
+        Kind::FormerMember => {
+            "\n          Deleting rejects what the former member wrote, for every device. If it \
+             is what you expect there, keep it instead with `clatra sign-again --confirm PATH`."
+        }
+        _ => "",
+    }
+}
+
 /// Asks only a human who is also the one typing the command: a script with a
 /// terminal somewhere behind it must not hang on a question.
-fn ask(text: &str) -> Result<bool, Failure> {
+fn ask(text: &str, kind: Kind) -> Result<bool, Failure> {
     if !io::stdin().is_terminal() {
         return Ok(false);
     }
-    let answer = secret::ask(&format!("{text}\nDelete it? [y/N]"))?;
+    let answer = secret::ask(&format!("{text}{}\nDelete it? [y/N]", warning(kind)))?;
     Ok(answer.is_some_and(|answer| ["y", "yes"].contains(&&*answer.to_ascii_lowercase())))
 }
 

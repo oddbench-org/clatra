@@ -10,7 +10,7 @@ use clatra_core::{
     file::File,
     history::{Fork, OpenChanges, choose_branch, fork_at, merge_fork, open_changes},
     memory::Alarm,
-    slots::{Identity, SlotPayload},
+    slots::{Identity, Slot, SlotPayload, SlotWay},
 };
 use clatra_storage::{BlockFile, Place, disk::Disk, layout::ConfigName};
 
@@ -42,6 +42,28 @@ pub struct OldEntries {
     pub paths: BTreeMap<[u8; 16], String>,
 }
 
+/// Something this member changed about their own ways in, in a branch that
+/// is not followed: it is not in effect, and nothing else says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OwnChange {
+    /// A password was set or changed. The one from before is in effect, or
+    /// none.
+    Password,
+    /// A recovery key was made: it opens nothing.
+    RecoveryKey,
+    /// A recovery key was removed: it opens the storage again.
+    RecoveryKeyRemoved,
+    /// A password or recovery key of this member was changed in a version
+    /// that somebody else signed. Nothing of the member's own was lost, and
+    /// nothing is to be done again: it is a thing to ask `signer` about.
+    ByOther { signer: [u8; 32] },
+    /// The keys of this device became a member there: added by another
+    /// member, or by this person with the keys from before.
+    Added { by: [u8; 32] },
+    /// The keys of this device are removed there.
+    Removed { by: [u8; 32] },
+}
+
 /// Versions of the configuration in the branches this device has left.
 #[derive(Debug, Default)]
 pub struct LeftVersions {
@@ -51,6 +73,47 @@ pub struct LeftVersions {
     /// What was written under them is not shown by [`Storage::old_entries`]:
     /// only somebody who was a member there can take it over.
     pub closed: Vec<(u64, [u8; 32])>,
+    /// Members whom nothing but their keys opens the storage for, while
+    /// one of these versions holds another way in of theirs: a password set
+    /// in a branch that was left. Until they have set a new one, see
+    /// [`Storage::open_after_left`], deleting the versions locks them out.
+    pub waiting: Vec<[u8; 32]>,
+}
+
+/// See [`LeftVersions::waiting`].
+fn waiting(current: &Config, left: &[&Config]) -> Vec<[u8; 32]> {
+    let is_recipient = |slot: &Slot| matches!(slot, Slot::Recipient { .. });
+    let has_way = |id: &[u8; 32]| {
+        let members = left.iter().flat_map(|config| &config.members);
+        let mut theirs = members.filter(|m| m.id() == *id);
+        theirs.any(|m| !m.slots.iter().all(is_recipient))
+    };
+    let only_keys = current
+        .members
+        .iter()
+        .filter(|m| m.slots.iter().all(is_recipient));
+    only_keys.map(|m| m.id()).filter(has_way).collect()
+}
+
+impl<D: Disk, L: Disk + Clone> Storage<D, L> {
+    /// Whether some member of the storage is where
+    /// [`Storage::open_after_left`] is for, as far as this device can tell
+    /// without a key: for a hint to somebody whose password was refused.
+    /// `false` also when that cannot be read.
+    pub fn is_somebody_waiting(disk: D, local: L, id: &[u8; 16]) -> bool {
+        let Ok(state) = crate::state::State::open(local, id) else {
+            return false;
+        };
+        let Ok(available) = configs(&clatra_storage::Store::new(disk)) else {
+            return false;
+        };
+        let is_current = |c: &&Config| c.hash() == state.device().config_hash;
+        let Some(current) = available.iter().find(is_current) else {
+            return false;
+        };
+        let left = left_versions(&state.device().rejected, &available);
+        !waiting(current, &left).is_empty()
+    }
 }
 
 impl<D: Disk, L: Disk> Storage<D, L> {
@@ -279,7 +342,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// there could not be looked into. A device still on such
     /// a branch can no longer open the storage, so ask first whether all of
     /// them have moved. Returns how many versions were deleted.
-    pub fn remove_left_branches(&mut self) -> Result<usize, Error> {
+    ///
+    /// `OnlyWayIn` with the members of [`LeftVersions::waiting`] that are not
+    /// in `given_up`, if there are any: nobody is locked out by the way.
+    pub fn remove_left_branches(&mut self, given_up: &[[u8; 32]]) -> Result<usize, Error> {
         self.settle()?;
         let old = self.old_entries()?;
         if !old.other_branch.is_empty() || !old.outsiders.is_empty() || old.unread > 0 {
@@ -287,6 +353,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         let available = configs(self.changes.store())?;
         let mut left = left_versions(&self.state.device().rejected, &available);
+        let mut needed = waiting(&self.config, &left);
+        needed.retain(|id| !given_up.contains(id));
+        if !needed.is_empty() {
+            return Err(Error::OnlyWayIn(needed));
+        }
         left.sort_by_key(|c| std::cmp::Reverse(c.seq));
         let store = self.changes.store();
         for config in &left {
@@ -294,6 +365,26 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         self.refresh()?;
         Ok(left.len())
+    }
+
+    /// What this member changed about their own ways in, in branch `index` of
+    /// [`Storage::fork`]. It is lost if another branch is taken.
+    pub fn own_changes_in(&self, index: usize) -> Result<Vec<OwnChange>, Error> {
+        let fork = self.fork.as_ref().ok_or(Error::NotFound)?;
+        let branch = fork.branches.get(index).ok_or(Error::NotFound)?;
+        let available = configs(self.changes.store())?;
+        let me = self.me.identity.id();
+        Ok(own_changes(&me, branch.configs.iter(), &available))
+    }
+
+    /// As [`Storage::own_changes_in`], for all the branches this device has
+    /// left, as long as their versions are in the storage. A change that was
+    /// made again since is still listed: from the files it cannot be told.
+    pub fn own_changes_left(&self) -> Result<Vec<OwnChange>, Error> {
+        let available = configs(self.changes.store())?;
+        let left = left_versions(&self.state.device().rejected, &available);
+        let me = self.me.identity.id();
+        Ok(own_changes(&me, left.into_iter(), &available))
     }
 
     /// Everybody removed in a version between `ancestor` and the current one.
@@ -326,6 +417,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(LeftVersions {
             all: left.len(),
             closed: closed.map(|c| (c.seq, c.signer)).collect(),
+            waiting: waiting(&self.config, &left),
         })
     }
 
@@ -415,9 +507,74 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 }
 
+/// The ways in among the slots that are more than the keys themselves, see
+/// [`Slot::way`]: all of them, or the recovery keys, or the others.
+fn ways(slots: &[Slot], is_recovery: Option<bool>) -> BTreeSet<SlotWay> {
+    let ways = slots.iter().map(Slot::way);
+    let ways = ways.filter(|way| *way != SlotWay::Recipient);
+    ways.filter(|way| is_recovery.is_none_or(|r| way.is_recovery() == r))
+        .collect()
+}
+
+/// What the versions change about how the member `me` opens the storage:
+/// each compared with the one before it, by everything of a slot but its
+/// root, and put down to the signer of that version. It is told to a human
+/// and decides nothing, so it needs no memory from version to version.
+fn own_changes<'a>(
+    me: &[u8; 32],
+    versions: impl Iterator<Item = &'a Config>,
+    available: &[Config],
+) -> Vec<OwnChange> {
+    let by_hash: BTreeMap<_, _> = available.iter().map(|c| (c.hash(), c)).collect();
+    let mine = |c: &Config| c.members.iter().find(|m| m.id() == *me).cloned();
+    let mut found = BTreeSet::new();
+    for config in versions {
+        let Some(before) = config.prev_hash.and_then(|h| by_hash.get(&h).copied()) else {
+            continue;
+        };
+        let (old, new) = match (mine(before), mine(config)) {
+            (None, None) => continue,
+            (Some(old), Some(new)) => (old, new),
+            (None, Some(_)) => {
+                found.insert(OwnChange::Added { by: config.signer });
+                continue;
+            }
+            (Some(_), None) => {
+                found.insert(OwnChange::Removed { by: config.signer });
+                continue;
+            }
+        };
+        // A rotation by somebody else changes only the sealed roots, and is
+        // no change of a way in. Another salt or kind is one.
+        let sort = |is_recovery| {
+            let side = |slots: &[Slot]| ways(slots, Some(is_recovery));
+            (side(&old.slots), side(&new.slots))
+        };
+        let ((old_usual, new_usual), (old_keys, new_keys)) = (sort(false), sort(true));
+        // Only what this person signed is theirs to do again.
+        if config.signer != *me {
+            if old_usual != new_usual || old_keys != new_keys {
+                found.insert(OwnChange::ByOther {
+                    signer: config.signer,
+                });
+            }
+            continue;
+        }
+        if old_usual != new_usual {
+            found.insert(OwnChange::Password);
+        }
+        if !new_keys.is_subset(&old_keys) {
+            found.insert(OwnChange::RecoveryKey);
+        } else if new_keys != old_keys {
+            found.insert(OwnChange::RecoveryKeyRemoved);
+        }
+    }
+    found.into_iter().collect()
+}
+
 /// The versions that follow a branch this device has left, each a valid
 /// successor of the one before it.
-fn left_versions<'a>(rejected: &Rejected, available: &'a [Config]) -> Vec<&'a Config> {
+pub(crate) fn left_versions<'a>(rejected: &Rejected, available: &'a [Config]) -> Vec<&'a Config> {
     subtree(&rejected.keys().copied().collect(), available)
 }
 
@@ -446,10 +603,19 @@ fn subtree<'a>(first: &BTreeSet<[u8; 32]>, available: &'a [Config]) -> Vec<&'a C
 
 #[cfg(test)]
 mod tests {
-    use clatra_core::{config::rotate, types::FormatError};
+    use clatra_core::{
+        config::rotate,
+        types::{FormatError, Suite},
+    };
 
     use super::*;
-    use crate::testing::{Person, Test, World, put_config};
+    use clatra_storage::testing::TestDisk;
+
+    use crate::{
+        Key, Notice,
+        state::State,
+        testing::{Person, Test, World, put_config},
+    };
 
     fn write(s: &mut Test<'_>, dir: &Dir, name: &str, content: &[u8]) {
         let mut edit = match s.get(dir, name) {
@@ -476,6 +642,392 @@ mod tests {
     fn whys(s: &mut Test<'_>, dir: &Dir) -> Vec<String> {
         let problems = s.list(dir).unwrap().problems;
         problems.iter().map(|p| format!("{:?}", p.why)).collect()
+    }
+
+    /// A member can sign a version that changes how another one opens the
+    /// storage. That is not the other one's doing, and nothing to do again.
+    /// A member can sign a version that changes how another one opens the
+    /// storage: with another slot, or with the same one under another salt
+    /// or kind, which the password no longer opens. That is not the other
+    /// one's doing, and nothing to do again.
+    #[test]
+    fn change_of_own_slots_is_attributed_to_whoever_signed_it() {
+        use clatra_core::{
+            config::replace_slots,
+            slots::{Argon2Params, seal_password_slot, seal_recovery_slot},
+        };
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let _b = bob.join(&world, &mut a);
+        let suite = Suite::from_id(a.config().suite_id).unwrap();
+        let params = Argon2Params {
+            m_kib: Argon2Params::MIN_M_KIB,
+            t: Argon2Params::MIN_T,
+            p: 1,
+            salt: [9; 16],
+        };
+        let first = params.clone();
+        a.replace_slots(|me| Ok(vec![seal_password_slot(suite, "first", None, first, me)?]))
+            .unwrap();
+        let base = a.config().clone();
+        let me = a.me.identity.id();
+        let history = configs(a.changes.store()).unwrap();
+        let with = |more: &[&Config]| -> Vec<Config> {
+            let more = more.iter().map(|c| (*c).clone());
+            history.iter().cloned().chain(more).collect()
+        };
+        let alice = |c: &Config| -> Vec<Slot> {
+            let mine = c.members.iter().find(|m| m.id() == me);
+            mine.unwrap().slots.clone()
+        };
+        let by_bob = OwnChange::ByOther { signer: bob.id() };
+
+        let slot = seal_password_slot(suite, "another", None, params, &a.me).unwrap();
+        let own = replace_slots(&base, &a.me, vec![slot]).unwrap();
+        let found = own_changes(&me, [&own].into_iter(), &with(&[&own]));
+        assert_eq!(found, [OwnChange::Password]);
+        // The same change with the name of Bob under it. The signature is
+        // not what is looked at here.
+        let mut planted = own.clone();
+        planted.signer = bob.id();
+        let found = own_changes(&me, [&planted].into_iter(), &with(&[&planted]));
+        assert_eq!(found, [by_bob]);
+        // Alice signs something else after it, a rotation here: her version
+        // says nothing new about her ways in, though the roots differ.
+        let (after, _) = rotate(&planted, &a.me, &[]).unwrap();
+        let available = with(&[&planted, &after]);
+        let found = own_changes(&me, [&planted, &after].into_iter(), &available);
+        assert_eq!(found, [by_bob]);
+
+        let real = alice(&base);
+        let other_salt = match real[0].clone() {
+            Slot::Password {
+                mut params,
+                wrapped,
+                root,
+            } => {
+                params.salt = [8; 16];
+                Slot::Password {
+                    params,
+                    wrapped,
+                    root,
+                }
+            }
+            slot => panic!("{slot:?}"),
+        };
+        let other_kind = match real[0].clone() {
+            Slot::Password { wrapped, root, .. } => Slot::Keyfile { wrapped, root },
+            slot => panic!("{slot:?}"),
+        };
+        for changed in [other_salt, other_kind] {
+            let mut planted = replace_slots(&base, &a.me, vec![changed.clone()]).unwrap();
+            planted.signer = bob.id();
+            // Alice then makes a recovery key, and keeps what else is there.
+            let key = clatra_core::Secret::random();
+            let recovery = seal_recovery_slot(suite, &key, &a.me);
+            let hers = replace_slots(&planted, &a.me, vec![changed, recovery]).unwrap();
+            let available = with(&[&planted, &hers]);
+            let found = own_changes(&me, [&planted, &hers].into_iter(), &available);
+            assert_eq!(found, [OwnChange::RecoveryKey, by_bob]);
+        }
+
+        // Bob himself was added by Alice, which is the ordinary way.
+        let his = own_changes(&bob.id(), history.iter(), &history);
+        assert!(his.contains(&OwnChange::Added { by: me }), "{his:?}");
+        let by_other = |change: &OwnChange| matches!(change, OwnChange::ByOther { .. });
+        assert!(!his.iter().any(by_other), "{his:?}");
+    }
+
+    /// Bob set his only password in a branch that is then left. Until he
+    /// has set one in the branch that was taken, that password still leads
+    /// to his keys, and to nothing else; afterwards nothing of the branch
+    /// that was left opens anything.
+    #[test]
+    fn password_of_a_left_branch_opens_only_for_who_has_nothing_else() {
+        use clatra_core::{
+            config::replace_slots,
+            slots::{Argon2Params, seal_password_slot, seal_recovery_slot},
+        };
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let mut b = bob.join(&world, &mut a);
+        let base = a.config().clone();
+        let suite = Suite::from_id(base.suite_id).unwrap();
+        let params = |salt| Argon2Params {
+            m_kib: Argon2Params::MIN_M_KIB,
+            t: Argon2Params::MIN_T,
+            p: 1,
+            salt: [salt; 16],
+        };
+        let recovery = clatra_core::Secret::random();
+        let slots = vec![
+            seal_password_slot(suite, "of the left one", None, params(1), &b.me).unwrap(),
+            seal_recovery_slot(suite, &recovery, &b.me),
+        ];
+        let by_b = replace_slots(&base, &b.me, slots).unwrap();
+        let (by_a, _) = rotate(&base, &a.me, &[]).unwrap();
+        put_config(&world, &by_b);
+        b.refresh().unwrap();
+        put_config(&world, &by_a);
+        b.refresh().unwrap();
+        b.choose_branch(branch_of(&b, &by_a)).unwrap();
+        drop(b);
+
+        let password = |password| Key::Password {
+            password,
+            keyfile: None,
+            max_memory_kib: 1 << 20,
+            max_attempts: crate::USUAL_ATTEMPTS,
+        };
+        let id = base.vault_id;
+        let open = |key: &Key| Storage::open(&world.disk, &bob.local, &id, key);
+        let after_left = |key: &Key| Storage::open_after_left(&world.disk, &bob.local, &id, key);
+        let wrong = |opened: Result<Test<'_>, Error>| matches!(opened, Err(Error::WrongKey));
+        let refused = |opened: Result<_, Error>| {
+            matches!(
+                opened.map(|_: crate::AfterLeft<_, _>| ()),
+                Err(Error::WrongKey)
+            )
+        };
+        assert!(wrong(open(&password("of the left one"))));
+        assert!(wrong(open(&Key::Recovery(&recovery))));
+        // Not with a recovery key, which may have been removed since, and
+        // not with another password.
+        assert!(refused(after_left(&Key::Recovery(&recovery))));
+        assert!(refused(after_left(&password("another"))));
+        let mut b = after_left(&password("of the left one")).unwrap();
+        b.set_ways(|me| Ok(vec![seal_password_slot(suite, "new", None, params(2), me)?]))
+            .unwrap();
+        let b = b.into_storage().unwrap();
+        assert_eq!(b.own_id(), bob.id());
+        drop(b);
+        // He has a way in now, so the branch that was left gives none.
+        assert!(refused(after_left(&password("of the left one"))));
+        assert!(wrong(open(&password("of the left one"))));
+        assert!(wrong(open(&Key::Recovery(&recovery))));
+        open(&password("new")).unwrap();
+    }
+
+    /// A human types a new password for minutes. A password set on another
+    /// device meanwhile is not replaced, neither on the way in with the void
+    /// one nor right after choosing; and what happened meanwhile is told.
+    #[test]
+    fn new_ways_do_not_replace_what_another_device_has_set_meanwhile() {
+        use clatra_core::{
+            config::{add_member, replace_slots},
+            slots::{Argon2Params, seal_password_slot},
+        };
+        for after_left in [true, false] {
+            let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+            let mut a = world.create();
+            let mut b = bob.join(&world, &mut a);
+            let base = a.config().clone();
+            let suite = Suite::from_id(base.suite_id).unwrap();
+            let params = |salt| Argon2Params {
+                m_kib: Argon2Params::MIN_M_KIB,
+                t: Argon2Params::MIN_T,
+                p: 1,
+                salt: [salt; 16],
+            };
+            let slot = seal_password_slot(suite, "of the left one", None, params(1), &b.me);
+            let by_b = replace_slots(&base, &b.me, vec![slot.unwrap()]).unwrap();
+            let (by_a, root) = rotate(&base, &a.me, &[]).unwrap();
+            put_config(&world, &by_b);
+            b.refresh().unwrap();
+            put_config(&world, &by_a);
+            b.refresh().unwrap();
+            b.choose_branch(branch_of(&b, &by_a)).unwrap();
+            let me = |identity: &Identity| SlotPayload {
+                root: clatra_core::Secret::from_bytes(*root.expose()),
+                identity: Identity::from_seed(&identity.seed()),
+            };
+            // Alice adds somebody before he comes back.
+            let member = clatra_core::config::Member {
+                slots: vec![clatra_core::slots::seal_recipient_slot(
+                    suite,
+                    &carol.identity.kem.public_key(),
+                    &root,
+                )],
+                ..by_a.members[0].clone()
+            };
+            let member = clatra_core::config::Member {
+                verifying_key: carol.identity.signing.verifying_key(),
+                kem_public: carol.identity.kem.public_key(),
+                ..member
+            };
+            let with_carol = add_member(&by_a, &me(&world.identity()), member).unwrap();
+            put_config(&world, &with_carol);
+            let key = Key::Password {
+                password: "of the left one",
+                keyfile: None,
+                max_memory_kib: 1 << 20,
+                max_attempts: crate::USUAL_ATTEMPTS,
+            };
+            let id = base.vault_id;
+            let mut limbo = match after_left {
+                true => {
+                    drop(b);
+                    let mut opened =
+                        Storage::open_after_left(&world.disk, &bob.local, &id, &key).unwrap();
+                    let notices = opened.take_notices();
+                    assert!(
+                        matches!(notices[..], [Notice::Members { .. }]),
+                        "{notices:?}"
+                    );
+                    Err(opened)
+                }
+                false => Ok(b),
+            };
+            // Meanwhile, on his other device.
+            let slot =
+                seal_password_slot(suite, "other device", None, params(2), &me(&bob.identity));
+            let set = replace_slots(&with_carol, &me(&bob.identity), vec![slot.unwrap()]).unwrap();
+            put_config(&world, &set);
+
+            let late = |me: &SlotPayload| {
+                Ok(vec![seal_password_slot(
+                    suite,
+                    "late",
+                    None,
+                    params(3),
+                    me,
+                )?])
+            };
+            let refused = match &mut limbo {
+                Ok(storage) => storage.set_first_ways(late),
+                Err(opened) => opened.set_ways(late),
+            };
+            assert!(matches!(refused, Err(Error::WrongKey)), "{after_left}");
+            match limbo {
+                Err(opened) => {
+                    let given = opened.into_storage().map(|_| ());
+                    assert!(matches!(given, Err(Error::WrongKey)));
+                }
+                Ok(storage) => drop(storage),
+            }
+            let other = Key::Password {
+                password: "other device",
+                keyfile: None,
+                max_memory_kib: 1 << 20,
+                max_attempts: crate::USUAL_ATTEMPTS,
+            };
+            let opened = Storage::open(&world.disk, &bob.local, &id, &other).unwrap();
+            assert_eq!(opened.config().hash(), set.hash());
+        }
+    }
+
+    /// The password of the branch that was left is good for nothing once
+    /// its owner has another way in, also if this device has not seen that
+    /// yet; nor while a newer fork waits. Then nothing is changed here.
+    #[test]
+    fn void_password_does_not_open_once_a_new_one_is_in_the_folder() {
+        use clatra_core::{
+            config::replace_slots,
+            slots::{Argon2Params, seal_password_slot},
+        };
+        use clatra_storage::disk::Disk;
+        for with_fork in [false, true] {
+            let (world, bob) = (World::new(), Person::new());
+            let mut a = world.create();
+            let mut b = bob.join(&world, &mut a);
+            let base = a.config().clone();
+            let suite = Suite::from_id(base.suite_id).unwrap();
+            let params = |salt| Argon2Params {
+                m_kib: Argon2Params::MIN_M_KIB,
+                t: Argon2Params::MIN_T,
+                p: 1,
+                salt: [salt; 16],
+            };
+            let slot = seal_password_slot(suite, "of the left one", None, params(1), &b.me);
+            let by_b = replace_slots(&base, &b.me, vec![slot.unwrap()]).unwrap();
+            let (by_a, root) = rotate(&base, &a.me, &[]).unwrap();
+            put_config(&world, &by_b);
+            b.refresh().unwrap();
+            put_config(&world, &by_a);
+            b.refresh().unwrap();
+            b.choose_branch(branch_of(&b, &by_a)).unwrap();
+            drop(b);
+            // What another device does meanwhile, in the branch that was
+            // taken.
+            let me = |root: &clatra_core::Secret<32>, identity: &Identity| SlotPayload {
+                root: clatra_core::Secret::from_bytes(*root.expose()),
+                identity: Identity::from_seed(&identity.seed()),
+            };
+            if with_fork {
+                let alice = me(&root, &world.identity());
+                for _ in 0..2 {
+                    put_config(&world, &rotate(&by_a, &alice, &[]).unwrap().0);
+                }
+            } else {
+                let bob = me(&root, &bob.identity);
+                let slot = seal_password_slot(suite, "new", None, params(2), &bob).unwrap();
+                put_config(&world, &replace_slots(&by_a, &bob, vec![slot]).unwrap());
+            }
+
+            let log = format!("{}/state.log", State::<&TestDisk>::dir(&base.vault_id));
+            let before = bob.local.read(&log, u64::MAX).unwrap();
+            let key = Key::Password {
+                password: "of the left one",
+                keyfile: None,
+                max_memory_kib: 1 << 20,
+                max_attempts: crate::USUAL_ATTEMPTS,
+            };
+            let opened =
+                Storage::open_after_left(&world.disk, &bob.local, &base.vault_id, &key).map(|_| ());
+            match with_fork {
+                true => assert!(matches!(opened, Err(Error::Unsettled)), "fork"),
+                false => assert!(matches!(opened, Err(Error::WrongKey)), "new password"),
+            }
+            assert_eq!(bob.local.read(&log, u64::MAX).unwrap(), before);
+        }
+    }
+
+    /// Bob's only password is in a branch that was left. Deleting its
+    /// versions would lock him out, so that is refused until he has set a
+    /// new one, or until it is said that he is given up.
+    #[test]
+    fn left_versions_stay_while_they_are_the_only_way_in_of_a_member() {
+        use clatra_core::{
+            config::replace_slots,
+            slots::{Argon2Params, seal_password_slot},
+        };
+        for returns in [true, false] {
+            let (world, bob) = (World::new(), Person::new());
+            let mut a = world.create();
+            let mut b = bob.join(&world, &mut a);
+            let base = a.config().clone();
+            let suite = Suite::from_id(base.suite_id).unwrap();
+            let params = |salt| Argon2Params {
+                m_kib: Argon2Params::MIN_M_KIB,
+                t: Argon2Params::MIN_T,
+                p: 1,
+                salt: [salt; 16],
+            };
+            let slot = seal_password_slot(suite, "of the left one", None, params(1), &b.me);
+            let by_b = replace_slots(&base, &b.me, vec![slot.unwrap()]).unwrap();
+            let (by_a, _) = rotate(&base, &a.me, &[]).unwrap();
+            put_config(&world, &by_b);
+            put_config(&world, &by_a);
+            b.refresh().unwrap();
+            b.choose_branch(branch_of(&b, &by_a)).unwrap();
+            a.refresh().unwrap();
+            a.choose_branch(branch_of(&a, &by_a)).unwrap();
+
+            assert_eq!(a.left_versions().unwrap().waiting, [bob.id()]);
+            let refused = a.remove_left_branches(&[]);
+            assert!(matches!(refused, Err(Error::OnlyWayIn(who)) if who == [bob.id()]));
+            if returns {
+                b.set_first_ways(|me| {
+                    Ok(vec![seal_password_slot(suite, "new", None, params(2), me)?])
+                })
+                .unwrap();
+                a.refresh().unwrap();
+                assert!(a.left_versions().unwrap().waiting.is_empty());
+                assert_eq!(a.remove_left_branches(&[]).unwrap(), 1);
+            } else {
+                assert_eq!(a.remove_left_branches(&[bob.id()]).unwrap(), 1);
+            }
+        }
     }
 
     #[test]
@@ -518,7 +1070,7 @@ mod tests {
         // Carol's removal is in the chosen branch already.
         let open = a.open_changes().unwrap();
         assert!(open.additions.is_empty() && open.removals.is_empty());
-        assert!(matches!(a.remove_left_branches(), Err(Error::NotEmpty)));
+        assert!(matches!(a.remove_left_branches(&[]), Err(Error::NotEmpty)));
         a.merge_fork(&[], &[]).unwrap();
         assert_eq!(a.config().epoch, 2);
 
@@ -539,8 +1091,8 @@ mod tests {
         let old = a.old_entries().unwrap();
         assert!(old.other_branch.is_empty() && old.past.is_empty());
 
-        assert_eq!(a.remove_left_branches().unwrap(), 1);
-        assert_eq!(a.remove_left_branches().unwrap(), 0);
+        assert_eq!(a.remove_left_branches(&[]).unwrap(), 1);
+        assert_eq!(a.remove_left_branches(&[]).unwrap(), 0);
         b.refresh().unwrap();
         assert_eq!(read(&mut b, &dir, "inner"), b"2");
         assert!(b.list(&root).unwrap().problems.is_empty());
@@ -701,7 +1253,7 @@ mod tests {
             world
                 .disk
                 .fail_after(step, clatra_storage::testing::Fault::Once);
-            let result = a.remove_left_branches();
+            let result = a.remove_left_branches(&[]);
             assert!(has(&by_b) || !has(&last_of_b), "step {step}");
             if let Ok(count) = result {
                 assert!(count > 0 && !has(&by_b) && !has(&last_of_b));
@@ -885,7 +1437,7 @@ mod tests {
             "{notices:?}"
         );
         assert_eq!(read(&mut a, &root, "x"), b"new");
-        assert!(a.remove_left_branches().unwrap() > 0);
+        assert!(a.remove_left_branches(&[]).unwrap() > 0);
     }
 
     #[test]
@@ -912,7 +1464,7 @@ mod tests {
         let old = a.old_entries().unwrap();
         assert!(old.other_branch.is_empty());
         assert_eq!(old.outsiders.len(), 1);
-        assert!(matches!(a.remove_left_branches(), Err(Error::NotEmpty)));
+        assert!(matches!(a.remove_left_branches(&[]), Err(Error::NotEmpty)));
         a.merge_fork(&[], &[dave.id()]).unwrap();
         let old = a.old_entries().unwrap();
         let (dir, problem) = &old.other_branch[0];
@@ -922,7 +1474,7 @@ mod tests {
         let (dir, problem) = &old.other_branch[0];
         a.adopt(dir, problem, u64::MAX).unwrap();
         assert_eq!(read(&mut a, &inner, "by bob"), b"2");
-        assert!(a.remove_left_branches().unwrap() > 0);
+        assert!(a.remove_left_branches(&[]).unwrap() > 0);
     }
 
     #[test]

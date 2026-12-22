@@ -21,7 +21,7 @@ use crate::{
     names::escape,
     place,
     qr::Qr,
-    secret::{self, NewSource},
+    secret::{Consent, NewSource},
     session::{Open, Opening, parse_id, parse_signer},
 };
 
@@ -97,6 +97,9 @@ pub enum RecoveryKey {
     Remove {
         #[command(flatten)]
         open: Opening,
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -132,6 +135,9 @@ pub struct Replace {
     /// Make no recovery key. The one there is stops working in any case.
     #[arg(long)]
     no_recovery_key: bool,
+    /// Do not ask.
+    #[arg(long)]
+    yes: bool,
 }
 
 /// What a try of the new password costs. As it is now, if left out.
@@ -238,7 +244,11 @@ pub fn list(storage: &Open, json: bool, words: bool) -> Result<(), Failure> {
     Ok(())
 }
 
-pub fn revoke(storage: &mut Open, fingerprints: &[String], yes: bool) -> Result<(), Failure> {
+pub fn revoke(
+    storage: &mut Open,
+    fingerprints: &[String],
+    consent: Consent,
+) -> Result<(), Failure> {
     let me = storage.own_id();
     let mut ids = Vec::new();
     for text in fingerprints {
@@ -271,17 +281,7 @@ pub fn revoke(storage: &mut Open, fingerprints: &[String], yes: bool) -> Result<
          writing for them too.\n\
          - Files they made are signed again by you now, as far as this device knew them."
     );
-    if !yes {
-        match secret::ask("Type yes to revoke:")? {
-            Some(typed) if typed.eq_ignore_ascii_case("yes") => {}
-            Some(_) => return Err(Failure::new("nothing was revoked")),
-            None => {
-                return Err(Failure::new(
-                    "no terminal to ask: repeat with --yes if this is what you want",
-                ));
-            }
-        }
-    }
+    consent.ask("Type yes to revoke:", "nothing was revoked")?;
     storage.revoke(&ids)?;
     eprintln!("Revoked {}.", count(ids.len(), "member"));
     sign_known(storage)?;
@@ -338,8 +338,10 @@ pub fn sign_known(storage: &mut Open) -> Result<(), Failure> {
         eprintln!(
             "These are signed by a former member, and this device has not seen them before the \
              revocation. A former member can still make such files, so look at each: is it what \
-             you expect there? Then accept it with `sign-again --confirm PATH`, or delete it \
-             with `rm`. What is inside such a directory is not listed yet."
+             you expect there? Then accept it with `sign-again --confirm PATH`. To reject a \
+             file instead, `clatra repair` asks about each and deletes it for every device \
+             (`--yes former-member` for all of them); a directory is not deleted that way. \
+             What is inside such a directory is not listed yet."
         );
         for path in &left {
             println!("{path}");
@@ -573,7 +575,18 @@ pub fn recovery_new(storage: &mut Open, open: &Opening) -> Result<(), Failure> {
     Ok(())
 }
 
-pub fn recovery_remove(storage: &mut Open) -> Result<(), Failure> {
+pub fn recovery_remove(storage: &mut Open, consent: Consent) -> Result<(), Failure> {
+    if !storage.own_slots().iter().any(is_recovery) {
+        return Err(Failure::new("there is no recovery key"));
+    }
+    eprintln!(
+        "Without a recovery key a forgotten password loses your access for good: nobody can \
+         reset it, and if you are the only member, everything in the storage is lost with it."
+    );
+    consent.ask(
+        "Type yes to remove the recovery key:",
+        "nothing was removed",
+    )?;
     // Decided on what is there once the storage is up to date; the reason
     // for stopping cannot go through the error of the format.
     let mut refusal = None;
@@ -607,6 +620,17 @@ pub fn replace(
     keys: &dyn KeyStore,
 ) -> Result<(), Failure> {
     let interactive = args.open.source.is_interactive();
+    eprintln!(
+        "Replacing your keys revokes the ones you have now:\n\
+         - Your password and your recovery key stop working, on every device. Each of your \
+         other devices has to be opened with the new password, and what it remembers has to \
+         be forgotten.\n\
+         - To the other members you are somebody new: your fingerprint changes, and they \
+         have to compare it again.\n\
+         - What was readable with the old keys before stays readable to whoever has them."
+    );
+    Consent::of(&args.open.source, args.yes)
+        .ask("Type yes to replace your keys:", "nothing was replaced")?;
     let had_recovery = storage.own_slots().iter().any(is_recovery);
     let with_recovery = match (args.recovery_key, args.no_recovery_key) {
         (true, _) => true,

@@ -61,6 +61,25 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.publish(&replace_slots(&self.config, &self.me, slots)?)
     }
 
+    /// Sets the ways in of somebody who has none but their keys, as after
+    /// [`Storage::choose_branch`] left the branch their password was set in.
+    /// `WrongKey` if this person has another way in by now, read after the
+    /// storage was brought up to date: a password set on another device
+    /// meanwhile is the one to use, and is not replaced. Nothing is stored
+    /// then.
+    pub fn set_first_ways(
+        &mut self,
+        slots: impl FnOnce(&SlotPayload) -> Result<Vec<Slot>, FormatError>,
+    ) -> Result<(), Error> {
+        self.settle()?;
+        let is_recipient = |slot: &Slot| matches!(slot, Slot::Recipient { .. });
+        if !self.own_slots().iter().all(is_recipient) {
+            return Err(Error::WrongKey);
+        }
+        let slots = slots(&self.me)?;
+        self.publish(&replace_slots(&self.config, &self.me, slots)?)
+    }
+
     /// Takes access away. What these members could read before they may have
     /// kept; what is written from now on they cannot read, except for names.
     ///
@@ -389,7 +408,14 @@ mod tests {
         let old = problems.iter().find(|p| p.name.as_deref() == Some("x"));
         let old = old.unwrap();
         assert!(matches!(old.why, Why::Alarm(Alarm::Rollback)));
-        assert!(matches!(a.accept(&root, old), Err(Error::FormerMember)));
+        assert!(matches!(
+            a.accept(
+                &root,
+                old,
+                clatra_core::memory::Acceptance::PossibleRollback
+            ),
+            Err(Error::FormerMember)
+        ));
         assert!(matches!(
             a.sign_again(&root, old),
             Err(Error::Alarm(Alarm::Rollback))
