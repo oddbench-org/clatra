@@ -10,7 +10,7 @@ use clatra_core::{
     file::File,
     history::{Fork, OpenChanges, choose_branch, fork_at, merge_fork, open_changes},
     memory::Alarm,
-    slots::{Identity, Slot, SlotPayload, carry_slot},
+    slots::{Identity, Slot, SlotPayload, SlotWay, carry_slot},
     types::Suite,
 };
 use clatra_storage::{BlockFile, Place, disk::Disk, layout::ConfigName};
@@ -478,23 +478,24 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 }
 
-fn wrapped_of(slots: &[Slot]) -> BTreeSet<Vec<u8>> {
-    let of = |slot: &Slot| match slot {
-        Slot::Password { wrapped, .. }
-        | Slot::Keyfile { wrapped, .. }
-        | Slot::Recovery { wrapped, .. } => Some(wrapped.clone()),
-        Slot::Recipient { .. } => None,
-    };
-    slots.iter().filter_map(of).collect()
+/// The ways in among the slots that are more than the keys themselves, see
+/// [`Slot::way`]: all of them, or the recovery keys, or the others.
+fn ways(slots: &[Slot], is_recovery: Option<bool>) -> BTreeSet<SlotWay> {
+    let ways = slots.iter().map(Slot::way);
+    let ways = ways.filter(|way| *way != SlotWay::Recipient);
+    ways.filter(|way| is_recovery.is_none_or(|r| way.is_recovery() == r))
+        .collect()
 }
 
 /// The ways in of `me` at `tip` that are `me`'s own doing: a slot counts
-/// from the version in which what it wraps first appears, and only if `me`
-/// signed that version. Any member can sign a version that puts something
-/// else there, and a later version of `me` about another matter has it too.
-/// What somebody else changed is left out of account, so the ways in from
-/// before such a change stay. Nothing if a version on the way is missing:
-/// what cannot be followed back is not taken for one's own.
+/// from the version in which it first appears, and only if `me` signed that
+/// version. Any member can sign a version that puts something else there,
+/// or changes the salt of what is there, and a later version of `me` about
+/// another matter has that too. The copy from the version of `me` is kept.
+///
+/// What somebody else took away stays, until `me` makes a new one of its
+/// sort. Nothing if a version on the way is missing: what cannot be followed
+/// back is not taken for one's own.
 fn signed_slots(me: &[u8; 32], tip: &Config, available: &[Config]) -> Vec<Slot> {
     let by_hash: BTreeMap<_, _> = available.iter().map(|c| (c.hash(), c)).collect();
     let mut chain = vec![tip];
@@ -508,22 +509,39 @@ fn signed_slots(me: &[u8; 32], tip: &Config, available: &[Config]) -> Vec<Slot> 
         let mine = c.members.iter().find(|m| m.id() == *me);
         mine.map(|m| m.slots.clone()).unwrap_or_default()
     };
-    let mut own: Vec<Slot> = Vec::new();
+    // With `true` for what a version of somebody else took away.
+    let mut own: Vec<(Slot, bool)> = Vec::new();
     let mut before: Vec<Slot> = Vec::new();
     for config in chain.into_iter().rev() {
         let now = slots(config);
-        let (old, new) = (wrapped_of(&before), wrapped_of(&now));
-        if old != new && config.signer == *me {
-            let kept = wrapped_of(&own);
-            let is_own = |slot: &Slot| {
-                let wrapped = wrapped_of(std::slice::from_ref(slot));
-                !wrapped.is_empty() && (wrapped.is_subset(&kept) || wrapped.is_disjoint(&old))
-            };
-            own = now.iter().filter(|slot| is_own(slot)).cloned().collect();
+        let (old, new) = (ways(&before, None), ways(&now, None));
+        if old == new {
+            continue;
         }
+        if config.signer != *me {
+            for (slot, is_taken) in &mut own {
+                *is_taken |= !new.contains(&slot.way());
+            }
+            before = now;
+            continue;
+        }
+        let made: Vec<Slot> = now
+            .iter()
+            .filter(|slot| slot.way() != SlotWay::Recipient && !old.contains(&slot.way()))
+            .cloned()
+            .collect();
+        let is_replaced = |slot: &Slot| {
+            made.iter()
+                .any(|m| m.way().is_recovery() == slot.way().is_recovery())
+        };
+        own.retain(|(slot, is_taken)| match is_taken {
+            true => !is_replaced(slot),
+            false => new.contains(&slot.way()),
+        });
+        own.extend(made.into_iter().map(|slot| (slot, false)));
         before = now;
     }
-    own
+    own.into_iter().map(|(slot, _)| slot).collect()
 }
 
 /// What the versions change about how the member `me` opens the storage.
@@ -536,25 +554,13 @@ fn own_changes<'a>(
     now: Option<&[Slot]>,
 ) -> Vec<OwnChange> {
     let by_hash: BTreeMap<_, _> = available.iter().map(|c| (c.hash(), c)).collect();
-    let mine = |c: &'a Config| c.members.iter().find(|m| m.id() == *me);
-    // What a slot wraps stays the same when the root changes, so a
-    // rotation by somebody else is no change of one's own.
-    let wrapped = |slots: &[Slot], is_recovery: bool| -> BTreeSet<Vec<u8>> {
-        let of = |slot: &Slot| match slot {
-            Slot::Recovery { wrapped, .. } if is_recovery => Some(wrapped.clone()),
-            Slot::Password { wrapped, .. } | Slot::Keyfile { wrapped, .. } if !is_recovery => {
-                Some(wrapped.clone())
-            }
-            _ => None,
-        };
-        slots.iter().filter_map(of).collect()
-    };
+    let mine = |c: &Config| c.members.iter().find(|m| m.id() == *me).cloned();
     let mut found = BTreeSet::new();
     for config in versions {
         let Some(before) = config.prev_hash.and_then(|h| by_hash.get(&h).copied()) else {
             continue;
         };
-        let (old, new) = match (before.members.iter().find(|m| m.id() == *me), mine(config)) {
+        let (old, new) = match (mine(before), mine(config)) {
             (None, None) => continue,
             (Some(old), Some(new)) => (old, new),
             (None, Some(_)) => {
@@ -566,27 +572,31 @@ fn own_changes<'a>(
                 continue;
             }
         };
-        let is_changed =
-            |is_recovery| wrapped(&old.slots, is_recovery) != wrapped(&new.slots, is_recovery);
+        // A rotation by somebody else changes only the sealed roots, and is
+        // no change of a way in. Another salt or kind is one.
+        let sort = |is_recovery| {
+            let side = |slots: &[Slot]| ways(slots, Some(is_recovery));
+            (side(&old.slots), side(&new.slots))
+        };
+        let ((old_usual, new_usual), (old_keys, new_keys)) = (sort(false), sort(true));
         // Only what this person signed is theirs to do again.
         if config.signer != *me {
-            if is_changed(false) || is_changed(true) {
+            if old_usual != new_usual || old_keys != new_keys {
                 found.insert(OwnChange::ByOther {
                     signer: config.signer,
                 });
             }
             continue;
         }
-        let is_kept = |is_recovery| {
-            now.is_some_and(|now| wrapped(&new.slots, is_recovery) == wrapped(now, is_recovery))
+        let is_kept = |new: &BTreeSet<SlotWay>, is_recovery| {
+            now.is_some_and(|now| *new == ways(now, Some(is_recovery)))
         };
-        if wrapped(&old.slots, false) != wrapped(&new.slots, false) && !is_kept(false) {
+        if old_usual != new_usual && !is_kept(&new_usual, false) {
             found.insert(OwnChange::Password);
         }
-        let (old, new) = (wrapped(&old.slots, true), wrapped(&new.slots, true));
-        if !new.is_subset(&old) && !is_kept(true) {
+        if !new_keys.is_subset(&old_keys) && !is_kept(&new_keys, true) {
             found.insert(OwnChange::RecoveryKey);
-        } else if new != old && !is_kept(true) {
+        } else if new_keys != old_keys && !is_kept(&new_keys, true) {
             found.insert(OwnChange::RecoveryKeyRemoved);
         }
     }
@@ -658,6 +668,10 @@ mod tests {
 
     /// A member can sign a version that changes how another one opens the
     /// storage. That is not the other one's doing, and nothing to do again.
+    fn ways_of(slots: &[Slot]) -> BTreeSet<SlotWay> {
+        ways(slots, None)
+    }
+
     #[test]
     fn change_of_own_slots_is_attributed_to_whoever_signed_it() {
         use clatra_core::{
@@ -706,15 +720,15 @@ mod tests {
         // Alice signed herself are those from before.
         let kept = signed_slots(&me, &planted, &available);
         assert_eq!(kept, alice(&base));
-        assert_ne!(wrapped_of(&kept), wrapped_of(&alice(&planted)));
+        assert_ne!(ways_of(&kept), ways_of(&alice(&planted)));
 
         // Alice signs something else after Bob's version, a rotation here.
         // What he put there is in her version too, and is still not hers.
         let (after, _) = rotate(&planted, &a.me, &[]).unwrap();
         let available = with(&[&planted, &after]);
         let kept = signed_slots(&me, &after, &available);
-        assert_eq!(wrapped_of(&kept), wrapped_of(&alice(&base)));
-        assert_ne!(wrapped_of(&kept), wrapped_of(&alice(&after)));
+        assert_eq!(ways_of(&kept), ways_of(&alice(&base)));
+        assert_ne!(ways_of(&kept), ways_of(&alice(&after)));
         // Her version says nothing new about her ways in either.
         let found = own_changes(&me, [&planted, &after].into_iter(), &available, None);
         assert_eq!(found, [OwnChange::ByOther { signer: bob.id() }]);
@@ -728,7 +742,7 @@ mod tests {
         let hers = replace_slots(&after, &a.me, both).unwrap();
         let available = with(&[&planted, &after, &hers]);
         let kept = signed_slots(&me, &hers, &available);
-        assert_eq!(wrapped_of(&kept), wrapped_of(&[slot]));
+        assert_eq!(ways_of(&kept), ways_of(&[slot]));
 
         // Bob himself was added by Alice, which is the ordinary way.
         let all = configs(a.changes.store()).unwrap();
@@ -736,6 +750,74 @@ mod tests {
         assert!(his.contains(&OwnChange::Added { by: me }), "{his:?}");
         let by_other = |change: &OwnChange| matches!(change, OwnChange::ByOther { .. });
         assert!(!his.iter().any(by_other), "{his:?}");
+    }
+
+    /// Another member keeps what a slot wraps and changes how the password
+    /// leads to it: the salt, or the kind of the slot. The password then
+    /// opens nothing, and the slot is not what its owner made.
+    #[test]
+    fn slot_changed_beside_what_it_wraps_is_not_ones_own() {
+        use clatra_core::{
+            config::replace_slots,
+            slots::{Argon2Params, seal_password_slot, seal_recovery_slot},
+        };
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let _b = bob.join(&world, &mut a);
+        let suite = Suite::from_id(a.config().suite_id).unwrap();
+        let params = Argon2Params {
+            m_kib: Argon2Params::MIN_M_KIB,
+            t: Argon2Params::MIN_T,
+            p: 1,
+            salt: [9; 16],
+        };
+        a.replace_slots(|me| Ok(vec![seal_password_slot(suite, "first", None, params, me)?]))
+            .unwrap();
+        let base = a.config().clone();
+        let me = a.me.identity.id();
+        let history = configs(a.changes.store()).unwrap();
+        let alice = |c: &Config| -> Vec<Slot> {
+            let mine = c.members.iter().find(|m| m.id() == me);
+            mine.unwrap().slots.clone()
+        };
+        let real = alice(&base);
+        let other_salt = match real[0].clone() {
+            Slot::Password {
+                mut params,
+                wrapped,
+                root,
+            } => {
+                params.salt = [8; 16];
+                Slot::Password {
+                    params,
+                    wrapped,
+                    root,
+                }
+            }
+            slot => panic!("{slot:?}"),
+        };
+        let other_kind = match real[0].clone() {
+            Slot::Password { wrapped, root, .. } => Slot::Keyfile { wrapped, root },
+            slot => panic!("{slot:?}"),
+        };
+        for changed in [other_salt, other_kind] {
+            let mut planted = replace_slots(&base, &a.me, vec![changed.clone()]).unwrap();
+            planted.signer = bob.id();
+            // Alice then makes a recovery key, and keeps what else is there.
+            let key = clatra_core::Secret::random();
+            let recovery = seal_recovery_slot(suite, &key, &a.me);
+            let both = vec![changed, recovery.clone()];
+            let hers = replace_slots(&planted, &a.me, both).unwrap();
+            let mut available = history.clone();
+            available.extend([planted.clone(), hers.clone()]);
+
+            let found = own_changes(&me, [&planted, &hers].into_iter(), &available, None);
+            let by_bob = OwnChange::ByOther { signer: bob.id() };
+            assert_eq!(found, [OwnChange::RecoveryKey, by_bob]);
+            // Her password as she made it, and her new key: not his slot.
+            let kept = signed_slots(&me, &hers, &available);
+            assert_eq!(kept, [real[0].clone(), recovery]);
+        }
     }
 
     #[test]
