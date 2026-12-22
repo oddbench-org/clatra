@@ -4,7 +4,10 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        PoisonError, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,9 +91,9 @@ pub trait Disk {
 
     /// How many full flushes have failed so far, through this or any other
     /// disk of the same drive. Such a failure can take with it what was only
-    /// pushed, and the next flush does not tell. So whoever pushes asks
-    /// before and after: the one that failed may have been told to somebody
-    /// else, or to nobody. A disk that can push has to count.
+    /// written or pushed, and the next flush does not tell. So whoever writes
+    /// asks before that and after the flush: the one that failed may have been
+    /// told to somebody else, or to nobody.
     fn failed_flushes(&self) -> usize {
         0
     }
@@ -261,14 +264,32 @@ impl RealDisk {
     }
 }
 
+/// An error if a full flush has failed since [`Disk::failed_flushes`] was
+/// `before`. Ask after flushing what was written since then: it can be lost
+/// although that flush has succeeded.
+pub(crate) fn none_failed_since(disk: &impl Disk, before: usize) -> io::Result<()> {
+    if disk.failed_flushes() != before {
+        return Err(io::Error::other(
+            "the drive failed to store something meanwhile, so this may be lost too",
+        ));
+    }
+    Ok(())
+}
+
 /// Of this program. Which drive it was is not worth knowing: then nothing
 /// that waits for a flush is trusted.
-static FAILED_FLUSHES: AtomicUsize = AtomicUsize::new(0);
+///
+/// Every flush holds it for reading until its failure is counted. So who asks
+/// for the count waits for those that are running in other threads: the drive
+/// may have lost the data already.
+static FAILED_FLUSHES: RwLock<AtomicUsize> = RwLock::new(AtomicUsize::new(0));
 
 /// Every full flush goes through here.
 fn flush(file: &File) -> io::Result<()> {
+    let failed = FAILED_FLUSHES.read();
+    let failed = failed.unwrap_or_else(PoisonError::into_inner);
     file.sync_all().inspect_err(|_| {
-        FAILED_FLUSHES.fetch_add(1, Ordering::SeqCst);
+        failed.fetch_add(1, Ordering::Relaxed);
     })
 }
 
@@ -406,7 +427,8 @@ impl Disk for RealDisk {
     }
 
     fn failed_flushes(&self) -> usize {
-        FAILED_FLUSHES.load(Ordering::SeqCst)
+        let failed = FAILED_FLUSHES.write();
+        *failed.unwrap_or_else(PoisonError::into_inner).get_mut()
     }
 
     fn lock(&self, path: &str) -> io::Result<Lock> {
@@ -536,7 +558,7 @@ mod tests {
 
     /// `/dev/null` cannot be flushed. The count goes for all disks: they can
     /// lie on one drive.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(unix)]
     #[test]
     fn failed_flushes_are_counted() {
         let dir = TempDir::new();
@@ -554,6 +576,15 @@ mod tests {
         assert_eq!(disk.failed_flushes(), before + 1);
         devices.push_dir("null").unwrap_err();
         assert_eq!(disk.failed_flushes(), before + 2);
+        // One that is running can still fail.
+        std::thread::scope(|threads| {
+            let running = FAILED_FLUSHES.read().unwrap();
+            let asked = threads.spawn(|| disk.failed_flushes());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            running.fetch_add(1, Ordering::Relaxed);
+            drop(running);
+            assert_eq!(asked.join().unwrap(), before + 3);
+        });
     }
 
     /// Every Mac has this second volume of APFS, and `/dev` is a file system

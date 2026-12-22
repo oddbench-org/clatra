@@ -13,7 +13,7 @@ use data_encoding::HEXLOWER;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    disk::{Disk, NodeKind},
+    disk::{Disk, NodeKind, none_failed_since},
     layout::is_name,
 };
 
@@ -123,6 +123,8 @@ pub(crate) struct Draft {
     path: String,
     offset: u64,
     hash: Sha256,
+    /// [`Disk::failed_flushes`] before anything was written.
+    failed_before: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +160,7 @@ impl<L: Disk> Journal<L> {
             path: self.random_path(DRAFT_EXT)?,
             offset: MAGIC.len() as u64,
             hash: Sha256::new_with_prefix(MAGIC),
+            failed_before: self.disk.failed_flushes(),
         };
         if let Err(e) = self.disk.create(&draft.path, MAGIC) {
             self.discard(&draft);
@@ -198,6 +201,8 @@ impl<L: Disk> Journal<L> {
         let hash = draft.hash.clone().finalize();
         self.append(draft, &hash)?;
         self.disk.sync(&draft.path)?;
+        // Signed blocks will be overwritten because it is there.
+        none_failed_since(&self.disk, draft.failed_before)?;
         let sealed = self.sealed_path(&record.file_id);
         self.disk.rename(&draft.path, &sealed)
     }

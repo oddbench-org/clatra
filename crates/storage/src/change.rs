@@ -9,7 +9,7 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use crate::{
-    disk::Disk,
+    disk::{Disk, none_failed_since},
     journal::{Draft, Error, Journal, Loaded, Record},
     store::{BlockFile, Store},
 };
@@ -204,6 +204,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         if stored > signed.len {
             return Err(Error::ExtraBlocks);
         }
+        let failed_before = self.store.disk().failed_flushes();
         let draft = match via {
             Via::Journal => Some(self.journal.begin()?),
             Via::Storage => None,
@@ -219,6 +220,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
             end: signed.len,
             written: signed.len,
             has_added: false,
+            failed_before,
         })
     }
 
@@ -262,7 +264,10 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     pub(crate) fn replace(&self, place: &Place<'_>, entry: &[u8]) -> Result<(), Error> {
         self.check(place)?;
         let Place { dir_id, name, .. } = place;
-        let Err(e) = self.store.put_entry(dir_id, name, entry) else {
+        let failed_before = self.store.disk().failed_flushes();
+        let stored = self.store.put_entry(dir_id, name, entry);
+        let stored = stored.and_then(|()| none_failed_since(self.store.disk(), failed_before));
+        let Err(e) = stored else {
             return Ok(());
         };
         match self.current(dir_id, name) {
@@ -385,6 +390,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
             let name = name.clone();
             return Ok(Outcome::Lost { dir_id, name, path });
         }
+        let failed_before = self.store.disk().failed_flushes();
         self.store.create_blocks(&blocks)?;
         for block in &loaded.blocks {
             let sealed = self.journal.read_block(&journal, block)?;
@@ -393,6 +399,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         // Also flushes the blocks.
         self.store.cut_blocks(&blocks, loaded.record.blocks_len)?;
         self.store.put_entry(&dir_id, name, &loaded.record.entry)?;
+        none_failed_since(self.store.disk(), failed_before)?;
         self.journal.remove(file_id);
         let name = name.clone();
         Ok(Outcome::Applied { dir_id, name })
@@ -419,6 +426,8 @@ pub struct Update<'a, D: Disk, L: Disk> {
     written: u64,
     /// Blocks were added to the storage and are not signed yet.
     has_added: bool,
+    /// [`Disk::failed_flushes`] before that.
+    failed_before: usize,
 }
 
 impl<D: Disk, L: Disk> Update<'_, D, L> {
@@ -471,6 +480,7 @@ impl<D: Disk, L: Disk> Update<'_, D, L> {
         let Some(draft) = self.draft.take() else {
             if self.has_added {
                 store.sync_blocks(&self.blocks)?;
+                none_failed_since(store.disk(), self.failed_before)?;
             }
             self.changes.replace(&self.place, entry)?;
             self.has_added = false;
@@ -733,6 +743,48 @@ mod tests {
             assert!(!done || entry == b"third");
             assert_eq!(&content(c)[..expected.len()], expected);
         });
+    }
+
+    /// Something else on the drive is flushed at any moment, that fails, and
+    /// nobody tells whoever writes a file.
+    #[test]
+    fn failed_flush_elsewhere_makes_no_false_report() {
+        type Act = fn(&Test<'_>) -> Result<(), Error>;
+        let acts: [(Act, &[u8]); 3] = [
+            (
+                |c| write(c, (Some(CUT), NEW), Via::Storage, &[b"dddd", b"e"], 2, 13),
+                b"aaaabbbbdddde",
+            ),
+            (
+                |c| write(c, (Some(CUT), NEW), Via::Journal, &[b"AAAA", b"B"], 0, 5),
+                b"AAAAB",
+            ),
+            (|c| c.put(&at(&name(1), Some(CUT)), NEW), b"aaaabbbb"),
+        ];
+        for (n, (act, new)) in acts.into_iter().enumerate() {
+            for step in 0..=LIMIT {
+                assert!(step < LIMIT, "the action never ends");
+                let mut is_over = false;
+                for seed in 0..40 {
+                    let disk = prepared_full();
+                    disk.fail_after(step, Fault::Elsewhere);
+                    let done = act(&changes(&disk)).is_ok();
+                    is_over = disk.resume();
+                    disk.restart(seed);
+                    let c = changes(&disk);
+                    c.recover().unwrap();
+                    let (header, content) = (entry(&c, 1).unwrap(), content(&c));
+                    let at = format!("act {n}, step {step}, seed {seed}, done {done}");
+                    if done {
+                        assert_eq!((&*header, &*content), (NEW, new), "{at}");
+                    }
+                    assert!(done || !is_over, "{at}");
+                }
+                if is_over {
+                    break;
+                }
+            }
+        }
     }
 
     #[test]

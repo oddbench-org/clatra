@@ -23,8 +23,13 @@ pub enum Fault {
     PowerLoss,
     /// Only this operation fails, as when the disk is full. A failed
     /// [`Disk::sync`] loses the data written before it, as on Linux: flushing
-    /// again reports success although the data never reaches the disk.
+    /// again reports success although the data never reaches the disk. That
+    /// goes for every file of the device: the system may have handed any of
+    /// it to the drive by itself.
     Once,
+    /// This operation works, but just before it a flush of something else on
+    /// the device fails, and only [`Disk::failed_flushes`] tells.
+    Elsewhere,
     /// As [`Fault::Once`], but every later change fails too until
     /// [`TestDisk::resume`]. Reading works.
     ReadOnly,
@@ -219,7 +224,7 @@ impl TestDisk {
         let failures = state.failed_flushes.load(Ordering::Relaxed);
         if failures != state.seen_failures {
             state.seen_failures = failures;
-            state.nodes.iter_mut().for_each(Node::drop_pushed);
+            state.nodes.iter_mut().for_each(Node::drop_writes);
         }
         state
     }
@@ -254,6 +259,11 @@ impl TestDisk {
             return Ok((state, false));
         }
         state.fault = (fault == Fault::ReadOnly).then_some((0, fault));
+        if fault == Fault::Elsewhere {
+            state.failed_flushes.fetch_add(1, Ordering::Relaxed);
+            drop(state);
+            return Ok((self.powered()?, false));
+        }
         if fault == Fault::PowerLoss {
             state.is_off.store(true, Ordering::Relaxed);
         }
@@ -301,9 +311,7 @@ impl TestDisk {
         let (mut state, is_broken) = self.changing()?;
         let index = find(&state, path)?;
         if is_broken {
-            // Nobody knows what became of the rest of the device either.
             state.failed_flushes.fetch_add(1, Ordering::Relaxed);
-            state.nodes[index].drop_writes();
         } else {
             state.nodes.iter_mut().for_each(Node::flush_pushed);
             state.nodes[index].flush();
@@ -495,26 +503,13 @@ impl Node {
     }
 
     /// After a failed flush: written data is lost although it can still be
-    /// read, as on Linux.
+    /// read, as on Linux. Names have to be pushed again.
     fn drop_writes(&mut self) {
-        if let Node::File {
-            pending, pushed, ..
-        } = self
-        {
-            pending.retain(|change| matches!(change, Change::SetLen(_)));
-            *pushed = 0;
-        }
-    }
-
-    /// The same for what was only pushed. Names have to be pushed again.
-    fn drop_pushed(&mut self) {
         match self {
             Node::File {
                 pending, pushed, ..
             } => {
-                let rest = pending.split_off(*pushed);
                 pending.retain(|change| matches!(change, Change::SetLen(_)));
-                pending.extend(rest);
                 *pushed = 0;
             }
             Node::Dir { pushed, .. } => *pushed = 0,
@@ -787,13 +782,23 @@ mod tests {
     fn flush_beside_can_only_do_harm() {
         let [flushed, pushed, _] = left(|disk| disk.beside().sync_dir("").unwrap());
         assert!(flushed == 64 && pushed < 64, "{pushed}");
-        let [flushed, pushed, _] = left(|disk| {
+        let left_after = left(|disk| {
             let other = disk.beside();
             other.fail_after(0, Fault::Once);
             other.sync_dir("").unwrap_err();
-            disk.sync("flushed").unwrap();
+            disk.sync("pushed").unwrap();
+            disk.sync("written").unwrap();
         });
-        assert_eq!((flushed, pushed), (64, 0));
+        assert_eq!(left_after, [64, 0, 0]);
+        let left_after = left(|disk| {
+            let other = disk.beside();
+            let before = disk.failed_flushes();
+            other.fail_after(0, Fault::Elsewhere);
+            other.sync_dir("").unwrap();
+            assert_eq!(disk.failed_flushes(), before + 1);
+            disk.sync("written").unwrap();
+        });
+        assert_eq!(left_after, [64, 0, 0]);
         // What is pushed after that is safe with the next flush.
         let [_, pushed, _] = left(|disk| {
             let other = disk.beside();
