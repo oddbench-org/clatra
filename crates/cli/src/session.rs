@@ -584,6 +584,10 @@ fn describe(config: &Config, notice: &Notice) -> String {
         Notice::Recovered { outcome, .. } => {
             format!("an interrupted change: {}", outcome_text(outcome))
         }
+        Notice::Finished(count) => format!(
+            "an import was interrupted; {count} of its last files and directories were stored \
+             now. Run the same import again to have the rest"
+        ),
         Notice::Kept(outcome) => format!("waits for a decision: {}", outcome_text(outcome)),
         Notice::Reused { name, .. } => format!(
             "warning: '{}' is older than an entry seen under this name before. \

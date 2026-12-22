@@ -36,6 +36,17 @@ impl World {
         }
     }
 
+    /// On two disks where groups can be used.
+    pub fn with_push() -> World {
+        let disk = TestDisk::with_push();
+        let local = disk.beside();
+        World {
+            disk,
+            local,
+            ..World::new()
+        }
+    }
+
     /// On a disk that takes names in another case for the same name.
     pub fn ignoring_case() -> World {
         World {

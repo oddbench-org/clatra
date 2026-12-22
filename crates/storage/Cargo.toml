@@ -17,3 +17,8 @@ data-encoding = "2.11.1"
 getrandom = "0.4.4"
 sha2 = "0.11.0"
 
+# A flush that does not wait for the drive, the type of a file system, and a
+# rename that replaces nothing: the standard library has none of them.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"] }
+

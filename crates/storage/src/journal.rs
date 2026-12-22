@@ -127,8 +127,8 @@ pub(crate) struct Draft {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Journal<L> {
-    disk: L,
-    dir: String,
+    pub disk: L,
+    pub dir: String,
 }
 
 impl<L: Disk> Journal<L> {
@@ -140,7 +140,7 @@ impl<L: Disk> Journal<L> {
         format!("{}/{}{SEALED_EXT}", self.dir, HEXLOWER.encode(file_id))
     }
 
-    fn random_path(&self, ext: &str) -> io::Result<String> {
+    pub fn random_path(&self, ext: &str) -> io::Result<String> {
         let mut random = [0; 16];
         getrandom::fill(&mut random).map_err(io::Error::other)?;
         Ok(format!("{}/{}{ext}", self.dir, HEXLOWER.encode(&random)))

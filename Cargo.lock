@@ -376,6 +376,7 @@ version = "0.1.0"
 dependencies = [
  "data-encoding",
  "getrandom 0.4.4",
+ "rustix",
  "sha2 0.11.0",
 ]
 

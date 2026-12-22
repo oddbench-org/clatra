@@ -59,6 +59,9 @@ pub enum Notice {
     },
     /// What became of a change that was interrupted.
     Recovered { file_id: [u8; 16], outcome: Outcome },
+    /// So many of the new entries that were being stored together were still
+    /// stored, see [`crate::Group`]. There can be more that were not.
+    Finished(usize),
     /// Data of an interrupted change that waits for a decision.
     Kept(Outcome),
     /// The entry `name` in `dir` is older than one seen under this name before,
@@ -460,6 +463,14 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             let outcomes = outcomes.into_iter();
             let notice = |(file_id, outcome)| Notice::Recovered { file_id, outcome };
             self.notices.extend(outcomes.map(notice));
+            // Nobody was told that these are stored, so an error stops no
+            // other change. Their versions are used up, so they are known
+            // when they are seen: nothing has to be remembered here.
+            match self.changes.recover_groups() {
+                Ok(0) => {}
+                Ok(count) => self.notices.push(Notice::Finished(count)),
+                Err(e) => self.notices.push(Notice::NotRecovered(e.into())),
+            }
             self.is_unfinished = false;
             self.state.save()?;
         }

@@ -52,6 +52,14 @@ impl BlockFile {
     }
 }
 
+/// When the names of what is made are flushed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Names {
+    Now,
+    /// By the caller, for many at once: those in every folder on the way.
+    Later,
+}
+
 /// A storage in the layout of format version 1.
 #[derive(Clone, Debug)]
 pub struct Store<D> {
@@ -129,7 +137,11 @@ impl<D: Disk> Store<D> {
     /// Makes the folder for the entries of a directory. Do this before its
     /// header is stored.
     pub fn create_directory(&self, dir_id: &[u8; 16]) -> io::Result<()> {
-        self.make_dirs(&layout::directory_path(dir_id))
+        self.create_directory_with(dir_id, Names::Now)
+    }
+
+    pub(crate) fn create_directory_with(&self, dir_id: &[u8; 16], names: Names) -> io::Result<()> {
+        self.make_dirs_with(&layout::directory_path(dir_id), names)
     }
 
     /// Removes the folder of a directory whose header is gone. Fails if there
@@ -180,10 +192,14 @@ impl<D: Disk> Store<D> {
 
     /// Makes an empty file for blocks unless there is one.
     pub fn create_blocks(&self, file: &BlockFile) -> io::Result<()> {
+        self.create_blocks_with(file, Names::Now)
+    }
+
+    pub(crate) fn create_blocks_with(&self, file: &BlockFile, names: Names) -> io::Result<()> {
         let path = file.path();
-        self.make_dirs(parent(&path))?;
+        self.make_dirs_with(parent(&path), names)?;
         ignore(self.disk.create(&path, b""), ErrorKind::AlreadyExists)?;
-        self.sync_parent(&path)
+        ignore_missing(self.flush_dir(parent(&path), names))
     }
 
     /// Length of the stored blocks in bytes.
@@ -209,6 +225,15 @@ impl<D: Disk> Store<D> {
     /// may have dropped them, and flushing once more would not report it.
     pub fn sync_blocks(&self, file: &BlockFile) -> io::Result<()> {
         self.disk.sync(&file.path())
+    }
+
+    pub(crate) fn push_blocks(&self, file: &BlockFile) -> io::Result<()> {
+        self.disk.push(&file.path())
+    }
+
+    /// Makes sure of everything that was pushed.
+    pub(crate) fn sync_pushed(&self) -> io::Result<()> {
+        self.disk.sync_dir("")
     }
 
     /// Cuts everything after the first `len` bytes; never makes a file longer.
@@ -376,13 +401,24 @@ impl<D: Disk> Store<D> {
     /// Flushes also the directories that exist: whoever made them may have
     /// been interrupted before that.
     fn make_dirs(&self, path: &str) -> io::Result<()> {
+        self.make_dirs_with(path, Names::Now)
+    }
+
+    fn make_dirs_with(&self, path: &str, names: Names) -> io::Result<()> {
         let ends = path.match_indices('/').map(|(i, _)| i);
         for end in ends.chain([path.len()]) {
             let dir = &path[..end];
             ignore(self.disk.create_dir(dir), ErrorKind::AlreadyExists)?;
-            self.disk.sync_dir(parent(dir))?;
+            self.flush_dir(parent(dir), names)?;
         }
         Ok(())
+    }
+
+    fn flush_dir(&self, dir: &str, names: Names) -> io::Result<()> {
+        match names {
+            Names::Now => self.disk.sync_dir(dir),
+            Names::Later => Ok(()),
+        }
     }
 
     fn listing<T: Ord>(

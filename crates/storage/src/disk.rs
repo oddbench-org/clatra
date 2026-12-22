@@ -3,7 +3,8 @@
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,11 +58,42 @@ pub trait Disk {
     fn set_len(&self, path: &str, len: u64) -> io::Result<()>;
     /// Replaces the target atomically.
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
+    /// The same, but `AlreadyExists` if there is anything under the new name.
+    /// Where the system or the file system has no such rename, what appears
+    /// after a look at the name and before the rename is replaced.
+    fn rename_new(&self, from: &str, to: &str) -> io::Result<()>;
     fn remove_file(&self, path: &str) -> io::Result<()>;
     /// Only an empty directory.
     fn remove_dir(&self, path: &str) -> io::Result<()>;
     fn sync(&self, path: &str) -> io::Result<()>;
     fn sync_dir(&self, path: &str) -> io::Result<()>;
+
+    /// Hands the content of a file over to the drive without waiting until it
+    /// is safe there. The next [`Disk::sync`] or [`Disk::sync_dir`] of
+    /// anything on this disk makes sure of it; until then a power loss leaves
+    /// any part of it. Where [`Disk::can_push`] is false, the same as
+    /// [`Disk::sync`].
+    fn push(&self, path: &str) -> io::Result<()> {
+        self.sync(path)
+    }
+    /// The same for the names in a directory.
+    fn push_dir(&self, path: &str) -> io::Result<()> {
+        self.sync_dir(path)
+    }
+    /// Whether pushing many files and flushing once saves anything here, and
+    /// is known to be safe.
+    fn can_push(&self) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    /// How many full flushes have failed so far, through this or any other
+    /// disk of the same drive. Such a failure can take with it what was only
+    /// pushed, and the next flush does not tell. So whoever pushes asks
+    /// before and after: the one that failed may have been told to somebody
+    /// else, or to nobody. A disk that can push has to count.
+    fn failed_flushes(&self) -> usize {
+        0
+    }
 
     /// Locks a file made for this, against other programs and this one;
     /// `WouldBlock` if it is locked already. The end of the program frees it,
@@ -97,6 +129,9 @@ impl<D: Disk + ?Sized> Disk for &D {
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         (**self).rename(from, to)
     }
+    fn rename_new(&self, from: &str, to: &str) -> io::Result<()> {
+        (**self).rename_new(from, to)
+    }
     fn remove_file(&self, path: &str) -> io::Result<()> {
         (**self).remove_file(path)
     }
@@ -108,6 +143,18 @@ impl<D: Disk + ?Sized> Disk for &D {
     }
     fn sync_dir(&self, path: &str) -> io::Result<()> {
         (**self).sync_dir(path)
+    }
+    fn push(&self, path: &str) -> io::Result<()> {
+        (**self).push(path)
+    }
+    fn push_dir(&self, path: &str) -> io::Result<()> {
+        (**self).push_dir(path)
+    }
+    fn can_push(&self) -> io::Result<bool> {
+        (**self).can_push()
+    }
+    fn failed_flushes(&self) -> usize {
+        (**self).failed_flushes()
     }
     fn lock(&self, path: &str) -> io::Result<Lock> {
         (**self).lock(path)
@@ -178,6 +225,71 @@ impl RealDisk {
     fn writer(&self, path: &str) -> io::Result<File> {
         self.open(path, OpenOptions::new().write(true))
     }
+
+    /// `fsync`, which on these systems leaves the data in the cache of the
+    /// drive. `F_FULLFSYNC`, which is what `sync_all` does, empties that
+    /// cache, and so makes sure of everything on the device that was given
+    /// to `fsync` before: see `man 2 fcntl`.
+    #[cfg(target_vendor = "apple")]
+    fn hand_over(&self, file: &File) -> io::Result<()> {
+        match self.is_flushed_with_root(file)? {
+            true => Ok(rustix::io::retry_on_intr(|| rustix::fs::fsync(file))?),
+            false => flush(file),
+        }
+    }
+
+    /// Whether a full flush of the root makes sure of this file too. That is
+    /// documented for few file systems and only for one device.
+    #[cfg(target_vendor = "apple")]
+    fn is_flushed_with_root(&self, file: &File) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let is_here = file.metadata()?.dev() == fs::metadata(&self.root)?.dev();
+        Ok(is_here && is_apfs(file)?)
+    }
+
+    /// `renamed` is what an exclusive rename has said.
+    fn or_look_first(&self, renamed: io::Result<()>, from: &str, to: &str) -> io::Result<()> {
+        match renamed {
+            Err(e) if e.kind() == ErrorKind::Unsupported => {}
+            renamed => return renamed,
+        }
+        match fs::symlink_metadata(self.resolve(to)?) {
+            Err(e) if e.kind() == ErrorKind::NotFound => self.rename(from, to),
+            Err(e) => Err(e),
+            Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+        }
+    }
+}
+
+/// Of this program. Which drive it was is not worth knowing: then nothing
+/// that waits for a flush is trusted.
+static FAILED_FLUSHES: AtomicUsize = AtomicUsize::new(0);
+
+/// Every full flush goes through here.
+fn flush(file: &File) -> io::Result<()> {
+    file.sync_all().inspect_err(|_| {
+        FAILED_FLUSHES.fetch_add(1, Ordering::SeqCst);
+    })
+}
+
+/// `Unsupported` on exFAT and FAT32, among others.
+#[cfg(target_vendor = "apple")]
+fn rename_exclusively(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+}
+
+/// The standard library has none.
+#[cfg(not(target_vendor = "apple"))]
+fn rename_exclusively(_: &Path, _: &Path) -> io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+#[cfg(target_vendor = "apple")]
+fn is_apfs(file: &File) -> io::Result<bool> {
+    let name = rustix::fs::fstatfs(file)?.f_fstypename;
+    let name = name.iter().map(|c| c.cast_unsigned());
+    Ok(name.take_while(|c| *c != 0).eq(*b"apfs"))
 }
 
 impl Disk for RealDisk {
@@ -245,9 +357,14 @@ impl Disk for RealDisk {
             // `sync_dir` can do nothing there. Flushing the file also flushes
             // the journal of the file system with the new name. A folder
             // cannot be opened for that.
-            OpenOptions::new().write(true).open(to)?.sync_all()?;
+            flush(&OpenOptions::new().write(true).open(to)?)?;
         }
         Ok(())
+    }
+
+    fn rename_new(&self, from: &str, to: &str) -> io::Result<()> {
+        let renamed = rename_exclusively(&self.resolve(from)?, &self.resolve(to)?);
+        self.or_look_first(renamed, from, to)
     }
 
     fn remove_file(&self, path: &str) -> io::Result<()> {
@@ -260,7 +377,7 @@ impl Disk for RealDisk {
 
     fn sync(&self, path: &str) -> io::Result<()> {
         // Windows flushes only a file opened for writing.
-        self.writer(path)?.sync_all()
+        flush(&self.writer(path)?)
     }
 
     fn sync_dir(&self, path: &str) -> io::Result<()> {
@@ -268,9 +385,28 @@ impl Disk for RealDisk {
         // Windows cannot flush a directory, see `rename`. A new or removed name
         // may be lost there, but not out of order.
         if cfg!(unix) {
-            File::open(full)?.sync_all()?;
+            flush(&File::open(full)?)?;
         }
         Ok(())
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn push(&self, path: &str) -> io::Result<()> {
+        self.hand_over(&self.reader(path)?)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn push_dir(&self, path: &str) -> io::Result<()> {
+        self.hand_over(&File::open(self.resolve(path)?)?)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn can_push(&self) -> io::Result<bool> {
+        is_apfs(&File::open(&self.root)?)
+    }
+
+    fn failed_flushes(&self) -> usize {
+        FAILED_FLUSHES.load(Ordering::SeqCst)
     }
 
     fn lock(&self, path: &str) -> io::Result<Lock> {
@@ -326,7 +462,21 @@ mod tests {
         assert_eq!(root, expected.map(|(n, k)| (n.to_string(), k)));
         assert_eq!(kind(disk.list("x")), ErrorKind::NotFound);
         assert_eq!(kind(disk.rename("g", "a")), ErrorKind::IsADirectory);
-        disk.create("a/h", b"").unwrap();
+        disk.create("a/h", b"12").unwrap();
+        assert_eq!(
+            kind(disk.rename_new("a/h", "g")),
+            ErrorKind::AlreadyExists,
+            "nothing is replaced"
+        );
+        assert_eq!(kind(disk.rename_new("a/h", "a")), ErrorKind::AlreadyExists);
+        assert_eq!(kind(disk.rename_new("a/i", "h")), ErrorKind::NotFound);
+        disk.rename_new("a/h", "h").unwrap();
+        assert_eq!(disk.read("h", 9).unwrap(), b"12");
+        disk.push("h").unwrap();
+        disk.push_dir("").unwrap();
+        assert_eq!(kind(disk.push("a/h")), ErrorKind::NotFound);
+        assert_eq!(kind(disk.push_dir("x")), ErrorKind::NotFound);
+        disk.rename("h", "a/h").unwrap();
         assert_eq!(kind(disk.remove_dir("a")), ErrorKind::DirectoryNotEmpty);
         disk.remove_file("a/h").unwrap();
         assert_eq!(kind(disk.lock("x/l")), ErrorKind::NotFound);
@@ -350,6 +500,82 @@ mod tests {
         let dir = TempDir::new();
         check(&RealDisk::new(dir.path()));
         check(&TestDisk::new());
+        check(&TestDisk::with_push());
+    }
+
+    #[test]
+    fn without_an_exclusive_rename_nothing_that_is_there_is_replaced() {
+        let dir = TempDir::new();
+        let disk = RealDisk::new(dir.path());
+        disk.create_dir("folder").unwrap();
+        for name in ["new", "taken"] {
+            disk.create(name, name.as_bytes()).unwrap();
+        }
+        let unsupported = || Err(ErrorKind::Unsupported.into());
+        for to in ["taken", "folder"] {
+            let renamed = disk.or_look_first(unsupported(), "new", to);
+            assert_eq!(kind(renamed), ErrorKind::AlreadyExists);
+        }
+        assert_eq!(disk.read("taken", 9).unwrap(), b"taken");
+        // Any other answer is the answer.
+        let denied = Err(ErrorKind::PermissionDenied.into());
+        let renamed = disk.or_look_first(denied, "new", "free");
+        assert_eq!(kind(renamed), ErrorKind::PermissionDenied);
+        disk.or_look_first(Ok(()), "new", "free").unwrap();
+        assert_eq!(disk.read("new", 9).unwrap(), b"new");
+        disk.or_look_first(unsupported(), "new", "free").unwrap();
+        assert_eq!(disk.read("free", 9).unwrap(), b"new");
+        assert_eq!(kind(disk.read("new", 9)), ErrorKind::NotFound);
+        // What exFAT and FAT32 answer.
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(
+            io::Error::from(rustix::io::Errno::NOTSUP).kind(),
+            ErrorKind::Unsupported
+        );
+    }
+
+    /// `/dev/null` cannot be flushed. The count goes for all disks: they can
+    /// lie on one drive.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn failed_flushes_are_counted() {
+        let dir = TempDir::new();
+        let (disk, devices) = (RealDisk::new(dir.path()), RealDisk::new("/dev"));
+        let before = disk.failed_flushes();
+        disk.create("f", b"1").unwrap();
+        disk.sync("f").unwrap();
+        disk.sync_dir("").unwrap();
+        disk.push("f").unwrap();
+        // There is nothing to flush here.
+        disk.sync("missing").unwrap_err();
+        disk.push_dir("missing").unwrap_err();
+        assert_eq!(disk.failed_flushes(), before);
+        devices.sync_dir("null").unwrap_err();
+        assert_eq!(disk.failed_flushes(), before + 1);
+        devices.push_dir("null").unwrap_err();
+        assert_eq!(disk.failed_flushes(), before + 2);
+    }
+
+    /// Every Mac has this second volume of APFS, and `/dev` is a file system
+    /// of its own.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_file_on_apfs_and_on_the_volume_of_the_root_is_pushed() {
+        let dir = TempDir::new();
+        fs::write(dir.path().join("f"), b"1").unwrap();
+        let file = File::open(dir.path().join("f")).unwrap();
+        let is_flushed = |root: &Path, file: &File| {
+            let disk = RealDisk::new(root);
+            disk.is_flushed_with_root(file).unwrap()
+        };
+        assert!(is_flushed(dir.path(), &file));
+        let volume = Path::new("/System/Volumes/Preboot");
+        assert!(is_flushed(volume, &File::open(volume).unwrap()));
+        assert!(!is_flushed(volume, &file), "another volume");
+        let devices = Path::new("/dev");
+        assert!(!is_flushed(devices, &File::open(devices).unwrap()));
+        assert!(RealDisk::new(dir.path()).can_push().unwrap());
+        assert!(!RealDisk::new(devices).can_push().unwrap());
     }
 
     #[cfg(unix)]

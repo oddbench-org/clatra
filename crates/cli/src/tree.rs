@@ -1,13 +1,16 @@
 //! Whole directory trees into and out of the storage.
 
 use std::{
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
+    io::{Read, Seek},
     path::{Path, PathBuf},
 };
 
 use clap::Args;
 use clatra_core::entry::EntryMeta;
-use clatra_vfs::{Dir, Error, Item, Why};
+use clatra_vfs::{Dir, Error, Group, Item, MOST_GROUPED, Why};
+use zeroize::Zeroizing;
 
 use crate::{
     commands::{
@@ -54,10 +57,17 @@ pub struct Export {
 
 pub fn import(storage: &mut Open, args: &Import) -> Result<(), Failure> {
     let dir = storage.find_dir(&args.to)?;
-    let mut failed = 0;
     // Saved once at the end, before anything is reported as done.
     storage.hold_saves();
-    let imported = import_dir(storage, &args.from, &dir, &mut failed);
+    let mut import = Importing {
+        can_group: storage.can_group()?,
+        storage,
+        group: Group::default(),
+        failed: BTreeSet::new(),
+    };
+    let imported = import.dir(&args.from, &dir);
+    import.store_group();
+    let failed = import.failed.len();
     storage.save()?;
     imported?;
     match failed {
@@ -66,51 +76,142 @@ pub fn import(storage: &mut Open, args: &Import) -> Result<(), Failure> {
     }
 }
 
-fn import_dir(storage: &mut Open, from: &Path, dir: &Dir, failed: &mut u32) -> Result<(), Failure> {
-    let mut entries: Vec<_> = fs::read_dir(from)?.collect::<Result<_, _>>()?;
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let path = entry.path();
-        let Ok(name) = entry.file_name().into_string() else {
-            eprintln!("! {}: the name is not Unicode", shown(&path));
-            *failed += 1;
-            continue;
-        };
-        let result = import_one(storage, &path, dir, &name, failed);
-        if let Err(e) = result {
-            eprintln!("! {}: {e}", shown(&path));
-            *failed += 1;
-        }
-    }
-    Ok(())
+const DIRECTORY_FAILED: &str = "its directory was not imported";
+
+struct Importing<'a> {
+    storage: &'a mut Open,
+    can_group: bool,
+    /// New files and directories that are not stored yet, by where they come
+    /// from. Everything that is stored by itself comes after them.
+    group: Group<PathBuf>,
+    /// Told already. What is in such a directory is not looked at.
+    failed: BTreeSet<PathBuf>,
 }
 
-fn import_one(
-    storage: &mut Open,
-    path: &Path,
-    dir: &Dir,
-    name: &str,
-    failed: &mut u32,
-) -> Result<(), Failure> {
-    not_reserved(name)?;
-    // Links are not followed: they could lead anywhere.
-    let meta = fs::symlink_metadata(path)?;
-    let mtime = meta.modified().ok().map(ms_of);
-    let mtime = mtime.unwrap_or_else(now);
-    if meta.is_dir() {
-        let item = match storage.get(dir, name) {
-            Ok(item) => item,
-            Err(Error::NotFound) => storage.create_dir(dir, name, mtime)?,
-            Err(e) => return Err(e.into()),
+impl Importing<'_> {
+    fn dir(&mut self, from: &Path, dir: &Dir) -> Result<(), Failure> {
+        let mut entries: Vec<_> = fs::read_dir(from)?.collect::<Result<_, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            // It was in a group, and only now is it known that it is not
+            // stored.
+            if self.failed.contains(from) {
+                break;
+            }
+            let path = entry.path();
+            let result = match entry.file_name().into_string() {
+                Ok(name) => self.one(&path, dir, &name),
+                Err(_) => Err(Failure::new("the name is not Unicode")),
+            };
+            if let Err(e) = result {
+                self.fail(path, &e);
+            }
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, path: PathBuf, why: &dyn std::fmt::Display) {
+        eprintln!("! {}: {why}", shown(&path));
+        self.failed.insert(path);
+    }
+
+    fn one(&mut self, path: &Path, dir: &Dir, name: &str) -> Result<(), Failure> {
+        not_reserved(name)?;
+        // Links are not followed: they could lead anywhere.
+        let meta = fs::symlink_metadata(path)?;
+        let mtime = meta.modified().ok().map(ms_of);
+        let mtime = mtime.unwrap_or_else(now);
+        if meta.is_dir() {
+            let inner = self.make_dir(path, dir, name, mtime)?;
+            return self.dir(path, &inner);
+        }
+        if meta.is_file() {
+            let (mut file, mtime) = open_regular(path, false)?;
+            if self.group_file(path, dir, name, &mut file, mtime)? {
+                return Ok(());
+            }
+            return put_file(self.storage, dir, name, &mut file, mtime);
+        }
+        Err(Failure::new("not a file or a directory; left out"))
+    }
+
+    fn make_dir(&mut self, path: &Path, dir: &Dir, name: &str, mtime: i64) -> Result<Dir, Failure> {
+        if self.can_group {
+            let (group, path) = (&mut self.group, path.to_path_buf());
+            if let Some(inner) = self.storage.add_dir(group, dir, name, mtime, path)? {
+                self.store_full_group();
+                return Ok(inner);
+            }
+        }
+        let mut item = self.storage.get(dir, name);
+        if self.can_group && matches!(item, Err(Error::NotFound)) {
+            // It is in the group, or only the trace of a move is there.
+            self.store_group_before(path)?;
+            item = self.storage.get(dir, name);
+        }
+        let item = match item {
+            Err(Error::NotFound) => self.storage.create_dir(dir, name, mtime)?,
+            item => item?,
         };
-        let inner = storage.enter(dir, &item)?;
-        return import_dir(storage, path, &inner, failed);
+        Ok(self.storage.enter(dir, &item)?)
     }
-    if meta.is_file() {
-        let (mut file, mtime) = open_regular(path, false)?;
-        return put_file(storage, dir, name, &mut file, mtime);
+
+    /// `false` if the file has to be stored by itself: it is large, or not
+    /// new, or groups are not possible here. The group is stored then.
+    fn group_file(
+        &mut self,
+        path: &Path,
+        dir: &Dir,
+        name: &str,
+        file: &mut File,
+        mtime: i64,
+    ) -> Result<bool, Failure> {
+        if !self.can_group {
+            return Ok(false);
+        }
+        let len = file.metadata()?.len();
+        if len <= MOST_GROUPED {
+            // One byte more tells a file that grows from one that ends there.
+            let room = usize::try_from(len).expect("a few MiB") + 1;
+            let mut content = Zeroizing::new(Vec::with_capacity(room));
+            file.take(room as u64).read_to_end(&mut content)?;
+            let (group, path) = (&mut self.group, path.to_path_buf());
+            if content.len() < room
+                && (self.storage).add_file(group, dir, name, &content, mtime, path)?
+            {
+                self.store_full_group();
+                return Ok(true);
+            }
+            file.rewind()?;
+        }
+        self.store_group_before(path)?;
+        Ok(false)
     }
-    Err(Failure::new("not a file or a directory; left out"))
+
+    /// Before an entry is stored by itself. The directory it goes to can be
+    /// in the group.
+    fn store_group_before(&mut self, path: &Path) -> Result<(), Failure> {
+        self.store_group();
+        match path.parent().is_some_and(|dir| self.failed.contains(dir)) {
+            true => Err(Failure::new(DIRECTORY_FAILED)),
+            false => Ok(()),
+        }
+    }
+
+    fn store_full_group(&mut self) {
+        if self.group.is_full() {
+            self.store_group();
+        }
+    }
+
+    fn store_group(&mut self) {
+        let group = std::mem::take(&mut self.group);
+        for failed in self.storage.store_group(group) {
+            for path in failed.entries {
+                self.fail(path, &failed.error);
+            }
+        }
+    }
 }
 
 /// What to make locally, in order: a directory before what is in it.

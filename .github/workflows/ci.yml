@@ -18,6 +18,15 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+  # New files are flushed and named by other code there. No test asks the key
+  # store of the system, except for one that is ignored.
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
   msrv:
     runs-on: ubuntu-latest
     steps:
@@ -36,7 +45,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [test, msrv, deny]
+    needs: [test, macos, msrv, deny]
     runs-on: ubuntu-latest
     steps:
       - name: All checks passed

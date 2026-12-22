@@ -224,7 +224,10 @@ enum Command {
         /// Path inside the storage.
         path: Option<String>,
     },
-    /// Copies a local directory tree into the storage.
+    /// Copies a local directory tree into the storage. If it is interrupted,
+    /// run it again: it replaces what is there already. New small files are
+    /// stored in groups, so an interruption can lose the last group and leave
+    /// parts of it, which `check` finds.
     Import(tree::Import),
     /// Copies a directory tree of the storage to a new local directory.
     Export(tree::Export),

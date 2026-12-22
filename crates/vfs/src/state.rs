@@ -287,8 +287,14 @@ impl<L: Disk> State<L> {
     /// Call for every signed entry before its header is stored: after a crash
     /// its version will not be used for something else.
     pub fn reserve(&mut self, entry: &EntryFile) -> Result<(), Error> {
-        self.memory.reserve(entry);
+        self.reserve_soon(entry);
         self.save()
+    }
+
+    /// The same for many entries: call [`State::save`] after the last one and
+    /// before any header is stored.
+    pub fn reserve_soon(&mut self, entry: &EntryFile) {
+        self.memory.reserve(entry);
     }
 }
 
