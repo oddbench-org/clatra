@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +58,8 @@ pub trait Disk {
     /// Replaces the target atomically.
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
     /// The same, but `AlreadyExists` if there is anything under the new name.
+    /// Where the system or the file system has no such rename, what appears
+    /// after a look at the name and before the rename is replaced.
     fn rename_new(&self, from: &str, to: &str) -> io::Result<()>;
     fn remove_file(&self, path: &str) -> io::Result<()>;
     /// Only an empty directory.
@@ -214,17 +216,49 @@ impl RealDisk {
     /// `fsync`, which on these systems leaves the data in the cache of the
     /// drive. `F_FULLFSYNC`, which is what `sync_all` does, empties that
     /// cache, and so makes sure of everything on the device that was given
-    /// to `fsync` before: see `man 2 fcntl`. That is documented for few file
-    /// systems and only for one device, so anything else is flushed fully.
+    /// to `fsync` before: see `man 2 fcntl`.
     #[cfg(target_vendor = "apple")]
     fn hand_over(&self, file: &File) -> io::Result<()> {
+        match self.is_flushed_with_root(file)? {
+            true => Ok(rustix::io::retry_on_intr(|| rustix::fs::fsync(file))?),
+            false => file.sync_all(),
+        }
+    }
+
+    /// Whether a full flush of the root makes sure of this file too. That is
+    /// documented for few file systems and only for one device.
+    #[cfg(target_vendor = "apple")]
+    fn is_flushed_with_root(&self, file: &File) -> io::Result<bool> {
         use std::os::unix::fs::MetadataExt;
         let is_here = file.metadata()?.dev() == fs::metadata(&self.root)?.dev();
-        if !is_here || !is_apfs(file)? {
-            return file.sync_all();
-        }
-        Ok(rustix::io::retry_on_intr(|| rustix::fs::fsync(file))?)
+        Ok(is_here && is_apfs(file)?)
     }
+
+    /// `renamed` is what an exclusive rename has said.
+    fn or_look_first(&self, renamed: io::Result<()>, from: &str, to: &str) -> io::Result<()> {
+        match renamed {
+            Err(e) if e.kind() == ErrorKind::Unsupported => {}
+            renamed => return renamed,
+        }
+        match fs::symlink_metadata(self.resolve(to)?) {
+            Err(e) if e.kind() == ErrorKind::NotFound => self.rename(from, to),
+            Err(e) => Err(e),
+            Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+        }
+    }
+}
+
+/// `Unsupported` on exFAT and FAT32, among others.
+#[cfg(target_vendor = "apple")]
+fn rename_exclusively(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+}
+
+/// The standard library has none.
+#[cfg(not(target_vendor = "apple"))]
+fn rename_exclusively(_: &Path, _: &Path) -> io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
 }
 
 #[cfg(target_vendor = "apple")]
@@ -304,21 +338,9 @@ impl Disk for RealDisk {
         Ok(())
     }
 
-    #[cfg(target_vendor = "apple")]
     fn rename_new(&self, from: &str, to: &str) -> io::Result<()> {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        let (from, to) = (self.resolve(from)?, self.resolve(to)?);
-        Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
-    }
-
-    /// Something that appears between the look and the rename is replaced.
-    #[cfg(not(target_vendor = "apple"))]
-    fn rename_new(&self, from: &str, to: &str) -> io::Result<()> {
-        match fs::symlink_metadata(self.resolve(to)?) {
-            Err(e) if e.kind() == ErrorKind::NotFound => self.rename(from, to),
-            Err(e) => Err(e),
-            Ok(_) => Err(ErrorKind::AlreadyExists.into()),
-        }
+        let renamed = rename_exclusively(&self.resolve(from)?, &self.resolve(to)?);
+        self.or_look_first(renamed, from, to)
     }
 
     fn remove_file(&self, path: &str) -> io::Result<()> {
@@ -451,6 +473,59 @@ mod tests {
         check(&RealDisk::new(dir.path()));
         check(&TestDisk::new());
         check(&TestDisk::with_push());
+    }
+
+    #[test]
+    fn without_an_exclusive_rename_nothing_that_is_there_is_replaced() {
+        let dir = TempDir::new();
+        let disk = RealDisk::new(dir.path());
+        disk.create_dir("folder").unwrap();
+        for name in ["new", "taken"] {
+            disk.create(name, name.as_bytes()).unwrap();
+        }
+        let unsupported = || Err(ErrorKind::Unsupported.into());
+        for to in ["taken", "folder"] {
+            let renamed = disk.or_look_first(unsupported(), "new", to);
+            assert_eq!(kind(renamed), ErrorKind::AlreadyExists);
+        }
+        assert_eq!(disk.read("taken", 9).unwrap(), b"taken");
+        // Any other answer is the answer.
+        let denied = Err(ErrorKind::PermissionDenied.into());
+        let renamed = disk.or_look_first(denied, "new", "free");
+        assert_eq!(kind(renamed), ErrorKind::PermissionDenied);
+        disk.or_look_first(Ok(()), "new", "free").unwrap();
+        assert_eq!(disk.read("new", 9).unwrap(), b"new");
+        disk.or_look_first(unsupported(), "new", "free").unwrap();
+        assert_eq!(disk.read("free", 9).unwrap(), b"new");
+        assert_eq!(kind(disk.read("new", 9)), ErrorKind::NotFound);
+        // What exFAT and FAT32 answer.
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(
+            io::Error::from(rustix::io::Errno::NOTSUP).kind(),
+            ErrorKind::Unsupported
+        );
+    }
+
+    /// Every Mac has this second volume of APFS, and `/dev` is a file system
+    /// of its own.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_file_on_apfs_and_on_the_volume_of_the_root_is_pushed() {
+        let dir = TempDir::new();
+        fs::write(dir.path().join("f"), b"1").unwrap();
+        let file = File::open(dir.path().join("f")).unwrap();
+        let is_flushed = |root: &Path, file: &File| {
+            let disk = RealDisk::new(root);
+            disk.is_flushed_with_root(file).unwrap()
+        };
+        assert!(is_flushed(dir.path(), &file));
+        let volume = Path::new("/System/Volumes/Preboot");
+        assert!(is_flushed(volume, &File::open(volume).unwrap()));
+        assert!(!is_flushed(volume, &file), "another volume");
+        let devices = Path::new("/dev");
+        assert!(!is_flushed(devices, &File::open(devices).unwrap()));
+        assert!(RealDisk::new(dir.path()).can_push().unwrap());
+        assert!(!RealDisk::new(devices).can_push().unwrap());
     }
 
     #[cfg(unix)]

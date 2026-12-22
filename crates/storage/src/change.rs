@@ -259,7 +259,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         self.replace(place, entry)
     }
 
-    fn replace(&self, place: &Place<'_>, entry: &[u8]) -> Result<(), Error> {
+    pub(crate) fn replace(&self, place: &Place<'_>, entry: &[u8]) -> Result<(), Error> {
         self.check(place)?;
         let Place { dir_id, name, .. } = place;
         let Err(e) = self.store.put_entry(dir_id, name, entry) else {

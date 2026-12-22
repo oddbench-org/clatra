@@ -55,7 +55,7 @@ The password is asked every time, at the terminal, or read with `--password-file
 | `create` | Makes a new storage with a password and, unless you decline, a recovery key |
 | `status [--full]` | Shows the id of the storage, its version, its members and a fork that waits. With `--full` it reads every directory and counts what is under old keys or left in a branch |
 | `ls`, `cat`, `put`, `mkdir`, `rm`, `mv` | Work on single files and directories |
-| `import`, `export` | Copy a directory tree in or out |
+| `import`, `export` | Copy a directory tree in or out. After an interrupted `import`, run it again: it replaces what is there already |
 | `check`, `repair` | Look for what is damaged or left behind, and tidy it up. `repair` deletes only with consent, kind by kind |
 | `alarm show PATH`, `alarm cat PATH`, `alarm accept PATH --id ID` | Look at a file that contradicts what this device has seen, read it, and accept it, without deleting anything |
 | `state reset` | Puts aside what this device knows about a storage, when that is damaged or lost. An older state of the storage is not noticed afterwards, so it asks first |

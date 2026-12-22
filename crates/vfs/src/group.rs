@@ -219,12 +219,13 @@ fn not_stored<T>(entries: Vec<T>, error: Error) -> Option<NotStored<T>> {
 mod tests {
     use std::collections::HashMap;
 
+    use clatra_core::header::verify_header;
     use clatra_storage::testing::Fault;
     use sha2::{Digest, Sha256};
 
     use super::*;
     use crate::{
-        Kind, Notice,
+        Kind, Notice, Problem,
         testing::{Test, World},
     };
 
@@ -309,7 +310,13 @@ mod tests {
         let mut dirs = vec![(String::new(), s.root())];
         while let Some((path, dir)) = dirs.pop() {
             let listing = s.list(&dir).unwrap();
-            assert!(listing.problems.is_empty(), "{:?}", listing.problems);
+            // A header that an interrupted import has not given its name.
+            let is_left = |p: &Problem| p.disk_name.ends_with(".tmp");
+            assert!(
+                listing.problems.iter().all(is_left),
+                "{:?}",
+                listing.problems
+            );
             for item in listing.items {
                 assert!(!item.is_reused, "{path}{}", item.name);
                 let mut path = format!("{path}{}", item.name);
@@ -334,11 +341,17 @@ mod tests {
 
     impl Shown {
         fn look(&mut self, world: &World, at: &str) {
-            for (_, content) in world.disk.files() {
+            for (path, content) in world.disk.files() {
                 let Ok(entry) = EntryFile::decode(&content) else {
                     continue;
                 };
                 let header = &entry.header;
+                // A temporary file can be torn after a power loss.
+                let key = world.identity().signing.verifying_key();
+                if verify_header(header, &world.id(), &entry.signature, &key).is_err() {
+                    assert!(path.ends_with(".tmp"), "{at}: {path} is torn");
+                    continue;
+                }
                 let place = (header.parent_dir_id, header.enc_name_hash, header.version);
                 let hash = Sha256::digest(&content).into();
                 let before = *self.0.entry(place).or_insert(hash);
@@ -383,7 +396,7 @@ mod tests {
     /// imports other content.
     fn interrupt(is_local: bool, is_power_loss: bool) {
         for seed in 0..if is_power_loss { SEEDS } else { 1 } {
-            let mut settled = clatra_storage::Settled::default();
+            let mut finished = 0;
             for step in 0..LIMIT {
                 let at = format!("local {is_local}, seed {seed}, step {step}");
                 let world = World::with_push();
@@ -407,10 +420,7 @@ mod tests {
                 let mut s = world.open();
                 for notice in s.take_notices() {
                     match notice {
-                        Notice::Settled(found) => {
-                            settled.named += found.named;
-                            settled.removed += found.removed;
-                        }
+                        Notice::Finished(count) => finished += count,
                         // The state itself was being written, as with any
                         // other change.
                         Notice::StateWasCut if is_local => {}
@@ -424,12 +434,12 @@ mod tests {
                     assert!(now.is_some() || !reported.contains(&path.to_string()));
                 }
                 for finding in s.check(true).unwrap().findings {
-                    // The list was not flushed yet when the power went. That
-                    // is before anything signed is written.
-                    let is_known =
-                        matches!(finding.kind, Kind::OrphanBlocks | Kind::LeftoverFolder);
-                    let is_early = is_power_loss && shown.0.is_empty();
-                    assert!(is_early && is_known, "{at}: {finding:?}");
+                    // At most what the last group had not given a name.
+                    let is_known = matches!(
+                        finding.kind,
+                        Kind::OrphanBlocks | Kind::LeftoverFolder | Kind::Tmp
+                    );
+                    assert!(is_known && found.len() < TREE.len(), "{at}: {finding:?}");
                 }
                 let again = import(&mut s, &tree(" again"));
                 assert_eq!(again.len(), TREE.len(), "{at}");
@@ -438,15 +448,58 @@ mod tests {
                 drop(s);
                 assert!(world.open().take_notices().is_empty(), "{at}");
                 if is_over {
-                    assert!(step > 10, "{at}");
+                    assert!(step > 6, "{at}");
                     break;
                 }
                 assert!(step + 1 < LIMIT, "it never ends");
             }
-            // After a power loss on the local disk the list either says that
-            // names are given, and then they are, or it does not.
-            assert!(settled.removed > 0 && (settled.named > 0 || is_local));
+            assert!(finished > 0 || is_local, "never anything to finish");
         }
+    }
+
+    /// Nobody was told that the rest of an import is stored, so what cannot
+    /// be finished is told once and stops nothing else.
+    #[test]
+    fn failed_recovery_does_not_stop_other_changes() {
+        let mut failed = 0;
+        for step in 0..LIMIT {
+            let world = World::with_push();
+            let mut s = world.create();
+            // Somewhere among the names.
+            world.disk.fail_after(step, Fault::PowerLoss);
+            let is_over = import(&mut s, &tree("")).len() == TREE.len();
+            drop(s);
+            world.disk.resume();
+            if is_over {
+                assert!(failed > 0);
+                return;
+            }
+            let lists = |world: &World| {
+                let files = world.local.files().into_iter();
+                files.filter(|(path, _)| path.ends_with(".clg")).count()
+            };
+            if lists(&world) == 0 {
+                continue;
+            }
+            for inner in 0..LIMIT {
+                world.local.fail_after(inner, Fault::Once);
+                let opened = world.try_open();
+                let was_all = world.local.resume();
+                let Ok(mut s) = opened else { continue };
+                let notices = s.take_notices();
+                let is_told = |n: &Notice| matches!(n, Notice::NotRecovered(_));
+                if notices.iter().any(is_told) && lists(&world) > 0 {
+                    failed += 1;
+                    let root = s.root();
+                    s.create_dir(&root, &format!("new {inner}"), 1).unwrap();
+                    assert!(s.take_notices().is_empty());
+                }
+                if was_all || lists(&world) == 0 {
+                    break;
+                }
+            }
+        }
+        panic!("it never ends");
     }
 
     #[test]

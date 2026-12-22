@@ -20,8 +20,7 @@ use crate::{
 const MAGIC: &[u8; 16] = b"clatra-journal-1";
 const BLOCK: u8 = 1;
 const END: u8 = 2;
-/// Removed by [`Journal::sealed`] if one is left.
-pub(crate) const DRAFT_EXT: &str = ".new";
+const DRAFT_EXT: &str = ".new";
 const SEALED_EXT: &str = ".clj";
 const LOST_EXT: &str = ".lost";
 /// Blocks of the largest file, 1 TiB.
