@@ -4,7 +4,7 @@
 use std::io;
 
 use clap::Subcommand;
-use clatra_core::{entry::EntryMeta, memory::Alarm};
+use clatra_core::{entry::EntryMeta, memory::Cause};
 use clatra_vfs::{Dir, Problem, Refused, Why};
 
 use crate::{
@@ -78,11 +78,11 @@ fn describe(storage: &Open, path: &str, refused: &Refused) {
     };
     eprintln!("{}", escape(path));
     eprintln!("  signed by  {by}{you}");
-    let seen = match refused.seen_version {
-        Some(seen) => format!("this device saw version {seen} last"),
-        None => "this device has not seen this file, but something newer under its name".into(),
+    let at_place = match refused.version_at_place {
+        0 => "this device has seen nothing under this name".to_owned(),
+        seen => format!("the highest this device has seen under this name is {seen}"),
     };
-    eprintln!("  version    {} is there; {seen}", item.version());
+    eprintln!("  version    {} is there; {at_place}", item.version());
     let (EntryMeta::File { mtime_ms, .. }
     | EntryMeta::Directory { mtime_ms, .. }
     | EntryMeta::Symlink { mtime_ms, .. }) = item.meta;
@@ -94,39 +94,68 @@ fn describe(storage: &Open, path: &str, refused: &Refused) {
         EntryMeta::Directory { .. } => eprintln!("  kind       a directory"),
         EntryMeta::Symlink { target, .. } => eprintln!("  link to    {}", escape(target)),
     }
-    eprintln!("{}", meaning(refused.alarm));
+    eprintln!("{}", meaning(refused.cause));
 }
 
-fn meaning(alarm: Alarm) -> &'static str {
-    match alarm {
-        Alarm::Conflict => {
-            "It has the same number as the version this device saw, and is another one. Most \
-             often that is an ordinary conflict: the file was changed on two devices before \
-             they synced, and the folder kept one of the two. It can also be somebody who can \
-             write to the folder putting something in its place; what was signed by a member \
-             stays signed by a member either way. The version this device saw is no longer in \
-             the folder, unless your sync client kept it as a conflict copy."
-        }
-        Alarm::Rollback => {
-            "It is older than what this device has seen. That is what an old copy put back \
-             looks like: by a sync client that restored it, by a device that was offline for \
-             long, or by somebody who can write to the folder and wants an old state back. \
-             The newer version is no longer in the folder."
-        }
-        Alarm::Leftover | Alarm::Reused => {
-            "It is an older entry of a file that was seen elsewhere since, and the newer one \
-             is gone."
-        }
+/// Each cause in its own words: what looks like two devices writing at once
+/// must not be said of an old file put back.
+fn meaning(cause: Cause) -> String {
+    match cause {
+        Cause::SameVersion => "It is the file this device knows, with the same version number \
+             and another content. Most often that is an ordinary conflict: the file was \
+             changed on two devices before they synced, and the folder kept one of the two. \
+             It can also be somebody who can write to the folder putting back another version \
+             that a member once signed under this number. The version this device saw is no \
+             longer in the folder, unless your sync client kept it as a conflict copy."
+            .into(),
+        Cause::OtherFile { at_place } => format!(
+            "POSSIBLE ROLLBACK. It is another file than the one this device knows under this \
+             name, and its version is not above {at_place}, the highest seen here. A file \
+             that was under this name before the current one, put back by a sync client or \
+             by somebody who can write to the folder, looks exactly like this. It is an \
+             ordinary conflict only if another device made a new file under this name \
+             without having seen the current one. The file this device knows is no longer \
+             in the folder. Accept it only if you know which device wrote it, and when."
+        ),
+        Cause::Older { seen } => format!(
+            "ROLLBACK. It is version {seen} that this device saw of this file, and what is \
+             there is older. That is what an old copy put back looks like: by a sync client \
+             that restored it, by a device that was offline for long, or by somebody who can \
+             write to the folder and wants an old state back. The newer version is no longer \
+             in the folder."
+        ),
+        Cause::Gone { seen } => format!(
+            "ROLLBACK. This device saw this file deleted or replaced at version {seen}, and \
+             what is there is no newer: something that was removed is back."
+        ),
+        Cause::Leftover | Cause::Reused => "It is an older entry of a file that was seen \
+             elsewhere since, and the newer one is gone."
+            .into(),
+        Cause::FarAhead { latest } => format!(
+            "Its version is further above {latest}, the highest known, than any program of \
+             the storage goes in one step. Taking it would use up the versions of the file. \
+             It cannot be accepted."
+        ),
+        Cause::DirectoryTaken => "It is a directory whose content already belongs to another \
+             entry this device knows: taking it would give one directory two places. It \
+             cannot be accepted."
+            .into(),
     }
 }
 
 pub fn show(storage: &mut Open, path: &str) -> Result<(), Failure> {
     let (_, _, refused) = find(storage, path)?;
     describe(storage, path, &refused);
-    eprintln!(
-        "To read it: `clatra alarm cat PATH`. To use it from now on: `clatra alarm accept \
-         PATH`, which deletes nothing. To delete it instead, for every device: `clatra repair`."
-    );
+    match refused.cause.can_be_accepted() {
+        true => eprintln!(
+            "To read it: `clatra alarm cat PATH`. To use it from now on: `clatra alarm accept \
+             PATH`, which deletes nothing. To delete it instead, for every device: `clatra \
+             repair`."
+        ),
+        false => eprintln!(
+            "Ask the member who signed it. To delete it, for every device: `clatra repair`."
+        ),
+    }
     Ok(())
 }
 
@@ -138,6 +167,9 @@ pub fn cat(storage: &mut Open, path: &str) -> Result<(), Failure> {
 pub fn accept(storage: &mut Open, path: &str, consent: Consent) -> Result<(), Failure> {
     let (dir, problem, refused) = find(storage, path)?;
     describe(storage, path, &refused);
+    if !refused.cause.can_be_accepted() {
+        return Err(Failure::alarm("nothing was accepted: this cannot be").about(path));
+    }
     eprintln!(
         "Accepting makes this device use the version that is there, as the other devices \
          that have it do. Nothing is deleted. If it is not what you expect there, do not \

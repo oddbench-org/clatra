@@ -39,6 +39,57 @@ pub enum Alarm {
     Reused,
 }
 
+/// The rule an entry broke, and what the device remembers about it. Several
+/// of them are one [`Alarm`] to a program and differ much to a human: what
+/// looks like two devices writing at once must not be said of an old file
+/// put back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// The file was deleted or replaced here at version `seen`, and this
+    /// entry is no newer.
+    Gone { seen: u64 },
+    /// An older entry of the file at its place; `seen` is the version known.
+    Older { seen: u64 },
+    /// See [`Alarm::Leftover`].
+    Leftover,
+    /// The version this device saw of this file, with another content of the
+    /// header: two writers started from the same version.
+    SameVersion,
+    /// More than the largest plausible step above `latest`, the highest
+    /// version known of the file or at its place.
+    FarAhead { latest: u64 },
+    /// A directory whose content belongs to another entry this device knows.
+    DirectoryTaken,
+    /// Another file than the one this device knows under the name, with a
+    /// version that is not above `at_place`, the highest seen there. A file
+    /// from before the current one, put back, looks like this.
+    OtherFile { at_place: u64 },
+    /// See [`Alarm::Reused`].
+    Reused,
+}
+
+impl Cause {
+    pub fn alarm(self) -> Alarm {
+        match self {
+            Cause::Gone { .. } | Cause::Older { .. } => Alarm::Rollback,
+            Cause::Leftover => Alarm::Leftover,
+            Cause::SameVersion
+            | Cause::FarAhead { .. }
+            | Cause::DirectoryTaken
+            | Cause::OtherFile { .. } => Alarm::Conflict,
+            Cause::Reused => Alarm::Reused,
+        }
+    }
+
+    /// Whether a human may take the entry after looking at it. Not what no
+    /// program of the storage writes: a version far ahead would use up the
+    /// versions of the file, and a second entry of a directory would give it
+    /// two places in the tree.
+    pub fn can_be_accepted(self) -> bool {
+        !matches!(self, Cause::FarAhead { .. } | Cause::DirectoryTaken)
+    }
+}
+
 /// Directory id and hash of the encrypted name.
 type Place = ([u8; 16], [u8; 32]);
 
@@ -91,40 +142,47 @@ impl EntryMemory {
 
     /// What [`EntryMemory::observe`] would return, without remembering.
     pub fn check(&self, entry: &EntryFile, meta: &EntryMeta) -> Result<(), Alarm> {
+        self.explain(entry, meta).map_err(|cause| cause.alarm())
+    }
+
+    /// As [`EntryMemory::check`], with the rule that was broken and what the
+    /// device remembers, to tell a human.
+    pub fn explain(&self, entry: &EntryFile, meta: &EntryMeta) -> Result<(), Cause> {
         let id = entry.header.file_id;
         let record = Record::of(entry, meta);
+        let at_place = self.version_at(&record.place.0, &record.place.1);
         if let Some(known) = self.records.get(&id) {
-            if known.superseded && record.version <= known.version {
-                return Err(Alarm::Rollback);
+            let seen = known.version;
+            if known.superseded && record.version <= seen {
+                return Err(Cause::Gone { seen });
             }
-            if record.version < known.version {
+            if record.version < seen {
                 return Err(if record.place == known.place {
-                    Alarm::Rollback
+                    Cause::Older { seen }
                 } else {
-                    Alarm::Leftover
+                    Cause::Leftover
                 });
             }
-            if record.version == known.version && record.hash != known.hash {
-                return Err(Alarm::Conflict);
+            if record.version == seen && record.hash != known.hash {
+                return Err(Cause::SameVersion);
             }
         }
         let known = self.records.get(&id);
-        let at_place = self.version_at(&record.place.0, &record.place.1);
         let latest = known.map_or(at_place, |k| k.version.max(at_place));
         if record.version.saturating_sub(latest) > MAX_STEP {
-            return Err(Alarm::Conflict);
+            return Err(Cause::FarAhead { latest });
         }
         let owner = record.dir_id.and_then(|dir| self.directories.get(&dir));
         if owner.is_some_and(|owner| *owner != id) {
-            return Err(Alarm::Conflict);
+            return Err(Cause::DirectoryTaken);
         }
         // Otherwise somebody could put back a file from before the current one
         // was saved under this name, if this device has never seen it.
         let occupant = self.places.get(&record.place);
         if occupant != Some(&id) && record.version <= at_place {
             return Err(match occupant {
-                Some(_) => Alarm::Conflict,
-                None => Alarm::Reused,
+                Some(_) => Cause::OtherFile { at_place },
+                None => Cause::Reused,
             });
         }
         Ok(())
@@ -178,12 +236,6 @@ impl EntryMemory {
     pub fn place_of(&self, file_id: &[u8; 16]) -> Option<([u8; 16], [u8; 32])> {
         let record = self.records.get(file_id).filter(|r| !r.superseded);
         record.map(|r| r.place)
-    }
-
-    /// The version of the entry of a file that this device saw last, if it
-    /// has seen one.
-    pub fn version_of(&self, file_id: &[u8; 16]) -> Option<u64> {
-        self.records.get(file_id).map(|record| record.version)
     }
 
     /// Whether the header file with this hash is the entry in effect, as far as

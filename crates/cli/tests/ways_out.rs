@@ -321,15 +321,14 @@ fn file_changed_on_two_devices_is_looked_at_and_accepted() {
         shown.contains(&format!("signed by  {me} (your own keys")),
         "{shown}"
     );
-    assert!(
-        shown.contains("version    2 is there; this device saw version 2 last"),
-        "{shown}"
-    );
+    let version = "version    2 is there; the highest this device has seen under this name is 2";
+    assert!(shown.contains(version), "{shown}");
     assert!(shown.contains("size       23 bytes"), "{shown}");
     assert!(
         shown.contains("an ordinary conflict") && shown.contains("can also be"),
         "{shown}"
     );
+    assert!(!shown.contains("ROLLBACK"), "{shown}");
     let there = ok(place.run("alice", &["alarm", "cat", "notes.txt"]));
     assert_eq!(there, "from the laptop, longer");
     let (rc, _) = refused(place.run("alice", &["alarm", "show", "other.txt"]));
@@ -364,13 +363,14 @@ fn old_version_put_back_is_told_apart_and_can_be_deleted_knowingly() {
 
     let shown = said(place.run("alice", &["alarm", "show", "notes.txt"]));
     assert!(
-        shown.contains("version    1 is there; this device saw version 2 last"),
+        shown.contains("version    1 is there; the highest"),
         "{shown}"
     );
     assert!(
-        shown.contains("older than what this device has seen"),
+        shown.contains("ROLLBACK. It is version 2 that this device saw"),
         "{shown}"
     );
+    assert!(!shown.contains("ordinary conflict"), "{shown}");
     assert_eq!(
         ok(place.run("alice", &["alarm", "cat", "notes.txt"])),
         "old"
@@ -382,4 +382,35 @@ fn old_version_put_back_is_told_apart_and_can_be_deleted_knowingly() {
         "{gone}"
     );
     assert_eq!(code(&place.run("alice", &["cat", "notes.txt"])), 5);
+}
+
+/// A device that never saw the file makes one under its name, and the
+/// folder keeps that. From the files alone this is what the file from
+/// before, put back, looks like: it is not called an ordinary conflict.
+#[test]
+fn another_file_under_the_name_is_shown_as_a_possible_rollback() {
+    let place = Place::new();
+    copy_dir(&place.path("storage"), &place.path("laptop"));
+    ok(place.run_in("laptop", "alice laptop", "alice", &["ls"]));
+    place.put("alice", "notes.txt", b"first");
+    place.put("alice", "notes.txt", b"second");
+    let from = place.path("content");
+    fs::write(&from, b"made elsewhere").unwrap();
+    let put = ["put", "notes.txt", from.to_str().unwrap()];
+    ok(place.run_in("laptop", "alice laptop", "alice", &put));
+    fs::remove_dir_all(place.path("storage")).unwrap();
+    copy_dir(&place.path("laptop"), &place.path("storage"));
+
+    let shown = said(place.run("alice", &["alarm", "show", "notes.txt"]));
+    assert!(shown.contains("POSSIBLE ROLLBACK"), "{shown}");
+    assert!(
+        shown.contains("is not above 2, the highest seen here"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Most often"), "{shown}");
+    let version = "version    1 is there; the highest this device has seen under this name is 2";
+    assert!(shown.contains(version), "{shown}");
+    // The human may still know better.
+    said(place.run("alice", &["alarm", "accept", "notes.txt", "--yes"]));
+    assert_eq!(place.cat("alice", "notes.txt"), b"made elsewhere");
 }

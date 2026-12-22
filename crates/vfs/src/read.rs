@@ -9,7 +9,7 @@ use clatra_core::{
     },
     file::File,
     header::verify_header,
-    memory::Alarm,
+    memory::{Alarm, Cause},
     names::{encrypt_name, shorten},
     types::FormatError,
 };
@@ -69,9 +69,11 @@ impl Item {
 pub struct Refused {
     /// As it is in the storage. Its content can be read like any other.
     pub item: Item,
-    pub alarm: Alarm,
-    /// The version of this file that the device saw last, if any.
-    pub seen_version: Option<u64>,
+    /// The rule it breaks. Say it as it is: the causes differ in what
+    /// accepting means.
+    pub cause: Cause,
+    /// The highest version this device has seen under this name, 0 if none.
+    pub version_at_place: u64,
 }
 
 /// Something in a directory that is not shown as an entry.
@@ -340,12 +342,17 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         let (entry, name, meta, hash) = found;
         let memory = self.state.memory();
-        let alarm = match memory.check(&entry, &meta) {
-            Err(Alarm::Leftover) => self.judge_leftover(dir, &problem.disk_name)?,
-            Err(alarm) => Some(alarm),
+        let cause = match memory.explain(&entry, &meta) {
+            // Only a trace of a move, if the newer entry is there.
+            Err(Cause::Leftover) => {
+                let judged = self.judge_leftover(dir, &problem.disk_name)?;
+                judged.map(|_| Cause::Leftover)
+            }
+            Err(cause) => Some(cause),
             Ok(()) => None,
         };
-        let seen_version = memory.version_of(&entry.header.file_id);
+        let header = &entry.header;
+        let version_at_place = memory.version_at(&header.parent_dir_id, &header.enc_name_hash);
         Ok(Refused {
             item: Item {
                 name,
@@ -355,17 +362,25 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 entry,
                 hash,
             },
-            alarm: alarm.ok_or(Error::NotFound)?,
-            seen_version,
+            cause: cause.ok_or(Error::NotFound)?,
+            version_at_place,
         })
     }
 
     /// Uses an entry that was refused with [`Why::Alarm`], after a human has
-    /// decided so. `Changed` if it is no longer the one that was shown.
+    /// decided so on what [`Storage::refused`] says. `Changed` if it is no
+    /// longer the one that was shown: the hash of the header file is compared,
+    /// and the header signs the content. The alarm again if
+    /// [`Cause::can_be_accepted`] says no.
     pub fn accept(&mut self, dir: &Dir, problem: &Problem) -> Result<(), Error> {
         let found = self.find(dir, &problem.disk_name)?.ok_or(Error::NotFound)?;
         if problem.hash != Some(found.3) {
             return Err(clatra_storage::Error::Changed.into());
+        }
+        if let Err(cause) = self.state.memory().explain(&found.0, &found.2)
+            && !cause.can_be_accepted()
+        {
+            return Err(Error::Alarm(cause.alarm()));
         }
         let signer = found.0.header.signer;
         if self.config.members.iter().all(|m| m.id() != signer) {
@@ -598,6 +613,70 @@ mod tests {
             ref why => panic!("{why:?}"),
         };
         listing.problems.iter().map(alarm).collect()
+    }
+
+    /// The cause of the only alarm in the root, and whether it was accepted.
+    fn judged(s: &mut crate::testing::Test<'_>) -> (Cause, u64, Result<(), Error>) {
+        let root = s.root();
+        let listing = s.list(&root).unwrap();
+        assert_eq!(alarms(&listing), [Alarm::Conflict]);
+        let problem = &listing.problems[0];
+        let refused = s.refused(&root, problem).unwrap();
+        let accepted = s.accept(&root, problem);
+        (refused.cause, refused.version_at_place, accepted)
+    }
+
+    #[test]
+    fn causes_of_a_conflict_are_told_apart() {
+        // The file this device knows, with the version it saw and another
+        // content: two writers at once.
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        put_dir_at(&s, &root, "a", [1; 16], 3);
+        s.list(&root).unwrap();
+        // Sealed again, so the header differs.
+        put_dir_at(&s, &root, "a", [1; 16], 3);
+        let (cause, at_place, accepted) = judged(&mut s);
+        assert_eq!((cause, at_place), (Cause::SameVersion, 3));
+        accepted.unwrap();
+        assert_eq!(names(&s.list(&root).unwrap()), ["a"]);
+
+        // Another file under the name, no newer than what was seen there: it
+        // can be the one from before, put back.
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        put_dir_at(&s, &root, "a", [1; 16], 5);
+        s.list(&root).unwrap();
+        put_dir_at(&s, &root, "a", [2; 16], 4);
+        let (cause, at_place, accepted) = judged(&mut s);
+        assert_eq!((cause, at_place), (Cause::OtherFile { at_place: 5 }, 5));
+        accepted.unwrap();
+
+        // A version nobody gets to by writing.
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        put_dir_at(&s, &root, "a", [1; 16], 5);
+        s.list(&root).unwrap();
+        put_dir_at(&s, &root, "a", [1; 16], (1 << 32) + 6);
+        let (cause, at_place, accepted) = judged(&mut s);
+        assert_eq!((cause, at_place), (Cause::FarAhead { latest: 5 }, 5));
+        assert!(matches!(accepted, Err(Error::Alarm(Alarm::Conflict))));
+        assert_eq!(alarms(&s.list(&root).unwrap()), [Alarm::Conflict]);
+
+        // A second entry for a directory that has one.
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        put_dir_at(&s, &root, "a", [1; 16], 1);
+        s.list(&root).unwrap();
+        put_dir_with_id(&s, &root, "z", [1; 16]);
+        let (cause, at_place, accepted) = judged(&mut s);
+        assert_eq!((cause, at_place), (Cause::DirectoryTaken, 0));
+        assert!(matches!(accepted, Err(Error::Alarm(Alarm::Conflict))));
+        assert_eq!(names(&s.list(&root).unwrap()), ["a"]);
     }
 
     #[test]
