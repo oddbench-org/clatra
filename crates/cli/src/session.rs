@@ -202,8 +202,10 @@ impl Opening {
                 // Read once: a password on a descriptor is gone after that.
                 Err(clatra_vfs::Error::WrongKey) if after_left => {
                     let (disk, local) = (RealDisk::new(&self.storage), RealDisk::new(state));
-                    let opened = Storage::open_after_left(disk, local, id, &key)?;
+                    let mut opened = Storage::open_after_left(disk, local, id, &key)?;
                     place::bind(state, &self.storage, id)?;
+                    let notices = opened.take_notices();
+                    report_notices(opened.config(), notices);
                     return Ok(Opened::AfterLeft(opened));
                 }
                 opened => {
@@ -504,10 +506,15 @@ pub fn storage_ids(path: &Path) -> Result<BTreeSet<[u8; 16]>, Failure> {
 }
 
 /// Tells the human what happened since the last time and what waits.
-pub fn report(storage: &mut Open) {
-    for notice in storage.take_notices() {
-        eprintln!("{}", describe(storage.config(), &notice));
+pub fn report_notices(config: &Config, notices: Vec<Notice>) {
+    for notice in notices {
+        eprintln!("{}", describe(config, &notice));
     }
+}
+
+pub fn report(storage: &mut Open) {
+    let notices = storage.take_notices();
+    report_notices(storage.config(), notices);
     if storage.fork().is_some() {
         eprintln!(
             "warning: two members changed the access at the same time; a human has to choose \

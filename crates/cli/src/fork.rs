@@ -25,7 +25,7 @@ use crate::{
     failure::{Failure, NOT_FOUND},
     names::escape,
     secret::{Consent, NewSource},
-    session::{Open, Opening, member, parse_signer},
+    session::{Open, Opening, member, parse_signer, report, report_notices},
 };
 
 /// For a member whose password is only in the branch that is left, as
@@ -105,6 +105,21 @@ impl NewWays {
     /// What a run is told that could not store them.
     fn not_stored(&self, error: Error) -> Failure {
         let was_shown = self.recovery.is_some() && self.interactive;
+        if matches!(error, Error::WrongKey) {
+            // Not a wrong password: the one refusal of setting them.
+            let failure = Failure::new(
+                "a password was set for you in this branch meanwhile, on another device: it is \
+                 the one to use, and it was not replaced. The password you typed now was not \
+                 stored",
+            );
+            return match was_shown {
+                true => failure.with(
+                    "THE RECOVERY KEY JUST SHOWN IS VOID: it was not put in place, so do not \
+                     keep it",
+                ),
+                false => failure,
+            };
+        }
         void(error, was_shown, false).with(
             "The branch is taken, but your new password is NOT stored, and nothing but your \
              keys opens the storage for you there. Run the same `clatra fork choose` again, \
@@ -128,9 +143,12 @@ impl NewWays {
     }
 }
 
+/// Never over ways in that another device has set meanwhile.
 fn set_ways(storage: &mut Open, ways: &NewWays) -> Result<(), Failure> {
     let suite = Suite::from_id(storage.config().suite_id)?;
-    let set = storage.replace_slots(|me| ways.slots(suite, me));
+    let set = storage.set_first_ways(|me| ways.slots(suite, me));
+    // What came up while the human was typing.
+    report(storage);
     set.map_err(|e| ways.not_stored(e))?;
     ways.stored()
 }
@@ -139,7 +157,7 @@ fn set_ways(storage: &mut Open, ways: &NewWays) -> Result<(), Failure> {
 /// password has left this member: the password of the branch that was left
 /// opened the storage, for this and nothing else.
 pub fn finish(
-    storage: crate::session::OpenAfterLeft,
+    mut storage: crate::session::OpenAfterLeft,
     open: &Opening,
     own: &OwnAccess,
 ) -> Result<(), Failure> {
@@ -149,8 +167,10 @@ pub fn finish(
          there."
     );
     let ways = new_ways(open, own)?;
-    let suite = Suite::from_id(storage.suite_id())?;
+    let suite = Suite::from_id(storage.config().suite_id)?;
     let set = storage.set_ways(|me| ways.slots(suite, me));
+    let notices = storage.take_notices();
+    report_notices(storage.config(), notices);
     set.map_err(|e| ways.not_stored(e))?;
     ways.stored()
 }

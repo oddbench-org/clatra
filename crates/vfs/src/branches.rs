@@ -562,7 +562,7 @@ mod tests {
     use clatra_storage::testing::TestDisk;
 
     use crate::{
-        Key,
+        Key, Notice,
         state::State,
         testing::{Person, Test, World, put_config},
     };
@@ -745,10 +745,10 @@ mod tests {
         // not with another password.
         assert!(refused(after_left(&Key::Recovery(&recovery))));
         assert!(refused(after_left(&password("another"))));
-        let b = after_left(&password("of the left one")).unwrap();
-        let slots =
-            |me: &SlotPayload| Ok(vec![seal_password_slot(suite, "new", None, params(2), me)?]);
-        let b = b.set_ways(slots).unwrap();
+        let mut b = after_left(&password("of the left one")).unwrap();
+        b.set_ways(|me| Ok(vec![seal_password_slot(suite, "new", None, params(2), me)?]))
+            .unwrap();
+        let b = b.into_storage().unwrap();
         assert_eq!(b.own_id(), bob.id());
         drop(b);
         // He has a way in now, so the branch that was left gives none.
@@ -756,6 +756,114 @@ mod tests {
         assert!(wrong(open(&password("of the left one"))));
         assert!(wrong(open(&Key::Recovery(&recovery))));
         open(&password("new")).unwrap();
+    }
+
+    /// A human types a new password for minutes. A password set on another
+    /// device meanwhile is not replaced, neither on the way in with the void
+    /// one nor right after choosing; and what happened meanwhile is told.
+    #[test]
+    fn new_ways_do_not_replace_what_another_device_has_set_meanwhile() {
+        use clatra_core::{
+            config::{add_member, replace_slots},
+            slots::{Argon2Params, seal_password_slot},
+        };
+        for after_left in [true, false] {
+            let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+            let mut a = world.create();
+            let mut b = bob.join(&world, &mut a);
+            let base = a.config().clone();
+            let suite = Suite::from_id(base.suite_id).unwrap();
+            let params = |salt| Argon2Params {
+                m_kib: Argon2Params::MIN_M_KIB,
+                t: Argon2Params::MIN_T,
+                p: 1,
+                salt: [salt; 16],
+            };
+            let slot = seal_password_slot(suite, "of the left one", None, params(1), &b.me);
+            let by_b = replace_slots(&base, &b.me, vec![slot.unwrap()]).unwrap();
+            let (by_a, root) = rotate(&base, &a.me, &[]).unwrap();
+            put_config(&world, &by_b);
+            b.refresh().unwrap();
+            put_config(&world, &by_a);
+            b.refresh().unwrap();
+            b.choose_branch(branch_of(&b, &by_a)).unwrap();
+            let me = |identity: &Identity| SlotPayload {
+                root: clatra_core::Secret::from_bytes(*root.expose()),
+                identity: Identity::from_seed(&identity.seed()),
+            };
+            // Alice adds somebody before he comes back.
+            let member = clatra_core::config::Member {
+                slots: vec![clatra_core::slots::seal_recipient_slot(
+                    suite,
+                    &carol.identity.kem.public_key(),
+                    &root,
+                )],
+                ..by_a.members[0].clone()
+            };
+            let member = clatra_core::config::Member {
+                verifying_key: carol.identity.signing.verifying_key(),
+                kem_public: carol.identity.kem.public_key(),
+                ..member
+            };
+            let with_carol = add_member(&by_a, &me(&world.identity()), member).unwrap();
+            put_config(&world, &with_carol);
+            let key = Key::Password {
+                password: "of the left one",
+                keyfile: None,
+                max_memory_kib: 1 << 20,
+                max_attempts: crate::USUAL_ATTEMPTS,
+            };
+            let id = base.vault_id;
+            let mut limbo = match after_left {
+                true => {
+                    drop(b);
+                    let mut opened =
+                        Storage::open_after_left(&world.disk, &bob.local, &id, &key).unwrap();
+                    let notices = opened.take_notices();
+                    assert!(
+                        matches!(notices[..], [Notice::Members { .. }]),
+                        "{notices:?}"
+                    );
+                    Err(opened)
+                }
+                false => Ok(b),
+            };
+            // Meanwhile, on his other device.
+            let slot =
+                seal_password_slot(suite, "other device", None, params(2), &me(&bob.identity));
+            let set = replace_slots(&with_carol, &me(&bob.identity), vec![slot.unwrap()]).unwrap();
+            put_config(&world, &set);
+
+            let late = |me: &SlotPayload| {
+                Ok(vec![seal_password_slot(
+                    suite,
+                    "late",
+                    None,
+                    params(3),
+                    me,
+                )?])
+            };
+            let refused = match &mut limbo {
+                Ok(storage) => storage.set_first_ways(late),
+                Err(opened) => opened.set_ways(late),
+            };
+            assert!(matches!(refused, Err(Error::WrongKey)), "{after_left}");
+            match limbo {
+                Err(opened) => {
+                    let given = opened.into_storage().map(|_| ());
+                    assert!(matches!(given, Err(Error::WrongKey)));
+                }
+                Ok(storage) => drop(storage),
+            }
+            let other = Key::Password {
+                password: "other device",
+                keyfile: None,
+                max_memory_kib: 1 << 20,
+                max_attempts: crate::USUAL_ATTEMPTS,
+            };
+            let opened = Storage::open(&world.disk, &bob.local, &id, &other).unwrap();
+            assert_eq!(opened.config().hash(), set.hash());
+        }
     }
 
     /// The password of the branch that was left is good for nothing once

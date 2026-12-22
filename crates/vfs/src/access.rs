@@ -235,7 +235,10 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         if !storage.own_slots().iter().all(is_recipient) {
             return Err(Error::WrongKey);
         }
-        Ok(AfterLeft { storage })
+        Ok(AfterLeft {
+            storage,
+            is_set: false,
+        })
     }
 
     fn open_with(disk: D, local: L, id: &[u8; 16], key: &Key) -> Result<Storage<D, L>, Error> {
@@ -360,25 +363,41 @@ fn is_recipient(slot: &Slot) -> bool {
 
 /// A storage opened by [`Storage::open_after_left`], with a password that is
 /// void in the branch this device follows. It is good for one thing: setting
-/// the ways in of its owner. Only that gives the storage itself.
+/// the ways in of its owner. Only after that it gives the storage itself.
 pub struct AfterLeft<D, L> {
     storage: Storage<D, L>,
+    is_set: bool,
 }
 
 impl<D: Disk, L: Disk> AfterLeft<D, L> {
-    /// What the new slots are sealed with.
-    pub fn suite_id(&self) -> u16 {
-        self.storage.config.suite_id
+    /// For the suite the new slots are sealed with, and to describe the
+    /// notices.
+    pub fn config(&self) -> &Config {
+        &self.storage.config
     }
 
-    /// As [`Storage::replace_slots`]. On an error nothing is set, and the
-    /// storage is not given.
+    /// As [`Storage::take_notices`].
+    pub fn take_notices(&mut self) -> Vec<Notice> {
+        self.storage.take_notices()
+    }
+
+    /// As [`Storage::set_first_ways`]: `WrongKey` if the owner has got
+    /// another way in since this was opened.
     pub fn set_ways(
-        mut self,
+        &mut self,
         slots: impl FnOnce(&SlotPayload) -> Result<Vec<Slot>, FormatError>,
-    ) -> Result<Storage<D, L>, Error> {
-        self.storage.replace_slots(slots)?;
-        Ok(self.storage)
+    ) -> Result<(), Error> {
+        self.storage.set_first_ways(slots)?;
+        self.is_set = true;
+        Ok(())
+    }
+
+    /// `WrongKey` unless the ways in were set.
+    pub fn into_storage(self) -> Result<Storage<D, L>, Error> {
+        match self.is_set {
+            true => Ok(self.storage),
+            false => Err(Error::WrongKey),
+        }
     }
 }
 
