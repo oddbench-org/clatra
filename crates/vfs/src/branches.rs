@@ -95,6 +95,27 @@ fn waiting(current: &Config, left: &[&Config]) -> Vec<[u8; 32]> {
     only_keys.map(|m| m.id()).filter(has_way).collect()
 }
 
+impl<D: Disk, L: Disk + Clone> Storage<D, L> {
+    /// Whether some member of the storage is where
+    /// [`Storage::open_after_left`] is for, as far as this device can tell
+    /// without a key: for a hint to somebody whose password was refused.
+    /// `false` also when that cannot be read.
+    pub fn is_somebody_waiting(disk: D, local: L, id: &[u8; 16]) -> bool {
+        let Ok(state) = crate::state::State::open(local, id) else {
+            return false;
+        };
+        let Ok(available) = configs(&clatra_storage::Store::new(disk)) else {
+            return false;
+        };
+        let is_current = |c: &&Config| c.hash() == state.device().config_hash;
+        let Some(current) = available.iter().find(is_current) else {
+            return false;
+        };
+        let left = left_versions(&state.device().rejected, &available);
+        !waiting(current, &left).is_empty()
+    }
+}
+
 impl<D: Disk, L: Disk> Storage<D, L> {
     /// Takes branch `index` of [`Storage::fork`] and leaves the others. Only a
     /// human may decide that. If this device is on another branch, it goes

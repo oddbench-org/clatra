@@ -202,14 +202,15 @@ impl Opening {
                 // Read once: a password on a descriptor is gone after that.
                 Err(clatra_vfs::Error::WrongKey) if after_left => {
                     let (disk, local) = (RealDisk::new(&self.storage), RealDisk::new(state));
-                    let mut opened = Storage::open_after_left(disk, local, id, &key)?;
+                    let opened = Storage::open_after_left(disk, local, id, &key);
+                    let mut opened = opened.map_err(|e| self.wrong_key(state, id, e))?;
                     place::bind(state, &self.storage, id)?;
                     let notices = opened.take_notices();
                     report_notices(opened.config(), notices);
                     return Ok(Opened::AfterLeft(opened));
                 }
                 opened => {
-                    let opened = opened?;
+                    let opened = opened.map_err(|e| self.wrong_key(state, id, e))?;
                     // Left by a run that was interrupted after the state was
                     // made: the consent was for that one loss.
                     clear_reset_mark(state, id)?;
@@ -230,6 +231,22 @@ impl Opening {
         place::bind(state, &self.storage, &storage.config().vault_id)?;
         report(&mut storage);
         Ok(Opened::Usual(storage))
+    }
+
+    /// A refused password or key, with how to go on if this device may be
+    /// where a `fork choose` was stopped before the new password was stored.
+    /// Whether the password was the one of the branch that was left is not
+    /// said: that would be an answer to somebody who guesses.
+    fn wrong_key(&self, state: &Path, id: &[u8; 16], error: clatra_vfs::Error) -> Failure {
+        let is_wrong = matches!(error, clatra_vfs::Error::WrongKey);
+        let (disk, local) = (RealDisk::new(&self.storage), RealDisk::new(state));
+        let is_waiting = is_wrong && Storage::is_somebody_waiting(disk, local, id);
+        Failure::from(error).with_if(
+            is_waiting,
+            "If a `clatra fork choose` on this device was stopped before your new password \
+             was stored: run `clatra fork choose` again, with the password you had in the \
+             branch that was left, and set the new one. No branch has to be named",
+        )
     }
 
     /// `None` if nothing is remembered, or if it does not open the storage

@@ -399,7 +399,7 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
                 let consent = Consent::of(&open.source, yes);
                 match open.storage_by_secret_or_left(&state)? {
                     session::Opened::Usual(mut storage) => {
-                        fork::choose(&mut storage, &branch, consent, &open, &own)
+                        fork::choose(&mut storage, branch.as_deref(), consent, &open, &own)
                     }
                     session::Opened::AfterLeft(storage) => fork::finish(storage, &open, &own),
                 }

@@ -899,3 +899,29 @@ fn clean_locks_out_only_who_is_named() {
     );
     assert_eq!(code(&choose_with_new(&place, &[&id])), 3);
 }
+
+/// Stopped between the choice and the new password: whatever is run next
+/// says how to go on, without saying that the password was right, and the
+/// command needs no branch any more.
+#[test]
+fn stopped_after_the_choice_every_command_says_how_to_go_on() {
+    let (place, ..) = bob_loses();
+    // Before, a wrong password is only that.
+    place.secret("wrong password", "not this one");
+    let (rc, told) = refused(place.run_in("storage", "bob", "wrong", &["ls"]));
+    assert_eq!(rc, 3);
+    assert!(!told.contains("fork choose"), "{told}");
+
+    bob_takes_the_branch_and_stops(&place);
+    for password in ["bob", "wrong"] {
+        let (rc, told) = refused(place.run_in("storage", "bob", password, &["ls"]));
+        assert_eq!(rc, 3);
+        assert!(told.contains("clatra fork choose"), "{told}");
+        assert!(told.contains("If "), "{told}");
+    }
+    said(choose_with_new(&place, &[]));
+    ok(place.run_in("storage", "bob", "bobnew", &["ls"]));
+    let (rc, told) = refused(place.run("bob", &["ls"]));
+    assert_eq!(rc, 3);
+    assert!(!told.contains("fork choose"), "{told}");
+}

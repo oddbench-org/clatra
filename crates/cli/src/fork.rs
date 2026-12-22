@@ -204,8 +204,10 @@ pub enum Fork {
         #[command(flatten)]
         open: Opening,
         /// The branch as `fork show` names it, by number or by id. Numbers
-        /// differ from device to device, ids do not.
-        branch: String,
+        /// differ from device to device, ids do not. Not needed to go on
+        /// after a run that took a branch and was stopped before the new
+        /// password was stored.
+        branch: Option<String>,
         /// Do not ask, also if it is not the branch this device is on or if
         /// another branch removes whoever signed it.
         #[arg(long)]
@@ -806,13 +808,16 @@ fn kept_against(fork: &Waiting, index: usize) -> Vec<[u8; 32]> {
 
 pub fn choose(
     storage: &mut Open,
-    given: &str,
+    given: Option<&str>,
     consent: Consent,
     open: &Opening,
     own: &OwnAccess,
 ) -> Result<(), Failure> {
     let me = storage.own_id();
     let fork = storage.fork().cloned().ok_or_else(no_fork)?;
+    let given = given.ok_or_else(|| {
+        Failure::new("say which branch, by its number or id: see `clatra fork show`")
+    })?;
     let index = find_branch(&fork, given)?;
     let is_own = fork.own == Some(index);
     let disputed = is_disputed(&fork, index);
