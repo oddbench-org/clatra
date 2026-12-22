@@ -1219,6 +1219,98 @@ mod tests {
         cut_power(true, action);
     }
 
+    /// The storage and the state lie on one drive. A flush of the state that
+    /// fails is made good for the state, but not for the content of the file,
+    /// which was written before.
+    #[test]
+    fn one_failed_step_makes_no_false_report() {
+        // The last block of a file is changed through the journal.
+        let long = [vec![7; BLOCK], b"b".to_vec()].concat();
+        let changed = [vec![7; BLOCK], b"changed".to_vec()].concat();
+        let actions: [(&str, &[u8]); 3] = [("new", &long), ("a", &changed), ("full", &long)];
+        for (name, content) in actions {
+            for is_local in [false, true] {
+                for step in 0..=LIMIT {
+                    assert!(step < LIMIT, "the action never ends");
+                    let world = World::on_one_drive(TestDisk::new());
+                    let mut s = world.create();
+                    let root = s.root();
+                    save(&mut s, &root, "a", &long).unwrap();
+                    save(&mut s, &root, "full", &long[..BLOCK]).unwrap();
+                    world.disk.settle();
+                    world.local.settle();
+                    let disk = if is_local { &world.local } else { &world.disk };
+                    disk.fail_after(step, Fault::Once);
+                    let saved = save(&mut s, &root, name, content);
+                    let is_over = disk.resume();
+                    let is_done = match saved {
+                        Ok(_) => true,
+                        // The next change or opening makes it.
+                        Err(Error::Storage(clatra_storage::Error::Pending(_))) => true,
+                        // Doing it again helps.
+                        Err(_) if step % 2 == 0 => {
+                            save(&mut s, &root, name, content).unwrap();
+                            true
+                        }
+                        Err(_) => false,
+                    };
+                    drop(s);
+                    for seed in 0..4 {
+                        world.disk.restart(seed);
+                        world.local.restart(seed);
+                        let now = load(&mut world.open(), &root, name).ok();
+                        let at = format!("{name}, local {is_local}, step {step}, seed {seed}");
+                        assert!(!is_done || now.as_deref() == Some(content), "{at}");
+                    }
+                    if is_over {
+                        assert!(is_done);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The journal lies beside the state. If it is lost with a failed flush of
+    /// the state, signed blocks must not be overwritten because of it: after
+    /// a power loss there would be neither the old version nor the new one.
+    #[test]
+    fn nothing_is_overwritten_after_a_failed_flush() {
+        let (mut last_step, mut cuts) = (false, 0);
+        for step in 0..LIMIT {
+            for cut in 0..LIMIT {
+                let world = World::on_one_drive(TestDisk::new());
+                let mut s = world.create();
+                let root = s.root();
+                save(&mut s, &root, "a", b"old").unwrap();
+                world.disk.settle();
+                world.local.settle();
+                world.local.fail_after(step, Fault::Once);
+                world.disk.fail_after(cut, Fault::PowerLoss);
+                let _ = save(&mut s, &root, "a", b"changed");
+                drop(s);
+                last_step = world.local.resume();
+                let is_over = world.disk.resume();
+                for seed in 0..4 {
+                    world.disk.restart(seed);
+                    world.local.restart(seed);
+                    let now = load(&mut world.open(), &root, "a").unwrap();
+                    let at = format!("step {step}, cut {cut}, seed {seed}");
+                    assert!(now == b"old" || now == b"changed", "{at}: {now:?}");
+                }
+                if is_over {
+                    break;
+                }
+                cuts += 1;
+            }
+            if last_step {
+                assert!(cuts > step);
+                return;
+            }
+        }
+        panic!("the action never ends");
+    }
+
     #[test]
     fn damaged_state_is_set_aside() {
         let world = World::new();

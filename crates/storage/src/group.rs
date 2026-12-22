@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     change::{Changes, Claim, Place},
-    disk::{Disk, NodeKind},
+    disk::{Disk, NodeKind, none_failed_since},
     journal::Error,
     layout,
     store::{BlockFile, MAX_ENTRY_LEN, Names},
@@ -411,12 +411,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     /// of that can be lost although this flush succeeds.
     fn sync_pushed(&self, failed_before: usize) -> io::Result<()> {
         self.store.sync_pushed()?;
-        if self.store.disk().failed_flushes() != failed_before {
-            return Err(io::Error::other(
-                "the drive failed to store something meanwhile, so this may be lost too",
-            ));
-        }
-        Ok(())
+        none_failed_since(self.store.disk(), failed_before)
     }
 
     fn give_name(&self, item: &Item) -> Result<bool, Error> {

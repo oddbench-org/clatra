@@ -38,7 +38,11 @@ impl World {
 
     /// On two disks where groups can be used.
     pub fn with_push() -> World {
-        let disk = TestDisk::with_push();
+        World::on_one_drive(TestDisk::with_push())
+    }
+
+    /// The storage and the local data lie beside each other.
+    pub fn on_one_drive(disk: TestDisk) -> World {
         let local = disk.beside();
         World {
             disk,
