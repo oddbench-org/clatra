@@ -94,6 +94,11 @@ impl From<Error> for Failure {
                 "{error}; nothing was done. Look at `members list` and repeat if it is as you \
                  expect"
             ),
+            Error::State(clatra_vfs::state::Error::Damaged) => format!(
+                "{error}, so this device cannot tell what it has seen of the storage. If a \
+                 backup of the state directory exists, put it back. Otherwise `clatra state \
+                 reset` puts the damaged data aside and starts anew"
+            ),
             Error::Alarm(_) => format!(
                 "{error}: what is there contradicts what this device has seen, and is not \
                  used. `clatra alarm show PATH` says what is known and how to go on"

@@ -19,7 +19,7 @@ mod secret;
 mod session;
 mod tree;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{io::IsTerminal, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
 
@@ -37,6 +37,26 @@ struct Cli {
     state_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Subcommand)]
+enum StateCommand {
+    /// Puts damaged local data about a storage aside, so that this device
+    /// starts anew as one that never knew it. An old state of the storage
+    /// that was put back before will then not be noticed. Only if the
+    /// program says that the local data is damaged.
+    Reset {
+        /// The folder of the storage.
+        #[arg(short = 's', long, value_name = "DIR")]
+        storage: PathBuf,
+        /// The id of the storage that is meant, if the folder holds more
+        /// than one.
+        #[arg(long, value_name = "ID")]
+        storage_id: Option<String>,
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -126,6 +146,11 @@ enum Command {
         /// Without a terminal nothing else is deleted.
         #[arg(long, value_name = "KIND", value_delimiter = ',')]
         yes: Vec<String>,
+    },
+    /// What this device remembers about a storage.
+    State {
+        #[command(subcommand)]
+        command: StateCommand,
     },
     /// An entry that contradicts what this device has seen, as after a
     /// file was changed on two devices at once: look at the version that is
@@ -241,6 +266,22 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             check::check(&mut open.storage(&state, keys)?, json, data)
         }
         Command::Repair { open, yes } => check::repair(&mut open.storage(&state, keys)?, &yes),
+        Command::State {
+            command:
+                StateCommand::Reset {
+                    storage,
+                    storage_id,
+                    yes,
+                },
+        } => {
+            // No password is read, so only somebody at the keyboard is
+            // asked.
+            let consent = Consent {
+                yes,
+                interactive: std::io::stdin().is_terminal(),
+            };
+            session::reset_state(&state, &storage, storage_id.as_deref(), consent)
+        }
         Command::Alarm { command } => match command {
             alarm::Command::Show { open, path } => {
                 alarm::show(&mut open.storage(&state, keys)?, &path)

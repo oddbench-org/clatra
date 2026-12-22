@@ -523,3 +523,56 @@ fn unseen_entry_of_a_former_member_can_be_rejected() {
     assert_eq!(ok(place.run("alice", &["ls"])).trim(), "16  seen.txt");
     said(place.run("alice", &["fork", "clean", "--yes"]));
 }
+
+/// The memory of this device about the storage is damaged: nothing opens,
+/// and the error names the command that puts it aside. That is asked,
+/// since rollbacks from before are not noticed afterwards.
+#[test]
+fn damaged_local_state_is_put_aside_with_consent() {
+    let place = Place::new();
+    place.put("alice", "a.txt", b"content");
+    let reset = |more: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
+        command.args(["state", "reset", "--storage"]);
+        command.arg(place.path("storage"));
+        command.args(more);
+        command.arg("--state-dir").arg(place.path("alice"));
+        command.env_remove("CLATRA_STATE_DIR");
+        command.stdin(Stdio::null());
+        command.output().unwrap()
+    };
+    // Nothing to do while it is whole.
+    let (_, why) = refused(reset(&["--yes"]));
+    assert!(why.contains("is not damaged"), "{why}");
+
+    let logs: Vec<_> = files_in(&place.path("alice"))
+        .into_iter()
+        .filter(|path| path.ends_with("state.log"))
+        .collect();
+    assert_eq!(logs.len(), 1);
+    fs::write(&logs[0], b"not a state at all").unwrap();
+    let (rc, why) = refused(place.run("alice", &["ls"]));
+    assert_eq!(rc, 1);
+    assert!(why.contains("clatra state reset"), "{why}");
+
+    let (_, why) = refused(reset(&[]));
+    assert!(why.contains("will NOT be noticed"), "{why}");
+    assert!(why.contains("nothing was reset"), "{why}");
+    assert_eq!(code(&place.run("alice", &["ls"])), 1);
+
+    let done = said(reset(&["--yes"]));
+    assert!(done.contains("state.log.damaged-1"), "{done}");
+    let out = place.run("alice", &["ls"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("no memory of storage"));
+    assert!(text(&out.stdout).contains("a.txt"));
+    // From here on it is a device like any other.
+    let out = place.run("alice", &["ls"]);
+    assert!(
+        !text(&out.stderr).contains("no memory"),
+        "{}",
+        text(&out.stderr)
+    );
+    place.put("alice", "a.txt", b"more");
+    assert_eq!(place.cat("alice", "a.txt"), b"more");
+}

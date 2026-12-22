@@ -22,7 +22,7 @@ use crate::{
     keys::{self, KeyStore, Remembered},
     names::escape,
     place,
-    secret::{self, Source},
+    secret::{self, Consent, Source},
 };
 
 pub type Open = Storage<RealDisk, RealDisk>;
@@ -146,7 +146,20 @@ impl Opening {
         let disk = RealDisk::new(&self.storage);
         let local = RealDisk::new(state);
         let mut storage = match known.as_slice() {
-            [id] => Storage::open(disk, local, id, &key)?,
+            [id] => match Storage::open(disk, local, id, &key) {
+                // After `state reset`: as on a device that never knew it.
+                Err(clatra_vfs::Error::State(clatra_vfs::state::Error::Missing)) => {
+                    eprintln!(
+                        "warning: this device has no memory of storage {} any more. It is \
+                         opened as on a new device: an old state of the storage would not be \
+                         noticed now.",
+                        HEXLOWER.encode(id)
+                    );
+                    let (disk, local) = (RealDisk::new(&self.storage), RealDisk::new(state));
+                    self.first_opening(disk, local, &key, signer, &BTreeSet::from([*id]))?
+                }
+                opened => opened?,
+            },
             // Without a known one, only what --storage-id allows is offered.
             [] => self.first_opening(disk, local, &key, signer, &ids_here)?,
             _ => {
@@ -287,6 +300,70 @@ pub fn parse_signer(text: &str) -> Result<Fingerprint, Failure> {
             escape(text)
         ))
     })
+}
+
+/// Puts the damaged memory of a storage aside, see [`State::set_aside`].
+pub fn reset_state(
+    state: &Path,
+    folder: &Path,
+    given: Option<&str>,
+    consent: Consent,
+) -> Result<(), Failure> {
+    place::prepare(state, folder)?;
+    let (bound, _) = place::bound(state, folder)?;
+    let id = match (given, bound) {
+        (Some(given), _) => parse_id(given)?,
+        (None, Some(id)) => id,
+        (None, None) => {
+            let ids = storage_ids(folder)?;
+            let mut known = ids
+                .iter()
+                .filter(|id| state.join(State::<RealDisk>::dir(id)).exists());
+            match (known.next(), known.next()) {
+                (Some(id), None) => *id,
+                (None, _) => {
+                    return Err(Failure::new(
+                        "this device has no data about a storage in this folder",
+                    ));
+                }
+                _ => {
+                    return Err(Failure::new(
+                        "this device knows several storages in this folder: say which one is \
+                         meant with --storage-id",
+                    ));
+                }
+            }
+        }
+    };
+    let hex = HEXLOWER.encode(&id);
+    match State::open(RealDisk::new(state), &id) {
+        Err(clatra_vfs::state::Error::Damaged) => {}
+        Err(e) => return Err(clatra_vfs::Error::from(e).into()),
+        Ok(_) => {
+            return Err(Failure::new(format!(
+                "the local data about storage {hex} is not damaged: nothing to reset"
+            )));
+        }
+    }
+    eprintln!(
+        "The local data about storage {hex} is damaged. It is what this device remembers of \
+         the storage: the version of the configuration it has accepted, and the newest version \
+         of every file it has seen.\n\
+         Putting it aside makes this device start anew, as one that never knew the storage:\n\
+         - An old state of the storage, put back before now, will NOT be noticed: neither old \
+         files, nor an old list of members. From now on it is watched again.\n\
+         - If a member other than you signed the configuration, you compare their fingerprint \
+         again (--signer).\n\
+         - Nothing in the storage is changed, and the damaged data is kept beside the new.\n\
+         If you have a backup of the state directory, putting that back is better."
+    );
+    consent.ask("Type yes to put it aside:", "nothing was reset")?;
+    let path = State::set_aside(RealDisk::new(state), &id).map_err(clatra_vfs::Error::from)?;
+    eprintln!(
+        "Put aside as {}. Open the storage with your password now.",
+        state.join(path).display()
+    );
+    Ok(())
 }
 
 pub fn parse_id(text: &str) -> Result<[u8; 16], Failure> {
