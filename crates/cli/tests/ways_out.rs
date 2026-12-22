@@ -315,11 +315,16 @@ fn file_changed_on_two_devices_is_looked_at_and_accepted() {
     let (rc, _) = refused(place.run("alice", &["alarm", "show", "other.txt"]));
     assert_eq!(rc, 5);
 
-    // Not without being asked.
-    let (_, why) = refused(place.run("alice", &["alarm", "accept", "notes.txt"]));
+    // Not without being asked, and not without saying which version was
+    // looked at.
+    let id = shown_id(&shown);
+    let accept = ["alarm", "accept", "notes.txt", "--id", &id];
+    let (_, why) = refused(place.run("alice", &accept));
     assert!(why.contains("nothing was accepted"), "{why}");
+    let (_, why) = refused(place.run("alice", &["alarm", "accept", "notes.txt", "--yes"]));
+    assert!(why.contains("--id"), "{why}");
     assert_eq!(code(&place.run("alice", &["cat", "notes.txt"])), 4);
-    said(place.run("alice", &["alarm", "accept", "notes.txt", "--yes"]));
+    said(place.run("alice", &[&accept[..], &["--yes"]].concat()));
     assert_eq!(place.cat("alice", "notes.txt"), b"from the laptop, longer");
     ok(place.run("alice", &["ls"]));
     ok(place.run("alice", &["check"]));
@@ -392,8 +397,61 @@ fn another_file_under_the_name_is_shown_as_a_possible_rollback() {
     let version = "version    1 is there; the highest this device has seen under this name is 2";
     assert!(shown.contains(version), "{shown}");
     // The human may still know better.
-    said(place.run("alice", &["alarm", "accept", "notes.txt", "--yes"]));
+    let id = shown_id(&shown);
+    said(place.run(
+        "alice",
+        &["alarm", "accept", "notes.txt", "--yes", "--id", &id],
+    ));
     assert_eq!(place.cat("alice", "notes.txt"), b"made elsewhere");
+}
+
+/// The id of the version that `alarm show` and `alarm cat` print.
+fn shown_id(shown: &str) -> String {
+    let line = shown.lines().find(|l| l.trim_start().starts_with("id "));
+    line.unwrap().split_whitespace().nth(1).unwrap().to_owned()
+}
+
+/// What is accepted is the version that was looked at. If the folder holds
+/// another one by then, nothing is taken. An older version can be the lost
+/// update of a device that saved twice, so a human may take it; a script
+/// has to say that it means a rollback.
+#[test]
+fn accepting_is_bound_to_what_was_shown_and_a_rollback_is_said_apart() {
+    let place = Place::new();
+    place.put("alice", "notes.txt", b"old");
+    copy_dir(&place.path("storage"), &place.path("first"));
+    place.put("alice", "notes.txt", b"mid");
+    copy_dir(&place.path("storage"), &place.path("second"));
+    place.put("alice", "notes.txt", b"new");
+    let put_back = |which: &str| {
+        fs::remove_dir_all(place.path("storage")).unwrap();
+        copy_dir(&place.path(which), &place.path("storage"));
+    };
+    put_back("first");
+    let shown = said(place.run("alice", &["alarm", "show", "notes.txt"]));
+    assert!(shown.contains("saved twice"), "{shown}");
+    let first = shown_id(&shown);
+    let cat = place.run("alice", &["alarm", "cat", "notes.txt"]);
+    assert_eq!(shown_id(&text(&cat.stderr)), first);
+
+    // Somebody who can write to the folder puts another version there.
+    put_back("second");
+    let accept = ["alarm", "accept", "notes.txt", "--yes", "--rollback"];
+    let (rc, why) = refused(place.run("alice", &[&accept[..], &["--id", &first]].concat()));
+    assert_eq!(rc, 4, "{why}");
+    assert!(why.contains("another version"), "{why}");
+    let second = shown_id(&said(place.run("alice", &["alarm", "show", "notes.txt"])));
+    assert_ne!(first, second);
+    // In a script --yes alone does not take a rollback.
+    let plain = ["alarm", "accept", "notes.txt", "--yes", "--id", &second];
+    let (_, why) = refused(place.run("alice", &plain));
+    assert!(
+        why.contains("--rollback") && why.contains("nothing was accepted"),
+        "{why}"
+    );
+    assert_eq!(code(&place.run("alice", &["cat", "notes.txt"])), 4);
+    said(place.run("alice", &[&accept[..], &["--id", &second]].concat()));
+    assert_eq!(place.cat("alice", "notes.txt"), b"mid");
 }
 
 /// The other branch of the fork that `fork show` prints.
@@ -917,7 +975,10 @@ fn stopped_after_the_choice_every_command_says_how_to_go_on() {
         let (rc, told) = refused(place.run_in("storage", "bob", password, &["ls"]));
         assert_eq!(rc, 3);
         assert!(told.contains("clatra fork choose"), "{told}");
-        assert!(told.contains("If "), "{told}");
+        assert!(
+            told.contains("If ") && told.contains("only the password"),
+            "{told}"
+        );
     }
     said(choose_with_new(&place, &[]));
     ok(place.run_in("storage", "bob", "bobnew", &["ls"]));

@@ -303,9 +303,16 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             }
             // What this device takes for true is not changed by whoever
             // sits down at it.
-            alarm::Command::Accept { open, path, yes } => {
+            alarm::Command::Accept {
+                open,
+                path,
+                id,
+                yes,
+                rollback,
+            } => {
                 let consent = Consent::of(&open.source, yes);
-                alarm::accept(&mut open.storage_by_secret(&state)?, &path, consent)
+                let storage = &mut open.storage_by_secret(&state)?;
+                alarm::accept(storage, &path, id.as_deref(), consent, rollback)
             }
         },
         Command::Members { command } => match command {

@@ -4,8 +4,13 @@
 use std::io;
 
 use clap::Subcommand;
-use clatra_core::{entry::EntryMeta, memory::Cause};
+use clatra_core::{
+    entry::EntryMeta,
+    memory::{Alarm, Cause},
+};
+use clatra_vfs::Item;
 use clatra_vfs::{Dir, Problem, Refused, Why};
+use data_encoding::HEXLOWER;
 
 use crate::{
     commands::{copy_out, parent, why_text},
@@ -39,9 +44,18 @@ pub enum Command {
         #[command(flatten)]
         open: Opening,
         path: String,
+        /// The id of the version that `alarm show` and `alarm cat` printed:
+        /// what is accepted is what was looked at, and nothing that was
+        /// put there since.
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
         /// Do not ask.
         #[arg(long)]
         yes: bool,
+        /// With --yes, also take a version that is older than the one this
+        /// device saw, or one that it saw deleted.
+        #[arg(long, requires = "yes")]
+        rollback: bool,
     },
 }
 
@@ -68,6 +82,13 @@ fn find(storage: &mut Open, path: &str) -> Result<(Dir, Problem, Refused), Failu
     Ok((dir, problem, refused))
 }
 
+/// Names the version that is there: half of the hash of its header file,
+/// which signs the content. Too long for anybody to make a second version
+/// with the same one.
+fn id_of(item: &Item) -> String {
+    HEXLOWER.encode(&item.hash()[..16])
+}
+
 /// What can be said about it, without judging more than is known.
 fn describe(storage: &Open, path: &str, refused: &Refused) {
     let item = &refused.item;
@@ -77,6 +98,7 @@ fn describe(storage: &Open, path: &str, refused: &Refused) {
         false => "",
     };
     eprintln!("{}", escape(path));
+    eprintln!("  id         {}", id_of(&refused.item));
     eprintln!("  signed by  {by}{you}");
     let at_place = match refused.version_at_place {
         0 => "this device has seen nothing under this name".to_owned(),
@@ -124,9 +146,11 @@ fn meaning(cause: Cause) -> String {
         Cause::Older { seen } => format!(
             "ROLLBACK. It is version {seen} that this device saw of this file, and what is \
              there is older. That is what an old copy put back looks like: by a sync client \
-             that restored it, by a device that was offline for long, or by somebody who can \
-             write to the folder and wants an old state back. The newer version is no longer \
-             in the folder."
+             that restored it, or by somebody who can write to the folder and wants an old \
+             state back. It is also what an ordinary lost update looks like: one device \
+             saved twice, another saved once from the version before, and the folder kept \
+             that one. From the files the two cannot be told apart. The newer version is no \
+             longer in the folder."
         ),
         Cause::Gone { seen } => format!(
             "ROLLBACK. This device saw this file deleted or replaced at version {seen}, and \
@@ -150,26 +174,53 @@ fn meaning(cause: Cause) -> String {
 pub fn show(storage: &mut Open, path: &str) -> Result<(), Failure> {
     let (_, _, refused) = find(storage, path)?;
     describe(storage, path, &refused);
+    // `repair` never deletes a directory entry: it may lead to content.
+    let delete = match refused.item.meta {
+        EntryMeta::Directory { .. } => {
+            "`clatra repair` does not delete a directory; ask the member who signed it."
+        }
+        _ => "To delete it instead, for every device: `clatra repair`.",
+    };
+    let id = id_of(&refused.item);
     match refused.bar.is_none() {
         true => eprintln!(
             "To read it: `clatra alarm cat PATH`. To use it from now on: `clatra alarm accept \
-             PATH`, which deletes nothing. To delete it instead, for every device: `clatra \
-             repair`."
+             PATH --id {id}`, which deletes nothing. {delete}"
         ),
-        false => eprintln!(
-            "Ask the member who signed it. To delete it, for every device: `clatra repair`."
-        ),
+        false => eprintln!("Ask the member who signed it. {delete}"),
     }
     Ok(())
 }
 
 pub fn cat(storage: &mut Open, path: &str) -> Result<(), Failure> {
     let (_, _, refused) = find(storage, path)?;
+    eprintln!("  id         {}", id_of(&refused.item));
     copy_out(storage, &refused.item, &mut io::stdout().lock())
 }
 
-pub fn accept(storage: &mut Open, path: &str, consent: Consent) -> Result<(), Failure> {
+pub fn accept(
+    storage: &mut Open,
+    path: &str,
+    id: Option<&str>,
+    consent: Consent,
+    rollback: bool,
+) -> Result<(), Failure> {
     let (dir, problem, refused) = find(storage, path)?;
+    let there = id_of(&refused.item);
+    let Some(id) = id else {
+        return Err(Failure::new(
+            "nothing was accepted: give the id of the version you looked at with --id, as \
+             `clatra alarm show` prints it",
+        )
+        .about(path));
+    };
+    if !id.trim().eq_ignore_ascii_case(&there) {
+        return Err(Failure::alarm(
+            "nothing was accepted: what is there now is another version than the one with \
+             this id. Look at it again with `clatra alarm show`",
+        )
+        .about(path));
+    }
     describe(storage, path, &refused);
     if refused.bar.is_some() {
         return Err(Failure::alarm("nothing was accepted: this cannot be").about(path));
@@ -179,6 +230,23 @@ pub fn accept(storage: &mut Open, path: &str, consent: Consent) -> Result<(), Fa
          that have it do. Nothing is deleted. If it is not what you expect there, do not \
          accept it."
     );
+    // An old version is not taken on a --yes that a script gives to
+    // everything: a human types it, or the script says that it means it.
+    let is_rollback = refused.cause.alarm() == Alarm::Rollback;
+    let consent = match is_rollback && !rollback {
+        true if consent.yes && !consent.interactive => {
+            return Err(Failure::alarm(
+                "nothing was accepted: it is older than what this device saw. Repeat with \
+                 --rollback besides --yes if this is what you want",
+            )
+            .about(path));
+        }
+        true => Consent {
+            yes: false,
+            ..consent
+        },
+        false => consent,
+    };
     consent.ask("Type yes to accept it:", "nothing was accepted")?;
     storage.accept(&dir, &problem)?;
     eprintln!("Accepted: {} opens as any other entry now.", escape(path));

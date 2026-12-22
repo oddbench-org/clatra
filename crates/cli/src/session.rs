@@ -245,7 +245,8 @@ impl Opening {
             is_waiting,
             "If a `clatra fork choose` on this device was stopped before your new password \
              was stored: run `clatra fork choose` again, with the password you had in the \
-             branch that was left, and set the new one. No branch has to be named",
+             branch that was left, and set the new one. No branch has to be named. A \
+             recovery key does not do for this, only the password",
         )
     }
 

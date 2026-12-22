@@ -61,6 +61,12 @@ impl Item {
     pub fn signer(&self) -> &[u8; 32] {
         &self.entry.header.signer
     }
+
+    /// The hash of the header file as it is in the storage. The header
+    /// signs the content, so this names one version of the entry.
+    pub fn hash(&self) -> &[u8; 32] {
+        &self.hash
+    }
 }
 
 /// An entry that is not used because of [`Why::Alarm`], for a human to look
