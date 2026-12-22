@@ -38,7 +38,7 @@
     <section class="hero">
       <div class="pitch">
         <h1>Encrypt your files before any cloud sees them.</h1>
-        <p class="lede">Clatra turns a folder synced by Dropbox, iCloud Drive, OneDrive, Google Drive, Nextcloud or Syncthing into encrypted storage. The service keeps the files but cannot read their contents or names, and Clatra notices if it changes, rolls back or swaps any of them.</p>
+        <p class="lede">Clatra turns a folder synced by Dropbox, iCloud Drive, OneDrive, Google Drive, Nextcloud or Syncthing into encrypted storage. The service keeps the files but cannot read their contents or names, and Clatra notices if a file you have already opened on a device is later changed, rolled back or swapped.</p>
         <p class="actions"><a class="button" href="https://github.com/yujinio/clatra">View the source on GitHub</a></p>
         <p class="status" role="note">Clatra is in early development. Nothing has been released yet, the storage format may still change, and it has not had a security audit.</p>
       </div>
@@ -61,7 +61,7 @@
       <dl>
         <div>
           <dt>Works with the folder you already sync</dt>
-          <dd>Any service that keeps a folder in sync will do, and so will a network share or a USB drive. Each of your files becomes one encrypted file, so the sync client uploads only what changed.</dd>
+          <dd>Any service that keeps a folder in sync will do, and so will a network share or a USB drive. Each of your files is encrypted on its own, so the sync client uploads only what changed.</dd>
         </div>
         <div>
           <dt>Hides names as well as contents</dt>
@@ -69,7 +69,7 @@
         </div>
         <div>
           <dt>Notices tampering and rollbacks</dt>
-          <dd>Every file is signed, and each device remembers which versions it has seen. If the service returns a version older than one this device has seen, swaps two files or changes a single byte, Clatra raises an alarm and refuses to open the file. The same happens if a file is edited on two devices before they sync: you see what is in the folder and decide whether to accept it.</dd>
+          <dd>Every file is signed, and each device remembers which versions it has seen. If the service returns a version older than one this device has seen, swaps two files or changes a single byte, Clatra raises an alarm and refuses to open the file. A new device has no such memory yet, and files that are deleted or held back do not raise an alarm. The same happens if a file is edited on two devices before they sync: you see what is in the folder and decide whether to accept it.</dd>
         </div>
         <div>
           <dt>Shares without a server</dt>
@@ -77,7 +77,7 @@
         </div>
         <div>
           <dt>Closes new files to removed members</dt>
-          <dd>Removing a member starts a new key epoch. Whatever is written afterwards is closed to them, and anything they signed is checked again. Files written earlier stay readable to them until they are re-encrypted, which the command line tool does. Nothing takes back what they have already copied.</dd>
+          <dd>Removing a member starts a new key epoch. The contents of whatever is written afterwards are closed to them, though they can still read file and folder names if they can get at the folder, so stop sharing it with them too. Anything they signed is checked again. Files written earlier stay readable to them until they are re-encrypted, which the command line tool does. Nothing takes back what they have already copied.</dd>
         </div>
         <div>
           <dt>Survives a power cut</dt>
@@ -108,8 +108,9 @@
       <h2 id="limits">What it does not protect against</h2>
       <ul>
         <li>Malware on a device while your files are unlocked.</li>
-        <li>Seeing how many files and folders there are: the shape of the tree stays visible.</li>
-        <li>Seeing file sizes (only approximate ones with padding on) and when files change.</li>
+        <li>Seeing how many files and folders there are, and how they are probably nested.</li>
+        <li>Seeing file sizes (only approximate ones with padding on), the length of names, when and how often each file changes, and which member wrote it.</li>
+        <li>The service deleting files or holding them back. Keep a backup.</li>
         <li>A forgotten password with no recovery key. There is no reset, so create a recovery key at setup.</li>
       </ul>
     </section>
