@@ -1146,9 +1146,21 @@ pub fn clean(storage: &mut Open, consent: Consent, lock_out: &[String]) -> Resul
     let mut given_up = Vec::new();
     for text in lock_out {
         let print = parse_signer(text)?;
-        let members = storage.config().members.iter();
-        let ids = members.filter(|m| prints(m) == print).map(|m| m.id());
-        given_up.extend(ids.filter(|id| left.waiting.contains(id)));
+        let mut members = storage.config().members.iter();
+        let Some(id) = members.find(|m| prints(m) == print).map(|m| m.id()) else {
+            return Err(Failure::new(format!(
+                "{} is no member of the storage: nobody to lock out. Nothing was deleted",
+                fingerprint_groups(&print)
+            )));
+        };
+        if !left.waiting.contains(&id) {
+            return Err(Failure::new(format!(
+                "{} is not locked out by this: the branches that were left do not hold their \
+                 only password. Leave --lock-out away for them. Nothing was deleted",
+                fingerprint_groups(&print)
+            )));
+        }
+        given_up.push(id);
     }
     let needed: Vec<_> = left
         .waiting

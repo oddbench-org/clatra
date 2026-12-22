@@ -981,6 +981,26 @@ fn clean_does_not_lock_out_who_has_not_set_a_new_password() {
 fn clean_locks_out_only_who_is_named() {
     let (place, id, bob) = bob_loses();
     bob_takes_the_branch_and_stops(&place);
+    // Somebody who is not in that state, or no member, is a mistake.
+    let alice = fingerprint_groups(&place.alice());
+    let stranger = fingerprint_groups(&[7; 20]);
+    for (who, why) in [(&alice, "is not locked out"), (&stranger, "is no member")] {
+        let clean = [
+            "fork",
+            "clean",
+            "--yes",
+            "--lock-out",
+            &bob,
+            "--lock-out",
+            who,
+        ];
+        let (rc, told) = refused(place.run("alice", &clean));
+        assert_eq!(rc, 1, "{told}");
+        assert!(
+            told.contains(why) && told.contains("Nothing was deleted"),
+            "{told}"
+        );
+    }
     let clean = ["fork", "clean", "--yes", "--lock-out", &bob];
     let cleaned = said(place.run("alice", &clean));
     assert!(
