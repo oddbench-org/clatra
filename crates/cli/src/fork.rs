@@ -628,6 +628,22 @@ fn tell_own(changes: &[OwnChange], at: Own, people: &BTreeMap<[u8; 32], &Member>
     }
 }
 
+/// What is still to be told once a password was carried over: that has
+/// settled what was one's own, and nothing of what others did about this
+/// member.
+fn not_settled(dropped: &[OwnChange]) -> Vec<OwnChange> {
+    let settled = |change: &OwnChange| {
+        use OwnChange::{Password, RecoveryKey, RecoveryKeyRemoved};
+        matches!(change, Password | RecoveryKey | RecoveryKeyRemoved)
+    };
+    dropped.iter().filter(|c| !settled(c)).copied().collect()
+}
+
+/// Whether nothing but the keys themselves opens the storage.
+fn only_keys(slots: &[Slot]) -> bool {
+    slots.iter().all(|s| matches!(s, Slot::Recipient { .. }))
+}
+
 /// Members whom another branch removes and this one keeps.
 fn kept_against(fork: &Waiting, index: usize) -> Vec<[u8; 32]> {
     let here = &fork.branches[index].removed;
@@ -693,8 +709,10 @@ pub fn choose(storage: &mut Open, given: &str, consent: Consent) -> Result<(), F
         dropped.extend(storage.own_changes_in(other)?);
     }
     let dropped: Vec<_> = dropped.into_iter().collect();
-    // Not what is there now: another member can have changed it since.
-    let before = storage.own_signed_slots()?.unwrap_or_default();
+    // Not what is there now: another member can have put something else
+    // there, and a later version of one's own has it too.
+    let before = storage.own_signed_slots()?;
+    let had_more = !only_keys(storage.own_slots());
     match storage.choose_branch(index) {
         Err(Error::SignedByRevoked) => {
             return Err(Failure::from(Error::SignedByRevoked).with(
@@ -715,8 +733,10 @@ pub fn choose(storage: &mut Open, given: &str, consent: Consent) -> Result<(), F
     }
     // Somebody who set their first password in the branch that was left has
     // no way in here but the keys this run holds, and they are gone with it.
-    let only_keys = |slots: &[Slot]| slots.iter().all(|s| matches!(s, Slot::Recipient { .. }));
-    if only_keys(storage.own_slots()) && !only_keys(&before) {
+    let people = people(&fork);
+    if !only_keys(storage.own_slots()) {
+        tell_own(&dropped, Own::Left, &people);
+    } else if before.iter().any(|s| matches!(s, Slot::Password { .. })) {
         let kept = storage.keep_own_slots(&before);
         kept.map_err(|e| {
             Failure::from(e).with(
@@ -728,10 +748,21 @@ pub fn choose(storage: &mut Open, given: &str, consent: Consent) -> Result<(), F
         })?;
         eprintln!(
             "Your password and recovery key were set in the branch that was left. They were \
-             carried over as they were: without them nothing would open the storage for you."
+             carried over as you signed them: without them nothing would open the storage \
+             for you."
         );
+        let open = not_settled(&dropped);
+        tell_own(&open, Own::Left, &people);
     } else {
-        tell_own(&dropped, Own::Left, &people(&fork));
+        tell_own(&dropped, Own::Left, &people);
+        if had_more {
+            eprintln!(
+                "WARNING: NOTHING OPENS THE STORAGE FOR YOU IN THIS BRANCH but the keys this \
+                 run holds. A password was there in the branch that was left, but not in a \
+                 version you signed, so it was not carried over. Ask a member to remove you \
+                 and add you again."
+            );
+        }
     }
     eprintln!(
         "This device is on branch {} now, at version {}. Next: `clatra fork changes`.",
@@ -1191,5 +1222,27 @@ fn copy(
             return Ok(new);
         }
         eprintln!("    {} of {}", megabytes(offset), megabytes(size));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carrying_a_password_over_does_not_hide_what_others_did() {
+        let by_other = OwnChange::ByOther { signer: [1; 32] };
+        let (added, removed) = (
+            OwnChange::Added { by: [2; 32] },
+            OwnChange::Removed { by: [3; 32] },
+        );
+        let own = [
+            OwnChange::Password,
+            OwnChange::RecoveryKey,
+            OwnChange::RecoveryKeyRemoved,
+        ];
+        let all: Vec<_> = own.into_iter().chain([by_other, added, removed]).collect();
+        assert_eq!(not_settled(&all), [by_other, added, removed]);
+        assert!(not_settled(&own).is_empty());
     }
 }

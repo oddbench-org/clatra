@@ -344,7 +344,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// The ways in of this member as they last signed them, in the branch
     /// this device is on. Not simply [`Storage::own_slots`]: another member
     /// can have put something else there since.
-    pub fn own_signed_slots(&self) -> Result<Option<Vec<Slot>>, Error> {
+    pub fn own_signed_slots(&self) -> Result<Vec<Slot>, Error> {
         let available = configs(self.changes.store())?;
         let me = self.me.identity.id();
         Ok(signed_slots(&me, &self.config, &available))
@@ -478,17 +478,52 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 }
 
-/// The ways in of `me` in the last version up to `tip` that `me` signed.
-/// Anybody who is a member can sign a version that changes them, with
-/// something that does not open for `me` at all.
-fn signed_slots(me: &[u8; 32], tip: &Config, available: &[Config]) -> Option<Vec<Slot>> {
+fn wrapped_of(slots: &[Slot]) -> BTreeSet<Vec<u8>> {
+    let of = |slot: &Slot| match slot {
+        Slot::Password { wrapped, .. }
+        | Slot::Keyfile { wrapped, .. }
+        | Slot::Recovery { wrapped, .. } => Some(wrapped.clone()),
+        Slot::Recipient { .. } => None,
+    };
+    slots.iter().filter_map(of).collect()
+}
+
+/// The ways in of `me` at `tip` that are `me`'s own doing: a slot counts
+/// from the version in which what it wraps first appears, and only if `me`
+/// signed that version. Any member can sign a version that puts something
+/// else there, and a later version of `me` about another matter has it too.
+/// What somebody else changed is left out of account, so the ways in from
+/// before such a change stay. Nothing if a version on the way is missing:
+/// what cannot be followed back is not taken for one's own.
+fn signed_slots(me: &[u8; 32], tip: &Config, available: &[Config]) -> Vec<Slot> {
     let by_hash: BTreeMap<_, _> = available.iter().map(|c| (c.hash(), c)).collect();
-    let mut config = tip;
-    while config.signer != *me {
-        config = by_hash.get(&config.prev_hash?).copied()?;
+    let mut chain = vec![tip];
+    while let Some(prev) = chain.last().and_then(|c| c.prev_hash) {
+        match by_hash.get(&prev) {
+            Some(before) => chain.push(before),
+            None => return Vec::new(),
+        }
     }
-    let mine = config.members.iter().find(|m| m.id() == *me);
-    mine.map(|m| m.slots.clone())
+    let slots = |c: &Config| -> Vec<Slot> {
+        let mine = c.members.iter().find(|m| m.id() == *me);
+        mine.map(|m| m.slots.clone()).unwrap_or_default()
+    };
+    let mut own: Vec<Slot> = Vec::new();
+    let mut before: Vec<Slot> = Vec::new();
+    for config in chain.into_iter().rev() {
+        let now = slots(config);
+        let (old, new) = (wrapped_of(&before), wrapped_of(&now));
+        if old != new && config.signer == *me {
+            let kept = wrapped_of(&own);
+            let is_own = |slot: &Slot| {
+                let wrapped = wrapped_of(std::slice::from_ref(slot));
+                !wrapped.is_empty() && (wrapped.is_subset(&kept) || wrapped.is_disjoint(&old))
+            };
+            own = now.iter().filter(|slot| is_own(slot)).cloned().collect();
+        }
+        before = now;
+    }
+    own
 }
 
 /// What the versions change about how the member `me` opens the storage.
@@ -632,37 +667,68 @@ mod tests {
         let (world, bob) = (World::new(), Person::new());
         let mut a = world.create();
         let _b = bob.join(&world, &mut a);
-        let base = a.config().clone();
-        let suite = Suite::from_id(base.suite_id).unwrap();
+        let suite = Suite::from_id(a.config().suite_id).unwrap();
         let params = Argon2Params {
             m_kib: Argon2Params::MIN_M_KIB,
             t: Argon2Params::MIN_T,
             p: 1,
             salt: [9; 16],
         };
-        let slot = seal_password_slot(suite, "another", None, params, &a.me).unwrap();
+        let first = params.clone();
+        a.replace_slots(|me| Ok(vec![seal_password_slot(suite, "first", None, first, me)?]))
+            .unwrap();
+        let base = a.config().clone();
+        let history = configs(a.changes.store()).unwrap();
+        let with = |more: &[&Config]| -> Vec<Config> {
+            let more = more.iter().map(|c| (*c).clone());
+            history.iter().cloned().chain(more).collect()
+        };
+        let alice = |c: &Config| -> Vec<Slot> {
+            let mine = c.members.iter().find(|m| m.id() == a.me.identity.id());
+            mine.unwrap().slots.clone()
+        };
+        let slot = seal_password_slot(suite, "another", None, params.clone(), &a.me).unwrap();
         let own = replace_slots(&base, &a.me, vec![slot]).unwrap();
         let me = a.me.identity.id();
-        let available = [base.clone(), own.clone()];
+        let available = with(&[&own]);
         let found = own_changes(&me, [&own].into_iter(), &available, None);
         assert_eq!(found, [OwnChange::Password]);
-        assert_eq!(
-            signed_slots(&me, &own, &available),
-            Some(own.members[0].slots.clone())
-        );
+        assert_eq!(signed_slots(&me, &own, &available), alice(&own));
 
         // The same change with the name of Bob under it. The signature is
         // not what is looked at here.
         let mut planted = own.clone();
         planted.signer = bob.id();
-        let available = [base.clone(), planted.clone()];
+        let available = with(&[&planted]);
         let found = own_changes(&me, [&planted].into_iter(), &available, None);
         assert_eq!(found, [OwnChange::ByOther { signer: bob.id() }]);
-        // What Bob put there is not carried anywhere: the last ways in that
-        // Alice signed herself are those of the first version.
-        let first = signed_slots(&me, &planted, &available).unwrap();
-        assert_eq!(first, base.members[0].slots);
-        assert_ne!(first, planted.members[0].slots);
+        // What Bob put there is not carried anywhere: the ways in that
+        // Alice signed herself are those from before.
+        let kept = signed_slots(&me, &planted, &available);
+        assert_eq!(kept, alice(&base));
+        assert_ne!(wrapped_of(&kept), wrapped_of(&alice(&planted)));
+
+        // Alice signs something else after Bob's version, a rotation here.
+        // What he put there is in her version too, and is still not hers.
+        let (after, _) = rotate(&planted, &a.me, &[]).unwrap();
+        let available = with(&[&planted, &after]);
+        let kept = signed_slots(&me, &after, &available);
+        assert_eq!(wrapped_of(&kept), wrapped_of(&alice(&base)));
+        assert_ne!(wrapped_of(&kept), wrapped_of(&alice(&after)));
+        // Her version says nothing new about her ways in either.
+        let found = own_changes(&me, [&planted, &after].into_iter(), &available, None);
+        assert_eq!(found, [OwnChange::ByOther { signer: bob.id() }]);
+        // A version that is missing between is not taken for hers.
+        let kept = signed_slots(&me, &after, &[planted.clone(), after.clone()]);
+        assert!(kept.is_empty(), "{kept:?}");
+        // What she changes herself afterwards is hers, without his.
+        let slot = seal_password_slot(suite, "a third", None, params, &a.me).unwrap();
+        let mut both = alice(&after);
+        both.push(slot.clone());
+        let hers = replace_slots(&after, &a.me, both).unwrap();
+        let available = with(&[&planted, &after, &hers]);
+        let kept = signed_slots(&me, &hers, &available);
+        assert_eq!(wrapped_of(&kept), wrapped_of(&[slot]));
 
         // Bob himself was added by Alice, which is the ordinary way.
         let all = configs(a.changes.store()).unwrap();
