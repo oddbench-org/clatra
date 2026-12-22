@@ -888,6 +888,38 @@ mod tests {
         assert!(!device.is_marked());
     }
 
+    /// After `state reset` a device that remembers its keys opens the
+    /// storage too: the consent was given, and the password is asked.
+    #[test]
+    fn state_reset_is_honoured_on_a_device_that_remembers() {
+        let device = Device::new();
+        device.run("password", &["remember"]).unwrap();
+        let state = PathBuf::from(device.path("state"));
+        let id = fs::read_dir(&state).unwrap().find_map(|e| {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            (name.len() == 32).then_some(name)
+        });
+        let log = state.join(id.unwrap()).join("state.log");
+        fs::remove_file(&log).unwrap();
+        // Without the consent it stays an error, remembered keys or not.
+        assert!(device.run("password", &["ls"]).is_err());
+        let (storage, dir) = (device.path("storage"), device.path("state"));
+        let reset = [
+            "clatra",
+            "state",
+            "reset",
+            "--storage",
+            &storage,
+            "--state-dir",
+            &dir,
+            "--yes",
+        ];
+        run(Cli::try_parse_from(reset).unwrap(), &device.keys).unwrap();
+        device.run("password", &["ls"]).unwrap();
+        assert!(log.exists());
+        device.run("password", &["ls"]).unwrap();
+    }
+
     /// Touches the login keychain of whoever runs it, so only on request:
     /// `cargo test -p clatra-cli -- --ignored login_keychain`.
     #[cfg(target_os = "macos")]

@@ -263,6 +263,13 @@ impl Opening {
                 );
                 Ok(None)
             }
+            // After `state reset` the storage is opened as on a new device,
+            // and that is done with the password.
+            Err(clatra_vfs::Error::State(clatra_vfs::state::Error::Missing))
+                if reset_mark(state, id).exists() =>
+            {
+                Ok(None)
+            }
             Err(e) => Err(e.into()),
         }
     }
