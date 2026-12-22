@@ -14,7 +14,7 @@ use clatra_core::{
     fingerprint::{FINGERPRINT_LEN, parse_fingerprint},
     slots::fingerprint,
 };
-use clatra_storage::{Outcome, Store, disk::RealDisk};
+use clatra_storage::{Outcome, Settled, Store, disk::RealDisk};
 use clatra_vfs::{Key, Notice, Offer, Storage, USUAL_ATTEMPTS, state::State};
 use data_encoding::HEXLOWER;
 
@@ -584,6 +584,11 @@ fn describe(config: &Config, notice: &Notice) -> String {
         Notice::Recovered { outcome, .. } => {
             format!("an interrupted change: {}", outcome_text(outcome))
         }
+        Notice::Settled(Settled { named, removed }) => format!(
+            "an import was interrupted before it was done: {named} of its last files and \
+             directories were still stored, what was left of {removed} was removed. Import again \
+             to have all of them"
+        ),
         Notice::Kept(outcome) => format!("waits for a decision: {}", outcome_text(outcome)),
         Notice::Reused { name, .. } => format!(
             "warning: '{}' is older than an entry seen under this name before. \

@@ -66,8 +66,8 @@ pub enum Outcome {
 /// its clones.
 #[derive(Clone, Debug)]
 pub struct Changes<D, L> {
-    store: Store<D>,
-    journal: Journal<L>,
+    pub(crate) store: Store<D>,
+    pub(crate) journal: Journal<L>,
     busy: Arc<Mutex<Busy>>,
 }
 
@@ -81,7 +81,7 @@ struct Busy {
 
 /// Exclusive right to change files and places, until dropped.
 #[derive(Debug)]
-struct Claim {
+pub(crate) struct Claim {
     busy: Arc<Mutex<Busy>>,
     /// Only what this claim has added.
     own: Busy,
@@ -139,11 +139,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     /// The program can stop before it has shown the outcomes, so show also
     /// what [`Changes::kept`] returns. `Busy` while anything is being changed.
     pub fn recover(&self) -> Result<Vec<([u8; 16], Outcome)>, Error> {
-        let own = Busy {
-            is_recovering: true,
-            ..Busy::default()
-        };
-        let _claim = Claim::take(&self.busy, own)?;
+        let _claim = self.claim_all()?;
         let mut outcomes = Vec::new();
         let sealed = self.journal.sealed()?;
         if !sealed.is_empty() {
@@ -153,6 +149,15 @@ impl<D: Disk, L: Disk> Changes<D, L> {
             outcomes.push((file_id, self.finish(&file_id)?));
         }
         Ok(outcomes)
+    }
+
+    /// Keeps every change away, until dropped.
+    pub(crate) fn claim_all(&self) -> Result<Claim, Error> {
+        let own = Busy {
+            is_recovering: true,
+            ..Busy::default()
+        };
+        Claim::take(&self.busy, own)
     }
 
     /// Journals that were not used and wait for a human, from this and earlier
@@ -218,7 +223,11 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     }
 
     /// Reserves places with their files, and the file of `replaced`.
-    fn claim(&self, places: &[&Place<'_>], replaced: Option<&BlockFile>) -> Result<Claim, Error> {
+    pub(crate) fn claim(
+        &self,
+        places: &[&Place<'_>],
+        replaced: Option<&BlockFile>,
+    ) -> Result<Claim, Error> {
         let files = places.iter().map(|p| p.file_id);
         let own = Busy {
             files: files.chain(replaced.map(|b| b.file_id)).collect(),
@@ -237,7 +246,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         Ok(claim)
     }
 
-    fn stored_len(&self, blocks: &BlockFile) -> io::Result<u64> {
+    pub(crate) fn stored_len(&self, blocks: &BlockFile) -> io::Result<u64> {
         match self.store.blocks_len(blocks) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
             result => result,
@@ -322,14 +331,14 @@ impl<D: Disk, L: Disk> Changes<D, L> {
 
     /// Between this and the change another program can still replace the
     /// header: file systems have no way to do both at once.
-    fn check(&self, place: &Place<'_>) -> Result<(), Error> {
+    pub(crate) fn check(&self, place: &Place<'_>) -> Result<(), Error> {
         if self.current(&place.dir_id, place.name)? != place.current {
             return Err(Error::Changed);
         }
         Ok(())
     }
 
-    fn current(&self, dir_id: &[u8; 16], name: &str) -> io::Result<Option<[u8; 32]>> {
+    pub(crate) fn current(&self, dir_id: &[u8; 16], name: &str) -> io::Result<Option<[u8; 32]>> {
         match self.store.read_entry(dir_id, name) {
             Ok(bytes) => Ok(Some(Sha256::digest(bytes).into())),
             Err(e) if e.kind() == ErrorKind::NotFound => {

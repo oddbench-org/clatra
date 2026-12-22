@@ -57,11 +57,31 @@ pub trait Disk {
     fn set_len(&self, path: &str, len: u64) -> io::Result<()>;
     /// Replaces the target atomically.
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
+    /// The same, but `AlreadyExists` if there is anything under the new name.
+    fn rename_new(&self, from: &str, to: &str) -> io::Result<()>;
     fn remove_file(&self, path: &str) -> io::Result<()>;
     /// Only an empty directory.
     fn remove_dir(&self, path: &str) -> io::Result<()>;
     fn sync(&self, path: &str) -> io::Result<()>;
     fn sync_dir(&self, path: &str) -> io::Result<()>;
+
+    /// Hands the content of a file over to the drive without waiting until it
+    /// is safe there. The next [`Disk::sync`] or [`Disk::sync_dir`] of
+    /// anything on this disk makes sure of it; until then a power loss leaves
+    /// any part of it. Where [`Disk::can_push`] is false, the same as
+    /// [`Disk::sync`].
+    fn push(&self, path: &str) -> io::Result<()> {
+        self.sync(path)
+    }
+    /// The same for the names in a directory.
+    fn push_dir(&self, path: &str) -> io::Result<()> {
+        self.sync_dir(path)
+    }
+    /// Whether pushing many files and flushing once saves anything here, and
+    /// is known to be safe.
+    fn can_push(&self) -> io::Result<bool> {
+        Ok(false)
+    }
 
     /// Locks a file made for this, against other programs and this one;
     /// `WouldBlock` if it is locked already. The end of the program frees it,
@@ -97,6 +117,9 @@ impl<D: Disk + ?Sized> Disk for &D {
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         (**self).rename(from, to)
     }
+    fn rename_new(&self, from: &str, to: &str) -> io::Result<()> {
+        (**self).rename_new(from, to)
+    }
     fn remove_file(&self, path: &str) -> io::Result<()> {
         (**self).remove_file(path)
     }
@@ -108,6 +131,15 @@ impl<D: Disk + ?Sized> Disk for &D {
     }
     fn sync_dir(&self, path: &str) -> io::Result<()> {
         (**self).sync_dir(path)
+    }
+    fn push(&self, path: &str) -> io::Result<()> {
+        (**self).push(path)
+    }
+    fn push_dir(&self, path: &str) -> io::Result<()> {
+        (**self).push_dir(path)
+    }
+    fn can_push(&self) -> io::Result<bool> {
+        (**self).can_push()
     }
     fn lock(&self, path: &str) -> io::Result<Lock> {
         (**self).lock(path)
@@ -178,6 +210,28 @@ impl RealDisk {
     fn writer(&self, path: &str) -> io::Result<File> {
         self.open(path, OpenOptions::new().write(true))
     }
+
+    /// `fsync`, which on these systems leaves the data in the cache of the
+    /// drive. `F_FULLFSYNC`, which is what `sync_all` does, empties that
+    /// cache, and so makes sure of everything on the device that was given
+    /// to `fsync` before: see `man 2 fcntl`. That is documented for few file
+    /// systems and only for one device, so anything else is flushed fully.
+    #[cfg(target_vendor = "apple")]
+    fn hand_over(&self, file: &File) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let is_here = file.metadata()?.dev() == fs::metadata(&self.root)?.dev();
+        if !is_here || !is_apfs(file)? {
+            return file.sync_all();
+        }
+        Ok(rustix::io::retry_on_intr(|| rustix::fs::fsync(file))?)
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn is_apfs(file: &File) -> io::Result<bool> {
+    let name = rustix::fs::fstatfs(file)?.f_fstypename;
+    let name = name.iter().map(|c| c.cast_unsigned());
+    Ok(name.take_while(|c| *c != 0).eq(*b"apfs"))
 }
 
 impl Disk for RealDisk {
@@ -250,6 +304,23 @@ impl Disk for RealDisk {
         Ok(())
     }
 
+    #[cfg(target_vendor = "apple")]
+    fn rename_new(&self, from: &str, to: &str) -> io::Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let (from, to) = (self.resolve(from)?, self.resolve(to)?);
+        Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+    }
+
+    /// Something that appears between the look and the rename is replaced.
+    #[cfg(not(target_vendor = "apple"))]
+    fn rename_new(&self, from: &str, to: &str) -> io::Result<()> {
+        match fs::symlink_metadata(self.resolve(to)?) {
+            Err(e) if e.kind() == ErrorKind::NotFound => self.rename(from, to),
+            Err(e) => Err(e),
+            Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+        }
+    }
+
     fn remove_file(&self, path: &str) -> io::Result<()> {
         fs::remove_file(self.resolve(path)?)
     }
@@ -271,6 +342,21 @@ impl Disk for RealDisk {
             File::open(full)?.sync_all()?;
         }
         Ok(())
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn push(&self, path: &str) -> io::Result<()> {
+        self.hand_over(&self.reader(path)?)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn push_dir(&self, path: &str) -> io::Result<()> {
+        self.hand_over(&File::open(self.resolve(path)?)?)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn can_push(&self) -> io::Result<bool> {
+        is_apfs(&File::open(&self.root)?)
     }
 
     fn lock(&self, path: &str) -> io::Result<Lock> {
@@ -326,7 +412,21 @@ mod tests {
         assert_eq!(root, expected.map(|(n, k)| (n.to_string(), k)));
         assert_eq!(kind(disk.list("x")), ErrorKind::NotFound);
         assert_eq!(kind(disk.rename("g", "a")), ErrorKind::IsADirectory);
-        disk.create("a/h", b"").unwrap();
+        disk.create("a/h", b"12").unwrap();
+        assert_eq!(
+            kind(disk.rename_new("a/h", "g")),
+            ErrorKind::AlreadyExists,
+            "nothing is replaced"
+        );
+        assert_eq!(kind(disk.rename_new("a/h", "a")), ErrorKind::AlreadyExists);
+        assert_eq!(kind(disk.rename_new("a/i", "h")), ErrorKind::NotFound);
+        disk.rename_new("a/h", "h").unwrap();
+        assert_eq!(disk.read("h", 9).unwrap(), b"12");
+        disk.push("h").unwrap();
+        disk.push_dir("").unwrap();
+        assert_eq!(kind(disk.push("a/h")), ErrorKind::NotFound);
+        assert_eq!(kind(disk.push_dir("x")), ErrorKind::NotFound);
+        disk.rename("h", "a/h").unwrap();
         assert_eq!(kind(disk.remove_dir("a")), ErrorKind::DirectoryNotEmpty);
         disk.remove_file("a/h").unwrap();
         assert_eq!(kind(disk.lock("x/l")), ErrorKind::NotFound);
@@ -350,6 +450,7 @@ mod tests {
         let dir = TempDir::new();
         check(&RealDisk::new(dir.path()));
         check(&TestDisk::new());
+        check(&TestDisk::with_push());
     }
 
     #[cfg(unix)]

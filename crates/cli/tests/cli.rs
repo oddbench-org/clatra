@@ -183,6 +183,83 @@ fn tree_is_exported_as_it_was_imported() {
     assert!(!again.status.success());
 }
 
+/// More than one group of files is stored at once, where that is possible,
+/// with something between them that is stored by itself.
+#[test]
+fn many_files_are_imported_and_some_replaced() {
+    let place = Place::new();
+    place.create();
+    let from = place.path("from");
+    let write = |path: &str, content: &[u8]| {
+        let path = from.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    };
+    let mut paths: Vec<_> = (0..70)
+        .map(|n| format!("{}/{}/{n}", n % 2, n % 3))
+        .collect();
+    paths.extend(["0/1/large".into(), "1/empty".into()]);
+    for path in &paths {
+        write(path, path.as_bytes());
+    }
+    write("0/1/large", &vec![7; (4 << 20) + 1]);
+    write("1/empty", b"");
+    let import = |from: &Path| ok(place.run(&["import", from.to_str().unwrap(), ""]));
+    let is_exported = |to: &str, paths: &[String]| {
+        let to = place.path(to);
+        ok(place.run(&["export", "", to.to_str().unwrap()]));
+        let read = |dir: &Path, path: &String| fs::read(dir.join(path)).unwrap();
+        paths
+            .iter()
+            .all(|path| read(&to, path) == read(&from, path))
+    };
+    import(&from);
+    assert!(is_exported("to", &paths));
+    // Then a part of them again, and new ones among them.
+    fs::remove_dir_all(from.join("0")).unwrap();
+    fs::remove_dir_all(from.join("1/0")).unwrap();
+    paths.retain(|path| from.join(path).exists());
+    paths.truncate(6);
+    fs::remove_dir_all(from.join("1")).unwrap();
+    paths.extend(["1/1/new".into(), "1/new/new".into()]);
+    for path in &paths {
+        write(path, b"changed");
+    }
+    import(&from);
+    assert!(is_exported("to again", &paths));
+    ok(place.run(&["check", "--data"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn what_cannot_be_imported_does_not_stop_the_rest() {
+    let place = Place::new();
+    place.create();
+    let from = place.path("from");
+    fs::create_dir_all(from.join("dir")).unwrap();
+    fs::write(from.join("a"), "a").unwrap();
+    std::os::unix::fs::symlink("a", from.join("b link")).unwrap();
+    fs::write(from.join("dir/c"), "c").unwrap();
+    let out = place.run(&["import", from.to_str().unwrap(), ""]);
+    let told = text(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        told.contains("b link: not a file or a directory") && told.contains("1 entries were not"),
+        "{told}"
+    );
+    assert_eq!(ok(place.run(&["cat", "a"])), "a");
+    assert_eq!(ok(place.run(&["cat", "dir/c"])), "c");
+    // A file is where the directory should go.
+    fs::remove_file(from.join("b link")).unwrap();
+    ok(place.run(&["rm", "dir/c"]));
+    ok(place.run(&["rm", "dir"]));
+    ok(place.run_with(&["put", "dir"], "state", "password", b"file"));
+    let out = place.run(&["import", from.to_str().unwrap(), ""]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("1 entries were not"));
+    assert_eq!(ok(place.run(&["cat", "dir"])), "file");
+}
+
 #[test]
 fn names_this_disk_cannot_take_stop_the_export() {
     let place = Place::new();

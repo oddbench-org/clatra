@@ -16,7 +16,7 @@ const RENAMING_EXT: &str = ".clr";
 /// An authentication tag and one character, or a hash for a long name.
 const MIN_NAME_BYTES: usize = 17;
 /// Highest threshold a configuration may set for shortening names.
-const MAX_NAME_LEN: usize = 250;
+pub(crate) const MAX_NAME_LEN: usize = 250;
 
 /// What the name of a configuration file claims. The content decides: skip the
 /// file if its number or hash differs.

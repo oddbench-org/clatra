@@ -48,10 +48,10 @@ impl Edit {
 }
 
 /// What is at a place where an entry is to be stored.
-struct Spot {
+pub(crate) struct Spot {
     enc_name: String,
-    disk_name: String,
-    hash: Option<[u8; 32]>,
+    pub(crate) disk_name: String,
+    pub(crate) hash: Option<[u8; 32]>,
     version: u64,
     /// `None` also if there is only a trace of a move.
     item: Option<Item>,
@@ -490,7 +490,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     /// An entry that cannot be trusted is an error: it is not overwritten.
-    fn spot(&mut self, dir: &Dir, name: &str) -> Result<Spot, Error> {
+    pub(crate) fn spot(&mut self, dir: &Dir, name: &str) -> Result<Spot, Error> {
         let (enc_name, disk_name) = self.disk_name(dir, name)?;
         let mut spot = Spot {
             enc_name,
@@ -561,7 +561,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.state.memory().used_version(file_id, dir.id(), &hash)
     }
 
-    fn target<'a>(
+    pub(crate) fn target<'a>(
         &'a self,
         file_id: &[u8; 16],
         dir: &Dir,
