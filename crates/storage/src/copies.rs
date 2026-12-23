@@ -44,6 +44,9 @@ impl<L: Disk> Copies<L> {
 
     /// The whole copy behind `room_in_front` zero bytes, within the same
     /// limits as [`crate::Store::read_access_file`].
+    ///
+    /// The content is not compared with the name: the caller must hash what
+    /// is behind the room.
     pub fn read(&self, file: &AccessFile, room_in_front: usize) -> io::Result<Vec<u8>> {
         read_access(&self.disk, &self.path(file), file.kind, room_in_front)
     }
@@ -71,6 +74,9 @@ impl<L: Disk> Copies<L> {
 
     /// Removes the copy of a file with ways that another one of the same
     /// member replaces. Succeeds if it is gone already.
+    ///
+    /// Only after the new file is stored, so that a crash cannot leave
+    /// neither.
     pub fn remove_ways(&self, hash: &[u8; 32]) -> io::Result<()> {
         let file = AccessFile {
             kind: AccessKind::Ways,
@@ -175,6 +181,10 @@ mod tests {
         let copies = Copies::new(&disk, &ID);
         let file = access(AccessKind::Ways, b"good");
         copies.put(&file, b"good").unwrap();
+        // A folder under the name is left alone.
+        let folder = access(AccessKind::Ways, b"folder");
+        disk.create_dir(&path(&folder)).unwrap();
+        copies.put(&folder, b"folder").unwrap_err();
         let refused = copies.put(&file, b"goo").unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::InvalidInput);
         assert_eq!(copies.read(&file, 0).unwrap(), b"good");
@@ -282,7 +292,9 @@ mod tests {
         use crate::{disk::RealDisk, testing::TempDir};
 
         let dir = TempDir::new();
-        let copies = Copies::new(RealDisk::new(dir.path()), &ID);
+        // Through a reference, which has to pass the rights on.
+        let disk = RealDisk::new(dir.path());
+        let copies = Copies::new(&disk, &ID);
         for kind in BOTH {
             copies.put(&access(kind, b"content"), b"content").unwrap();
         }

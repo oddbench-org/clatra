@@ -178,7 +178,8 @@ impl TestDisk {
         self.state().growth = Some((path.into(), content.to_vec()));
     }
 
-    /// A disk that takes names in another case for the same name.
+    /// A disk that takes names in another case for the same name. A rename
+    /// over another file keeps the name that one had.
     pub fn ignoring_case() -> TestDisk {
         let disk = TestDisk::new();
         disk.state().ignores_case = true;
@@ -670,7 +671,11 @@ impl Disk for TestDisk {
             let old = state.key(old_dir, &old);
             // What is replaced can have its name in another case.
             let replaced = state.key(new_dir, &new);
-            let mut put = vec![(replaced, None), (new, Some(node))];
+            // It keeps that name, as on APFS. A file renamed to its own name
+            // gets the case asked for.
+            let is_other = state.find(to).is_ok_and(|to| to != node);
+            let name = if is_other { replaced.clone() } else { new };
+            let mut put = vec![(replaced, None), (name, Some(node))];
             if old_dir == new_dir {
                 put.insert(0, (old, None));
                 return Ok(vec![(old_dir, put)]);
@@ -822,6 +827,31 @@ mod tests {
             disk.sync("flushed").unwrap();
         });
         assert_eq!(pushed, 64);
+    }
+
+    #[test]
+    fn where_case_is_ignored_a_replaced_file_keeps_its_name() {
+        let disk = TestDisk::ignoring_case();
+        let names = |dir: &str| -> Vec<String> {
+            let found = disk.list(dir).unwrap();
+            found.into_iter().map(|(name, _)| name).collect()
+        };
+        disk.create_dir("d").unwrap();
+        disk.create_dir("e").unwrap();
+        // From beside it and from another folder.
+        for from in ["d/new", "e/new"] {
+            disk.create("d/ABC", b"old").unwrap();
+            disk.create(from, b"new").unwrap();
+            disk.rename(from, "d/abc").unwrap();
+            assert_eq!(names("d"), ["ABC"]);
+            assert_eq!(disk.read("d/abc", 9).unwrap(), b"new");
+            disk.remove_file("d/ABC").unwrap();
+        }
+        // A file that is renamed to its own name gets the case asked for.
+        disk.create("d/ABC", b"one").unwrap();
+        disk.rename("d/ABC", "d/abc").unwrap();
+        assert_eq!(names("d"), ["abc"]);
+        assert_eq!(disk.read("d/abc", 9).unwrap(), b"one");
     }
 
     #[test]

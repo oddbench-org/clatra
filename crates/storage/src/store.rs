@@ -113,7 +113,8 @@ impl<D: Disk> Store<D> {
         self.disk.len(&file.path())
     }
 
-    /// The first `len` bytes, or all if the file is shorter.
+    /// The first `len` bytes, or all if the file is shorter. `UnexpectedEof`
+    /// if it shrinks between the question for its length and the reading.
     pub fn start_of(&self, file: &AccessFile, len: usize) -> io::Result<Vec<u8>> {
         let path = file.path();
         let there = self.disk.len(&path)?;
@@ -123,6 +124,9 @@ impl<D: Disk> Store<D> {
 
     /// The whole file behind `room_in_front` zero bytes. `FileTooLarge` if it
     /// is longer than a file of its kind can be; no more than that is read.
+    ///
+    /// The content is not compared with the name: the caller must hash what
+    /// is behind the room.
     pub fn read_access_file(&self, file: &AccessFile, room_in_front: usize) -> io::Result<Vec<u8>> {
         read_access(&self.disk, &file.path(), file.kind, room_in_front)
     }
@@ -135,6 +139,9 @@ impl<D: Disk> Store<D> {
     /// it was good. So a damaged or half-synced one is repaired, and a good
     /// one cannot be lost. Where case is ignored and the name there is in
     /// another one, it can stay so, see [`Store::restore_name`].
+    ///
+    /// A folder or a link under the name is an error and is left alone. The
+    /// caller must go on with the other files then.
     pub fn put_access_file(&self, file: &AccessFile, bytes: &[u8]) -> io::Result<()> {
         check_access(file, bytes)?;
         self.make_dirs(CONFIGS)?;
@@ -1186,6 +1193,58 @@ pub(crate) mod tests {
         assert_eq!(store.configs().unwrap().items, [old]);
     }
 
+    /// As the specification states them.
+    #[test]
+    fn limits_of_the_new_files() {
+        assert_eq!(MAX_CHANGE_LEN, 67_108_864);
+        assert_eq!(MAX_WAYS_LEN, 65_536);
+        assert_eq!(MAX_INVITATION_REQUEST_LEN, 32_768);
+    }
+
+    #[test]
+    fn folder_under_the_name_of_an_access_file_is_left_alone() {
+        let dir = TempDir::new();
+        let real = RealDisk::new(dir.path());
+        let test = TestDisk::new();
+        for disk in [&real as &dyn Disk, &test] {
+            let store = Store::new(disk);
+            for kind in BOTH {
+                let file = access(kind, b"content");
+                store
+                    .put_access_file(&access(kind, b"other"), b"other")
+                    .unwrap();
+                disk.create_dir(&file.path()).unwrap();
+                let inside = format!("{}/inside", file.path());
+                disk.create(&inside, b"x").unwrap();
+                store.put_access_file(&file, b"content").unwrap_err();
+                assert_eq!(disk.read(&inside, 9).unwrap(), b"x");
+                let listed = store.access_files().unwrap();
+                assert!(listed.other.iter().all(|path| !path.ends_with(".tmp")));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_under_the_name_of_an_access_file_is_left_alone() {
+        use std::{fs, os::unix::fs::symlink};
+        let (outside, dir) = (TempDir::new(), TempDir::new());
+        let target = outside.path().join("f");
+        fs::write(&target, b"of somebody else").unwrap();
+        let store = Store::new(RealDisk::new(dir.path()));
+        store
+            .put_access_file(&access(AccessKind::Ways, b"other"), b"other")
+            .unwrap();
+        let file = access(AccessKind::Change, b"content");
+        let link = dir.path().join(file.path());
+        symlink(&target, &link).unwrap();
+        store.put_access_file(&file, b"content").unwrap_err();
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), b"of somebody else");
+        let listed = store.access_files().unwrap();
+        assert_eq!(listed.other, [file.path()]);
+    }
+
     #[test]
     fn access_files_are_read_whole_behind_the_room_asked_for() {
         let store = Store::new(TestDisk::new());
@@ -1426,10 +1485,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// The name can then stay in the other case, as on APFS, or become the
-    /// right one; the content is the whole file either way.
+    /// As on APFS, the name stays in the other case, so the file is still not
+    /// one of the listed: only [`Store::restore_name`] gives it its name.
     #[test]
-    fn put_over_a_name_in_another_case_leaves_the_whole_file() {
+    fn put_over_a_name_in_another_case_leaves_the_name_as_it_is() {
         let store = Store::new(TestDisk::ignoring_case());
         let file = access(AccessKind::Change, b"change");
         store.put_access_file(&file, b"change").unwrap();
@@ -1440,7 +1499,10 @@ pub(crate) mod tests {
         store.disk.write_at(&right, 0, b"part").unwrap();
         store.put_access_file(&file, b"change").unwrap();
         assert_eq!(store.read_access_file(&file, 0).unwrap(), b"change");
-        assert_eq!(store.disk.list(dir).unwrap().len(), 1);
+        let listed = store.access_files().unwrap();
+        assert_eq!((listed.items, listed.other), (vec![], vec![found.clone()]));
+        store.restore_name(&found, &right).unwrap();
+        assert_eq!(store.access_files().unwrap().items, [file]);
     }
 
     #[test]
