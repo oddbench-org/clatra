@@ -87,8 +87,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.finish_changes()?;
         let file_id = item.entry.header.file_id;
         self.check_current(&file_id, &item.hash)?;
-        let (enc_name, _) = self.disk_name(dir, &item.name)?;
-        let target = self.target_at(&file_id, dir, &enc_name, 0);
+        let target = self.target_at(&file_id, dir, item.enc_name(), 0);
         let entry = reseal(&target, &item.entry, &item.meta)?;
         self.state.reserve(&entry)?;
         let place = Place {

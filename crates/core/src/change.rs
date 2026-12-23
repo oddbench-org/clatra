@@ -95,9 +95,7 @@ pub fn sign_again(
     let h = &entry.header;
     verify_header(h, target.access.storage_id(), &entry.signature, signer)?;
     check_root(target.access, target.root)?;
-    let is_same_place = h.parent_dir_id == target.dir_id
-        && h.enc_name_hash == <[u8; 32]>::from(Sha256::digest(target.enc_name));
-    if !is_same_place || root_of(target.access, h).is_err() {
+    if place_of(h) != target.place() || root_of(target.access, h).is_err() {
         return Err(FormatError::Malformed);
     }
     let header = FileHeader {
@@ -118,11 +116,16 @@ pub fn reseal(
     meta: &EntryMeta,
 ) -> Result<EntryFile, FormatError> {
     let h = &entry.header;
-    if h.kind == EntryKind::File || meta.kind() != h.kind {
+    if h.kind == EntryKind::File || meta.kind() != h.kind || place_of(h) != target.place() {
         return Err(FormatError::Malformed);
     }
     let version = next_version(h.version.max(target.version_at_place))?;
     seal(target, h.file_id, meta, version)
+}
+
+/// The directory of an entry and the hash of its full encrypted name.
+pub(crate) fn place_of(h: &FileHeader) -> ([u8; 16], [u8; 32]) {
+    (h.parent_dir_id, h.enc_name_hash)
 }
 
 fn next_version(used: u64) -> Result<u64, FormatError> {
@@ -397,6 +400,11 @@ mod tests {
             reseal(&here, &old, &link).unwrap_err(),
             FormatError::Malformed
         );
+        for (dir_id, name) in [([2; 16], &name[..]), ([1; 16], "other")] {
+            let elsewhere = target(&access, &me, dir_id, name, 0);
+            let result = reseal(&elsewhere, &old, &meta);
+            assert_eq!(result.unwrap_err(), FormatError::Malformed);
+        }
         let mut file = old.clone();
         file.header.kind = EntryKind::File;
         assert_eq!(

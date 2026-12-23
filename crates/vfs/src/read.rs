@@ -10,7 +10,7 @@ use clatra_core::{
     },
     file::File,
     memory::{Acceptance, Alarm, Cause},
-    names::{encrypt_existing_name, shorten},
+    names::{encrypt_name_to_find, shorten},
     types::FormatError,
 };
 use clatra_storage::{BlockFile, Store, disk::Disk};
@@ -51,6 +51,12 @@ impl Item {
     /// Name of the header file without extension.
     pub fn disk_name(&self) -> &str {
         &self.disk_name
+    }
+
+    /// The full encrypted name it was found under. Not to be made again from
+    /// `name`: a newer program may normalize that in another way.
+    pub(crate) fn enc_name(&self) -> &str {
+        self.entry.full_name(&self.disk_name)
     }
 
     pub fn version(&self) -> u64 {
@@ -170,6 +176,11 @@ pub(crate) fn mismatch(e: Error) -> Error {
         Error::Format(FormatError::AuthFailed) => Error::BlockMismatch,
         e => e,
     }
+}
+
+/// The name of the header file, without extension, for a full encrypted name.
+pub(crate) fn on_disk(enc_name: &str) -> String {
+    shorten(enc_name).unwrap_or_else(|| enc_name.into())
 }
 
 /// For an entry that was asked for by its name.
@@ -315,15 +326,24 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         ))
     }
 
-    /// One entry of a directory.
+    /// One entry of a directory. Every name of a listing leads to its own.
     pub fn get(&mut self, dir: &Dir, name: &str) -> Result<Item, Error> {
-        let (_, disk_name) = self.disk_name(dir, name)?;
-        let found = self.find(dir, &disk_name).map_err(unusable)?;
+        for enc_name in encrypt_name_to_find(self.access.name_key(), dir.id(), name)? {
+            match self.get_at(dir, &on_disk(&enc_name)) {
+                Err(Error::NotFound) => {}
+                result => return result,
+            }
+        }
+        Err(Error::NotFound)
+    }
+
+    fn get_at(&mut self, dir: &Dir, disk_name: &str) -> Result<Item, Error> {
+        let found = self.find(dir, disk_name).map_err(unusable)?;
         let found = found.ok_or(Error::NotFound)?;
-        let item = match self.admit(dir, &disk_name, found) {
+        let item = match self.admit(dir, disk_name, found) {
             // The file is now somewhere else.
             Err(Error::Alarm(Alarm::Leftover)) => {
-                Err(match self.judge_leftover(dir, &disk_name)? {
+                Err(match self.judge_leftover(dir, disk_name)? {
                     Some(alarm) => Error::Alarm(alarm),
                     None => Error::NotFound,
                 })
@@ -449,14 +469,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         self.state.accept(&found.0, &found.2);
         Ok(self.state.save()?)
-    }
-
-    /// The full encrypted name and the one on the disk, of an entry that has
-    /// this name or may have it. For a new one see [`Storage::spot`].
-    pub(crate) fn disk_name(&self, dir: &Dir, name: &str) -> Result<(String, String), Error> {
-        let full = encrypt_existing_name(self.access.name_key(), dir.id(), name)?;
-        let on_disk = shorten(&full).unwrap_or_else(|| full.clone());
-        Ok((full, on_disk))
     }
 
     /// Reads and verifies an entry; `None` if there is none.

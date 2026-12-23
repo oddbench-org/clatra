@@ -3,18 +3,19 @@
 use std::cell::RefCell;
 
 use clatra_core::{
+    access::Access,
     config::{Config, EpochAccess},
     entry::{EntryFile, EntryMeta, seal_meta},
     file::{File, Target},
     header::{FileHeader, merkle_root, sign_header, wrap_file_key},
-    names::shorten,
+    names::{encrypt_name_to_find, shorten},
     slots::{Identity, seal_recipient_slot},
     types::Secret,
 };
 use clatra_storage::{disk::Disk, testing::TestDisk};
 use sha2::{Digest, Sha256};
 
-use crate::{Dir, Error, Key, Problem, Storage, Why};
+use crate::{Dir, Error, Key, Problem, Storage, Why, read::on_disk};
 
 pub type Test<'a> = Storage<&'a TestDisk, &'a TestDisk>;
 
@@ -104,6 +105,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.access = EpochAccess::new(&config, &root).unwrap();
         let config = std::mem::replace(&mut self.config, config);
         (config, std::mem::replace(&mut self.me.root, root))
+    }
+
+    /// The full encrypted name and the one on the disk. A character that is not
+    /// known is no hindrance here, and such a name stays as it is.
+    pub fn disk_name(&self, dir: &Dir, name: &str) -> Result<(String, String), Error> {
+        let names = encrypt_name_to_find(self.access.name_key(), dir.id(), name)?;
+        Ok((names[0].clone(), on_disk(&names[0])))
     }
 
     /// Signs what this device knew before a revocation again, in all

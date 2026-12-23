@@ -12,7 +12,7 @@ use crate::{
     access::{Access, RootKeys, check_root, root_of, verify_file},
     aead::sealed_len,
     blocks::{BLOCK_SIZE, open_block, seal_block},
-    change::sign,
+    change::{place_of, sign},
     entry::{EntryFile, EntryKind, EntryMeta, check_size, open_meta, padded_len, seal_meta},
     header::{FileHeader, leaf_hash, unwrap_file_key, wrap_file_key},
     slots::Identity,
@@ -36,6 +36,8 @@ pub struct File {
     /// the same name: two devices can each start an epoch with one number.
     root: [u8; 32],
     root_key: Option<Secret<32>>,
+    /// Where the last signed version lies; only a rename puts a file elsewhere.
+    place: Option<([u8; 16], [u8; 32])>,
     version: u64,
     /// Highest version ever given out. A prepared version that was not stored
     /// may still have reached another device, so its number is not used again.
@@ -89,6 +91,12 @@ pub struct Target<'a> {
     pub version_at_place: u64,
 }
 
+impl Target<'_> {
+    pub(crate) fn place(&self) -> ([u8; 16], [u8; 32]) {
+        (self.dir_id, Sha256::digest(self.enc_name).into())
+    }
+}
+
 /// A signed new version that is not in force yet. After storing the header
 /// file call [`Prepared::confirm`]. Dropping it instead leaves the changes in
 /// the file, to be committed again.
@@ -114,6 +122,7 @@ impl Prepared<'_> {
         }
         file.root = self.entry.header.root;
         file.root_key = Some(self.root_key);
+        file.place = Some(place_of(&self.entry.header));
         file.version = self.entry.header.version;
         file.kept = self.signed.size;
         file.signed = self.signed;
@@ -134,6 +143,7 @@ impl File {
             key: Secret::random(),
             root: root.change,
             root_key: None,
+            place: None,
             version: 0,
             used_version: 0,
             signed: Signed {
@@ -175,6 +185,7 @@ impl File {
             key,
             root: root.change,
             root_key: Some(copy(&root.file_wrap)),
+            place: Some(place_of(h)),
             version: h.version,
             used_version: h.version,
             signed: Signed {
@@ -343,6 +354,9 @@ impl File {
             return Err(FormatError::EpochRollback.into());
         }
         check_root(*access, root)?;
+        if self.place.is_some_and(|place| place != target.place()) {
+            return Err(FormatError::Malformed.into());
+        }
         if self.write_mode(target) != mode {
             return Err(FormatError::WriteModeChanged.into());
         }
@@ -611,6 +625,32 @@ mod tests {
         file.write(0, data, disk.fetch()).unwrap();
         disk.commit(&mut file);
         (disk, file)
+    }
+
+    /// Else the header at the old place would stay beside the new one.
+    #[test]
+    fn stored_file_is_committed_only_where_it_is() {
+        let (disk, mut file) = disk_with(b"content", false);
+        let enc = disk.enc();
+        for file in [&mut file, &mut disk.open()] {
+            file.write(0, b"C", disk.fetch()).unwrap();
+            let elsewhere = Target {
+                dir_id: [9; 16],
+                ..disk.target(&enc)
+            };
+            for target in [elsewhere, disk.target("other")] {
+                let mode = file.write_mode(&target);
+                let nothing = |_, _: &[u8]| -> Result<(), FormatError> { panic!("written") };
+                let result = file.commit(&target, mode, disk.fetch(), nothing);
+                assert_eq!(result.err(), Some(FormatError::Malformed));
+            }
+            let mode = disk.mode(file);
+            let target = disk.target(&enc);
+            assert!(
+                file.commit(&target, mode, disk.fetch(), |_, _| Ok(()))
+                    .is_ok()
+            );
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -944,9 +984,10 @@ mod tests {
     #[test]
     fn version_exceeds_the_one_at_the_place() {
         let (disk, mut file) = disk_with(b"data", false);
+        let enc = disk.enc();
         let target = Target {
             version_at_place: 7,
-            ..disk.target("name")
+            ..disk.target(&enc)
         };
         let prepared = file.commit(&target, WriteMode::Append, disk.fetch(), |_, _| {
             Ok::<_, FormatError>(())

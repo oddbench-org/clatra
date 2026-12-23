@@ -208,6 +208,11 @@ impl EntryFile {
         })
     }
 
+    /// The full encrypted name of an entry that lies under `disk_name`.
+    pub fn full_name<'a>(&'a self, disk_name: &'a str) -> &'a str {
+        self.long_name.as_deref().unwrap_or(disk_name)
+    }
+
     /// Checks that the entry lies where its header says: in the directory
     /// `dir_id` under the name `disk_name` (without extension). Returns the
     /// full encrypted name.
@@ -216,7 +221,7 @@ impl EntryFile {
         dir_id: &[u8; 16],
         disk_name: &'a str,
     ) -> Result<&'a str, FormatError> {
-        let full = self.long_name.as_deref().unwrap_or(disk_name);
+        let full = self.full_name(disk_name);
         let on_disk = shorten(full);
         let is_shortened = on_disk.is_some();
         if self.header.parent_dir_id != *dir_id

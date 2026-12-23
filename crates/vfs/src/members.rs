@@ -75,7 +75,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let store = self.changes.store();
         let bytes = store.read_entry(dir.id(), &problem.disk_name)?;
         let (found, signer) = self.open_former(dir, &problem.disk_name, &bytes)?;
-        let (entry, name, meta, hash): Found = found;
+        let (entry, _, meta, hash): Found = found;
         if problem.hash != Some(hash) {
             return Err(clatra_storage::Error::Changed.into());
         }
@@ -85,8 +85,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             Ok(()) | Err(Alarm::Reused) => {}
             Err(alarm) => return Err(Error::Alarm(alarm)),
         }
-        let (enc_name, _) = self.disk_name(dir, &name)?;
-        let target = self.target_at(&file_id, dir, &enc_name, 0);
+        let target = self.target_at(&file_id, dir, entry.full_name(&problem.disk_name), 0);
         let entry = sign_again(&target, &entry, &signer.key)?;
         self.state.reserve(&entry)?;
         let place = Place {

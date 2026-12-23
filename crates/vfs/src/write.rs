@@ -12,7 +12,7 @@ use clatra_core::{
     entry::{EntryFile, EntryKind, EntryMeta, check_directory},
     file::{File, Target, WriteMode},
     memory::Alarm,
-    names::{encrypt_name, shorten},
+    names::encrypt_name,
     types::FormatError,
 };
 use clatra_storage::{BlockFile, Outcome, Place, Signed, Via, disk::Disk};
@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Content, Dir, Error, Item, Storage,
-    read::{fetch, mismatch, unusable},
+    read::{fetch, mismatch, on_disk, unusable},
 };
 
 /// A file being changed. The changes are in memory until
@@ -89,7 +89,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             content: self.open_file(item)?,
             dir: dir.clone(),
             name: item.name.clone(),
-            enc_name: self.disk_name(dir, &item.name)?.0,
+            enc_name: item.enc_name().into(),
             disk_name: item.disk_name.clone(),
             current: Some(item.hash),
             version: item.version(),
@@ -446,11 +446,18 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// For an entry that gets this name now. One there that cannot be trusted
     /// is an error: it is not overwritten.
     pub(crate) fn spot(&mut self, dir: &Dir, name: &str) -> Result<Spot, Error> {
-        let enc_name = encrypt_name(self.access.name_key(), dir.id(), name)?;
-        let disk_name = shorten(&enc_name).unwrap_or_else(|| enc_name.clone());
+        let enc_name = match encrypt_name(self.access.name_key(), dir.id(), name) {
+            Ok(enc_name) => enc_name,
+            // It is not a new name if an entry has it already.
+            Err(e) => match self.get(dir, name) {
+                Ok(item) => item.enc_name().into(),
+                Err(Error::NotFound) => return Err(e.into()),
+                Err(e) => return Err(e),
+            },
+        };
         let mut spot = Spot {
+            disk_name: on_disk(&enc_name),
             enc_name,
-            disk_name,
             hash: None,
             version: 0,
             item: None,
@@ -619,7 +626,7 @@ mod tests {
     use super::*;
     use crate::{
         Key, Notice, Why, state,
-        testing::{Person, Test, World, put_file},
+        testing::{Person, Test, World, put_dir, put_file},
     };
 
     const MAX: u64 = u64::MAX;
@@ -887,6 +894,127 @@ mod tests {
         let item = s.get(&root, name).unwrap();
         s.rename(&root, &item, &root, "known", 1).unwrap();
         assert_eq!(names(&mut s, &root), ["known", "other"]);
+    }
+
+    /// A newer program, which knows the last character, may have made each of
+    /// these. To the tables here the first two are one name.
+    #[test]
+    fn entry_whose_name_cannot_be_normalized_keeps_its_encrypted_name() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let b = bob.join(&world, &mut a);
+        let long = "e\u{301}".repeat(100) + "\u{ffff}";
+        let files = ["\u{e9}\u{ffff}", "e\u{301}\u{ffff}", &long];
+        let folders = ["\u{e9}d\u{ffff}", "e\u{301}d\u{ffff}"].map(String::from);
+        for name in files {
+            put_file(&b, &root, name, name.as_bytes(), 0);
+        }
+        for name in &folders {
+            put_dir(&b, &root, name, 1);
+        }
+        /// Every entry is at its place and nowhere else, and is found there.
+        fn look(s: &mut Test<'_>, folders: &[String], files: &[(&str, &[u8])]) {
+            let root = s.root();
+            let all = files.iter().map(|(name, _)| *name);
+            let mut all: Vec<_> = all.chain(folders.iter().map(|name| &name[..])).collect();
+            let places = all.iter().map(|name| s.disk_name(&root, name).unwrap().1);
+            let mut places: Vec<_> = places.collect();
+            places.sort();
+            let mut there = store_names(s, &root);
+            there.sort();
+            assert_eq!(there, places);
+            all.sort();
+            assert_eq!(names(s, &root), all);
+            for (name, content) in files {
+                assert_eq!(s.get(&root, name).unwrap().name, *name);
+                assert_eq!(load(s, &root, name).unwrap(), *content, "{name:?}");
+            }
+            for name in folders {
+                assert_eq!(s.get(&root, name).unwrap().name, *name);
+            }
+            let report = s.check(true).unwrap();
+            assert!(report.findings.is_empty(), "{report:?}");
+        }
+        let before = files.map(|name| (name, name.as_bytes()));
+        look(&mut a, &folders, &before);
+
+        a.revoke(&[bob.id()]).unwrap();
+        assert_eq!(a.sign_known_again().unwrap().count, 5);
+        look(&mut a, &folders, &before);
+
+        let old = a.old_entries().unwrap().past;
+        assert_eq!(old.len(), 5);
+        for (dir, item) in &old {
+            a.reencrypt(dir, item, MAX).unwrap();
+        }
+        assert!(a.old_entries().unwrap().past.is_empty());
+        look(&mut a, &folders, &before);
+
+        let contents = [&b"1"[..], b"2", b"3"];
+        for (name, content) in files.into_iter().zip(contents) {
+            save(&mut a, &root, name, content).unwrap();
+        }
+        look(
+            &mut a,
+            &folders,
+            &[0, 1, 2].map(|i| (files[i], contents[i])),
+        );
+
+        // As a large file is replaced. The name is there, so it is not new.
+        let contents = [&b"4"[..], b"5", b"6"];
+        for (name, content) in files.into_iter().zip(contents) {
+            assert!(matches!(a.create_file(&root, name), Err(Error::Exists)));
+            let part = save(&mut a, &root, "part", content).unwrap();
+            a.rename(&root, &part, &root, name, 1).unwrap();
+        }
+        look(
+            &mut a,
+            &folders,
+            &[0, 1, 2].map(|i| (files[i], contents[i])),
+        );
+
+        let good = ["a", "b", "c", "d", "e"];
+        for (from, to) in files
+            .into_iter()
+            .chain(folders.iter().map(|f| &f[..]))
+            .zip(good)
+        {
+            let item = a.get(&root, from).unwrap();
+            a.rename(&root, &item, &root, to, 1).unwrap();
+            assert!(matches!(a.get(&root, from), Err(Error::NotFound)));
+        }
+        let folders = ["d", "e"].map(String::from);
+        look(&mut a, &folders, &[0, 1, 2].map(|i| (good[i], contents[i])));
+    }
+
+    /// Of two entries with such names only the one that is meant goes.
+    #[test]
+    fn entry_whose_name_cannot_be_normalized_is_removed_alone() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let (composed, decomposed) = ("\u{e9}\u{ffff}", "e\u{301}\u{ffff}");
+        for (first, second) in [(composed, decomposed), (decomposed, composed)] {
+            for name in [first, second] {
+                put_file(&s, &root, name, name.as_bytes(), 1);
+            }
+            let item = s.get(&root, first).unwrap();
+            s.remove(&root, &item).unwrap();
+            assert_eq!(names(&mut s, &root), [second]);
+            assert_eq!(load(&mut s, &root, second).unwrap(), second.as_bytes());
+            assert!(s.check(true).unwrap().findings.is_empty());
+            // A human can type it in the other form, if that is the normal one.
+            let typed = s.get(&root, first).map(|item| item.name);
+            match second == composed {
+                true => assert_eq!(typed.unwrap(), second),
+                false => assert!(matches!(typed, Err(Error::NotFound))),
+            }
+            let item = s.get(&root, second).unwrap();
+            s.remove(&root, &item).unwrap();
+            assert!(store_names(&s, &root).is_empty());
+            assert!(s.check(true).unwrap().findings.is_empty());
+        }
     }
 
     #[test]

@@ -24,19 +24,33 @@ pub fn encrypt_name(
     if !name.chars().all(is_known) {
         return Err(FormatError::InvalidName);
     }
-    encrypt_existing_name(name_key, parent_dir_id, name)
-}
-
-/// For a name that is there or is only looked for: a newer program may have
-/// made it.
-pub fn encrypt_existing_name(
-    name_key: &Secret<64>,
-    parent_dir_id: &[u8; 16],
-    name: &str,
-) -> Result<String, FormatError> {
     let name: String = name.nfc().collect();
     validate(&name)?;
     Ok(seal_name(name_key, parent_dir_id, &name))
+}
+
+/// For a name that is looked for: the encrypted names it can have, the
+/// likelier one first. A newer program may have made one with a character that
+/// this one does not know, so it is taken as it is before it is normalized.
+///
+/// An entry that was found keeps the encrypted name it has, see
+/// [`crate::entry::EntryFile::full_name`]: these can be another.
+pub fn encrypt_name_to_find(
+    name_key: &Secret<64>,
+    parent_dir_id: &[u8; 16],
+    name: &str,
+) -> Result<Vec<String>, FormatError> {
+    let normal: String = name.nfc().collect();
+    let is_other = normal != name && !name.chars().all(is_known);
+    let names = is_other.then_some(name).into_iter().chain([&normal[..]]);
+    let good = names.filter(|name| validate(name).is_ok());
+    let found: Vec<_> = good
+        .map(|name| seal_name(name_key, parent_dir_id, name))
+        .collect();
+    match found.is_empty() {
+        true => Err(FormatError::InvalidName),
+        false => Ok(found),
+    }
 }
 
 pub fn decrypt_name(
@@ -211,15 +225,30 @@ mod tests {
                 let opened = decrypt_name(&key(), &DIR, &sealed);
                 assert_eq!(opened, Err(FormatError::InvalidName), "{name:?}");
             }
-            let name = format!("a{unknown}");
-            let looked_for = encrypt_existing_name(&key(), &DIR, &name);
-            assert_eq!(looked_for, Ok(seal_name(&key(), &DIR, &name)));
         }
         for private in ['\u{e000}', '\u{f8ff}', '\u{f0000}', '\u{10fffd}'] {
             assert_eq!(
                 decrypt_name(&key(), &DIR, &enc(&private.to_string())),
                 Ok(private.into())
             );
+        }
+    }
+
+    #[test]
+    fn name_with_an_unknown_character_is_looked_for_as_it_is_first() {
+        let looked_for = |name: &str| encrypt_name_to_find(&key(), &DIR, name);
+        let sealed =
+            |names: &[&str]| Ok(names.iter().map(|n| seal_name(&key(), &DIR, n)).collect());
+        let (composed, decomposed) = ("\u{e9}\u{ffff}", "e\u{301}\u{ffff}");
+        assert_eq!(looked_for(composed), sealed(&[composed]));
+        assert_eq!(looked_for(decomposed), sealed(&[decomposed, composed]));
+        // All of it is known, so no program makes it in another form.
+        assert_eq!(looked_for("e\u{301}"), sealed(&["\u{e9}"]));
+        // U+0958 is longer in the normal form, and only one is short enough.
+        let long = "\u{958}".repeat(340) + "\u{ffff}";
+        assert_eq!(looked_for(&long), sealed(&[&long]));
+        for name in ["", "..", "a/\u{ffff}"] {
+            assert_eq!(looked_for(name), Err(FormatError::InvalidName));
         }
     }
 
