@@ -710,7 +710,9 @@ class Check:
         roots, changes = {}, []
         for change in read:
             need(not change.faults and change.outcome is None, f"a change does not read: {change.faults}")
-            opened = {i: change.open_root(persons[i], vault_id) for i in change.wraps}
+            strangers = set(change.wraps) - set(persons)
+            need(all(i[:16] == vault_id for i in strangers), "a wrapping for somebody whose identity is not given")
+            opened = {i: change.open_root(persons[i], vault_id) for i in set(change.wraps) - strangers}
             found = {root for root in opened.values() if root}
             need(len(found) == 1, "nobody can open a change")
             roots[change.hash] = found.pop()

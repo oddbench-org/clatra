@@ -13,6 +13,8 @@ to go wrong in that.
   file    counts if its signer has role 2 or more, or if every change in force that gives them less lists it
   kept    what counts, and what is here and named by something that counts
   knew more    who made a change that names one that is not here, whether anybody misses that one or not
+  unheard    what somebody decided about others in changes that do not count, as far as nobody has answered it and it
+             would make a difference
 """
 
 from collections import namedtuple
@@ -32,6 +34,11 @@ def in_force(changes, person):
     about = [c for c in changes if person in c.people]
     answered = set().union(*map(knows, about))
     return [c for c in about if c.id not in answered]
+
+
+def lowest(changes, person):
+    """Rule 4 for those in force: 3 is taken as 2, and without one it is nobody"""
+    return min((min(c.people[person].role, 2) for c in changes), default=0)
 
 
 def always(changes, person, holds):
@@ -64,7 +71,7 @@ class State:
         self.force = {p: in_force(self.counts.values(), p) for p in self.people}
         self.roles = {owner: 4} if here else {}
         for p in self.people:
-            role = 3 if p in self.admins else min((min(c.people[p].role, 2) for c in self.force[p]), default=0)
+            role = 3 if p in self.admins else lowest(self.force[p], p)
             if role:
                 self.roles[p] = role
         self.members = set(self.roles)
@@ -158,6 +165,28 @@ class State:
     def next_changes(self):
         return [self.next_change(p) for p, role in sorted(self.roles.items()) if role >= 3]
 
+    def unheard(self):
+        """What people are asked about: what has no effect because a lowering did not know it.
+
+        If everything by B counted, their words about somebody that nobody has answered would be in force. Those of
+        them that do not count now are the last ones. The lowest role of these is what B wanted."""
+        out = []
+        for b in sorted({c.signer for i, c in self.here.items() if i not in self.counts}):
+            all_heard = [c for i, c in self.here.items() if i in self.counts or c.signer == b]
+            for person in sorted({p for c in all_heard for p in c.people} - self.admins - {self.owner, b}):
+                in_force_then = in_force(all_heard, person)
+                last = [c for c in in_force_then if c.id not in self.counts]
+                now = self.roles.get(person, 0)
+                if not last or lowest(in_force_then, person) == now:
+                    continue
+                wanted = lowest(last, person)
+                asked = {"by": b, "who": person, "role": wanted, "now": now, "changes": sorted(c.id for c in last)}
+                if wanted < now:
+                    listed = set().union(*(c.people[person].files or () for c in last))
+                    asked["files"] = sorted(i for i, f in self.files.items() if f.signer == person and i in listed)
+                out.append(asked)
+        return out
+
     def result(self):
         """In the form of the vectors, everything sorted"""
         people = []
@@ -180,4 +209,5 @@ class State:
             ],
             "holders": [{"change": i, "who": sorted(who)} for i, who in sorted(self.holders.items())],
             "people": people,
+            "unheard": self.unheard(),
         }
