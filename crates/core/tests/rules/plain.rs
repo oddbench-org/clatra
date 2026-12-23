@@ -367,6 +367,10 @@ pub fn compare(changes: &[Given], files: &[FileRef], open: &BTreeSet<Id>) {
 }
 
 pub fn missing(view: &View) -> BTreeSet<(Id, Id)> {
+    // As long as one is listed nothing is written, so it has to name one.
+    for (_, mut names) in view.changes_naming_missing() {
+        assert!(names.next().is_some());
+    }
     let changes = view.changes_naming_missing();
     let changes = changes.flat_map(|(by, names)| names.map(|name| (*name, *by)));
     let files = view
