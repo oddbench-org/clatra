@@ -139,7 +139,7 @@ The CI also runs `cargo clippy`, a build with the minimum Rust version, and [`ca
 
 Clatra protects your files from the storage provider and from anybody with access to the synced folder, including former members. It does not protect against malware on a device while a storage is open, and it does not hide how many files and directories there are.
 
-Please report vulnerabilities privately through [GitHub security advisories](https://github.com/yujinio/clatra/security/advisories/new), not in public issues.
+Please report vulnerabilities privately through [GitHub security advisories](https://github.com/oddbench-org/clatra/security/advisories/new), not in public issues.
 
 ## Supporting the project
 
@@ -152,7 +152,7 @@ Clatra has no tracking and no ads. If you would like to help it along, you can d
 | Bitcoin | `bc1qedjx3xmrk6qmv8jvqz473asnx0g3amkct2gshd` |
 | Monero | `894pA3Ddjd3jbrxsqszxiCWi2a4KBPuNs6UDYqfmKcmodDQEJJLGCbKABphz6fHXxaApfVAgekX3N9GKnF3rN7eGTv1RrcM` |
 
-Send USDT and USDC on the Ethereum network only. Before sending, compare the address with the one on [clatra.app](https://clatra.app/#donate).
+Send USDT and USDC on the Ethereum network only. Before sending, compare the address with the one on [the project page](https://oddbench-org.github.io/clatra/#donate).
 
 ## Licence
 
