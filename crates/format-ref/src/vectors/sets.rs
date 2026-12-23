@@ -462,6 +462,129 @@ fn what_only_seems_known() -> [(&'static str, Tale); 4] {
     ]
 }
 
+/// Devices that have gone on although something is missing, and what becomes of
+/// that where nothing is. Also what a root has to know since then.
+fn gone_on() -> Vec<(String, Tale)> {
+    // What C makes says that C knew the change before, which H never gets.
+    let without = |missing: &[(u64, u8)], by: u64, then: (u64, u8)| {
+        let start = Tale::begin(&EVERYBODY);
+        let whole = start.clone().then(by, missing).then(C, &[then]);
+        let of_h = start.with([whole.0.changes[2].clone()]);
+        let by_h = of_h.change(H, &[(A, VIEWER)]);
+        [of_h.clone(), of_h.with([by_h.clone()]), whole.with([by_h])]
+    };
+    let [lowered, lowered_and_on, lowered_for_all] =
+        without(&[(M, NOBODY), (H, EDITOR)], O, (X, VIEWER));
+    let [removal, removal_and_on, removal_for_all] = without(&[(M, NOBODY)], O, (X, VIEWER));
+    let [addition, addition_and_on, addition_for_all] = without(&[(X, EDITOR)], B, (E, VIEWER));
+    // A cannot open the root by C, so A stays under the first one. X has it only
+    // by C, who knew more.
+    let broken = {
+        let mut tale = addition.clone();
+        tale.0.changes[1].broken_for = ids([A]);
+        tale
+    };
+
+    // H goes on without knowing of the lowering, and names what nobody else has.
+    // C has got that, but not the lowering either.
+    let start = Tale::begin(&EVERYBODY);
+    let naming = |hash: u64| Said {
+        older: ids([1]),
+        to: ids([O, D, C, H]),
+        ..by_hand(hash, H, [], [99])
+    };
+    let without_office = {
+        let lowering = start.change(O, &[(H, EDITOR)]);
+        let of_c = start.clone().with([naming(3)]);
+        let by_c = of_c.change(C, &[]);
+        start.clone().with([lowering, naming(3), by_c])
+    };
+    // Here the lowering knows it, so nobody misses what it names.
+    let former = start.clone().with([naming(2)]).then(O, &[(H, EDITOR)]);
+
+    let twice = {
+        let one = start.change(B, &[(M, NOBODY)]);
+        let other = numbered(start.change(C, &[(M, NOBODY)]), 3);
+        start.clone().with([one, other])
+    };
+    let everybody = [O, D, B, C, H, A, E, M, W];
+    let by_c = |hash: u64, older: &[u64], to: &[u64]| Said {
+        older: ids(older.iter().copied()),
+        to: ids(to.iter().copied()),
+        ..by_hand(hash, C, [], [])
+    };
+    let removed = start.clone().then(B, &[(M, NOBODY)]);
+    let by_chance = {
+        let others = everybody.map(|who| if who == M { O } else { who });
+        (removed.clone()).with([by_c(3, &[1], &others), by_c(4, &[1, 3], &others)])
+    };
+    // The second one by C names what is not here and hands M the root in use,
+    // without naming the removal.
+    let handed_on = {
+        let tale = removed.clone().then(C, &[]);
+        let handing = Said {
+            older: ids([1, 3]),
+            to: ids(everybody),
+            ..by_hand(4, C, [], [99])
+        };
+        tale.with([handing])
+    };
+    let back_again = (removed.then(H, &[(M, EDITOR)]))
+        .with([by_c(4, &[1], &everybody), by_c(5, &[1, 3, 4], &everybody)]);
+    let cases = [
+        ("gone-on-without-a-removal-and-the-own-lowering", lowered),
+        ("gone-on-without-both-and-made-a-change", lowered_and_on),
+        (
+            "gone-on-without-both-and-the-change-reaches-others",
+            lowered_for_all,
+        ),
+        ("gone-on-without-a-removal", removal),
+        (
+            "gone-on-without-a-removal-and-made-a-change",
+            removal_and_on,
+        ),
+        (
+            "gone-on-without-a-removal-and-the-change-reaches-others",
+            removal_for_all,
+        ),
+        ("gone-on-without-an-addition", addition),
+        (
+            "gone-on-without-an-addition-and-a-wrapping-is-broken",
+            broken,
+        ),
+        (
+            "gone-on-without-an-addition-and-made-a-change",
+            addition_and_on,
+        ),
+        (
+            "gone-on-without-an-addition-and-the-change-reaches-others",
+            addition_for_all.clone(),
+        ),
+        (
+            "gone-on-without-an-addition-and-a-new-root-for-all",
+            addition_for_all.then(C, &[]),
+        ),
+        (
+            "gone-on-change-without-office-names-what-is-not-here",
+            without_office,
+        ),
+        ("gone-on-former-admin-named-what-nobody-misses", former),
+        ("gone-on-who-knew-more-does-not-name-a-removal", handed_on),
+        ("extra-two-remove-the-same-person-at-once", twice.clone()),
+        (
+            "extra-two-remove-the-same-person-and-a-new-root",
+            twice.then(C, &[]),
+        ),
+        ("extra-root-in-use-does-not-know-a-removal", by_chance),
+        (
+            "extra-root-in-use-does-not-know-a-removal-taken-back",
+            back_again,
+        ),
+    ];
+    let named = cases.map(|(name, tale)| (name.to_string(), tale));
+    named.into()
+}
+
 fn random() -> Vec<(String, Tale)> {
     let sets: Vec<Value> = serde_json::from_str(SETS).expect("the file of this module");
     let random = sets.iter().filter_map(|set| {
@@ -509,10 +632,16 @@ fn arrived(inputs: &Value) -> Arrived {
 
 /// For `sets.json`.
 pub(super) fn all() -> Vec<Value> {
-    let sets = named().into_iter().chain(extra()).chain(random());
+    let sets = (named().into_iter())
+        .chain(extra())
+        .chain(gone_on())
+        .chain(random());
     let case = |(name, Tale(arrived)): (String, Tale)| {
         let order = Order::of(&name, &arrived);
         let mut expected = holds(&name, &arrived, &order, &|id| number(id).into());
+        if name.starts_with("gone-on-") {
+            expected["next_changes"] = next_changes(&arrived);
+        }
         expected["digest"] = hex(&digest(&name, &arrived, &order)).into();
         vector(name, inputs(&arrived, &order), expected)
     };
@@ -521,6 +650,24 @@ pub(super) fn all() -> Vec<Value> {
 
 fn numbers<'a>(ids: impl IntoIterator<Item = &'a Id>) -> Value {
     ids.into_iter().map(number).collect()
+}
+
+/// R3: what the next change has in `known` and in `older`, by whoever may make
+/// one.
+fn next_changes(arrived: &Arrived) -> Value {
+    let roles = View::of(arrived).roles;
+    let admins = roles.iter().filter(|(_, role)| **role >= ADMIN);
+    let next = admins.map(|(who, _)| {
+        let wanted = Wanted {
+            hash: id(u64::MAX),
+            signer: *who,
+            people: BTreeMap::new(),
+            taken_back: BTreeSet::new(),
+        };
+        let made = make(arrived, &wanted);
+        json!({ "who": number(who), "known": numbers(&made.known), "older": numbers(&made.older) })
+    });
+    next.collect()
 }
 
 /// What is the rule is left out: no mark, and that everything opens.
