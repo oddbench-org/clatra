@@ -113,6 +113,9 @@ mod tests {
             (ADMIN, STRANGER, Role::Editor, &[0, 2, 4], false),
             (EDITOR, STRANGER, Role::Editor, &[0, 1, 2, 4], false),
             (STRANGER, STRANGER, Role::Editor, &[0, 1, 2, 4], false),
+            // Made an Admin twice. One of the two is enough, whichever it is.
+            (OWNER, ADMIN, Role::Admin, &[0], true),
+            (ADMIN, VIEWER, Role::Viewer, &[0, 9], true),
         ] {
             // The last one is known by its root.
             let root = Secret::random();

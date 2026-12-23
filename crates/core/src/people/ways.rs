@@ -992,12 +992,20 @@ mod tests {
         }
 
         // All in use have to be named, or an old password would stay in use.
-        let files: Vec<_> = (of_one.iter())
+        let mut files: Vec<_> = (of_one.iter())
             .map(|hash| unsigned(&me, *hash, &[], &[]))
             .collect();
         let new = [NewWay::Recovery(&key)];
-        let made = replace_ways(&me, &STORAGE, &files, |_| false, &new);
-        assert_eq!(made, Err(FormatError::TooLarge));
+        let make = |files: &[WaysFile]| replace_ways(&me, &STORAGE, files, |_| false, &new);
+        assert_eq!(make(&files), Err(FormatError::TooLarge));
+
+        // More are here than can be named, and the last one stands in for them.
+        files.push(unsigned(&me, one, &of_one, &[]));
+        let made = make(&files).unwrap();
+        let file = read(&made.bytes, &STORAGE, &me).unwrap();
+        assert!(file.replaces.len() < of_one.len() && file.replaces.contains(&one));
+        files.push(file.clone());
+        assert_eq!(ways_in_use(&files, &me.id()), [&file]);
     }
 
     #[test]

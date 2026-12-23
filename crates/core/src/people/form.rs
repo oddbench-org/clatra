@@ -928,6 +928,28 @@ mod tests {
         assert_eq!(Change { hash, ..change }, copy);
     }
 
+    /// Nothing but the signature is taken on trust.
+    #[test]
+    fn copy_of_this_device_has_to_keep_the_rules() {
+        let (owner, daily, other) = (identity(1), identity(2), identity(3));
+        let storage_id = storage_of(&owner);
+        let trust = |by: &Identity, body: &Body| {
+            let file = with_body(by, &storage_id, 1, &body.write());
+            file.trust_own_copy(&KeyRing::default()).err()
+        };
+        let (file, ..) = first(&owner, &daily).sign(&owner).unwrap();
+        let mut body = file.read_body().unwrap();
+        assert_eq!(trust(&owner, &body), None);
+        body.padding = None;
+        assert_eq!(trust(&owner, &body), Some(FormatError::Malformed));
+
+        let (file, ..) = nothing_new(storage_id, &owner).sign(&owner).unwrap();
+        let mut body = file.read_body().unwrap();
+        assert_eq!(trust(&other, &body), None);
+        body.known = &[];
+        assert_eq!(trust(&other, &body), Some(FormatError::NotAMember));
+    }
+
     #[test]
     fn known_keys_are_not_kept_twice() {
         let (owner, daily) = (identity(1), identity(2));
