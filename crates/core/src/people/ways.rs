@@ -191,10 +191,14 @@ impl WaysFile {
     /// Reads a file found under the name `<name>.clw` in the folder of the
     /// storage. `ring` has the keys that changes give.
     ///
+    /// - `TooLarge`: no program makes one like this.
     /// - `Malformed`: it is damaged or still arriving.
-    /// - `UnknownVersion`: a newer program made it. It is not to be replaced.
+    /// - `UnknownVersion`: it says that it is of a newer program. Nothing else
+    ///   of it was looked at, and anybody can have written that. A new file
+    ///   does not replace it.
     /// - `AuthFailed`: it belongs to another storage.
     /// - `UnknownSigner`: `ring` does not have the keys of the member.
+    /// - `BadSignature`: it is not by the member whom it names.
     pub fn read(
         bytes: &[u8],
         name: &Id,

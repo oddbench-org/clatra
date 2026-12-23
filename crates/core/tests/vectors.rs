@@ -18,8 +18,8 @@ use clatra_core::{
     names::{decrypt_name, encrypt_existing_name, encrypt_name, shorten},
     open,
     people::{
-        self, Change, ChangeFile, KeyRing, OlderRoot, PublicKeys, WayKey, WayKind, WaysFile,
-        ways_in_use,
+        self, Change, ChangeFile, Checked, KeyRing, OlderRoot, PublicKeys, WayKey, WayKind,
+        WaysFile, ways_in_use,
     },
     request::{Request, open_request},
     slots::{
@@ -417,10 +417,14 @@ fn read_change(
     let buffer = [&[0xaa; ChangeFile::ROOM_IN_FRONT][..], file].concat();
     let name = hash_in_name(name, ".clc")?;
     let mut read = ChangeFile::read(buffer, &name, &array(storage_id))?;
-    let change = read.check(ring);
+    let checked = read.check(ring);
     // Whatever comes of it, the file can be copied.
     assert!(read.bytes() == file);
-    Ok((read, change?))
+    match checked? {
+        Checked::Change(change) => Ok((read, change)),
+        // The vectors have one word for this and for a file that is not signed.
+        Checked::Newer(newer) => Err(FormatError::UnknownVersion(newer.version)),
+    }
 }
 
 fn list(v: &Value) -> &[Value] {

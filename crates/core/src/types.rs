@@ -91,6 +91,8 @@ pub enum FormatError {
     Fork,
     /// Not a canonical encoding of the expected structure.
     Malformed,
+    /// What the data says of itself. No signature was looked at, so it proves
+    /// nothing about a newer program.
     UnknownVersion(u16),
     /// KDF parameters would exhaust the memory or time of the device.
     ExcessiveKdfParams,

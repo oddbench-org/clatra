@@ -47,8 +47,13 @@ pub struct Request {
 
 impl Request {
     /// Reads a request found under the name `<stem>.clq` in the folder of the
-    /// storage. Any error means that the file is skipped. `UnknownVersion`: a
-    /// newer program has left it.
+    /// storage. Any error means that the file is skipped.
+    ///
+    /// - `TooLarge`, `Malformed`: it is none, or a part of it is missing.
+    /// - `UnknownVersion`: it says that it is of a newer program. Nothing else
+    ///   of it was looked at, and anybody can have written that.
+    /// - `AuthFailed`: it is for another storage, or not under its own name.
+    /// - `BadSignature`: whoever left it does not have the private keys.
     pub fn read(bytes: &[u8], storage_id: &[u8; 16], stem: &str) -> Result<Request, FormatError> {
         if bytes.len() > MAX_REQUEST_LEN {
             return Err(FormatError::TooLarge);

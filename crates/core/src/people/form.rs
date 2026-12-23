@@ -133,25 +133,31 @@ impl ChangeFile {
         &self.buffer[Self::ROOM_IN_FRONT..]
     }
 
-    /// What the file says, if everything holds that can be told from it and
-    /// from the public keys in `ring`. That the signer, if not the Owner, was
-    /// made an Admin by a change of the Owner that this one knows, takes the
-    /// other changes and is left to the caller.
+    /// What the file is, if everything holds that can be told from it and from
+    /// the public keys in `ring`. That the signer, if not the Owner, was made
+    /// an Admin by a change of the Owner that this one knows, takes the other
+    /// changes and is left to the caller.
     ///
     /// - `Malformed`: every program ignores it.
-    /// - `UnknownSigner`: neither this change nor `ring` gives the keys of the
-    ///   signer. Another change can bring them.
     /// - `NotAMember`: nobody but the Owner can sign a change that knows none.
-    /// - `UnknownVersion`: a newer program made it, and the signature is right:
-    ///   [`Start::signer`] has announced this version. What it says is not
-    ///   known.
-    pub fn check(&mut self, ring: &KeyRing) -> Result<Change, FormatError> {
-        if self.start.version != VERSION {
-            // Its body can have another form, so keys in it do not help.
-            let keys = ring.get(&self.start.signer);
-            self.verify(keys.ok_or(FormatError::UnknownSigner)?)?;
-            return Err(FormatError::UnknownVersion(self.start.version));
+    /// - `UnknownSigner`: neither `ring` nor, if the version is known, this
+    ///   change gives the keys of the signer. Another change can bring them.
+    /// - `BadSignature`: it is not by the one whom it names.
+    pub fn check(&mut self, ring: &KeyRing) -> Result<Checked, FormatError> {
+        if self.start.version == VERSION {
+            return self.check_known_version(ring).map(Checked::Change);
         }
+        // Its body can have another form, so keys in it do not help.
+        let keys = ring.get(&self.start.signer);
+        self.verify(keys.ok_or(FormatError::UnknownSigner)?)?;
+        Ok(Checked::Newer(NewerChange {
+            hash: self.hash,
+            version: self.start.version,
+            signer: self.start.signer,
+        }))
+    }
+
+    fn check_known_version(&mut self, ring: &KeyRing) -> Result<Change, FormatError> {
         // Anybody can write down thousands of people. So before the signature
         // is right nothing is copied, and only one of all keys is looked at.
         let keys = self.keys_of_signer(ring)?;
@@ -159,10 +165,14 @@ impl ChangeFile {
         self.change(ring)
     }
 
-    /// Like [`ChangeFile::check`], but does not look at the signature. Only
-    /// for a file that this device has put among its own copies after
-    /// `check`, where nobody else can write.
-    pub fn check_own_copy(&self, ring: &KeyRing) -> Result<Change, FormatError> {
+    /// What the file says, without a look at the signature. Only for a file
+    /// that this device has put among its own copies after
+    /// [`ChangeFile::check`], where nobody else can write.
+    ///
+    /// - `Malformed`, `NotAMember`: it is not what was put there.
+    /// - `UnknownVersion`: a later program has been used on this device. That
+    ///   anybody has signed the file, only `check` can tell.
+    pub fn trust_own_copy(&self, ring: &KeyRing) -> Result<Change, FormatError> {
         if self.start.version != VERSION {
             return Err(FormatError::UnknownVersion(self.start.version));
         }
@@ -220,6 +230,28 @@ impl ChangeFile {
             padding: body.padding,
         })
     }
+}
+
+/// What a file is that has passed [`ChangeFile::check`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Checked {
+    Change(Change),
+    Newer(NewerChange),
+}
+
+/// A change of a version that this program does not know, with the right
+/// signature of `signer`. What it says is not known, and it is not *here* in
+/// the sense of the format.
+///
+/// Whoever has an entry in any change can make one, also somebody who was
+/// removed long ago. So what it means depends on what the signer is, which
+/// takes all changes together: by most people it means nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NewerChange {
+    pub hash: Id,
+    pub version: u16,
+    pub signer: Id,
 }
 
 /// The body of a change as it lies in the file, in the right form.
@@ -586,7 +618,7 @@ impl NewChange<'_> {
         let buffer = sign_array(by, LABEL_SIGN_CONFIG, buffer);
         let hash = Sha256::digest(&buffer[ChangeFile::ROOM_IN_FRONT..]).into();
         let mut file = ChangeFile::read(buffer, &hash, storage_id)?;
-        let change = file.check(&KeyRing::of(by))?;
+        let change = file.check_known_version(&KeyRing::of(by))?;
         Ok((file, change, root))
     }
 }
@@ -860,10 +892,9 @@ mod tests {
         }
     }
 
-    /// A newer version is told only with the signature of somebody known, and
-    /// its body does not matter.
+    /// Only with the signature of somebody known, and its body does not matter.
     #[test]
-    fn newer_version_is_announced_by_its_signer() {
+    fn newer_version_comes_with_its_signer() {
         let (owner, daily) = (identity(1), identity(2));
         let storage_id = storage_of(&owner);
         let (known, nobody) = (KeyRing::of(&owner), KeyRing::default());
@@ -872,13 +903,21 @@ mod tests {
         let body = &first.buffer[first.body.clone()];
         for body in [body, b"anything", &[]] {
             let mut file = with_body(&owner, &storage_id, 2, body);
-            let mut check = |ring| file.check(ring).unwrap_err();
-            assert_eq!(check(&known), FormatError::UnknownVersion(2));
-            assert_eq!(check(&nobody), FormatError::UnknownSigner);
+            let newer = NewerChange {
+                hash: *file.hash(),
+                version: 2,
+                signer: owner.id(),
+            };
+            assert_eq!(file.check(&known), Ok(Checked::Newer(newer)));
+            assert_eq!(file.check(&nobody), Err(FormatError::UnknownSigner));
             assert_eq!(
-                file.check_own_copy(&known),
+                file.trust_own_copy(&known),
                 Err(FormatError::UnknownVersion(2))
             );
+            let mut forged = file.bytes().to_vec();
+            *forged.last_mut().unwrap() ^= 1;
+            let forged = read(&forged, &storage_id).unwrap().check(&known);
+            assert_eq!(forged, Err(FormatError::BadSignature));
         }
     }
 
@@ -891,7 +930,7 @@ mod tests {
         let mut file = read(&bytes, &storage_of(&owner)).unwrap();
         let nobody = KeyRing::default();
         assert_eq!(file.check(&nobody), Err(FormatError::BadSignature));
-        let copy = file.check_own_copy(&nobody).unwrap();
+        let copy = file.trust_own_copy(&nobody).unwrap();
         let hash = copy.hash;
         assert_eq!(Change { hash, ..change }, copy);
     }
@@ -901,11 +940,11 @@ mod tests {
         let (owner, daily) = (identity(1), identity(2));
         let (mut file, ..) = first(&owner, &daily).sign(&owner).unwrap();
         let mut ring = KeyRing::default();
-        let change = file.check(&ring).unwrap();
+        let change = file.check_known_version(&ring).unwrap();
         for keys in &change.keys {
             ring.insert(keys.clone());
         }
-        let again = file.check(&ring).unwrap();
+        let again = file.check_known_version(&ring).unwrap();
         let same = change.keys.iter().zip(&again.keys);
         assert!(same.into_iter().all(|(a, b)| Arc::ptr_eq(a, b)));
         assert!(Arc::ptr_eq(ring.get(&owner.id()).unwrap(), {
@@ -970,7 +1009,7 @@ mod tests {
                 prop_assert!(read.write() == body);
             }
             let mut file = with_body(&signer, &storage_id, 1, &body);
-            if let Ok(change) = file.check(&KeyRing::of(&signer)) {
+            if let Ok(change) = file.check_known_version(&KeyRing::of(&signer)) {
                 let root = Secret::from_bytes(array(&v["expected"]["root"]));
                 let _ = change.open_root(&file, &signer);
                 let _ = change.open_older_roots(&file, &root, |_| Some([0; 32]));
