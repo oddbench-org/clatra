@@ -325,6 +325,20 @@ mod tests {
         assert_eq!(read(&[1; 31]), Err(MALFORMED));
     }
 
+    /// With fewer bytes compared, somebody could search for an identity that
+    /// is taken for the Owner.
+    #[test]
+    fn owner_is_told_by_all_bytes_of_the_storage_id() {
+        let owner = identity(1).id();
+        let storage_id: [u8; 16] = storage_of(&identity(1));
+        assert!(is_owner(&owner, &storage_id));
+        for at in 0..32 {
+            let mut other = owner;
+            other[at] ^= 1;
+            assert_eq!(is_owner(&other, &storage_id), at >= 16, "{at}");
+        }
+    }
+
     #[test]
     fn roles_have_their_numbers() {
         let roles: Vec<_> = (0..5).map(|n| Role::try_from(n).unwrap()).collect();

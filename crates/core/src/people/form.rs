@@ -76,8 +76,10 @@ impl ChangeFile {
     /// storage. `buffer` holds [`ChangeFile::ROOM_IN_FRONT`] bytes of any
     /// content, then the file.
     ///
-    /// `Malformed`: it is damaged or still arriving. `AuthFailed`: it belongs
-    /// to another storage.
+    /// - `TooLarge`: every program ignores it.
+    /// - `Malformed`: it is damaged or still arriving, or `buffer` is shorter
+    ///   than the room in front.
+    /// - `AuthFailed`: it belongs to another storage.
     pub fn read(
         mut buffer: Vec<u8>,
         name: &Id,
@@ -591,9 +593,12 @@ pub struct NewChange<'a> {
 }
 
 impl NewChange<'_> {
-    /// The signed file, what it says, and its new root. What is not a change
-    /// in the sense of [`ChangeFile::check`] is refused in the same words.
-    /// Whether the change is wise is not looked at.
+    /// The signed file, what it says, and its new root. Whether the change is
+    /// wise is not looked at.
+    ///
+    /// - `Malformed`: it breaks one of the rules for a body.
+    /// - `NotAMember`: it knows no change, and `by` is not the Owner.
+    /// - `TooLarge`: over [`MAX_CHANGE_LEN`].
     pub fn sign(mut self, by: &Identity) -> Result<(ChangeFile, Change, Secret<32>), FormatError> {
         self.people.sort_by_key(|entry| *entry.keys.id());
         self.to.sort_by_key(|keys| *keys.id());

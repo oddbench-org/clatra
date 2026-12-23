@@ -634,6 +634,19 @@ fn invitation_requests() {
     }
 }
 
+/// The ways of the one who asks can be too long for a request.
+#[test]
+fn request_over_the_limit_is_not_made() {
+    let all = of_set("next", "request");
+    let i = &all.iter().find(|v| v["name"] == "largest").unwrap()["inputs"];
+    let (me, ways) = (identity(&i["identity"]), hex(&i["ways_file"]));
+    let make =
+        |name| people::Request::make(&me, &array(&i["vault_id"]), 0, name, Some(&ways)).map(drop);
+    assert_eq!(make(None), Ok(()));
+    // One byte more.
+    assert_eq!(make(Some("A")), Err(FormatError::TooLarge));
+}
+
 #[test]
 fn invalid_files_of_access() {
     let mut opened = 0;

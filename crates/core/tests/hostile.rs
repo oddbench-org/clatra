@@ -1,5 +1,6 @@
 //! Damaged data must never cause a panic, and whatever is accepted must have
-//! exactly one encoding. The reference implementation must accept the same.
+//! exactly one encoding. Of the present format the reference implementation
+//! must accept the same. Files of `people` are not compared with it here.
 
 use std::{fs, path::Path, sync::LazyLock};
 

@@ -126,6 +126,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn root_fits_only_with_every_byte_of_its_check() {
+        let check = check_of(&root(), &STORAGE);
+        assert!(fits(&root(), &STORAGE, &check));
+        for at in 0..32 {
+            let mut other = check;
+            other[at] ^= 1;
+            assert!(!fits(&root(), &STORAGE, &other), "{at}");
+        }
+    }
+
     /// Calculated from RFC 5869 with another program.
     #[test]
     fn keys_of_a_root_are_those_of_the_format() {
