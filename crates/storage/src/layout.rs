@@ -6,7 +6,9 @@ pub(crate) const CONFIGS: &str = "config";
 pub(crate) const DIRECTORIES: &str = "d";
 pub(crate) const BLOCKS: &str = "b";
 pub(crate) const REQUESTS: &str = "request";
+/// Of a change, and of a configuration of the form before it.
 const CONFIG_EXT: &str = ".clc";
+const WAYS_EXT: &str = ".clw";
 const ENTRY_EXT: &str = ".clh";
 const BLOCKS_EXT: &str = ".clb";
 const REQUEST_EXT: &str = ".clq";
@@ -49,6 +51,50 @@ impl ConfigName {
     }
 }
 
+/// What a file in `config/` named by its hash holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AccessKind {
+    /// A change of who belongs to the storage.
+    Change,
+    /// The ways in which a member signs in.
+    Ways,
+}
+
+impl AccessKind {
+    fn ext(self) -> &'static str {
+        match self {
+            AccessKind::Change => CONFIG_EXT,
+            AccessKind::Ways => WAYS_EXT,
+        }
+    }
+}
+
+/// A file in `config/`, named by the hash of all of it. The name is only what
+/// the file claims: whoever reads it compares.
+///
+/// Such a name has no `-`, which every [`ConfigName`] has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AccessFile {
+    pub kind: AccessKind,
+    pub hash: [u8; 32],
+}
+
+impl AccessFile {
+    pub fn path(&self) -> String {
+        let hash = HEXLOWER.encode(&self.hash);
+        format!("{CONFIGS}/{hash}{}", self.kind.ext())
+    }
+
+    pub(crate) fn parse(file: &str) -> Option<AccessFile> {
+        [AccessKind::Change, AccessKind::Ways]
+            .into_iter()
+            .find_map(|kind| {
+                let hash = decode_hex(file.strip_suffix(kind.ext())?)?;
+                Some(AccessFile { kind, hash })
+            })
+    }
+}
+
 /// Directory with the entries of `dir_id`.
 pub fn directory_path(dir_id: &[u8; 16]) -> String {
     id_path(DIRECTORIES, dir_id)
@@ -72,7 +118,7 @@ pub fn request_path(stem: &str) -> String {
 /// The stem of the name of a request, or `None` if the file cannot be one.
 pub(crate) fn parse_request(file: &str) -> Option<String> {
     let stem = file.strip_suffix(REQUEST_EXT)?;
-    decode_hex(stem).map(|_| stem.to_string())
+    decode_hex::<16>(stem).map(|_| stem.to_string())
 }
 
 /// Name of an entry, or `None` if the file cannot be one: for example a copy
@@ -115,7 +161,7 @@ pub fn fits(path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     match parts[..] {
         [CONFIGS | DIRECTORIES | BLOCKS | REQUESTS] => true,
-        [CONFIGS, file] => ConfigName::parse(file).is_some(),
+        [CONFIGS, file] => ConfigName::parse(file).is_some() || AccessFile::parse(file).is_some(),
         [REQUESTS, file] => parse_request(file).is_some(),
         [DIRECTORIES | BLOCKS, first] => parse_id(first, &"0".repeat(30)).is_some(),
         [DIRECTORIES, first, rest] => parse_id(first, rest).is_some(),
@@ -132,6 +178,10 @@ pub fn fits(path: &str) -> bool {
 /// reach the disk or the other devices. It is as long as the name of a file
 /// of the format, so it fits wherever that does, and it says where to go on
 /// after a crash.
+///
+/// A file with ways keeps its extension and so takes 4 bytes more, of a name
+/// that is far from too long: without it, it could not be told from a change
+/// with the same hex.
 pub fn renaming_path(right: &str) -> String {
     let exts = [CONFIG_EXT, ENTRY_EXT, BLOCKS_EXT, REQUEST_EXT];
     let stem = exts.iter().find_map(|ext| right.strip_suffix(ext));
@@ -143,6 +193,7 @@ pub fn renaming_path(right: &str) -> String {
 pub fn renamed_path(path: &str) -> Option<String> {
     let stem = path.strip_suffix(RENAMING_EXT)?;
     let ext = match path.split('/').collect::<Vec<_>>()[..] {
+        [CONFIGS, _] if stem.ends_with(WAYS_EXT) => "",
         [CONFIGS, _] => CONFIG_EXT,
         [REQUESTS, _] => REQUEST_EXT,
         [BLOCKS, _, _] => BLOCKS_EXT,
@@ -336,7 +387,7 @@ fn id_path(base: &str, id: &[u8; 16]) -> String {
     format!("{base}/{first}/{rest}")
 }
 
-fn decode_hex(text: &str) -> Option<[u8; 16]> {
+fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
     HEXLOWER.decode(text.as_bytes()).ok()?.try_into().ok()
 }
 
@@ -374,6 +425,93 @@ mod tests {
         assert_eq!(parse_blocks("ab", &rest), None);
         assert_eq!(parse_id("a", &format!("b{rest}")), None);
         assert_eq!(parse_id("AB", &rest), None);
+    }
+
+    fn access(kind: AccessKind) -> AccessFile {
+        AccessFile {
+            kind,
+            hash: [0xcd; 32],
+        }
+    }
+
+    #[test]
+    fn access_files_are_named_by_their_whole_hash() {
+        let hex = "cd".repeat(32);
+        for (kind, ext) in [(AccessKind::Change, "clc"), (AccessKind::Ways, "clw")] {
+            let file = access(kind);
+            assert_eq!(file.path(), format!("config/{hex}.{ext}"));
+            let name = format!("{hex}.{ext}");
+            assert_eq!(AccessFile::parse(&name), Some(file));
+            assert!(fits(&file.path()) && !is_ours_in_another_case(&file.path()));
+            assert_eq!(id_of(&file.path()), None);
+            // What sync clients make of a name when two devices wrote at once,
+            // and what is not the whole hash.
+            for name in [
+                format!("{hex} (1).{ext}"),
+                format!("{hex} 2.{ext}"),
+                format!("{hex} (conflicted copy).{ext}"),
+                format!("{hex}.sync-conflict-20261220-101010-ABCDEFG.{ext}"),
+                format!("{hex}-2.{ext}"),
+                format!("{hex}-PC.{ext}"),
+                format!("{hex}.{ext}.tmp"),
+                format!("{}.{ext}", &hex[2..]),
+                format!("{hex}cd.{ext}"),
+                format!("{}.{ext}", &hex[..32]),
+                format!("{}.{ext}", hex.to_uppercase()),
+                format!("12-{hex}.{ext}"),
+                format!(".{ext}"),
+                hex.clone(),
+            ] {
+                assert_eq!(AccessFile::parse(&name), None, "{name}");
+                assert!(!fits(&format!("config/{name}")), "{name}");
+            }
+        }
+        // Outside `config/` it is not a name of the format.
+        assert!(!fits(&format!("request/{hex}.clc")) && !fits(&format!("{hex}.clw")));
+    }
+
+    #[test]
+    fn old_and_new_names_are_not_taken_for_each_other() {
+        // Also hex of digits only, which reads as the number of an old name
+        // would.
+        for hash in [[0xcd; 32], [0x11; 32], [0; 32]] {
+            let old = ConfigName::new(u64::MAX, &hash);
+            let old_file = old.path().replace("config/", "");
+            assert_eq!(AccessFile::parse(&old_file), None, "{old_file}");
+            let new = AccessFile {
+                kind: AccessKind::Change,
+                hash,
+            };
+            let new_file = new.path().replace("config/", "");
+            assert_eq!(ConfigName::parse(&new_file), None, "{new_file}");
+        }
+    }
+
+    #[test]
+    fn access_files_in_another_case_are_told_from_foreign_ones() {
+        let hex = "cd".repeat(32);
+        let upper = hex.to_uppercase();
+        for (kind, ext) in [(AccessKind::Change, "clc"), (AccessKind::Ways, "clw")] {
+            let right = access(kind).path();
+            for path in [
+                format!("config/{upper}.{ext}"),
+                format!("config/{hex}.{}", ext.to_uppercase()),
+                format!("Config/{hex}.{ext}"),
+                format!("config/{hex}.{ext}."),
+                format!("config/{hex}.{ext} "),
+            ] {
+                assert!(!fits(&path), "{path}");
+                assert_eq!(in_right_case(&path).as_deref(), Some(&*right), "{path}");
+                assert!(differ_only_in_case(&path, &right), "{path}");
+            }
+            for path in [
+                format!("config/{upper} (1).{ext}"),
+                format!("config/{upper}-2.{ext}"),
+                format!("config 2/{upper}.{ext}"),
+            ] {
+                assert!(!is_ours_in_another_case(&path), "{path}");
+            }
+        }
     }
 
     #[test]
@@ -475,6 +613,8 @@ mod tests {
             format!("b/ab/{rest}.clb"),
             format!("config/3-{}.clc", "ef".repeat(16)),
             format!("d/ab/{rest}/{name}.clh"),
+            access(AccessKind::Change).path(),
+            access(AccessKind::Ways).path(),
         ];
         for right in paths {
             let aside = renaming_path(&right);
@@ -483,6 +623,13 @@ mod tests {
             assert!(aside.len() <= right.len() + 4, "{aside}");
             assert_eq!(renamed_path(&aside), Some(right));
         }
+        // A change and a file with ways can have the same hex, so on the way
+        // they keep apart.
+        let [change, ways] = [AccessKind::Change, AccessKind::Ways].map(|k| access(k).path());
+        let [on_change, on_ways] = [&change, &ways].map(|path| renaming_path(path));
+        assert_ne!(on_change, on_ways);
+        assert_eq!(on_ways, format!("{ways}.clr"));
+        assert_eq!(renamed_path(&format!("{change}.clr")), None);
         // The longest name of an entry stays as long as it was.
         let longest = format!("{name}.clh");
         assert_eq!(renaming_path(&longest).len(), 254);

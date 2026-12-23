@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod change;
+mod copies;
 pub mod disk;
 mod group;
 mod journal;
@@ -13,7 +14,11 @@ mod store;
 pub mod testing;
 
 pub use change::{Changes, Outcome, Place, Signed, Update, Via};
+pub use copies::Copies;
 pub use group::Group;
 pub use journal::Error;
 pub use log::{Log, Records};
-pub use store::{BlockFile, Listing, MAX_CONFIG_LEN, MAX_ENTRY_LEN, MAX_REQUEST_LEN, Store};
+pub use store::{
+    BlockFile, Listing, MAX_CHANGE_LEN, MAX_CONFIG_LEN, MAX_ENTRY_LEN, MAX_INVITATION_REQUEST_LEN,
+    MAX_REQUEST_LEN, MAX_WAYS_LEN, Store,
+};
