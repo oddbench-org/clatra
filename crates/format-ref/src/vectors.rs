@@ -9,27 +9,25 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    aead,
+    aead::{seal_with, sealed_len},
     blocks::{BLOCK_SIZE, seal_block_with},
     cbor,
     config::{Config, Member, create_vault_with, encode_slot, rotate_with, verify_successor},
     entry::{EntryFile, EntryKind, EntryMeta, meta_aad, open_entry, padded_len, seal_meta_with},
     fingerprint::{fingerprint_bytes, fingerprint_link, fingerprint_words},
     header::{FileHeader, leaf_hash, merkle_root, sign_header, wrap_file_key_with},
-    keys::{derive_epoch_keys, wrap_key_with},
+    keys::derive_epoch_keys,
     names::{SHORTEN_THRESHOLD, encrypt_name, shorten},
     request::{MAX_REQUEST_LEN, Request, open_request},
     slots::{
         Argon2Params, Identity, Slot, SlotPayload, fingerprint, seal_keyfile_slot_with,
         seal_password_slot_with, seal_recipient_slot_with, seal_recovery_slot_with,
     },
-    types::{Secret, Suite},
+    types::{SUITE, Secret},
 };
 
-const SUITES: [(Suite, &str); 2] = [
-    (Suite::Aes256Gcm, "suite1"),
-    (Suite::XChaCha20Poly1305, "suite2"),
-];
+/// Ends the names of the vectors that depend on the suite.
+const LABEL: &str = "suite2";
 
 /// Reproducible byte stream that remembers what it handed out.
 struct Recorder {
@@ -108,25 +106,22 @@ fn keys() -> Vec<Value> {
             }),
         ));
     }
-    for (suite, label) in SUITES {
-        let mut rng = Recorder::new(label);
-        let (kek, key) = (fixed::<32>("kek"), fixed::<32>("wrapped key"));
-        let wrapped = wrap_key_with(
-            &Secret::from_bytes(kek),
-            suite,
-            b"associated data",
-            &key,
-            &mut |b| rng.fill(b),
-        );
-        out.push(vector(
-            format!("wrap-{label}"),
-            json!({
-                "suite": suite.id(), "kek": hex(&kek), "key": hex(&key),
-                "aad": hex(b"associated data"), "randomness": hex(&rng.bytes),
-            }),
-            json!({ "wrapped": hex(&wrapped) }),
-        ));
-    }
+    let mut rng = Recorder::new(LABEL);
+    let (kek, key) = (fixed::<32>("kek"), fixed::<32>("wrapped key"));
+    let wrapped = seal_with(
+        &Secret::from_bytes(kek),
+        b"associated data",
+        &key,
+        &mut |b| rng.fill(b),
+    );
+    out.push(vector(
+        format!("wrap-{LABEL}"),
+        json!({
+            "suite": SUITE, "kek": hex(&kek), "key": hex(&key),
+            "aad": hex(b"associated data"), "randomness": hex(&rng.bytes),
+        }),
+        json!({ "wrapped": hex(&wrapped) }),
+    ));
     out
 }
 
@@ -164,27 +159,24 @@ fn names() -> Vec<Value> {
 fn blocks() -> Vec<Value> {
     let (key, file_id) = (fixed::<32>("file key"), fixed::<16>("file id"));
     let mut out = Vec::new();
-    for (suite, label) in SUITES {
-        for (index, plaintext) in [(0, &b""[..]), (1, b"a"), (1 << 40, b"block contents")] {
-            let mut rng = Recorder::new(&format!("block {label} {index}"));
-            let sealed = seal_block_with(
-                suite,
-                &Secret::from_bytes(key),
-                &file_id,
-                index,
-                plaintext,
-                &mut |b| rng.fill(b),
-            );
-            out.push(vector(
-                format!("{label}-index-{index}"),
-                json!({
-                    "suite": suite.id(), "file_key": hex(&key), "file_id": hex(&file_id),
-                    "index": index, "plaintext": hex(plaintext),
-                    "randomness": hex(&rng.bytes),
-                }),
-                json!({ "sealed": hex(&sealed), "leaf_hash": hex(&leaf_hash(&sealed)) }),
-            ));
-        }
+    for (index, plaintext) in [(0, &b""[..]), (1, b"a"), (1 << 40, b"block contents")] {
+        let mut rng = Recorder::new(&format!("block {LABEL} {index}"));
+        let sealed = seal_block_with(
+            &Secret::from_bytes(key),
+            &file_id,
+            index,
+            plaintext,
+            &mut |b| rng.fill(b),
+        );
+        out.push(vector(
+            format!("{LABEL}-index-{index}"),
+            json!({
+                "suite": SUITE, "file_key": hex(&key), "file_id": hex(&file_id),
+                "index": index, "plaintext": hex(plaintext),
+                "randomness": hex(&rng.bytes),
+            }),
+            json!({ "sealed": hex(&sealed), "leaf_hash": hex(&leaf_hash(&sealed)) }),
+        ));
     }
     out
 }
@@ -229,75 +221,72 @@ fn headers() -> Vec<Value> {
             mtime_ms: 0,
         },
     ];
-    for (suite, label) in SUITES {
-        for meta in &metas {
-            let kind = meta.kind();
-            let name = match kind {
-                EntryKind::Directory => &short_name,
-                _ => &long_name,
-            };
-            let mut rng = Recorder::new(&format!("header {label} {kind:?}"));
-            let keys = derive_epoch_keys(&Secret::from_bytes(root), &vault_id, 1);
-            let key = Secret::from_bytes(file_key);
-            let wrapped = wrap_file_key_with(&keys, suite, &file_id, &key, &mut |b| rng.fill(b));
-            let meta_enc = seal_meta_with(suite, &key, &file_id, meta, &mut |b| rng.fill(b))
-                .expect("valid metadata");
-            let (meta_json, plain_len, leaves) = match meta {
-                EntryMeta::File { size, mtime_ms } => (
-                    json!({ "size": size, "mtime_ms": mtime_ms }),
-                    *size,
-                    vec![leaf_hash(b"0"), leaf_hash(b"1")],
-                ),
-                EntryMeta::Directory { dir_id, mtime_ms } => (
-                    json!({ "dir_id": hex(dir_id), "mtime_ms": mtime_ms }),
-                    0,
-                    vec![],
-                ),
-                EntryMeta::Symlink { target, mtime_ms } => (
-                    json!({ "target_utf8": hex(target.as_bytes()), "mtime_ms": mtime_ms }),
-                    0,
-                    vec![],
-                ),
-            };
-            let h = FileHeader {
-                suite,
-                kind,
-                epoch: 1,
-                file_id,
-                parent_dir_id: fixed("directory"),
-                enc_name_hash: Sha256::digest(name).into(),
-                version: 7,
-                plain_len,
-                key_writes: 3,
-                meta_enc,
-                wrapped_file_key: wrapped,
-                merkle_root: merkle_root(&leaves),
-                signer: Identity::from_seed(&Secret::from_bytes(identity)).id(),
-            };
-            let entry = EntryFile {
-                signature: sign_header(&h, &vault_id, &signing),
-                header: h.clone(),
-                long_name: shorten(name, SHORTEN_THRESHOLD).map(|_| name.clone()),
-                leaves: leaves.clone(),
-            };
-            out.push(vector(
-                format!("entry-{kind:?}-{label}").to_lowercase(),
-                json!({
-                    "suite": suite.id(), "kind": kind as u8, "root": hex(&root),
-                    "vault_id": hex(&vault_id), "epoch": h.epoch, "file_key": hex(&file_key),
-                    "file_id": hex(&file_id), "parent_dir_id": hex(&h.parent_dir_id),
-                    "encrypted_name": name, "threshold": SHORTEN_THRESHOLD, "version": h.version,
-                    "plain_len": h.plain_len, "key_writes": h.key_writes, "meta": meta_json,
-                    "leaves": leaves.iter().map(|l| hex(l)).collect::<Vec<_>>(),
-                    "signer_identity": hex(&identity), "randomness": hex(&rng.bytes),
-                }),
-                json!({
-                    "header": hex(&h.encode()), "signer": hex(&h.signer),
-                    "verifying_key": hex(&signing.verifying_key().encode()),
-                    "signature": hex(&entry.signature), "file": hex(&entry.encode()),
-                }),
-            ));
-        }
+    for meta in &metas {
+        let kind = meta.kind();
+        let name = match kind {
+            EntryKind::Directory => &short_name,
+            _ => &long_name,
+        };
+        let mut rng = Recorder::new(&format!("header {LABEL} {kind:?}"));
+        let keys = derive_epoch_keys(&Secret::from_bytes(root), &vault_id, 1);
+        let key = Secret::from_bytes(file_key);
+        let wrapped = wrap_file_key_with(&keys, &file_id, &key, &mut |b| rng.fill(b));
+        let meta_enc =
+            seal_meta_with(&key, &file_id, meta, &mut |b| rng.fill(b)).expect("valid metadata");
+        let (meta_json, plain_len, leaves) = match meta {
+            EntryMeta::File { size, mtime_ms } => (
+                json!({ "size": size, "mtime_ms": mtime_ms }),
+                *size,
+                vec![leaf_hash(b"0"), leaf_hash(b"1")],
+            ),
+            EntryMeta::Directory { dir_id, mtime_ms } => (
+                json!({ "dir_id": hex(dir_id), "mtime_ms": mtime_ms }),
+                0,
+                vec![],
+            ),
+            EntryMeta::Symlink { target, mtime_ms } => (
+                json!({ "target_utf8": hex(target.as_bytes()), "mtime_ms": mtime_ms }),
+                0,
+                vec![],
+            ),
+        };
+        let h = FileHeader {
+            kind,
+            epoch: 1,
+            file_id,
+            parent_dir_id: fixed("directory"),
+            enc_name_hash: Sha256::digest(name).into(),
+            version: 7,
+            plain_len,
+            key_writes: 3,
+            meta_enc,
+            wrapped_file_key: wrapped,
+            merkle_root: merkle_root(&leaves),
+            signer: Identity::from_seed(&Secret::from_bytes(identity)).id(),
+        };
+        let entry = EntryFile {
+            signature: sign_header(&h, &vault_id, &signing),
+            header: h.clone(),
+            long_name: shorten(name, SHORTEN_THRESHOLD).map(|_| name.clone()),
+            leaves: leaves.clone(),
+        };
+        out.push(vector(
+            format!("entry-{kind:?}-{LABEL}").to_lowercase(),
+            json!({
+                "suite": SUITE, "kind": kind as u8, "root": hex(&root),
+                "vault_id": hex(&vault_id), "epoch": h.epoch, "file_key": hex(&file_key),
+                "file_id": hex(&file_id), "parent_dir_id": hex(&h.parent_dir_id),
+                "encrypted_name": name, "threshold": SHORTEN_THRESHOLD, "version": h.version,
+                "plain_len": h.plain_len, "key_writes": h.key_writes, "meta": meta_json,
+                "leaves": leaves.iter().map(|l| hex(l)).collect::<Vec<_>>(),
+                "signer_identity": hex(&identity), "randomness": hex(&rng.bytes),
+            }),
+            json!({
+                "header": hex(&h.encode()), "signer": hex(&h.signer),
+                "verifying_key": hex(&signing.verifying_key().encode()),
+                "signature": hex(&entry.signature), "file": hex(&entry.encode()),
+            }),
+        ));
     }
     for len in [
         0,
@@ -340,55 +329,53 @@ fn slots() -> Vec<Value> {
     let keyfile = &b"key file contents"[..];
     let password = "пароль é";
     let mut out = Vec::new();
-    for (suite, label) in SUITES {
-        for kind in [
-            "password",
-            "password-keyfile",
-            "recovery",
-            "keyfile",
-            "recipient",
-        ] {
-            let mut rng = Recorder::new(&format!("slot {label} {kind}"));
-            let mut fill = |b: &mut [u8]| rng.fill(b);
-            let mut inputs = json!({
-                "suite": suite.id(), "root": hex(&root), "identity": hex(&identity),
+    for kind in [
+        "password",
+        "password-keyfile",
+        "recovery",
+        "keyfile",
+        "recipient",
+    ] {
+        let mut rng = Recorder::new(&format!("slot {LABEL} {kind}"));
+        let mut fill = |b: &mut [u8]| rng.fill(b);
+        let mut inputs = json!({
+            "suite": SUITE, "root": hex(&root), "identity": hex(&identity),
+        });
+        let mut password_slot = |keyfile: Option<&[u8]>| -> Slot {
+            inputs["password_utf8"] = hex(password.as_bytes()).into();
+            inputs["argon2"] = json!({
+                "m_kib": params.m_kib, "t": params.t, "p": params.p,
+                "salt": hex(&params.salt),
             });
-            let mut password_slot = |keyfile: Option<&[u8]>| -> Slot {
-                inputs["password_utf8"] = hex(password.as_bytes()).into();
-                inputs["argon2"] = json!({
-                    "m_kib": params.m_kib, "t": params.t, "p": params.p,
-                    "salt": hex(&params.salt),
-                });
-                if let Some(keyfile) = keyfile {
-                    inputs["keyfile"] = hex(keyfile).into();
-                }
-                let params = params.clone();
-                seal_password_slot_with(suite, password, keyfile, params, &payload, &mut fill)
-                    .expect("valid parameters")
-            };
-            let slot = match kind {
-                "password" => password_slot(None),
-                "password-keyfile" => password_slot(Some(keyfile)),
-                "recovery" => {
-                    inputs["recovery_key"] = hex(&recovery).into();
-                    let key = Secret::from_bytes(recovery);
-                    seal_recovery_slot_with(suite, &key, &payload, &mut fill)
-                }
-                "keyfile" => {
-                    inputs["keyfile"] = hex(keyfile).into();
-                    seal_keyfile_slot_with(suite, keyfile, &payload, &mut fill)
-                }
-                _ => seal_recipient_slot_with(suite, &kem, &payload.root, &mut fill),
-            };
-            inputs["randomness"] = hex(&rng.bytes).into();
-            let fields = encode_slot(&slot).into_array().expect("slots are arrays");
-            let slot = hex(&cbor::encode(fields));
-            out.push(vector(
-                format!("{kind}-{label}"),
-                inputs,
-                json!({ "slot": slot }),
-            ));
-        }
+            if let Some(keyfile) = keyfile {
+                inputs["keyfile"] = hex(keyfile).into();
+            }
+            let params = params.clone();
+            seal_password_slot_with(password, keyfile, params, &payload, &mut fill)
+                .expect("valid parameters")
+        };
+        let slot = match kind {
+            "password" => password_slot(None),
+            "password-keyfile" => password_slot(Some(keyfile)),
+            "recovery" => {
+                inputs["recovery_key"] = hex(&recovery).into();
+                let key = Secret::from_bytes(recovery);
+                seal_recovery_slot_with(&key, &payload, &mut fill)
+            }
+            "keyfile" => {
+                inputs["keyfile"] = hex(keyfile).into();
+                seal_keyfile_slot_with(keyfile, &payload, &mut fill)
+            }
+            _ => seal_recipient_slot_with(&kem, &payload.root, &mut fill),
+        };
+        inputs["randomness"] = hex(&rng.bytes).into();
+        let fields = encode_slot(&slot).into_array().expect("slots are arrays");
+        let slot = hex(&cbor::encode(fields));
+        out.push(vector(
+            format!("{kind}-{LABEL}"),
+            inputs,
+            json!({ "slot": slot }),
+        ));
     }
     let vk = payload.identity.signing.verifying_key();
     out.push(vector(
@@ -617,68 +604,62 @@ fn invalid_requests() -> Vec<Value> {
 
 fn configs() -> Vec<Value> {
     let mut out = Vec::new();
-    for (suite, label) in SUITES {
-        let (root, identity, payload) = payload();
-        let member = |rng: &mut Recorder| {
-            let kem_public = payload.identity.kem.public_key();
-            let root = &payload.root;
-            Member {
-                verifying_key: payload.identity.signing.verifying_key(),
-                slots: vec![seal_recipient_slot_with(
-                    suite,
-                    &kem_public,
-                    root,
-                    &mut |b| rng.fill(b),
-                )],
-                kem_public,
-            }
-        };
-        let mut rng = Recorder::new(&format!("create {label}"));
-        let first = member(&mut rng);
-        let created = create_vault_with(suite, first, &payload, &mut |b| rng.fill(b));
-        out.push(vector(
-            format!("create-{label}"),
-            json!({
-                "suite": suite.id(), "root": hex(&root), "signer_identity": hex(&identity),
-                "randomness": hex(&rng.bytes),
-            }),
-            json!({
-                "config": hex(&created.encode()), "hash": hex(&created.hash()),
-                "root": hex(&root),
-            }),
-        ));
+    let (root, identity, payload) = payload();
+    let member = |rng: &mut Recorder| {
+        let kem_public = payload.identity.kem.public_key();
+        let root = &payload.root;
+        Member {
+            verifying_key: payload.identity.signing.verifying_key(),
+            slots: vec![seal_recipient_slot_with(&kem_public, root, &mut |b| {
+                rng.fill(b)
+            })],
+            kem_public,
+        }
+    };
+    let mut rng = Recorder::new(&format!("create {LABEL}"));
+    let first = member(&mut rng);
+    let created = create_vault_with(first, &payload, &mut |b| rng.fill(b));
+    out.push(vector(
+        format!("create-{LABEL}"),
+        json!({
+            "suite": SUITE, "root": hex(&root), "signer_identity": hex(&identity),
+            "randomness": hex(&rng.bytes),
+        }),
+        json!({
+            "config": hex(&created.encode()), "hash": hex(&created.hash()),
+            "root": hex(&root),
+        }),
+    ));
 
-        let mut rng = Recorder::new(&format!("rotate {label}"));
-        let (rotated, new_root) = rotate_with(&created, &payload, &[], &mut |b| rng.fill(b))
-            .expect("the signer is a member");
-        out.push(vector(
-            format!("rotate-{label}"),
-            json!({
-                "suite": suite.id(), "previous": hex(&created.encode()), "root": hex(&root),
-                "signer_identity": hex(&identity), "randomness": hex(&rng.bytes),
-            }),
-            json!({
-                "config": hex(&rotated.encode()), "hash": hex(&rotated.hash()),
-                "root": hex(new_root.expose()),
-            }),
-        ));
-    }
+    let mut rng = Recorder::new(&format!("rotate {LABEL}"));
+    let (rotated, new_root) =
+        rotate_with(&created, &payload, &[], &mut |b| rng.fill(b)).expect("the signer is a member");
+    out.push(vector(
+        format!("rotate-{LABEL}"),
+        json!({
+            "suite": SUITE, "previous": hex(&created.encode()), "root": hex(&root),
+            "signer_identity": hex(&identity), "randomness": hex(&rng.bytes),
+        }),
+        json!({
+            "config": hex(&rotated.encode()), "hash": hex(&rotated.hash()),
+            "root": hex(new_root.expose()),
+        }),
+    ));
     out
 }
 
 /// Inputs every implementation must reject, and with which error.
 fn invalid() -> Vec<Value> {
-    let suite = Suite::Aes256Gcm;
     let (_, _, payload) = payload();
     let mut rng = Recorder::new("invalid");
     let kem_public = payload.identity.kem.public_key();
-    let slot = seal_recipient_slot_with(suite, &kem_public, &payload.root, &mut |b| rng.fill(b));
+    let slot = seal_recipient_slot_with(&kem_public, &payload.root, &mut |b| rng.fill(b));
     let first = Member {
         verifying_key: payload.identity.signing.verifying_key(),
         kem_public,
         slots: vec![slot],
     };
-    let created = create_vault_with(suite, first, &payload, &mut |b| rng.fill(b));
+    let created = create_vault_with(first, &payload, &mut |b| rng.fill(b));
     let (rotated, root) =
         rotate_with(&created, &payload, &[], &mut |b| rng.fill(b)).expect("the signer is a member");
     let password_slot = |t: u32, m_kib: u32| {
@@ -693,7 +674,7 @@ fn invalid() -> Vec<Value> {
         };
         vec![Slot::Password {
             params,
-            wrapped: vec![0; 12 + 96 + 16],
+            wrapped: vec![0; sealed_len(96)],
             root,
         }]
     };
@@ -716,9 +697,8 @@ fn invalid() -> Vec<Value> {
     decode("trailing-byte", &trailing);
     decode("long-integer", &long_integer);
     type Change<'a> = (&'a str, &'a dyn Fn(&mut Config));
-    let changes: [Change; 13] = [
+    let changes: [Change; 12] = [
         ("unknown-version", &|c| c.format_version = 2),
-        ("unknown-suite", &|c| c.suite_id = 3),
         ("weak-kdf-passes", &|c| {
             c.members[0].slots = password_slot(2, 65_536)
         }),
@@ -744,9 +724,14 @@ fn invalid() -> Vec<Value> {
         change(&mut cfg);
         decode(name, &cfg.encode());
     }
+    // The suite follows the start of the array, the version and the id.
+    for (name, suite) in [("suite-1", 1), ("unknown-suite", 3)] {
+        let mut bytes = canonical.clone();
+        bytes[1 + 1 + 17] = suite;
+        decode(name, &bytes);
+    }
 
     let header = FileHeader {
-        suite,
         kind: EntryKind::File,
         epoch: 0,
         file_id: [1; 16],
@@ -754,9 +739,9 @@ fn invalid() -> Vec<Value> {
         enc_name_hash: [2; 32],
         version: 1,
         plain_len: 1,
-        key_writes: 1,
-        meta_enc: vec![0; 44],
-        wrapped_file_key: vec![0; 60],
+        key_writes: 0,
+        meta_enc: vec![0; sealed_len(16)],
+        wrapped_file_key: vec![0; sealed_len(32)],
         merkle_root: merkle_root(&[leaf_hash(b"0")]),
         signer: payload.identity.id(),
     };
@@ -768,13 +753,15 @@ fn invalid() -> Vec<Value> {
     };
     type EntryChange<'a> = (&'a str, &'a dyn Fn(&mut EntryFile));
     let changes: [EntryChange; 8] = [
-        ("short-metadata", &|e| e.header.meta_enc.truncate(43)),
+        ("short-metadata", &|e| {
+            e.header.meta_enc.truncate(sealed_len(16) - 1)
+        }),
         ("short-file-key", &|e| {
-            e.header.wrapped_file_key.truncate(59)
+            e.header.wrapped_file_key.truncate(sealed_len(32) - 1)
         }),
         ("directory-with-content", &|e| {
             e.header.kind = EntryKind::Directory;
-            e.header.meta_enc = vec![0; 52];
+            e.header.meta_enc = vec![0; sealed_len(24)];
         }),
         ("link-with-content", &|e| e.header.kind = EntryKind::Symlink),
         ("missing-leaf", &|e| e.leaves.clear()),
@@ -789,6 +776,19 @@ fn invalid() -> Vec<Value> {
         out.push(vector(
             format!("decode-entry-{name}"),
             json!({ "operation": "decode_entry", "file": hex(&bad.encode()) }),
+            json!({ "error": format!("{error:?}") }),
+        ));
+    }
+    // The header is the first field of the file, after the start of its array
+    // and the length of the header; the suite follows the start of its own.
+    for (name, suite) in [("suite-1", 1), ("unknown-suite", 3)] {
+        let mut bytes = entry.encode();
+        assert_eq!(bytes[5], 2, "the suite of the header");
+        bytes[5] = suite;
+        let error = EntryFile::decode(&bytes).expect_err(name);
+        out.push(vector(
+            format!("decode-entry-{name}"),
+            json!({ "operation": "decode_entry", "file": hex(&bytes) }),
             json!({ "error": format!("{error:?}") }),
         ));
     }
@@ -828,7 +828,6 @@ fn invalid() -> Vec<Value> {
 
 /// Well-formed entries that do not belong where they were found.
 fn invalid_in_place(cfg: &Config, me: &SlotPayload) -> Vec<Value> {
-    let suite = Suite::Aes256Gcm;
     let mut rng = Recorder::new("invalid in place");
     let file_id = [1; 16];
     let file_key = Secret::from_bytes(fixed("file key"));
@@ -840,7 +839,7 @@ fn invalid_in_place(cfg: &Config, me: &SlotPayload) -> Vec<Value> {
 
     let mut seal = |aad_kind: EntryKind, plain: &[u8]| {
         let aad = meta_aad(&file_id, aad_kind);
-        aead::seal(suite, &file_key, &aad, plain, &mut |b| rng.fill(b))
+        seal_with(&file_key, &aad, plain, &mut |b| rng.fill(b))
     };
     let link = [&[0; 8][..], b"target"].concat();
     let good_link = seal(EntryKind::Symlink, &link);
@@ -851,9 +850,8 @@ fn invalid_in_place(cfg: &Config, me: &SlotPayload) -> Vec<Value> {
         EntryKind::File,
         &[&1u64.to_be_bytes()[..], &[0; 8]].concat(),
     );
-    let wrapped = wrap_file_key_with(&keys, suite, &file_id, &file_key, &mut |b| rng.fill(b));
+    let wrapped = wrap_file_key_with(&keys, &file_id, &file_key, &mut |b| rng.fill(b));
     let header = FileHeader {
-        suite,
         kind: EntryKind::Symlink,
         epoch: cfg.epoch,
         file_id,
@@ -861,7 +859,7 @@ fn invalid_in_place(cfg: &Config, me: &SlotPayload) -> Vec<Value> {
         enc_name_hash: Sha256::digest(&short).into(),
         version: 1,
         plain_len: 0,
-        key_writes: 1,
+        key_writes: 0,
         meta_enc: good_link,
         wrapped_file_key: wrapped,
         merkle_root: merkle_root(&[]),

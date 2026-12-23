@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     aead,
-    types::{Entropy, FormatError, Secret, Suite, fill_random},
+    types::{FormatError, Secret},
 };
 
 const LABEL_FILE_WRAP: &str = "clatra/v1/file-wrap";
@@ -40,42 +40,16 @@ pub(crate) fn hkdf_sha512(salt: &[u8], ikm: &[u8], label: &str, context: &[u8]) 
     Secret::from_bytes(*okm)
 }
 
-/// Returns `nonce || ciphertext || tag`.
-pub fn wrap_key(kek: &Secret<32>, suite: Suite, aad: &[u8], key: &[u8]) -> Vec<u8> {
-    wrap_key_with(kek, suite, aad, key, &mut fill_random)
-}
-
-pub(crate) fn wrap_key_with(
-    kek: &Secret<32>,
-    suite: Suite,
-    aad: &[u8],
-    key: &[u8],
-    rng: Entropy<'_>,
-) -> Vec<u8> {
-    aead::seal(suite, kek, aad, key, rng)
-}
-
 /// Unwraps a key of known length into a container that wipes itself.
 pub(crate) fn unwrap_secret<const N: usize>(
     kek: &Secret<32>,
-    suite: Suite,
     aad: &[u8],
     wrapped: &[u8],
 ) -> Result<Secret<N>, FormatError> {
-    let plain = Zeroizing::new(unwrap_key(kek, suite, aad, wrapped)?);
+    let plain = Zeroizing::new(aead::open(kek, aad, wrapped)?);
     let bytes =
         Zeroizing::new(<[u8; N]>::try_from(&plain[..]).map_err(|_| FormatError::Malformed)?);
     Ok(Secret::from_bytes(*bytes))
-}
-
-/// The caller owns the returned key bytes and must wipe them.
-pub fn unwrap_key(
-    kek: &Secret<32>,
-    suite: Suite,
-    aad: &[u8],
-    wrapped: &[u8],
-) -> Result<Vec<u8>, FormatError> {
-    aead::open(suite, kek, aad, wrapped)
 }
 
 #[cfg(test)]
@@ -108,39 +82,5 @@ mod tests {
         let a = derive_epoch_keys(&root(), &VAULT, 0);
         let b = derive_epoch_keys(&root(), &[8; 16], 0);
         assert_ne!(a.file_wrap.expose(), b.file_wrap.expose());
-    }
-
-    #[test]
-    fn wrap_roundtrip() {
-        for suite in [Suite::Aes256Gcm, Suite::XChaCha20Poly1305] {
-            let wrapped = wrap_key(&root(), suite, b"aad", &[9; 32]);
-            assert_eq!(wrapped.len(), suite.nonce_len() + 32 + 16);
-            assert_eq!(
-                unwrap_key(&root(), suite, b"aad", &wrapped),
-                Ok(vec![9; 32])
-            );
-        }
-    }
-
-    #[test]
-    fn unwrap_rejects_wrong_aad() {
-        for suite in [Suite::Aes256Gcm, Suite::XChaCha20Poly1305] {
-            let wrapped = wrap_key(&root(), suite, b"aad", &[9; 32]);
-            assert_eq!(
-                unwrap_key(&root(), suite, b"other", &wrapped),
-                Err(FormatError::AuthFailed)
-            );
-        }
-    }
-
-    #[test]
-    fn unwrap_rejects_short_input() {
-        for suite in [Suite::Aes256Gcm, Suite::XChaCha20Poly1305] {
-            let short = vec![0; suite.nonce_len() + 15];
-            assert_eq!(
-                unwrap_key(&root(), suite, b"", &short),
-                Err(FormatError::Truncated)
-            );
-        }
     }
 }

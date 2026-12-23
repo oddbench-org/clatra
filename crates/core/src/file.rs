@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     aead::sealed_len,
-    blocks::{BLOCK_SIZE, WriteCounter, open_block, seal_block},
+    blocks::{BLOCK_SIZE, open_block, seal_block},
     change::sign,
     config::{Config, verify_file},
     entry::{EntryFile, EntryKind, EntryMeta, check_size, open_meta, padded_len, seal_meta},
@@ -18,7 +18,7 @@ use crate::{
     keys::derive_epoch_keys,
     slots::SlotPayload,
     tree::Tree,
-    types::{FormatError, Secret, Suite, fill_random},
+    types::{FormatError, Secret, fill_random},
 };
 
 /// Longest file. The header holds 32 bytes for every block, which makes half a
@@ -29,7 +29,6 @@ const BLOCK: u64 = BLOCK_SIZE as u64;
 
 /// An open file: the last signed version and the changes since.
 pub struct File {
-    suite: Suite,
     file_id: [u8; 16],
     padding: bool,
     key: Secret<32>,
@@ -41,7 +40,6 @@ pub struct File {
     /// Highest version ever given out. A prepared version that was not stored
     /// may still have reached another device, so its number is not used again.
     used_version: u64,
-    writes: WriteCounter,
     signed: Signed,
     size: u64,
     /// Bytes of the signed content still in place. What was beyond, if the
@@ -99,7 +97,6 @@ pub struct Prepared<'a> {
     entry: EntryFile,
     new_key: Option<Secret<32>>,
     epoch_key: Secret<32>,
-    writes: WriteCounter,
     signed: Signed,
 }
 
@@ -114,7 +111,6 @@ impl Prepared<'_> {
         if let Some(key) = self.new_key {
             file.key = key;
         }
-        file.writes = self.writes;
         file.epoch = self.entry.header.epoch;
         file.epoch_key = Some(self.epoch_key);
         file.version = self.entry.header.version;
@@ -131,7 +127,6 @@ impl File {
         let mut file_id = [0; 16];
         fill_random(&mut file_id);
         Ok(File {
-            suite: Suite::from_id(cfg.suite_id)?,
             file_id,
             padding: cfg.padding,
             key: Secret::random(),
@@ -139,7 +134,6 @@ impl File {
             epoch_key: None,
             version: 0,
             used_version: 0,
-            writes: WriteCounter::default(),
             signed: Signed {
                 tree: Tree::new(Vec::new()),
                 size: 0,
@@ -157,8 +151,8 @@ impl File {
         let h = &entry.header;
         verify_file(cfg, h, &entry.signature)?;
         let keys = derive_epoch_keys(&cfg.epoch_root(root, h.epoch)?, &cfg.vault_id, h.epoch);
-        let key = unwrap_file_key(&keys, h.suite, &h.file_id, &h.wrapped_file_key)?;
-        let meta = open_meta(h.suite, &key, &h.file_id, h.kind, &h.meta_enc)?;
+        let key = unwrap_file_key(&keys, &h.file_id, &h.wrapped_file_key)?;
+        let meta = open_meta(&key, &h.file_id, h.kind, &h.meta_enc)?;
         let EntryMeta::File { size, .. } = meta else {
             return Err(FormatError::Malformed);
         };
@@ -174,7 +168,6 @@ impl File {
             return Err(FormatError::Truncated);
         }
         Ok(File {
-            suite: h.suite,
             file_id: h.file_id,
             padding: cfg.padding,
             key,
@@ -182,7 +175,6 @@ impl File {
             epoch_key: Some(keys.file_wrap),
             version: h.version,
             used_version: h.version,
-            writes: WriteCounter::new(h.key_writes),
             signed: Signed {
                 tree,
                 size,
@@ -290,14 +282,12 @@ impl File {
     }
 
     fn mode_under(&self, cfg: &Config, epoch_key: &Secret<32>) -> WriteMode {
-        let (changed, added) = self.blocks_to_write();
-        // One more for the metadata.
-        let needed = changed.saturating_add(added).saturating_add(1);
+        let (changed, _) = self.blocks_to_write();
         let current = self.epoch_key.as_ref();
         let other_key = current.is_some_and(|key| !is_equal(key, epoch_key));
         let plain_len = self.next_plain_len().unwrap_or(0);
         // A revoked member may know the key of another epoch.
-        if cfg.epoch != self.epoch || other_key || !self.writes.allows(self.suite, needed) {
+        if cfg.epoch != self.epoch || other_key {
             WriteMode::Replace
         } else if changed > 0 {
             WriteMode::Overwrite
@@ -357,18 +347,10 @@ impl File {
         let version = self.used_version.max(target.version_at_place);
         let version = version.checked_add(1).ok_or(FormatError::Malformed)?;
         let new_key = (mode == WriteMode::Replace).then(Secret::random);
-        let mut writes = match new_key {
-            Some(_) => WriteCounter::default(),
-            None => self.writes,
-        };
         let mut tree = self.signed.tree.clone();
         for index in 0..plain_len.div_ceil(BLOCK) {
             if new_key.is_none() && !self.is_changed(index, plain_len) {
                 continue;
-            }
-            writes.bump(self.suite)?;
-            if new_key.is_none() {
-                self.writes = writes;
             }
             let loaded;
             let block = match self.dirty.get(&index) {
@@ -380,23 +362,18 @@ impl File {
             };
             let len = (plain_len - index * BLOCK).min(BLOCK) as usize;
             let key = new_key.as_ref().unwrap_or(&self.key);
-            let sealed = seal_block(self.suite, key, &self.file_id, index, &block[..len]);
+            let sealed = seal_block(key, &self.file_id, index, &block[..len]);
             tree.set(index, leaf_hash(&sealed));
             sink(index, &sealed)?;
         }
         tree.truncate(plain_len.div_ceil(BLOCK));
 
-        writes.bump(self.suite)?;
-        if new_key.is_none() {
-            self.writes = writes;
-        }
         let key = new_key.as_ref().unwrap_or(&self.key);
         let meta = EntryMeta::File {
             size: self.size,
             mtime_ms: target.mtime_ms,
         };
         let header = FileHeader {
-            suite: self.suite,
             kind: EntryKind::File,
             epoch: cfg.epoch,
             file_id: self.file_id,
@@ -404,9 +381,9 @@ impl File {
             enc_name_hash: Sha256::digest(target.enc_name).into(),
             version,
             plain_len,
-            key_writes: writes.get(),
-            meta_enc: seal_meta(self.suite, key, &self.file_id, &meta)?,
-            wrapped_file_key: wrap_file_key(&keys, self.suite, &self.file_id, key),
+            key_writes: 0,
+            meta_enc: seal_meta(key, &self.file_id, &meta)?,
+            wrapped_file_key: wrap_file_key(&keys, &self.file_id, key),
             merkle_root: tree.root(),
             signer: me.identity.id(),
         };
@@ -422,7 +399,6 @@ impl File {
             entry,
             new_key,
             epoch_key: keys.file_wrap,
-            writes,
             signed,
         })
     }
@@ -460,16 +436,10 @@ impl File {
         let sealed = fetch(index)?;
         let leaf = self.signed.tree.leaves()[index as usize];
         let len = (self.signed.plain_len - start).min(BLOCK) as usize;
-        if sealed.len() != sealed_len(self.suite, len) || leaf_hash(&sealed) != leaf {
+        if sealed.len() != sealed_len(len) || leaf_hash(&sealed) != leaf {
             return Err(FormatError::AuthFailed.into());
         }
-        let mut block = Zeroizing::new(open_block(
-            self.suite,
-            &self.key,
-            &self.file_id,
-            index,
-            &sealed,
-        )?);
+        let mut block = Zeroizing::new(open_block(&self.key, &self.file_id, index, &sealed)?);
         block.truncate((self.kept - start).min(BLOCK) as usize);
         block.resize(BLOCK_SIZE, 0);
         Ok(block)
@@ -504,6 +474,7 @@ mod tests {
     use crate::{
         config::{Member, create_vault, rotate},
         entry::open_entry,
+        header::sign_header,
         names::encrypt_name,
         slots::{Identity, seal_recipient_slot},
     };
@@ -520,7 +491,7 @@ mod tests {
     }
 
     impl Disk {
-        fn new(suite: Suite, padding: bool) -> Disk {
+        fn new(padding: bool) -> Disk {
             let identity = Identity::generate();
             let me = SlotPayload {
                 root: Secret::random(),
@@ -529,10 +500,10 @@ mod tests {
             let kem = me.identity.kem.public_key();
             let member = Member {
                 verifying_key: me.identity.signing.verifying_key(),
-                slots: vec![seal_recipient_slot(suite, &kem, &me.root)],
+                slots: vec![seal_recipient_slot(&kem, &me.root)],
                 kem_public: kem,
             };
-            let cfg = create_vault(suite, padding, member, &me);
+            let cfg = create_vault(padding, member, &me);
             Disk {
                 cfg,
                 me,
@@ -611,7 +582,7 @@ mod tests {
                 let sealed = &self.blocks[&(i as u64)];
                 assert_eq!(leaf_hash(sealed), *leaf);
                 let len = entry.header.block_len(i as u64).unwrap() as usize;
-                assert_eq!(sealed.len(), sealed_len(entry.header.suite, len));
+                assert_eq!(sealed.len(), sealed_len(len));
             }
             let file = File::open(&self.cfg, &self.me.root, &entry).unwrap();
             assert!(matches!(meta, EntryMeta::File { size, .. } if size == file.size()));
@@ -624,7 +595,7 @@ mod tests {
     }
 
     fn disk_with(data: &[u8], padding: bool) -> (Disk, File) {
-        let mut disk = Disk::new(Suite::Aes256Gcm, padding);
+        let mut disk = Disk::new(padding);
         let mut file = File::create(&disk.cfg).unwrap();
         file.write(0, data, disk.fetch()).unwrap();
         disk.commit(&mut file);
@@ -658,12 +629,10 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(128))]
         #[test]
         fn behaves_like_a_byte_vector(
-            chacha in any::<bool>(),
             padding in any::<bool>(),
             steps in prop::collection::vec(step(), 1..14),
         ) {
-            let suite = if chacha { Suite::XChaCha20Poly1305 } else { Suite::Aes256Gcm };
-            let mut disk = Disk::new(suite, padding);
+            let mut disk = Disk::new(padding);
             let mut file = File::create(&disk.cfg).unwrap();
             let mut model = Vec::new();
             for step in steps {
@@ -719,7 +688,7 @@ mod tests {
             let key = &file.key;
             let h = &disk.entry.as_ref().unwrap().header;
             let last = h.plain_len.div_ceil(BLOCK) - 1;
-            let block = open_block(h.suite, key, &h.file_id, last, &disk.blocks[&last]).unwrap();
+            let block = open_block(key, &h.file_id, last, &disk.blocks[&last]).unwrap();
             let used = (650_000 - last * BLOCK) as usize;
             assert!(block[used.min(block.len())..].iter().all(|b| *b == 0));
         }
@@ -791,10 +760,6 @@ mod tests {
         // Only metadata.
         assert_eq!(disk.commit(&mut file), [0; 0]);
         assert_eq!(disk.entry.as_ref().unwrap().header.version, 3);
-        assert_eq!(
-            disk.entry.as_ref().unwrap().header.key_writes,
-            4 + 1 + 1 + 1 + 1
-        );
     }
 
     #[test]
@@ -824,18 +789,22 @@ mod tests {
     }
 
     #[test]
-    fn key_limit_replaces_the_key_and_all_blocks() {
-        let (mut disk, mut file) = disk_with(&vec![1; 3 * BLOCK_SIZE], false);
-        let old = *file.key.expose();
-        file.writes = WriteCounter::new((1 << 32) - 1);
-        file.write(0, b"x", disk.fetch()).unwrap();
-        assert_eq!(disk.mode(&file), WriteMode::Replace);
-        assert_eq!(disk.commit(&mut file), [0, 1, 2]);
-        assert_ne!(file.key.expose(), &old);
-        assert_eq!(disk.entry.as_ref().unwrap().header.key_writes, 4);
-        let mut expected = vec![1; 3 * BLOCK_SIZE];
-        expected[0] = b'x';
-        assert!(disk.read_all(&disk.open()) == expected);
+    fn a_block_overwritten_many_times_keeps_its_file_key() {
+        let (mut disk, file) = disk_with(&vec![1; 3 * BLOCK_SIZE], false);
+        let key = *file.key.expose();
+        // No count of the writes is kept, whatever an entry says.
+        let entry = disk.entry.as_mut().unwrap();
+        entry.header.key_writes = u64::MAX;
+        entry.signature = sign_header(&entry.header, &disk.cfg.vault_id, &disk.me.identity.signing);
+        let mut file = disk.open();
+        for byte in 2..6 {
+            file.write(0, &[byte], disk.fetch()).unwrap();
+            assert_eq!(disk.mode(&file), WriteMode::Overwrite);
+            assert_eq!(disk.commit(&mut file), [0]);
+            assert_eq!(file.key.expose(), &key);
+            assert_eq!(disk.entry.as_ref().unwrap().header.key_writes, 0);
+        }
+        assert_eq!(disk.open().read(0, 2, disk.fetch()), Ok(vec![5, 1]));
     }
 
     #[test]
@@ -856,7 +825,6 @@ mod tests {
         let (mut disk, mut file) = disk_with(&vec![1; 2 * BLOCK_SIZE], false);
         file.write(0, &vec![2; 2 * BLOCK_SIZE], disk.fetch())
             .unwrap();
-        let writes = file.writes.get();
         let enc = disk.enc();
         let failed = file.commit(
             &disk.target(&enc),
@@ -871,8 +839,6 @@ mod tests {
             },
         );
         assert_eq!(failed.map(Prepared::confirm), Err(FormatError::Truncated));
-        // The key was used, so the count must not go back.
-        assert_eq!(file.writes.get(), writes + 2);
         assert_eq!(disk.commit(&mut file), [0, 1]);
         assert_eq!(disk.entry.as_ref().unwrap().header.version, 2);
         assert!(disk.read_all(&disk.open()) == vec![2; 2 * BLOCK_SIZE]);

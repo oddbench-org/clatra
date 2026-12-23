@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 use clatra_format_ref::{
-    Secret, Suite,
+    Secret,
     blocks::open_block,
     config::{Config, Trust, verify_successor},
     entry::{EntryFile, open_entry},
@@ -45,10 +45,6 @@ fn array<const N: usize>(v: &Value) -> [u8; N] {
     hex(v).try_into().unwrap()
 }
 
-fn suite(v: &Value) -> Suite {
-    Suite::from_id(v["inputs"]["suite"].as_u64().unwrap() as u16).unwrap()
-}
-
 #[test]
 fn vectors_are_current() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vectors");
@@ -71,17 +67,17 @@ fn vectors_cover_all_modules() {
     assert_eq!(names, FILES.map(|f| format!("{f}.json")));
     for module in FILES {
         let vectors = vectors(module);
-        assert!(vectors.len() >= 3, "{module}");
+        assert!(vectors.len() >= 2, "{module}");
         for v in &vectors {
             assert!(v["name"].is_string() && v["inputs"].is_object() && v["expected"].is_object());
         }
-        if ["blocks", "slots"].contains(&module) {
-            for id in [1, 2] {
-                assert!(
-                    vectors.iter().any(|v| v["inputs"]["suite"] == id),
-                    "{module}"
-                );
-            }
+        let suites: Vec<_> = vectors
+            .iter()
+            .filter_map(|v| v["inputs"]["suite"].as_u64())
+            .collect();
+        assert!(suites.iter().all(|id| *id == 2), "{module}");
+        if ["blocks", "config", "header", "keys", "slots"].contains(&module) {
+            assert!(!suites.is_empty(), "{module}");
         }
     }
 }
@@ -93,13 +89,7 @@ fn vectors_open_with_public_api() {
         let (i, e) = (&v["inputs"], &v["expected"]);
         let key = Secret::from_bytes(array(&i["file_key"]));
         let index = i["index"].as_u64().unwrap();
-        let opened = open_block(
-            suite(&v),
-            &key,
-            &array(&i["file_id"]),
-            index,
-            &hex(&e["sealed"]),
-        );
+        let opened = open_block(&key, &array(&i["file_id"]), index, &hex(&e["sealed"]));
         assert_eq!(opened, Ok(hex(&i["plaintext"])), "{}", v["name"]);
     }
     for v in vectors("names") {

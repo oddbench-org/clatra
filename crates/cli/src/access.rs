@@ -8,7 +8,7 @@ use clatra_core::{
     config::Member,
     fingerprint::{fingerprint_bytes, fingerprint_groups, fingerprint_link, fingerprint_words},
     slots::{Argon2Params, Slot, SlotPayload, seal_password_slot, seal_recovery_slot},
-    types::{FormatError, Secret, Suite},
+    types::{FormatError, Secret},
 };
 use clatra_vfs::{Dir, Error, Problem, Why};
 use data_encoding::HEXLOWER;
@@ -191,10 +191,6 @@ fn slot_kind(slot: &Slot) -> &'static str {
         Slot::Keyfile { .. } => "key file",
         Slot::Recipient { .. } => "keys on a device",
     }
-}
-
-fn suite(storage: &Open) -> Result<Suite, Failure> {
-    Ok(Suite::from_id(storage.config().suite_id)?)
 }
 
 pub fn list(storage: &Open, json: bool, words: bool) -> Result<(), Failure> {
@@ -523,10 +519,9 @@ const OLD_VERSIONS: &str = "still opens the versions of the storage from before.
 pub fn password(storage: &mut Open, args: &Password) -> Result<(), Failure> {
     let params = args.cost.params(storage.own_slots())?;
     let new = args.new.password(&args.open.source)?;
-    let suite = suite(storage)?;
     storage.change_slots(|me, now| {
         let mut slots = kept(now, is_password);
-        slots.push(seal_password_slot(suite, &new, None, params, me)?);
+        slots.push(seal_password_slot(&new, None, params, me)?);
         Ok(slots)
     })?;
     eprintln!("The password is changed. A recovery key works as before.");
@@ -555,12 +550,11 @@ pub const KEY_LOST: &str = "the recovery key is in place, but could not be writt
 pub fn recovery_new(storage: &mut Open, open: &Opening) -> Result<(), Failure> {
     let interactive = open.source.is_interactive();
     let key = new_recovery(interactive)?;
-    let suite = suite(storage)?;
     let mut had_one = false;
     let changed = storage.change_slots(|me, now| {
         had_one = now.iter().any(is_recovery);
         let mut slots = kept(now, is_recovery);
-        slots.push(seal_recovery_slot(suite, &key, me));
+        slots.push(seal_recovery_slot(&key, me));
         Ok(slots)
     });
     changed.map_err(|e| void(e, interactive, had_one))?;
@@ -643,7 +637,6 @@ pub fn replace(
         true => Some(new_recovery(interactive)?),
         false => None,
     };
-    let suite = suite(storage)?;
     let old = storage.own_id();
     let print_of = |storage: &Open, id: [u8; 32]| {
         let member = storage.config().members.iter().find(|m| m.id() == id);
@@ -651,9 +644,9 @@ pub fn replace(
     };
     let old_print = print_of(storage, old).unwrap_or_default();
     let slots = |me: &SlotPayload| -> Result<Vec<Slot>, FormatError> {
-        let mut slots = vec![seal_password_slot(suite, &new, None, params, me)?];
+        let mut slots = vec![seal_password_slot(&new, None, params, me)?];
         if let Some(key) = &recovery {
-            slots.push(seal_recovery_slot(suite, key, me));
+            slots.push(seal_recovery_slot(key, me));
         }
         Ok(slots)
     };

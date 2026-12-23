@@ -12,7 +12,6 @@ use std::{
 use clatra_core::{
     fingerprint::{fingerprint_bytes, fingerprint_groups, fingerprint_link},
     slots::{Argon2Params, Identity, seal_password_slot},
-    types::Suite,
 };
 use clatra_storage::disk::RealDisk;
 use clatra_vfs::{Key, Storage, USUAL_ATTEMPTS, leave_request};
@@ -119,7 +118,6 @@ impl Place {
             Storage::<_, RealDisk>::offers(disk(), &Key::Identity(&new), None).unwrap();
         let local = RealDisk::new(self.path(who));
         let mut joined = Storage::accept_offer(disk(), local, offers.remove(0)).unwrap();
-        let suite = Suite::from_id(joined.config().suite_id).unwrap();
         let params = Argon2Params {
             m_kib: Argon2Params::MIN_M_KIB,
             t: Argon2Params::MIN_T,
@@ -127,11 +125,7 @@ impl Place {
             salt: [7; 16],
         };
         let password = format!("the own one of {who}");
-        let slots = |me: &_| {
-            Ok(vec![seal_password_slot(
-                suite, &password, None, params, me,
-            )?])
-        };
+        let slots = |me: &_| Ok(vec![seal_password_slot(&password, None, params, me)?]);
         assert!(joined.finish_joining(&inviter, slots).unwrap());
         self.secret(&format!("{who} password"), &password);
         print

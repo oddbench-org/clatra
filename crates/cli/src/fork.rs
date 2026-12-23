@@ -11,7 +11,7 @@ use clatra_core::{
     fingerprint::fingerprint_groups,
     history::{Branch, Change, Fork as Waiting},
     slots::{Argon2Params, Slot, SlotPayload, seal_password_slot, seal_recovery_slot},
-    types::{FormatError, Secret, Suite},
+    types::{FormatError, Secret},
 };
 use clatra_vfs::{Dir, Error, Item, OldEntries, OwnChange, Problem, UNFINISHED};
 use data_encoding::HEXLOWER;
@@ -93,11 +93,11 @@ fn new_ways(open: &Opening, own: &OwnAccess) -> Result<NewWays, Failure> {
 impl NewWays {
     /// Nothing is taken from the branch that was left: whatever is in a
     /// slot there, another member could have put it.
-    fn slots(&self, suite: Suite, me: &SlotPayload) -> Result<Vec<Slot>, FormatError> {
+    fn slots(&self, me: &SlotPayload) -> Result<Vec<Slot>, FormatError> {
         let params = self.params.clone();
-        let mut slots = vec![seal_password_slot(suite, &self.password, None, params, me)?];
+        let mut slots = vec![seal_password_slot(&self.password, None, params, me)?];
         if let Some(key) = &self.recovery {
-            slots.push(seal_recovery_slot(suite, key, me));
+            slots.push(seal_recovery_slot(key, me));
         }
         Ok(slots)
     }
@@ -145,8 +145,7 @@ impl NewWays {
 
 /// Never over ways in that another device has set meanwhile.
 fn set_ways(storage: &mut Open, ways: &NewWays) -> Result<(), Failure> {
-    let suite = Suite::from_id(storage.config().suite_id)?;
-    let set = storage.set_first_ways(|me| ways.slots(suite, me));
+    let set = storage.set_first_ways(|me| ways.slots(me));
     // What came up while the human was typing.
     report(storage);
     set.map_err(|e| ways.not_stored(e))?;
@@ -167,8 +166,7 @@ pub fn finish(
          there."
     );
     let ways = new_ways(open, own)?;
-    let suite = Suite::from_id(storage.config().suite_id)?;
-    let set = storage.set_ways(|me| ways.slots(suite, me));
+    let set = storage.set_ways(|me| ways.slots(me));
     let notices = storage.take_notices();
     report_notices(storage.config(), notices);
     set.map_err(|e| ways.not_stored(e))?;

@@ -7,11 +7,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use clap::{Args, ValueEnum};
+use clap::Args;
 use clatra_core::{
     entry::EntryMeta,
     slots::{Argon2Params, fingerprint, seal_password_slot, seal_recovery_slot},
-    types::{Secret, Suite},
+    types::Secret,
 };
 use clatra_storage::disk::RealDisk;
 pub use clatra_vfs::UNFINISHED;
@@ -31,14 +31,6 @@ use crate::{
 /// Read and written at a time.
 pub const CHUNK: usize = 1 << 20;
 
-#[derive(Clone, Copy, ValueEnum)]
-pub enum Cipher {
-    /// AES-256-GCM, fast with hardware support.
-    Aes,
-    /// XChaCha20-Poly1305, fast without it.
-    Xchacha,
-}
-
 #[derive(Args)]
 pub struct Create {
     /// The folder for the storage; made if it is missing.
@@ -46,8 +38,6 @@ pub struct Create {
     storage: PathBuf,
     #[command(flatten)]
     source: Source,
-    #[arg(long, value_enum, default_value = "aes")]
-    cipher: Cipher,
     /// Pads files, so that their sizes tell less.
     #[arg(long)]
     padding: bool,
@@ -100,17 +90,13 @@ pub fn create(state: &Path, args: &Create) -> Result<(), Failure> {
     {
         show_recovery(key)?;
     }
-    let suite = match args.cipher {
-        Cipher::Aes => Suite::Aes256Gcm,
-        Cipher::Xchacha => Suite::XChaCha20Poly1305,
-    };
     fs::create_dir_all(&args.storage)?;
     let disk = RealDisk::new(&args.storage);
     let local = RealDisk::new(state);
-    let mut storage = Storage::create(disk, local, suite, args.padding, |me| {
-        let mut slots = vec![seal_password_slot(suite, &password, None, params, me)?];
+    let mut storage = Storage::create(disk, local, args.padding, |me| {
+        let mut slots = vec![seal_password_slot(&password, None, params, me)?];
         if let Some(key) = &recovery {
-            slots.push(seal_recovery_slot(suite, key, me));
+            slots.push(seal_recovery_slot(key, me));
         }
         Ok(slots)
     })?;

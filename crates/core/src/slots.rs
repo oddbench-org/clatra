@@ -13,11 +13,11 @@ use x_wing::{Decapsulate, Decapsulator, KeyExport};
 use zeroize::Zeroizing;
 
 use crate::{
-    aead::sealed_len,
+    aead::{seal, sealed_len},
     fingerprint::{fingerprint_bytes, fingerprint_groups},
     header::{SigningKey, VerifyingKey},
-    keys::{hkdf_sha512, unwrap_secret, wrap_key},
-    types::{FormatError, Secret, Suite, fill_random},
+    keys::{hkdf_sha512, unwrap_secret},
+    types::{FormatError, Secret, fill_random},
 };
 
 const LABEL_PASSWORD: &str = "clatra/v1/slot-password";
@@ -175,16 +175,16 @@ impl SlotWay {
 }
 
 impl Slot {
-    pub(crate) fn has_valid_shape(&self, suite: Suite) -> bool {
+    pub(crate) fn has_valid_shape(&self) -> bool {
         let (identity, root) = match self {
             Slot::Password { wrapped, root, .. }
             | Slot::Recovery { wrapped, root }
             | Slot::Keyfile { wrapped, root } => (Some(wrapped), root),
             Slot::Recipient { root } => (None, root),
         };
-        identity.is_none_or(|w| w.len() == sealed_len(suite, 96))
+        identity.is_none_or(|w| w.len() == sealed_len(96))
             && root.kem_ct.len() == x_wing::CIPHERTEXT_SIZE
-            && root.wrapped.len() == sealed_len(suite, 32)
+            && root.wrapped.len() == sealed_len(32)
     }
 
     /// Everything of the slot but the sealed root, which changes with every
@@ -220,7 +220,6 @@ impl Slot {
 }
 
 pub fn seal_password_slot(
-    suite: Suite,
     password: &str,
     keyfile: Option<&[u8]>,
     params: Argon2Params,
@@ -229,28 +228,22 @@ pub fn seal_password_slot(
     let kek = password_kek(password, keyfile, &params)?;
     Ok(Slot::Password {
         params,
-        wrapped: seal_identity(suite, &kek, LABEL_PASSWORD, payload),
-        root: seal_root(suite, &payload.identity.kem.public_key(), &payload.root),
+        wrapped: seal_identity(&kek, LABEL_PASSWORD, payload),
+        root: seal_root(&payload.identity.kem.public_key(), &payload.root),
     })
 }
 
 pub fn open_password_slot(
-    suite: Suite,
     password: &str,
     keyfile: Option<&[u8]>,
     slot: &Slot,
 ) -> Result<SlotPayload, FormatError> {
-    with_root(
-        suite,
-        password_slot_identity(suite, password, keyfile, slot)?,
-        slot,
-    )
+    with_root(password_slot_identity(password, keyfile, slot)?, slot)
 }
 
 /// Whose slot it is. Unlike opening it, this does not depend on the epoch and
 /// so works for all versions of a configuration with the same slot.
 pub fn password_slot_identity(
-    suite: Suite,
     password: &str,
     keyfile: Option<&[u8]>,
     slot: &Slot,
@@ -262,100 +255,76 @@ pub fn password_slot_identity(
         return Err(FormatError::Malformed);
     };
     let kek = password_kek(password, keyfile, params)?;
-    open_identity(suite, &kek, LABEL_PASSWORD, wrapped)
+    open_identity(&kek, LABEL_PASSWORD, wrapped)
 }
 
 /// `key` is a random 256-bit recovery key shown to the user once.
-pub fn seal_recovery_slot(suite: Suite, key: &Secret<32>, payload: &SlotPayload) -> Slot {
+pub fn seal_recovery_slot(key: &Secret<32>, payload: &SlotPayload) -> Slot {
     let kek = hkdf_sha512(&[], key.expose(), LABEL_RECOVERY, &[]);
     Slot::Recovery {
-        wrapped: seal_identity(suite, &kek, LABEL_RECOVERY, payload),
-        root: seal_root(suite, &payload.identity.kem.public_key(), &payload.root),
+        wrapped: seal_identity(&kek, LABEL_RECOVERY, payload),
+        root: seal_root(&payload.identity.kem.public_key(), &payload.root),
     }
 }
 
-pub fn open_recovery_slot(
-    suite: Suite,
-    key: &Secret<32>,
-    slot: &Slot,
-) -> Result<SlotPayload, FormatError> {
-    with_root(suite, recovery_slot_identity(suite, key, slot)?, slot)
+pub fn open_recovery_slot(key: &Secret<32>, slot: &Slot) -> Result<SlotPayload, FormatError> {
+    with_root(recovery_slot_identity(key, slot)?, slot)
 }
 
 /// See [`password_slot_identity`].
-pub fn recovery_slot_identity(
-    suite: Suite,
-    key: &Secret<32>,
-    slot: &Slot,
-) -> Result<Identity, FormatError> {
+pub fn recovery_slot_identity(key: &Secret<32>, slot: &Slot) -> Result<Identity, FormatError> {
     let Slot::Recovery { wrapped, .. } = slot else {
         return Err(FormatError::Malformed);
     };
     let kek = hkdf_sha512(&[], key.expose(), LABEL_RECOVERY, &[]);
-    open_identity(suite, &kek, LABEL_RECOVERY, wrapped)
+    open_identity(&kek, LABEL_RECOVERY, wrapped)
 }
 
 /// The key file alone opens the slot and is not stretched, so it must contain
 /// at least 256 random bits. A guessable file belongs in a password slot.
-pub fn seal_keyfile_slot(suite: Suite, keyfile: &[u8], payload: &SlotPayload) -> Slot {
+pub fn seal_keyfile_slot(keyfile: &[u8], payload: &SlotPayload) -> Slot {
     let kek = hkdf_sha512(&[], &keyfile_hash(keyfile)[..], LABEL_KEYFILE, &[]);
     Slot::Keyfile {
-        wrapped: seal_identity(suite, &kek, LABEL_KEYFILE, payload),
-        root: seal_root(suite, &payload.identity.kem.public_key(), &payload.root),
+        wrapped: seal_identity(&kek, LABEL_KEYFILE, payload),
+        root: seal_root(&payload.identity.kem.public_key(), &payload.root),
     }
 }
 
-pub fn open_keyfile_slot(
-    suite: Suite,
-    keyfile: &[u8],
-    slot: &Slot,
-) -> Result<SlotPayload, FormatError> {
-    with_root(suite, keyfile_slot_identity(suite, keyfile, slot)?, slot)
+pub fn open_keyfile_slot(keyfile: &[u8], slot: &Slot) -> Result<SlotPayload, FormatError> {
+    with_root(keyfile_slot_identity(keyfile, slot)?, slot)
 }
 
 /// See [`password_slot_identity`].
-pub fn keyfile_slot_identity(
-    suite: Suite,
-    keyfile: &[u8],
-    slot: &Slot,
-) -> Result<Identity, FormatError> {
+pub fn keyfile_slot_identity(keyfile: &[u8], slot: &Slot) -> Result<Identity, FormatError> {
     let Slot::Keyfile { wrapped, .. } = slot else {
         return Err(FormatError::Malformed);
     };
     let kek = hkdf_sha512(&[], &keyfile_hash(keyfile)[..], LABEL_KEYFILE, &[]);
-    open_identity(suite, &kek, LABEL_KEYFILE, wrapped)
+    open_identity(&kek, LABEL_KEYFILE, wrapped)
 }
 
 /// Needs only the recipient's public key: nobody else learns their secrets.
-pub fn seal_recipient_slot(suite: Suite, pk: &KemPublicKey, root: &Secret<32>) -> Slot {
+pub fn seal_recipient_slot(pk: &KemPublicKey, root: &Secret<32>) -> Slot {
     Slot::Recipient {
-        root: seal_root(suite, pk, root),
+        root: seal_root(pk, root),
     }
 }
 
-pub fn open_recipient_slot(
-    suite: Suite,
-    identity: &Identity,
-    slot: &Slot,
-) -> Result<SlotPayload, FormatError> {
+pub fn open_recipient_slot(identity: &Identity, slot: &Slot) -> Result<SlotPayload, FormatError> {
     if !matches!(slot, Slot::Recipient { .. }) {
         return Err(FormatError::Malformed);
     }
-    with_root(suite, Identity::from_seed(&identity.seed()), slot)
+    with_root(Identity::from_seed(&identity.seed()), slot)
 }
 
 /// Opens the epoch root in a slot of any kind that belongs to `identity`.
-pub fn with_root(
-    suite: Suite,
-    identity: Identity,
-    slot: &Slot,
-) -> Result<SlotPayload, FormatError> {
+pub fn with_root(identity: Identity, slot: &Slot) -> Result<SlotPayload, FormatError> {
     let (Slot::Password { root, .. }
     | Slot::Recovery { root, .. }
     | Slot::Keyfile { root, .. }
     | Slot::Recipient { root }) = slot;
     Ok(SlotPayload {
-        root: open_root(suite, &identity.kem, root)?,
+        root: open_root(&identity.kem, root)?,
         identity,
     })
 }
@@ -377,7 +346,7 @@ pub fn fingerprint(kem: &KemPublicKey, vk: &VerifyingKey) -> String {
     fingerprint_groups(&fingerprint_bytes(kem, vk))
 }
 
-pub(crate) fn seal_root(suite: Suite, pk: &KemPublicKey, root: &Secret<32>) -> SealedRoot {
+pub(crate) fn seal_root(pk: &KemPublicKey, root: &Secret<32>) -> SealedRoot {
     let mut randomness = Zeroizing::new([0; x_wing::ENCAPSULATION_RANDOMNESS_SIZE]);
     fill_random(&mut *randomness);
     let (ct, shared) = pk.0.encapsulate_deterministic((&*randomness).into());
@@ -385,22 +354,18 @@ pub(crate) fn seal_root(suite: Suite, pk: &KemPublicKey, root: &Secret<32>) -> S
     let kem_ct = ct.to_vec();
     let kek = root_kek(&shared[..], &kem_ct, pk);
     SealedRoot {
-        wrapped: wrap_key(&kek, suite, LABEL_ROOT.as_bytes(), root.expose()),
+        wrapped: seal(&kek, LABEL_ROOT.as_bytes(), root.expose()),
         kem_ct,
     }
 }
 
-fn open_root(
-    suite: Suite,
-    sk: &KemSecretKey,
-    sealed: &SealedRoot,
-) -> Result<Secret<32>, FormatError> {
+fn open_root(sk: &KemSecretKey, sealed: &SealedRoot) -> Result<Secret<32>, FormatError> {
     let ct = sealed.kem_ct[..]
         .try_into()
         .map_err(|_| FormatError::Malformed)?;
     let shared = Zeroizing::new(sk.0.decapsulate(&ct));
     let kek = root_kek(&shared[..], &sealed.kem_ct, &sk.public_key());
-    unwrap_secret(&kek, suite, LABEL_ROOT.as_bytes(), &sealed.wrapped)
+    unwrap_secret(&kek, LABEL_ROOT.as_bytes(), &sealed.wrapped)
 }
 
 fn root_kek(shared: &[u8], kem_ct: &[u8], pk: &KemPublicKey) -> Secret<32> {
@@ -408,22 +373,12 @@ fn root_kek(shared: &[u8], kem_ct: &[u8], pk: &KemPublicKey) -> Secret<32> {
     hkdf_sha512(&[], shared, LABEL_ROOT, &context)
 }
 
-fn seal_identity(suite: Suite, kek: &Secret<32>, label: &str, payload: &SlotPayload) -> Vec<u8> {
-    wrap_key(
-        kek,
-        suite,
-        label.as_bytes(),
-        payload.identity.seed().expose(),
-    )
+fn seal_identity(kek: &Secret<32>, label: &str, payload: &SlotPayload) -> Vec<u8> {
+    seal(kek, label.as_bytes(), payload.identity.seed().expose())
 }
 
-fn open_identity(
-    suite: Suite,
-    kek: &Secret<32>,
-    label: &str,
-    wrapped: &[u8],
-) -> Result<Identity, FormatError> {
-    let seed = unwrap_secret(kek, suite, label.as_bytes(), wrapped)?;
+fn open_identity(kek: &Secret<32>, label: &str, wrapped: &[u8]) -> Result<Identity, FormatError> {
+    let seed = unwrap_secret(kek, label.as_bytes(), wrapped)?;
     Ok(Identity::from_seed(&seed))
 }
 
@@ -457,8 +412,6 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    const SUITE: Suite = Suite::XChaCha20Poly1305;
-
     fn params() -> Argon2Params {
         Argon2Params {
             m_kib: 65_536,
@@ -482,20 +435,18 @@ mod tests {
 
     #[test]
     fn password_roundtrip() {
-        for suite in [Suite::Aes256Gcm, Suite::XChaCha20Poly1305] {
-            let p = payload();
-            // The same password typed in composed and decomposed form.
-            let slot = seal_password_slot(suite, "caf\u{e9}", None, params(), &p).unwrap();
-            let opened = open_password_slot(suite, "cafe\u{301}", None, &slot).unwrap();
-            assert_same(&opened, &p);
-        }
+        let p = payload();
+        // The same password typed in composed and decomposed form.
+        let slot = seal_password_slot("caf\u{e9}", None, params(), &p).unwrap();
+        let opened = open_password_slot("cafe\u{301}", None, &slot).unwrap();
+        assert_same(&opened, &p);
     }
 
     #[test]
     fn wrong_password_fails() {
-        let slot = seal_password_slot(SUITE, "right", None, params(), &payload()).unwrap();
+        let slot = seal_password_slot("right", None, params(), &payload()).unwrap();
         assert_eq!(
-            open_password_slot(SUITE, "wrong", None, &slot).err(),
+            open_password_slot("wrong", None, &slot).err(),
             Some(FormatError::AuthFailed)
         );
     }
@@ -503,23 +454,20 @@ mod tests {
     #[test]
     fn keyfile_required_when_set() {
         let p = payload();
-        let slot = seal_password_slot(SUITE, "pw", Some(b"file"), params(), &p).unwrap();
+        let slot = seal_password_slot("pw", Some(b"file"), params(), &p).unwrap();
         for keyfile in [None, Some(&b"other"[..])] {
             assert_eq!(
-                open_password_slot(SUITE, "pw", keyfile, &slot).err(),
+                open_password_slot("pw", keyfile, &slot).err(),
                 Some(FormatError::AuthFailed)
             );
         }
-        assert_same(
-            &open_password_slot(SUITE, "pw", Some(b"file"), &slot).unwrap(),
-            &p,
-        );
+        assert_same(&open_password_slot("pw", Some(b"file"), &slot).unwrap(), &p);
     }
 
     #[test]
     fn out_of_range_params_rejected() {
         let p = payload();
-        let good = seal_password_slot(SUITE, "pw", None, params(), &p).unwrap();
+        let good = seal_password_slot("pw", None, params(), &p).unwrap();
         let cases = [
             (
                 Argon2Params {
@@ -560,7 +508,7 @@ mod tests {
         ];
         for (bad, error) in cases {
             assert_eq!(
-                seal_password_slot(SUITE, "pw", None, bad.clone(), &p).err(),
+                seal_password_slot("pw", None, bad.clone(), &p).err(),
                 Some(error)
             );
             let mut slot = good.clone();
@@ -569,10 +517,7 @@ mod tests {
             };
             *params = bad;
             let start = Instant::now();
-            assert_eq!(
-                open_password_slot(SUITE, "pw", None, &slot).err(),
-                Some(error)
-            );
+            assert_eq!(open_password_slot("pw", None, &slot).err(), Some(error));
             assert!(start.elapsed() < Duration::from_millis(50));
         }
     }
@@ -581,16 +526,16 @@ mod tests {
     fn recovery_and_keyfile_roundtrip() {
         let p = payload();
         let key = Secret::random();
-        let slot = seal_recovery_slot(SUITE, &key, &p);
-        assert_same(&open_recovery_slot(SUITE, &key, &slot).unwrap(), &p);
+        let slot = seal_recovery_slot(&key, &p);
+        assert_same(&open_recovery_slot(&key, &slot).unwrap(), &p);
         assert_eq!(
-            open_recovery_slot(SUITE, &Secret::random(), &slot).err(),
+            open_recovery_slot(&Secret::random(), &slot).err(),
             Some(FormatError::AuthFailed)
         );
-        let slot = seal_keyfile_slot(SUITE, b"file", &p);
-        assert_same(&open_keyfile_slot(SUITE, b"file", &slot).unwrap(), &p);
+        let slot = seal_keyfile_slot(b"file", &p);
+        assert_same(&open_keyfile_slot(b"file", &slot).unwrap(), &p);
         assert_eq!(
-            open_keyfile_slot(SUITE, b"other", &slot).err(),
+            open_keyfile_slot(b"other", &slot).err(),
             Some(FormatError::AuthFailed)
         );
     }
@@ -598,16 +543,16 @@ mod tests {
     #[test]
     fn recipient_roundtrip() {
         let p = payload();
-        let slot = seal_recipient_slot(SUITE, &p.identity.kem.public_key(), &p.root);
-        assert_same(&open_recipient_slot(SUITE, &p.identity, &slot).unwrap(), &p);
+        let slot = seal_recipient_slot(&p.identity.kem.public_key(), &p.root);
+        assert_same(&open_recipient_slot(&p.identity, &slot).unwrap(), &p);
     }
 
     #[test]
     fn recipient_wrong_key_fails() {
         let p = payload();
-        let slot = seal_recipient_slot(SUITE, &p.identity.kem.public_key(), &p.root);
+        let slot = seal_recipient_slot(&p.identity.kem.public_key(), &p.root);
         assert_eq!(
-            open_recipient_slot(SUITE, &Identity::generate(), &slot).err(),
+            open_recipient_slot(&Identity::generate(), &slot).err(),
             Some(FormatError::AuthFailed)
         );
     }

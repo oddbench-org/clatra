@@ -9,7 +9,7 @@ use clatra_core::{
     keys::derive_epoch_keys,
     names::shorten,
     slots::{Identity, seal_recipient_slot},
-    types::{Secret, Suite},
+    types::Secret,
 };
 use clatra_storage::testing::TestDisk;
 use sha2::{Digest, Sha256};
@@ -60,10 +60,9 @@ impl World {
     }
 
     pub fn create(&self) -> Test<'_> {
-        let suite = Suite::Aes256Gcm;
-        let storage = Storage::create(&self.disk, &self.local, suite, false, |me| {
+        let storage = Storage::create(&self.disk, &self.local, false, |me| {
             *self.seed.borrow_mut() = Some(me.identity.seed());
-            let slot = seal_recipient_slot(suite, &me.identity.kem.public_key(), &me.root);
+            let slot = seal_recipient_slot(&me.identity.kem.public_key(), &me.root);
             Ok(vec![slot])
         });
         let storage = storage.unwrap();
@@ -106,7 +105,7 @@ pub fn put_file(s: &Test<'_>, dir: &Dir, name: &str, content: &[u8], version: u6
     let store = s.changes.store();
     let blocks = clatra_storage::BlockFile {
         file_id: *file.file_id(),
-        sealed_len: 12 + 65_536 + 16,
+        sealed_len: crate::write::sealed_len(),
     };
     store.create_blocks(&blocks).unwrap();
     let mode = file.write_mode(&target);
@@ -149,7 +148,6 @@ pub fn put_dir_entry(
 ) {
     let (enc_name, disk_name) = s.disk_name(dir, name).unwrap();
     let cfg = &s.config;
-    let suite = Suite::from_id(cfg.suite_id).unwrap();
     let keys = derive_epoch_keys(&s.me.root, &cfg.vault_id, cfg.epoch);
     let key = Secret::random();
     let meta = EntryMeta::Directory {
@@ -157,7 +155,6 @@ pub fn put_dir_entry(
         mtime_ms: 1,
     };
     let header = FileHeader {
-        suite,
         kind: meta.kind(),
         epoch: cfg.epoch,
         file_id,
@@ -165,9 +162,9 @@ pub fn put_dir_entry(
         enc_name_hash: Sha256::digest(&enc_name).into(),
         version,
         plain_len: 0,
-        key_writes: 1,
-        meta_enc: seal_meta(suite, &key, &file_id, &meta).unwrap(),
-        wrapped_file_key: wrap_file_key(&keys, suite, &file_id, &key),
+        key_writes: 0,
+        meta_enc: seal_meta(&key, &file_id, &meta).unwrap(),
+        wrapped_file_key: wrap_file_key(&keys, &file_id, &key),
         merkle_root: merkle_root(&[]),
         signer: s.me.identity.id(),
     };

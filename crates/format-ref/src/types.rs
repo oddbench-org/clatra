@@ -1,36 +1,19 @@
-//! Algorithm suites, secret containers and errors.
+//! The algorithm suite, secret containers and errors.
 
 use std::fmt;
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Fixed algorithm suite. Algorithms are never selected individually.
-#[repr(u16)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Suite {
-    Aes256Gcm = 1,
-    XChaCha20Poly1305 = 2,
-}
+/// The only algorithm suite. Headers and configurations name it; any other
+/// number is refused before a key is used. Number 1 is never to be given to
+/// anything else.
+pub(crate) const SUITE: u16 = 2;
 
-impl Suite {
-    pub fn from_id(id: u16) -> Result<Suite, FormatError> {
-        match id {
-            1 => Ok(Suite::Aes256Gcm),
-            2 => Ok(Suite::XChaCha20Poly1305),
-            other => Err(FormatError::UnknownSuite(other)),
-        }
+pub(crate) fn check_suite(id: u16) -> Result<(), FormatError> {
+    if id != SUITE {
+        return Err(FormatError::UnknownSuite(id));
     }
-
-    pub fn id(self) -> u16 {
-        self as u16
-    }
-
-    pub fn nonce_len(self) -> usize {
-        match self {
-            Suite::Aes256Gcm => 12,
-            Suite::XChaCha20Poly1305 => 24,
-        }
-    }
+    Ok(())
 }
 
 /// Fixed-size secret, wiped on drop. Deliberately neither `Debug` nor `Clone`.
@@ -77,7 +60,6 @@ pub enum FormatError {
     NotAMember,
     EpochRollback,
     Fork,
-    KeyLimitReached,
     /// Not a canonical encoding of the expected structure.
     Malformed,
     UnknownVersion(u16),
@@ -103,7 +85,6 @@ impl fmt::Display for FormatError {
             FormatError::NotAMember => f.write_str("signer is not a current member"),
             FormatError::EpochRollback => f.write_str("configuration is older than the last seen"),
             FormatError::Fork => f.write_str("configuration history has forked"),
-            FormatError::KeyLimitReached => f.write_str("file key usage limit reached"),
             FormatError::Malformed => f.write_str("malformed data"),
             FormatError::UnknownVersion(v) => write!(f, "unknown format version {v}"),
             FormatError::ExcessiveKdfParams => {
@@ -117,17 +98,3 @@ impl fmt::Display for FormatError {
 }
 
 impl std::error::Error for FormatError {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn suite_ids() {
-        assert_eq!(Suite::from_id(1), Ok(Suite::Aes256Gcm));
-        assert_eq!(Suite::from_id(2), Ok(Suite::XChaCha20Poly1305));
-        assert_eq!(Suite::from_id(3), Err(FormatError::UnknownSuite(3)));
-        assert_eq!(Suite::Aes256Gcm.nonce_len(), 12);
-        assert_eq!(Suite::XChaCha20Poly1305.nonce_len(), 24);
-    }
-}

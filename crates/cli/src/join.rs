@@ -18,7 +18,7 @@ use clatra_core::{
         fingerprint_words, parse_fingerprint,
     },
     slots::{Identity, Slot, SlotPayload, seal_password_slot, seal_recovery_slot},
-    types::{FormatError, Suite},
+    types::FormatError,
 };
 use clatra_storage::disk::RealDisk;
 use clatra_vfs::{
@@ -396,7 +396,6 @@ pub fn finish(state: &Path, args: &Finish, keys: &dyn KeyStore) -> Result<(), Fa
     let mut password = None;
     if is_joining {
         let params = args.cost.params(&[])?;
-        let suite = Suite::from_id(storage.config().suite_id)?;
         let with_recovery = with_recovery.ok_or_else(|| {
             Failure::new("without a terminal, choose --recovery-key or --no-recovery-key")
         })?;
@@ -406,9 +405,9 @@ pub fn finish(state: &Path, args: &Finish, keys: &dyn KeyStore) -> Result<(), Fa
         }
         let was_shown = recovery.is_some() && interactive;
         let slots = |me: &SlotPayload| -> Result<Vec<Slot>, FormatError> {
-            let mut slots = vec![seal_password_slot(suite, &new, None, params, me)?];
+            let mut slots = vec![seal_password_slot(&new, None, params, me)?];
             if let Some(key) = &recovery {
-                slots.push(seal_recovery_slot(suite, key, me));
+                slots.push(seal_recovery_slot(key, me));
             }
             Ok(slots)
         };

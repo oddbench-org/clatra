@@ -3,7 +3,7 @@
 use std::io::ErrorKind;
 
 use clatra_core::{
-    blocks::{BLOCK_SIZE, sealed_block_len},
+    blocks::BLOCK_SIZE,
     entry::{
         EntryFile, EntryKind, EntryMeta, check_directory, open_entry, open_entry_of_former_member,
     },
@@ -16,7 +16,7 @@ use clatra_core::{
 use clatra_storage::{BlockFile, Store, disk::Disk};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Notice, Storage, access::Former, state::Ignorable};
+use crate::{Error, Notice, Storage, access::Former, state::Ignorable, write::sealed_len};
 
 /// A directory and the way to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -370,12 +370,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             return Err(Error::NotAFile);
         }
         let file = File::open(&self.config, &self.me.root, &item.entry)?;
-        let sealed_len = sealed_block_len(h.suite, BLOCK_SIZE);
         Ok(Content {
             file,
             blocks: BlockFile {
                 file_id: h.file_id,
-                sealed_len: u32::try_from(sealed_len).expect("a little over 64 KiB"),
+                sealed_len: sealed_len(),
             },
             plain_len: h.plain_len,
         })

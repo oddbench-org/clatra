@@ -18,6 +18,11 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # A guard in `clatra-core` stops the build until the format is ready.
+      - name: No release can be built yet
+        run: |
+          if cargo build --release --locked -p clatra-core 2> out.txt; then exit 1; fi
+          grep -q 'not for release' out.txt
   # New files are flushed and named by other code there. No test asks the key
   # store of the system, except for one that is ignored.
   macos:

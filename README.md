@@ -20,7 +20,7 @@ The name comes from the Latin *clatra*, "lattice": the post-quantum algorithms C
 
 | Purpose | Algorithm |
 | --- | --- |
-| File content | AES-256-GCM or XChaCha20-Poly1305 (one suite per storage) |
+| File content | XChaCha20-Poly1305 |
 | File names | AES-256-SIV |
 | Key derivation | HKDF-SHA-512 |
 | Passwords | Argon2id |
@@ -126,9 +126,12 @@ An invited member who opens the storage on a second device is told the fingerpri
 
 Clatra needs Rust 1.100 or newer.
 
+There is no release yet, and none can be built: the storage format is not ready, so `cargo build --release` and `cargo install` stop with `not for release`. To try Clatra out, make a debug build:
+
 ```sh
 cargo build --workspace
 cargo test --workspace
+target/debug/clatra help
 ```
 
 On Linux the command line client needs `libdbus-1-dev` and `pkg-config` to build, and the binary links the libdbus of the system: that is how it reaches the key store.

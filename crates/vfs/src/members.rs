@@ -9,7 +9,7 @@ use clatra_core::{
     header::VerifyingKey,
     memory::Alarm,
     slots::{Identity, KemPublicKey, Slot, SlotPayload, with_root},
-    types::{FormatError, Suite},
+    types::FormatError,
 };
 use clatra_storage::{MAX_CONFIG_LEN, Place, disk::Disk, layout::ConfigName};
 
@@ -30,8 +30,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// compare the fingerprint of the keys over an independent channel.
     pub fn add_member(&mut self, key: VerifyingKey, kem: KemPublicKey) -> Result<(), Error> {
         self.settle()?;
-        let suite = Suite::from_id(self.config.suite_id)?;
-        let member = Member::recipient(suite, key, kem, &self.me.root);
+        let member = Member::recipient(key, kem, &self.me.root);
         self.publish(&add_member(&self.config, &self.me, member)?)
     }
 
@@ -255,9 +254,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 fn check_opens(config: &Config, identity: &Identity) -> Result<(), FormatError> {
     let id = identity.id();
     let member = config.members.iter().find(|m| m.id() == id);
-    let suite = Suite::from_id(config.suite_id)?;
     for slot in &member.ok_or(FormatError::NotAMember)?.slots {
-        let me = with_root(suite, Identity::from_seed(&identity.seed()), slot)?;
+        let me = with_root(Identity::from_seed(&identity.seed()), slot)?;
         config.open(&me)?;
     }
     Ok(())
@@ -487,13 +485,7 @@ mod tests {
             p: 1,
             salt: [1; 16],
         };
-        Ok(vec![seal_password_slot(
-            Suite::Aes256Gcm,
-            password,
-            None,
-            params,
-            me,
-        )?])
+        Ok(vec![seal_password_slot(password, None, params, me)?])
     }
 
     #[test]
@@ -580,7 +572,7 @@ mod tests {
             disk.fail_after(count / 2, Fault::PowerLoss);
             let result = a.replace_identity(|me| {
                 let kem = me.identity.kem.public_key();
-                Ok(vec![seal_recipient_slot(Suite::Aes256Gcm, &kem, &me.root)])
+                Ok(vec![seal_recipient_slot(&kem, &me.root)])
             });
             let new = Identity::from_seed(&a.me.identity.seed());
             drop(a);
@@ -617,7 +609,7 @@ mod tests {
         a.replace_identity(|me| {
             *seed.borrow_mut() = Some(me.identity.seed());
             let kem = me.identity.kem.public_key();
-            Ok(vec![seal_recipient_slot(Suite::Aes256Gcm, &kem, &me.root)])
+            Ok(vec![seal_recipient_slot(&kem, &me.root)])
         })
         .unwrap();
         let new = Identity::from_seed(seed.borrow().as_ref().unwrap());
@@ -738,7 +730,7 @@ mod tests {
         let member = Member {
             verifying_key: me.identity.signing.verifying_key(),
             kem_public: me.identity.kem.public_key(),
-            slots: vec![seal_recipient_slot(Suite::Aes256Gcm, &kem, &me.root)],
+            slots: vec![seal_recipient_slot(&kem, &me.root)],
         };
         a.settle().unwrap();
         a.publish(&add_member(&a.config, &a.me, member).unwrap())
@@ -768,7 +760,7 @@ mod tests {
             identity: Identity::generate(),
         };
         let kem = other.identity.kem.public_key();
-        let wrong = seal_recipient_slot(Suite::Aes256Gcm, &kem, &other.root);
+        let wrong = seal_recipient_slot(&kem, &other.root);
         let first = s.replace_slots(|_| Ok(vec![wrong]));
         let second = s.replace_slots(|me| slot("one", me));
         assert!(first.is_err());

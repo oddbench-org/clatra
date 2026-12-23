@@ -13,7 +13,7 @@ use crate::{
     },
     keys::derive_epoch_keys,
     names::shorten,
-    types::{FormatError, Secret, Suite, fill_random},
+    types::{FormatError, Secret, fill_random},
 };
 
 /// A new empty directory. Returns also its id: make its folder before the
@@ -63,8 +63,8 @@ pub fn relocate(
     let h = &entry.header;
     verify_file(cfg, h, &entry.signature)?;
     let keys = derive_epoch_keys(&cfg.epoch_root(&me.root, h.epoch)?, &cfg.vault_id, h.epoch);
-    let key = unwrap_file_key(&keys, h.suite, &h.file_id, &h.wrapped_file_key)?;
-    let mut meta = open_meta(h.suite, &key, &h.file_id, h.kind, &h.meta_enc)?;
+    let key = unwrap_file_key(&keys, &h.file_id, &h.wrapped_file_key)?;
+    let mut meta = open_meta(&key, &h.file_id, h.kind, &h.meta_enc)?;
     let version = next_version(h.version.max(target.version_at_place))?;
     if let EntryMeta::Directory { mtime_ms, .. } = &mut meta {
         *mtime_ms = target.mtime_ms;
@@ -142,11 +142,9 @@ fn seal(
 ) -> Result<EntryFile, FormatError> {
     let Target { cfg, me, .. } = target;
     cfg.check_root(&me.root)?;
-    let suite = Suite::from_id(cfg.suite_id)?;
     let keys = derive_epoch_keys(&me.root, &cfg.vault_id, cfg.epoch);
     let key = Secret::random();
     let header = FileHeader {
-        suite,
         kind: meta.kind(),
         epoch: cfg.epoch,
         file_id,
@@ -154,9 +152,9 @@ fn seal(
         enc_name_hash: Sha256::digest(target.enc_name).into(),
         version,
         plain_len: 0,
-        key_writes: 1,
-        meta_enc: seal_meta(suite, &key, &file_id, meta)?,
-        wrapped_file_key: wrap_file_key(&keys, suite, &file_id, &key),
+        key_writes: 0,
+        meta_enc: seal_meta(&key, &file_id, meta)?,
+        wrapped_file_key: wrap_file_key(&keys, &file_id, &key),
         merkle_root: merkle_root(&[]),
         signer: me.identity.id(),
     };
@@ -184,8 +182,6 @@ mod tests {
         slots::{Identity, SlotPayload, seal_recipient_slot},
     };
 
-    const SUITE: Suite = Suite::Aes256Gcm;
-
     fn vault() -> (Config, SlotPayload) {
         let me = SlotPayload {
             root: Secret::random(),
@@ -194,13 +190,9 @@ mod tests {
         let first = Member {
             verifying_key: me.identity.signing.verifying_key(),
             kem_public: me.identity.kem.public_key(),
-            slots: vec![seal_recipient_slot(
-                SUITE,
-                &me.identity.kem.public_key(),
-                &me.root,
-            )],
+            slots: vec![seal_recipient_slot(&me.identity.kem.public_key(), &me.root)],
         };
-        (create_vault(SUITE, false, first, &me), me)
+        (create_vault(false, first, &me), me)
     }
 
     fn enc_name(cfg: &Config, me: &SlotPayload, dir_id: &[u8; 16], name: &str) -> String {
@@ -313,13 +305,12 @@ mod tests {
         assert_ne!(h.wrapped_file_key, old.header.wrapped_file_key);
         let key = unwrap_file_key(
             &derive_epoch_keys(&me.root, &cfg.vault_id, cfg.epoch),
-            h.suite,
             &h.file_id,
             &h.wrapped_file_key,
         )
         .unwrap();
         assert_eq!(
-            open_meta(h.suite, &key, &h.file_id, h.kind, &h.meta_enc).unwrap(),
+            open_meta(&key, &h.file_id, h.kind, &h.meta_enc).unwrap(),
             meta
         );
 

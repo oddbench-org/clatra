@@ -9,12 +9,12 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
-    aead::sealed_len,
+    aead::{seal_with, sealed_len},
     blocks::BLOCK_SIZE,
     cbor,
     entry::EntryKind,
-    keys::{EpochKeys, unwrap_secret, wrap_key_with},
-    types::{Entropy, FormatError, Secret, Suite, fill_random},
+    keys::{EpochKeys, unwrap_secret},
+    types::{Entropy, FormatError, SUITE, Secret, check_suite, fill_random},
 };
 
 const LABEL_SIGN_FILE: &str = "clatra/v1/sign-file";
@@ -155,7 +155,6 @@ impl VerifyingKey {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileHeader {
-    pub suite: Suite,
     pub kind: EntryKind,
     pub epoch: u32,
     pub file_id: [u8; 16],
@@ -167,7 +166,8 @@ pub struct FileHeader {
     /// Length of the content stream, including padding. The true size is in
     /// `meta_enc`.
     pub plain_len: u64,
-    /// Encryptions made under the file key, see [`crate::blocks::WriteCounter`].
+    /// Written as 0 and ignored: nothing counts encryptions. It goes with the
+    /// next form of the header.
     pub key_writes: u64,
     /// Encrypted [`crate::entry::EntryMeta`].
     pub meta_enc: Vec<u8>,
@@ -180,7 +180,7 @@ pub struct FileHeader {
 impl FileHeader {
     pub fn encode(&self) -> Vec<u8> {
         cbor::encode(vec![
-            self.suite.id().into(),
+            SUITE.into(),
             (self.kind as u8).into(),
             self.epoch.into(),
             cbor::bytes(&self.file_id),
@@ -198,8 +198,8 @@ impl FileHeader {
 
     pub fn decode(bytes: &[u8]) -> Result<FileHeader, FormatError> {
         let mut f = cbor::decode(bytes)?;
+        check_suite(f.int()?)?;
         let header = FileHeader {
-            suite: Suite::from_id(f.int()?)?,
             kind: EntryKind::from_id(f.int()?)?,
             epoch: f.int()?,
             file_id: f.array()?,
@@ -216,11 +216,10 @@ impl FileHeader {
         f.finish()?;
         let is_empty = header.plain_len == 0 && header.merkle_root == merkle_root(&[]);
         let meta_len = header.kind.meta_len();
-        let meta_len =
-            sealed_len(header.suite, *meta_len.start())..=sealed_len(header.suite, *meta_len.end());
+        let meta_len = sealed_len(*meta_len.start())..=sealed_len(*meta_len.end());
         if (header.kind != EntryKind::File && !is_empty)
             || !meta_len.contains(&header.meta_enc.len())
-            || header.wrapped_file_key.len() != sealed_len(header.suite, 32)
+            || header.wrapped_file_key.len() != sealed_len(32)
         {
             return Err(FormatError::Malformed);
         }
@@ -263,34 +262,27 @@ pub fn check_length(h: &FileHeader, block_count: u64) -> Result<(), FormatError>
     Ok(())
 }
 
-pub fn wrap_file_key(
-    keys: &EpochKeys,
-    suite: Suite,
-    file_id: &[u8; 16],
-    file_key: &Secret<32>,
-) -> Vec<u8> {
-    wrap_file_key_with(keys, suite, file_id, file_key, &mut fill_random)
+pub fn wrap_file_key(keys: &EpochKeys, file_id: &[u8; 16], file_key: &Secret<32>) -> Vec<u8> {
+    wrap_file_key_with(keys, file_id, file_key, &mut fill_random)
 }
 
 pub(crate) fn wrap_file_key_with(
     keys: &EpochKeys,
-    suite: Suite,
     file_id: &[u8; 16],
     file_key: &Secret<32>,
     rng: Entropy<'_>,
 ) -> Vec<u8> {
     let aad = [LABEL_FILE_KEY.as_bytes(), file_id].concat();
-    wrap_key_with(&keys.file_wrap, suite, &aad, file_key.expose(), rng)
+    seal_with(&keys.file_wrap, &aad, file_key.expose(), rng)
 }
 
 pub fn unwrap_file_key(
     keys: &EpochKeys,
-    suite: Suite,
     file_id: &[u8; 16],
     wrapped: &[u8],
 ) -> Result<Secret<32>, FormatError> {
     let aad = [LABEL_FILE_KEY.as_bytes(), file_id].concat();
-    unwrap_secret(&keys.file_wrap, suite, &aad, wrapped)
+    unwrap_secret(&keys.file_wrap, &aad, wrapped)
 }
 
 #[cfg(test)]
@@ -298,12 +290,10 @@ mod tests {
     use super::*;
     use crate::blocks::seal_block;
 
-    const SUITE: Suite = Suite::Aes256Gcm;
     const VAULT: [u8; 16] = [9; 16];
 
     fn header() -> FileHeader {
         FileHeader {
-            suite: SUITE,
             kind: EntryKind::File,
             epoch: 0,
             file_id: [1; 16],
@@ -312,8 +302,8 @@ mod tests {
             version: 1,
             plain_len: 0,
             key_writes: 0,
-            meta_enc: vec![4; 44],
-            wrapped_file_key: vec![5; 60],
+            meta_enc: vec![4; 56],
+            wrapped_file_key: vec![5; 72],
             merkle_root: merkle_root(&[]),
             signer: [6; 32],
         }
@@ -322,7 +312,7 @@ mod tests {
     fn leaves(n: u64) -> Vec<[u8; 32]> {
         let key = Secret::from_bytes([1; 32]);
         (0..n)
-            .map(|i| leaf_hash(&seal_block(SUITE, &key, &[1; 16], i, b"data")))
+            .map(|i| leaf_hash(&seal_block(&key, &[1; 16], i, b"data")))
             .collect()
     }
 
@@ -435,14 +425,29 @@ mod tests {
     }
 
     #[test]
+    fn header_of_another_suite_is_refused() {
+        let good = header().encode();
+        // The suite is the first field, right after the start of the array.
+        assert_eq!(good[1], 2);
+        for suite in [1, 3] {
+            let mut bytes = good.clone();
+            bytes[1] = suite;
+            assert_eq!(
+                FileHeader::decode(&bytes),
+                Err(FormatError::UnknownSuite(suite.into()))
+            );
+        }
+    }
+
+    #[test]
     fn file_key_is_bound_to_file() {
         let keys = crate::keys::derive_epoch_keys(&Secret::from_bytes([1; 32]), &[0; 16], 0);
         let file_key = Secret::from_bytes([6; 32]);
-        let wrapped = wrap_file_key(&keys, SUITE, &[1; 16], &file_key);
-        let opened = unwrap_file_key(&keys, SUITE, &[1; 16], &wrapped).unwrap();
+        let wrapped = wrap_file_key(&keys, &[1; 16], &file_key);
+        let opened = unwrap_file_key(&keys, &[1; 16], &wrapped).unwrap();
         assert_eq!(opened.expose(), file_key.expose());
         assert_eq!(
-            unwrap_file_key(&keys, SUITE, &[2; 16], &wrapped).err(),
+            unwrap_file_key(&keys, &[2; 16], &wrapped).err(),
             Some(FormatError::AuthFailed)
         );
     }
