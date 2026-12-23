@@ -36,13 +36,42 @@ impl Argon2Params {
     pub const MAX_P: u32 = 16;
 
     pub fn validate(&self) -> Result<(), FormatError> {
-        if self.m_kib < Self::MIN_M_KIB || self.t < Self::MIN_T || self.p == 0 {
+        self.cost().validate()
+    }
+
+    pub(crate) fn cost(&self) -> Argon2Cost {
+        let Argon2Params { m_kib, t, p, .. } = *self;
+        Argon2Cost { m_kib, t, p }
+    }
+}
+
+/// What each try of a password takes. The salt is no part of it, so that none
+/// is ever used again: whoever makes a way gets a new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Argon2Cost {
+    pub m_kib: u32,
+    pub t: u32,
+    pub p: u32,
+}
+
+impl Argon2Cost {
+    /// Whether it is inside the limits, see [`Argon2Params`].
+    pub fn validate(&self) -> Result<(), FormatError> {
+        type Limits = Argon2Params;
+        if self.m_kib < Limits::MIN_M_KIB || self.t < Limits::MIN_T || self.p == 0 {
             return Err(FormatError::WeakKdfParams);
         }
-        if self.m_kib > Self::MAX_M_KIB || self.t > Self::MAX_T || self.p > Self::MAX_P {
+        if self.m_kib > Limits::MAX_M_KIB || self.t > Limits::MAX_T || self.p > Limits::MAX_P {
             return Err(FormatError::ExcessiveKdfParams);
         }
         Ok(())
+    }
+
+    pub(crate) fn with_new_salt(self) -> Argon2Params {
+        let mut salt = [0; 16];
+        fill_random(&mut salt);
+        let Argon2Cost { m_kib, t, p } = self;
+        Argon2Params { m_kib, t, p, salt }
     }
 }
 

@@ -17,7 +17,7 @@ use crate::{
     aead::{seal, sealed_len},
     cbor::{Reader, Writer},
     header::SIGNATURE_LEN,
-    identity::{Argon2Params, Identity},
+    identity::{Argon2Cost, Argon2Params, Identity},
     keys::{hkdf_sha512, unwrap_secret},
     names::is_known,
     types::{FormatError, Secret},
@@ -62,7 +62,7 @@ pub enum NewWay<'a> {
     Password {
         text: &'a str,
         key_file: Option<&'a [u8]>,
-        cost: &'a Argon2Params,
+        cost: Argon2Cost,
     },
     Recovery(&'a Secret<32>),
     /// Alone it is not stretched, so it must contain at least 256 random bits.
@@ -119,14 +119,14 @@ impl Way {
         let wrapped = r.fixed()?;
         let parts = match self.kind {
             PASSWORD => {
-                let cost = Argon2Params {
+                let params = Argon2Params {
                     m_kib: r.uint()?,
                     t: r.uint()?,
                     p: r.uint()?,
                     salt: *r.fixed()?,
                 };
-                cost.validate()?;
-                Parts::Password(wrapped, cost)
+                params.validate()?;
+                Parts::Password(wrapped, params)
             }
             RECOVERY => Parts::Recovery(wrapped),
             KEY_FILE => Parts::KeyFile(wrapped),
@@ -151,13 +151,14 @@ impl Way {
                 if !text.chars().all(is_known) {
                     return Err(FormatError::InvalidPassword);
                 }
-                let kek = password_kek(text, *key_file, cost)?;
+                let params = cost.with_new_salt();
+                let kek = password_kek(text, *key_file, &params)?;
                 w.array(5)
                     .bytes(&seal_identity(&kek, LABEL_PASSWORD, identity))
-                    .uint(cost.m_kib)
-                    .uint(cost.t)
-                    .uint(cost.p)
-                    .bytes(&cost.salt);
+                    .uint(params.m_kib)
+                    .uint(params.t)
+                    .uint(params.p)
+                    .bytes(&params.salt);
                 PASSWORD
             }
             NewWay::Recovery(key) => {
@@ -257,7 +258,7 @@ impl WaysFile {
 pub enum WayKind {
     /// With this cost, which is inside the limits of the format. Whether a key
     /// file is needed besides, the file does not say.
-    Password(Argon2Params),
+    Password(Argon2Cost),
     Recovery,
     KeyFile,
     /// It is not tried, and a new file keeps it. Of a kind that this program
@@ -286,7 +287,7 @@ impl<'a> WayOf<'a> {
             return WayKind::NotForTheOwner;
         }
         match self.way.parts() {
-            Ok(Parts::Password(_, cost)) => WayKind::Password(cost),
+            Ok(Parts::Password(_, params)) => WayKind::Password(params.cost()),
             Ok(Parts::Recovery(_)) => WayKind::Recovery,
             Ok(Parts::KeyFile(_)) => WayKind::KeyFile,
             Err(_) => WayKind::Unknown,
@@ -307,11 +308,11 @@ impl<'a> WayOf<'a> {
         }
         let parts = self.way.parts().map_err(|_| FormatError::AuthFailed)?;
         let identity = match (key, parts) {
-            (WayKey::Password { text, key_file }, Parts::Password(wrapped, cost)) => {
-                if cost.m_kib > max_memory_kib {
+            (WayKey::Password { text, key_file }, Parts::Password(wrapped, params)) => {
+                if params.m_kib > max_memory_kib {
                     return Err(FormatError::ExcessiveKdfParams);
                 }
-                let kek = password_kek(text, *key_file, &cost)?;
+                let kek = password_kek(text, *key_file, &params)?;
                 open_identity(&kek, LABEL_PASSWORD, wrapped)?
             }
             (WayKey::Recovery(key), Parts::Recovery(wrapped)) => {
@@ -437,14 +438,14 @@ pub(crate) fn key_file_kek(key_file: &[u8]) -> Secret<32> {
 pub(crate) fn password_kek(
     password: &str,
     key_file: Option<&[u8]>,
-    cost: &Argon2Params,
+    params: &Argon2Params,
 ) -> Result<Secret<32>, FormatError> {
-    cost.validate()?;
+    params.validate()?;
     let password = normalized(password);
     let mut ikm = Zeroizing::new([0; 64]);
-    let params = Params::new(cost.m_kib, cost.t, cost.p, Some(32)).expect("validated");
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(password.as_bytes(), &cost.salt, &mut ikm[..32])
+    let cost = Params::new(params.m_kib, params.t, params.p, Some(32)).expect("validated");
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, cost)
+        .hash_password_into(password.as_bytes(), &params.salt, &mut ikm[..32])
         .map_err(|_| FormatError::ExcessiveKdfParams)?;
     let mut len = 32;
     if let Some(key_file) = key_file {
@@ -488,14 +489,11 @@ mod tests {
 
     const FILE: &[u8] = &[7; MIN_KEY_FILE_LEN];
 
-    fn cost() -> Argon2Params {
-        Argon2Params {
-            m_kib: MEMORY,
-            t: 3,
-            p: 1,
-            salt: [1; 16],
-        }
-    }
+    const COST: Argon2Cost = Argon2Cost {
+        m_kib: MEMORY,
+        t: 3,
+        p: 1,
+    };
 
     fn password(text: &str) -> WayKey<'_> {
         WayKey::Password {
@@ -504,11 +502,11 @@ mod tests {
         }
     }
 
-    fn new_password<'a>(text: &'a str, cost: &'a Argon2Params) -> NewWay<'a> {
+    fn new_password(text: &str) -> NewWay<'_> {
         NewWay::Password {
             text,
             key_file: None,
-            cost,
+            cost: COST,
         }
     }
 
@@ -557,7 +555,20 @@ mod tests {
                 continue;
             }
             let ways = i["ways"].as_array().unwrap();
-            let ways: Vec<Way> = fixed::with(&hex(&i["randomness"]), || {
+            // The vectors have the salts apart from the nonces of 24 bytes.
+            let nonces = hex(&i["randomness"]);
+            let mut nonces = nonces.chunks(24);
+            let mut random = Vec::new();
+            for way in ways {
+                if let Some(argon2) = way.get("argon2") {
+                    random.extend(hex(&argon2["salt"]));
+                }
+                if way.get("fields").is_none() {
+                    random.extend(nonces.next().unwrap());
+                }
+            }
+            assert_eq!(nonces.next(), None, "{name}");
+            let ways: Vec<Way> = fixed::with(&random, || {
                 ways.iter().map(|way| seal_as_given(&me, way)).collect()
             });
             for (way, e) in ways.iter().zip(expected) {
@@ -579,17 +590,16 @@ mod tests {
         match way["kind"].as_u64().unwrap() as u16 {
             PASSWORD => {
                 let number = |field: &str| way["argon2"][field].as_u64().unwrap() as u32;
-                let cost = Argon2Params {
+                let cost = Argon2Cost {
                     m_kib: number("m_kib"),
                     t: number("t"),
                     p: number("p"),
-                    salt: array(&way["argon2"]["salt"]),
                 };
                 let text = String::from_utf8(hex(&way["password_utf8"])).unwrap();
                 let new = NewWay::Password {
                     text: &text,
                     key_file,
-                    cost: &cost,
+                    cost,
                 };
                 Way::seal(me, &new).unwrap()
             }
@@ -623,7 +633,7 @@ mod tests {
             fields: vec![0x80],
         };
         let old = [
-            Way::seal(&me, &new_password("old", &cost())).unwrap(),
+            Way::seal(&me, &new_password("old")).unwrap(),
             unknown.clone(),
             Way::seal(&me, &NewWay::Recovery(&recovery)).unwrap(),
             malformed.clone(),
@@ -631,7 +641,7 @@ mod tests {
         let file = file_with(&me, &STORAGE, &old);
         let kinds: Vec<_> = file.ways().map(|way| way.kind()).collect();
         let expected = [
-            WayKind::Password(cost()),
+            WayKind::Password(COST),
             WayKind::Unknown,
             WayKind::Recovery,
             WayKind::Unknown,
@@ -639,11 +649,7 @@ mod tests {
         assert_eq!(kinds, expected);
 
         let is_password = |way: &WayOf| matches!(way.kind(), WayKind::Password(_));
-        let new_cost = Argon2Params {
-            salt: [2; 16],
-            ..cost()
-        };
-        let new = [new_password("new", &new_cost)];
+        let new = [new_password("new")];
         let made = replace_ways(&me, &STORAGE, &[file], is_password, &new).unwrap();
         let file = read(&made.bytes, &STORAGE, &me).unwrap();
         assert_eq!(file.ways[..3], [unknown, old[2].clone(), malformed]);
@@ -662,15 +668,26 @@ mod tests {
         assert_eq!(opens(&WayKey::KeyFile(b"new")), [false; 4]);
     }
 
+    /// With the same one the same password would give the same key.
+    #[test]
+    fn every_way_has_a_salt_of_its_own() {
+        let me = identity(1);
+        let ways = [(); 2].map(|()| Way::seal(&me, &new_password("pw")).unwrap());
+        let salts = ways.each_ref().map(|way| match way.parts() {
+            Ok(Parts::Password(_, params)) => params.salt,
+            _ => panic!("it is a password"),
+        });
+        assert_ne!(salts[0], salts[1]);
+    }
+
     #[test]
     fn owner_is_kept_under_a_recovery_key_only() {
         let (owner, key) = (identity(1), Secret::random());
         let storage_id = storage_of(&owner);
-        let cost = cost();
         let make = |files: &[WaysFile], new: &[NewWay]| {
             replace_ways(&owner, &storage_id, files, |_| false, new)
         };
-        for new in [new_password("pw", &cost), NewWay::KeyFile(FILE)] {
+        for new in [new_password("pw"), NewWay::KeyFile(FILE)] {
             let refused = make(&[], &[NewWay::Recovery(&key), new]);
             assert_eq!(refused, Err(FormatError::OnlyRecoveryKey));
             // Another member may have them.
@@ -685,7 +702,7 @@ mod tests {
             fields: Vec::new(),
         };
         let ways = [
-            Way::seal(&owner, &new_password("pw", &cost)).unwrap(),
+            Way::seal(&owner, &new_password("pw")).unwrap(),
             Way::seal(&owner, &NewWay::KeyFile(FILE)).unwrap(),
             malformed,
             recovery.clone(),
@@ -706,7 +723,7 @@ mod tests {
     /// Alone it is not stretched, so a short one could be guessed.
     #[test]
     fn short_key_file_is_tried_but_not_set_alone() {
-        let (me, cost) = (identity(1), cost());
+        let me = identity(1);
         let make = |new| replace_ways(&me, &STORAGE, &[], |_| false, &[new]);
         assert!(make(NewWay::KeyFile(FILE)).is_ok());
         for short in [&FILE[1..], &[]] {
@@ -720,7 +737,7 @@ mod tests {
             let new = NewWay::Password {
                 text: "pw",
                 key_file: Some(short),
-                cost: &cost,
+                cost: COST,
             };
             assert!(make(new).is_ok());
         }
@@ -740,22 +757,22 @@ mod tests {
     #[test]
     fn password_with_an_unknown_character_is_tried_but_not_set() {
         let me = identity(1);
-        let cost = cost();
         // Not assigned in any version of Unicode, and for private use.
         let (unknown, private) = ("pw\u{ffff}", "pw\u{e000}");
-        let set = |text| replace_ways(&me, &STORAGE, &[], |_| false, &[new_password(text, &cost)]);
+        let set = |text| replace_ways(&me, &STORAGE, &[], |_| false, &[new_password(text)]);
         assert_eq!(set(unknown), Err(FormatError::InvalidPassword));
         assert!(set(private).is_ok());
 
         // As a program that knows the character would make it.
-        let kek = password_kek(unknown, None, &cost).unwrap();
+        let params = COST.with_new_salt();
+        let kek = password_kek(unknown, None, &params).unwrap();
         let mut w = Writer::default();
         w.array(5)
             .bytes(&seal_identity(&kek, LABEL_PASSWORD, &me))
-            .uint(cost.m_kib)
-            .uint(cost.t)
-            .uint(cost.p)
-            .bytes(&cost.salt);
+            .uint(params.m_kib)
+            .uint(params.t)
+            .uint(params.p)
+            .bytes(&params.salt);
         let way = Way {
             kind: PASSWORD,
             fields: w.finish(),
@@ -777,13 +794,17 @@ mod tests {
 
     #[test]
     fn password_at_a_cost_outside_the_limits_is_not_set() {
-        let low = Argon2Params { t: 2, ..cost() };
-        let high = Argon2Params { t: 65, ..cost() };
+        let low = Argon2Cost { t: 2, ..COST };
+        let high = Argon2Cost { t: 65, ..COST };
         for (cost, error) in [
             (low, FormatError::WeakKdfParams),
             (high, FormatError::ExcessiveKdfParams),
         ] {
-            let new = [new_password("pw", &cost)];
+            let new = [NewWay::Password {
+                text: "pw",
+                key_file: None,
+                cost,
+            }];
             let made = replace_ways(&identity(1), &STORAGE, &[], |_| false, &new);
             assert_eq!(made, Err(error));
         }
@@ -805,7 +826,7 @@ mod tests {
     #[test]
     fn memory_is_limited_before_a_password_is_tried() {
         let me = identity(1);
-        let way = Way::seal(&me, &new_password("pw", &cost())).unwrap();
+        let way = Way::seal(&me, &new_password("pw")).unwrap();
         let file = file_with(&me, &STORAGE, &[way]);
         let way = file.ways().next().unwrap();
         let open = |max| way.open(&password("pw"), max).err();
