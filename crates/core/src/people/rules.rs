@@ -5,6 +5,10 @@
 //! arrive has no effect. All of it is worked out anew for every set: that is
 //! done before each write, so a thousand changes must take a few milliseconds.
 //! Whoever was once an Admin can leave as many as they like.
+//!
+//! Changes never name each other in a circle, for a hash cannot be in what it
+//! is made from. With a set made by hand that has one, everything here ends,
+//! but what comes out means nothing.
 
 use std::{
     cmp::Reverse,
@@ -62,7 +66,6 @@ pub struct View {
     people: BTreeMap<Id, Person>,
     /// The numbers of the changes, each after all that it names.
     order: Vec<usize>,
-    has_circle: bool,
     /// Whose roots are good to write under, the best one first.
     to_write: Vec<usize>,
     unheard: Vec<Unheard>,
@@ -213,7 +216,6 @@ impl View {
             changes: changes.collect(),
             people,
             order: links.order,
-            has_circle: links.has_circle,
             to_write,
             unheard,
             files_naming_missing: BTreeSet::new(),
@@ -385,19 +387,10 @@ impl View {
         };
         let mut brings_it = vec![false; self.changes.len()];
         brings_it[change] = true;
-        loop {
-            let mut grew = false;
-            for at in &self.order {
-                let one = &self.changes[*at];
-                let hands_it_on = || one.hands_on.iter().any(|older| brings_it[*older as usize]);
-                if !brings_it[*at] && one.counts && hands_it_on() {
-                    brings_it[*at] = true;
-                    grew = true;
-                }
-            }
-            if !(grew && self.has_circle) {
-                break;
-            }
+        for at in &self.order {
+            let one = &self.changes[*at];
+            let mut older = one.hands_on.iter().map(|older| *older as usize);
+            brings_it[*at] |= one.counts && older.any(|older| brings_it[older]);
         }
         let bringing = self.changes.iter().zip(brings_it).filter(|(_, yes)| *yes);
         bringing
@@ -568,10 +561,10 @@ struct Links {
     hands_on: Vec<Vec<u32>>,
     /// Which of them name one that is not here.
     knew_more: Vec<bool>,
+    /// See [`View`].
     order: Vec<usize>,
-    /// A hash cannot be in what it is made from, so this is so only in a set
-    /// made by hand. There one pass in order is not enough.
-    has_circle: bool,
+    /// Where each is in `order`.
+    place: Vec<usize>,
 }
 
 /// What follows from the Owner's word alone.
@@ -601,7 +594,7 @@ impl Links {
             hands_on: Vec::with_capacity(here.len()),
             knew_more: Vec::with_capacity(here.len()),
             order: Vec::with_capacity(here.len()),
-            has_circle: false,
+            place: vec![0; here.len()],
         };
         for change in here {
             let known = places(&hashes, change.known);
@@ -619,7 +612,6 @@ impl Links {
 
     fn put_in_order(&mut self) {
         let mut seen = Bits::below(self.names.len());
-        let mut done = Bits::below(self.names.len());
         for start in 0..self.names.len() {
             // Not by recursion: there can be a hundred thousand in a row.
             let mut path = Vec::from_iter(seen.insert(start).then_some(start));
@@ -627,14 +619,11 @@ impl Links {
                 if let Some(next) = self.names[last].first_not_in(&seen) {
                     seen.insert(next);
                     path.push(next);
-                    continue;
+                } else {
+                    self.place[last] = self.order.len();
+                    self.order.push(last);
+                    path.pop();
                 }
-                // Everything that it names has been seen. What is not done yet
-                // is on the path that led here.
-                self.has_circle |= self.names[last].first_not_in(&done).is_some();
-                done.insert(last);
-                self.order.push(last);
-                path.pop();
             }
         }
     }
@@ -645,13 +634,8 @@ impl Links {
             return said;
         }
         let mut answered = Bits::below(self.names.len());
-        for Said { change, .. } in &said {
-            // One that names itself is not answered by that.
-            let by_another = answered.contains(*change);
-            self.names[*change].add_to(&mut answered);
-            if !by_another {
-                answered.remove(*change);
-            }
+        for said in &said {
+            self.names[said.change].add_to(&mut answered);
         }
         said.retain(|said| !answered.contains(said.change));
         said
@@ -758,50 +742,37 @@ impl Links {
     /// Those of the changes `made` by one person that count (rule 3).
     /// `by_owner` is what the Owner has said about them.
     fn made_in_office(&self, made: Vec<usize>, mut by_owner: Vec<Said>) -> Vec<usize> {
-        if made.is_empty() || !by_owner.iter().any(Said::is_below_admin) {
+        // Most people never made one, and the Owner can have said much about
+        // each of them.
+        if made.is_empty() {
             return made;
         }
-        let mut place_in_order = vec![0; self.order.len()];
-        for (place, change) in self.order.iter().enumerate() {
-            place_in_order[*change] = place;
-        }
-        by_owner.sort_by_key(|said| place_in_order[said.change]);
-
+        by_owner.sort_by_key(|said| self.place[said.change]);
         // Which of `by_owner` each of them answers, directly or by way of
         // others of them.
-        let len = by_owner.len();
-        let mut answers = vec![Bits::below(len); len];
-        loop {
-            let mut grew = false;
-            for at in 0..len {
-                let names = &self.names[by_owner[at].change];
-                let earlier = if self.has_circle { len } else { at };
-                for other in (0..earlier).rev() {
-                    // Answering one means answering all that this one answers.
-                    let is_new = self.has_circle || !answers[at].contains(other);
-                    if other != at && is_new && names.contains(by_owner[other].change) {
-                        let [answers, others] = answers
-                            .get_disjoint_mut([at, other])
-                            .expect("two different ones");
-                        grew |= answers.insert(other);
-                        grew |= answers.add(others);
-                    }
-                }
-            }
-            if !(grew && self.has_circle) {
-                break;
-            }
-        }
-        let is_in_office = |change: &usize| {
-            let names = &self.names[*change];
-            let mut answered = Bits::below(len);
-            for (at, said) in by_owner.iter().enumerate().rev() {
-                if !said.is_below_admin() && !answered.contains(at) && names.contains(said.change) {
+        let mut answers: Vec<Bits> = Vec::with_capacity(by_owner.len());
+        for said in &by_owner {
+            let names = &self.names[said.change];
+            let mut answered = Bits::below(by_owner.len());
+            for (at, other) in by_owner[..answers.len()].iter().enumerate().rev() {
+                // Answering one means answering all that this one answers. So
+                // mostly the last one is enough.
+                if !answered.contains(at) && names.contains(other.change) {
+                    answered.insert(at);
                     answered.add(&answers[at]);
                 }
             }
-            let mut lowerings = by_owner.iter().enumerate();
-            lowerings.all(|(at, said)| {
+            answers.push(answered);
+        }
+        let is_in_office = |change: &usize| {
+            let mut answered = Bits::below(by_owner.len());
+            for (said, answers) in by_owner.iter().zip(&answers) {
+                if !said.is_below_admin() && self.names[*change].contains(said.change) {
+                    answered.add(answers);
+                }
+            }
+            let mut said = by_owner.iter().enumerate();
+            said.all(|(at, said)| {
                 !said.is_below_admin()
                     || answered.contains(at)
                     || self.names[said.change].contains(*change)
@@ -828,24 +799,14 @@ impl Links {
         }
         // The newest first: then it is known who has a root before it hands on
         // others.
-        loop {
-            let mut grew = false;
-            for change in self.order.iter().rev().filter(|change| counts[**change]) {
-                let others_get_it = others[*change] && !self.knew_more[*change];
-                for older in self.hands_on[*change].iter().map(|older| *older as usize) {
-                    if older == *change {
-                        continue;
-                    }
-                    let [from, to] = with_it
-                        .get_disjoint_mut([*change, older])
-                        .expect("two different ones");
-                    grew |= to.add(from);
-                    grew |= others_get_it && !others[older];
-                    others[older] |= others_get_it;
+        for change in self.order.iter().rev().filter(|change| counts[**change]) {
+            let others_get_it = others[*change] && !self.knew_more[*change];
+            for older in self.hands_on[*change].iter().map(|older| *older as usize) {
+                // No change hands itself on, except in a set made by hand.
+                if let Ok([from, to]) = with_it.get_disjoint_mut([*change, older]) {
+                    to.add(from);
                 }
-            }
-            if !(grew && self.has_circle) {
-                break;
+                others[older] |= others_get_it;
             }
         }
         let all_members = with_it.iter().map(|some| some.len() == members.len());
@@ -870,11 +831,10 @@ impl Links {
             let change = *change;
             let holders_fit =
                 self.knew_more[change] || holders.all_members[change] && !holders.others[change];
-            let names = &self.names[change];
-            let is_itself = must_know.contains(change) && !names.contains(change);
+            let known = self.names[change].count_in(&must_know);
             offices.counts[change]
                 && holders_fit
-                && names.count_in(&must_know) + usize::from(is_itself) == count
+                && known + usize::from(must_know.contains(change)) == count
         };
         let mut good: Vec<usize> = (0..here.len()).filter(is_good).collect();
         // Of equal ones the first stays first: it has the smallest hash.

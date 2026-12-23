@@ -641,18 +641,3 @@ fn file_tells_whether_it_makes_a_change_kept() {
     assert!(!view.add_file(&file(W, 77)));
     assert_eq!(missing(&view), [(hash(77), header(1))].into());
 }
-
-/// None of this can come out of a real hash.
-#[test]
-fn changes_that_name_themselves_or_each_other_end() {
-    let mut set = Made::storage();
-    // Itself, and one that comes later.
-    set.add(B, &[(W, Viewer)], &[0, 1, 2]);
-    set.add(B, &[(X, Editor)], &[0, 1]);
-    set.add(OWNER, &[(B, Editor)], &[0, 1, 2, 3, 4]);
-    set.add(OWNER, &[(B, Admin)], &[0, 3, 4]);
-    let view = set.view();
-    // Each of the last two answers the other, so B has no role in force.
-    assert_eq!(roles(&view, [B, W, X]), [Nobody, Viewer, Editor]);
-    assert_eq!(view.kept().count(), 5);
-}

@@ -22,22 +22,14 @@ impl Bits {
         is_new
     }
 
-    pub fn remove(&mut self, number: usize) {
-        self.0[number / 64] &= !(1 << (number % 64));
-    }
-
     pub fn len(&self) -> usize {
         self.0.iter().map(|word| word.count_ones() as usize).sum()
     }
 
-    /// Whether any of them is new.
-    pub fn add(&mut self, others: &Bits) -> bool {
-        let mut grew = false;
+    pub fn add(&mut self, others: &Bits) {
         for (word, other) in self.0.iter_mut().zip(&others.0) {
-            grew |= other & !*word != 0;
             *word |= other;
         }
-        grew
     }
 }
 
@@ -88,9 +80,7 @@ impl Named {
                     set.insert(*number as usize);
                 }
             }
-            Named::Many(bits) => {
-                set.add(bits);
-            }
+            Named::Many(bits) => set.add(bits),
         }
     }
 

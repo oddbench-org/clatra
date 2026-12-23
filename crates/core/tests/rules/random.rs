@@ -3,10 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use clatra_core::people::{About, FileRef, Id, Role};
+use clatra_core::people::{About, FileRef, Id, Role, View};
 use proptest::{collection::vec, prelude::*, sample::Index};
 
-use super::{Given, OWNER, PHANTOM, STORAGE, hash, header, person, plain::compare, view};
+use super::{
+    Given, OWNER, PHANTOM, STORAGE, hash, header, person,
+    plain::{compare, missing},
+    view,
+};
 use Role::{Admin, Editor, Owner};
 
 /// How one change of a random set is made. What does not fit is left out.
@@ -140,10 +144,10 @@ fn files(changes: usize) -> impl Strategy<Value = Vec<FileRef>> {
 /// Changes, files, and which of the changes a device can open.
 fn set(
     len: impl Into<proptest::collection::SizeRange>,
+    with_circles: bool,
 ) -> impl Strategy<Value = (Vec<Given>, Vec<FileRef>, BTreeSet<Id>)> {
-    let circles = prop_oneof![4 => Just(false), 1 => Just(true)];
-    (vec(step(), len), circles, any::<u64>()).prop_flat_map(|(steps, circles, open)| {
-        let changes = build(&steps, circles);
+    (vec(step(), len), any::<u64>()).prop_flat_map(move |(steps, open)| {
+        let changes = build(&steps, with_circles);
         let open = (0..steps.len()).filter(|at| !mix(open, *at).is_multiple_of(4));
         let open: BTreeSet<Id> = open.map(hash).collect();
         (Just(changes), files(steps.len()), Just(open))
@@ -152,13 +156,13 @@ fn set(
 
 proptest! {
     #[test]
-    fn small_sets_are_as_the_text_says((changes, files, open) in set(1..14)) {
+    fn small_sets_are_as_the_text_says((changes, files, open) in set(1..14, false)) {
         compare(&changes, &files, &open);
     }
 
     #[test]
     fn order_of_arrival_does_not_matter(
-        (changes, files, _) in set(1..14),
+        (changes, files, _) in set(1..14, false),
         orders in vec(any::<u64>(), 20),
     ) {
         let expected = view(&changes, &files);
@@ -175,7 +179,7 @@ proptest! {
     /// As a device sees them arrive: after each one the view is right, one that
     /// is not here yet has no effect, and files can be added to a view.
     #[test]
-    fn one_by_one_is_the_same_as_all_at_once((changes, files, open) in set(1..10)) {
+    fn one_by_one_is_the_same_as_all_at_once((changes, files, open) in set(1..10, false)) {
         for arrived in 0..=changes.len() {
             compare(&changes[..arrived], &files, &open);
         }
@@ -193,6 +197,44 @@ proptest! {
         let twice = here.clone().chain(here);
         prop_assert_eq!(&view(twice, &files), &all);
     }
+
+    /// Who is an Admin can make a new root for all, whatever others have done
+    /// before, and nobody has to make another one after it.
+    #[test]
+    fn new_root_for_all_is_the_last((changes, files, _) in set(1..14, false)) {
+        let none = BTreeSet::new();
+        if let Some(view) = view(&changes, &files) {
+            let knowledge = view.knowledge(|_| true, &none, &none);
+            for who in (0..8).map(person) {
+                let changes = changes.iter().map(Given::facts);
+                let after = View::after(&STORAGE, changes, &files, who, &[], &knowledge);
+                prop_assert_eq!(after.is_ok(), view.role(&who) >= Admin);
+                if let Ok((new, after)) = after {
+                    prop_assert_eq!(after.root_to_write(|_| true), Some(new));
+                    prop_assert!(!after.needs_new_root(|_| true));
+                    prop_assert!(after.members().eq(view.members()));
+                }
+            }
+        }
+    }
+
+    /// Real hashes cannot do that. What comes out is not said, only that
+    /// something does.
+    #[test]
+    fn set_with_circles_ends((changes, files, open) in set(1..14, true)) {
+        let none = BTreeSet::new();
+        if let Some(view) = view(&changes, &files) {
+            let can_open = |change: &Id| open.contains(change);
+            view.root_to_write(can_open);
+            view.needs_new_root(can_open);
+            view.knowledge(can_open, &none, &none);
+            missing(&view);
+            for one in &changes {
+                view.holders(&one.hash);
+            }
+            prop_assert_eq!(view.kept().filter(|one| !view.is_kept(one)).count(), 0);
+        }
+    }
 }
 
 proptest! {
@@ -200,7 +242,7 @@ proptest! {
 
     /// Large enough that few and many names are held in different ways.
     #[test]
-    fn large_sets_are_as_the_text_says((changes, files, open) in set(100..180)) {
+    fn large_sets_are_as_the_text_says((changes, files, open) in set(100..180, false)) {
         compare(&changes, &files, &open);
     }
 }
