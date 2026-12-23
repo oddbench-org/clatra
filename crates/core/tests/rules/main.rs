@@ -2,6 +2,7 @@
 //! follows the text of the format sentence by sentence, and in sets made by
 //! hand where the vectors have none.
 
+mod large;
 mod plain;
 mod random;
 
@@ -179,6 +180,23 @@ fn nothing_is_here_without_an_entry_of_the_owner() {
     assert_eq!(view(&[], []), None);
     let view = set.view();
     assert_eq!(roles(&view, [OWNER, X, W]), [Owner, Admin, Viewer]);
+}
+
+/// Only who creates a storage could have two ids that begin like it. Then both
+/// are the Owner, and one brings the keys of the other.
+#[test]
+fn second_id_of_the_owner_is_the_owner_too() {
+    let mut set = Made::storage();
+    set.add(OWNER, &[(X, Owner)], &[0]);
+    set.0.last_mut().unwrap().people[0].who = PHANTOM;
+    set.add(X, &[(W, Viewer)], &[0]);
+    set.0.last_mut().unwrap().signer = PHANTOM;
+    let view = set.view();
+    assert_eq!(view.role(&PHANTOM), Owner);
+    assert_eq!(roles(&view, [OWNER, W]), [Owner, Viewer]);
+    // Without its keys nobody can tell what it has signed.
+    set.0.remove(1);
+    assert!(!set.view().is_here(&hash(2)));
 }
 
 /// Whoever makes a change can write down any id as one who gets the root. If

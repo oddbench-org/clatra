@@ -1,5 +1,6 @@
 //! What a stranger puts into the folder must not cost much memory before it is
-//! refused, however many items it claims or has.
+//! refused, however many items it claims or has. Nor must what somebody leaves
+//! who was once an Admin.
 //!
 //! Not tested, because it does not hold: a configuration full of valid members
 //! costs about ten times its length, since their keys are kept unpacked.
@@ -22,7 +23,10 @@ use clatra_core::{
     header::FileHeader,
     identity::Identity,
     memory::EntryMemory,
-    people::{ChangeFile, KeyRing, NewChange, NewEntry, PublicKeys, Request, Role, WaysFile},
+    people::{
+        About, ChangeFile, Facts, HashList, KeyRing, NewChange, NewEntry, PublicKeys, Request,
+        Role, View, WaysFile,
+    },
 };
 use data_encoding::HEXLOWER;
 use sha2::{Digest, Sha256};
@@ -208,4 +212,38 @@ fn refusing_costs_little_memory() {
     println!("{cost} bytes for a change of {}", bytes.len());
     // Most of it is the unpacked key of the signer.
     assert!(cost < bytes.len() / 8);
+
+    // Somebody who was once an Admin leaves changes that name nearly nothing.
+    // Bits for all pairs of them would take 5 KB for each.
+    let count = 40_000;
+    let owner = [7; 32];
+    let id = |n: usize| *Sha256::digest(n.to_be_bytes()).as_ref();
+    let about = |who, role| About {
+        who,
+        role,
+        files: (role < Role::Editor).then(HashList::default),
+        mark: false,
+    };
+    let first = [about(owner, Role::Owner), about(id(0), Role::Admin)];
+    let lowering = [about(id(0), Role::Nobody)];
+    let (none, to) = (HashList::default(), [owner].into_iter().collect());
+    let known: Vec<HashList> = (0..count)
+        .map(|n: usize| [id(0), id(n.saturating_sub(1))].into_iter().collect())
+        .collect();
+    let facts = (0..count).map(|n| Facts {
+        hash: id(n),
+        signer: if n < 2 { owner } else { id(0) },
+        people: [&first[..], &lowering].get(n).copied().unwrap_or_default(),
+        known: if n == 0 { &none } else { &known[n] },
+        older: &none,
+        to: &to,
+    });
+    let facts: Vec<Facts> = facts.collect();
+    let before = NOW.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let view = View::new(&STORAGE, facts, []).unwrap();
+    assert_eq!(view.kept().count(), 2);
+    let cost = (PEAK.load(Relaxed) - before) / count;
+    println!("{cost} bytes for each change of a former Admin");
+    assert!(cost < 1024);
 }

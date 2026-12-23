@@ -144,134 +144,51 @@ impl View {
     ) -> Option<View> {
         let here = those_here(storage_id, changes)?;
         let links = Links::of(&here);
-        let by_owner: Vec<bool> = here
-            .iter()
-            .map(|change| is_owner(&change.signer, storage_id))
-            .collect();
         let mut said: BTreeMap<Id, Vec<Said>> = BTreeMap::new();
-        let mut made: BTreeMap<Id, Vec<usize>> = BTreeMap::new();
         for (change, facts) in here.iter().enumerate() {
             for about in facts.people {
                 let said = said.entry(about.who).or_default();
                 said.push(Said { change, about });
             }
-            made.entry(facts.signer).or_default().push(change);
         }
+        let offices = links.offices(&here, &said, storage_id);
+        let counts = &offices.counts;
 
-        // Rules 1 to 3: the Owner decides who is an Admin, and with that which
-        // changes by others count.
-        let mut counts = by_owner.clone();
-        let mut lowerings = Bits::below(here.len());
-        let mut admins = BTreeSet::new();
-        let mut former = BTreeSet::new();
-        let mut marked = BTreeSet::new();
-        for (who, said) in &said {
-            let by_owner: Vec<Said> = said
-                .iter()
-                .filter(|said| by_owner[said.change])
-                .copied()
-                .collect();
-            let in_force = links.in_force(by_owner.clone());
-            let all_give = |right: fn(&About) -> bool| {
-                !in_force.is_empty() && in_force.iter().all(|said| right(said.about))
-            };
-            if all_give(|about| about.role == Role::Admin) {
-                admins.insert(*who);
-            }
-            if all_give(|about| about.mark) {
-                marked.insert(*who);
-            }
-            if !by_owner.iter().any(|said| said.about.role == Role::Admin) {
-                continue;
-            }
-            for said in by_owner.iter().filter(|said| said.is_lowering()) {
-                lowerings.insert(said.change);
-                former.insert(*who);
-            }
-            for change in links.made_in_office(made.get(who), by_owner) {
-                counts[change] = true;
-            }
-        }
-        former.retain(|who| !admins.contains(who));
-
-        // Rule 4, and what is unheard.
         let mut people = BTreeMap::new();
         let mut unheard = Vec::new();
         for (who, said) in &said {
-            let (counting, others): (Vec<Said>, Vec<Said>) =
-                said.iter().partition(|said| counts[said.change]);
-            let in_force = links.in_force(counting.clone());
+            let counting = said.iter().filter(|said| counts[said.change]);
+            let in_force = links.in_force(counting.copied().collect());
+            // Rule 4. The Owner's word about Admins is above that of others.
             let role = if is_owner(who, storage_id) {
                 Role::Owner
-            } else if admins.contains(who) {
+            } else if offices.admins.contains(who) {
                 Role::Admin
             } else {
                 lowest_role(&in_force)
             };
-            people.insert(
-                *who,
-                Person {
-                    role,
-                    has_mark: marked.contains(who),
-                    stay: files_in_all_lists(&in_force),
-                },
-            );
-            // What an Admin says about another one has no effect anyway.
+            let person = Person {
+                role,
+                has_mark: offices.marked.contains(who),
+                stay: files_in_all_lists(&in_force),
+            };
+            people.insert(*who, person);
             if role < Role::Admin {
-                let mut by_admin: BTreeMap<Id, Vec<Said>> = BTreeMap::new();
-                for said in others {
-                    let admin = here[said.change].signer;
-                    by_admin.entry(admin).or_default().push(said);
-                }
-                for (admin, others) in by_admin {
-                    let in_force = links.in_force([&counting[..], &others].concat());
-                    // Somebody else can have known it and decided otherwise.
-                    let would_be = lowest_role(&in_force);
-                    if would_be == role {
-                        continue;
-                    }
-                    let mut last = in_force;
-                    last.retain(|said| !counts[said.change]);
-                    unheard.push(Unheard {
-                        admin,
-                        who: *who,
-                        wanted: lowest_role(&last),
-                        now: role,
-                        changes: last.iter().map(|said| here[said.change].hash).collect(),
-                        files: files_in_all_lists(&last),
-                    });
-                }
+                unheard.extend(links.unheard(&here, counts, *who, role, said));
             }
         }
         unheard.sort_by_key(|unheard| (unheard.admin, unheard.who));
 
         let mut named = Bits::below(here.len());
-        let mut must_know = lowerings;
-        for (change, facts) in here.iter().enumerate().filter(|(at, _)| counts[*at]) {
+        for change in (0..here.len()).filter(|change| counts[*change]) {
             links.names[change].add_to(&mut named);
-            if facts.people.iter().any(|about| about.role == Role::Nobody) {
-                must_know.insert(change);
-            }
         }
         let members: Vec<Id> = (people.iter())
             .filter(|(_, person)| person.role > Role::Nobody)
             .map(|(who, _)| *who)
             .collect();
-        let holders = links.holders(&here, &counts, &members);
-
-        let is_good = |change: &usize| {
-            let change = *change;
-            let holders_fit = links.knew_more[change]
-                || holders.members[change].len() == members.len() && !holders.others[change];
-            let names = &links.names[change];
-            let is_missing_itself = must_know.contains(change) && !names.contains(change);
-            counts[change]
-                && holders_fit
-                && names.count_in(&must_know) + usize::from(is_missing_itself) == must_know.len()
-        };
-        let mut to_write: Vec<usize> = (0..here.len()).filter(is_good).collect();
-        // Of equal ones the first stays first: it has the smallest hash.
-        to_write.sort_by_key(|change| Reverse(links.names[*change].len()));
+        let holders = links.holders(&here, counts, &members);
+        let to_write = links.good_roots(&here, &offices, &holders);
 
         let mut hands_on = links.hands_on.into_iter();
         let changes = here.iter().enumerate().map(|(at, facts)| Judged {
@@ -284,8 +201,10 @@ impl View {
             counts: counts[at],
             is_kept: counts[at] || named.contains(at),
             knew_more: links.knew_more[at],
-            is_waited_for: links.knew_more[at] && counts[at] && !former.contains(&facts.signer),
-            some_lack_it: !links.knew_more[at] && holders.members[at].len() < members.len(),
+            is_waited_for: links.knew_more[at]
+                && counts[at]
+                && !offices.former.contains(&facts.signer),
+            some_lack_it: !links.knew_more[at] && !holders.all_members[at],
         });
         let mut view = View {
             changes: changes.collect(),
@@ -539,8 +458,9 @@ impl View {
 }
 
 impl Said<'_> {
-    /// If it is said by the Owner about somebody who was ever an Admin.
-    fn is_lowering(&self) -> bool {
+    /// Said by the Owner about somebody whom they ever made an Admin, this is
+    /// a lowering.
+    fn is_below_admin(&self) -> bool {
         self.about.role < Role::Admin
     }
 }
@@ -603,12 +523,11 @@ fn those_here<'a>(
         }
     }
     changes.retain(|change| {
+        let raising = made_admin.get(&change.signer);
         owners.contains(&change.signer)
-            || !is_owner(&change.signer)
-                && made_admin.get(&change.signer).is_some_and(|hashes| {
-                    !places(hashes, change.known).is_empty()
-                        || !places(hashes, change.older).is_empty()
-                })
+            || raising.is_some_and(|hashes| {
+                !places(hashes, change.known).is_empty() || !places(hashes, change.older).is_empty()
+            })
     });
     (!changes.is_empty()).then_some(changes)
 }
@@ -625,9 +544,20 @@ struct Links {
     has_circle: bool,
 }
 
+/// What follows from the Owner's word alone.
+struct Offices {
+    counts: Vec<bool>,
+    /// The changes that end the office of an Admin.
+    lowerings: Bits,
+    admins: BTreeSet<Id>,
+    /// Who was an Admin and is none now.
+    former: BTreeSet<Id>,
+    marked: BTreeSet<Id>,
+}
+
 /// Who has the root of each change.
 struct Holders {
-    members: Vec<Bits>,
+    all_members: Vec<bool>,
     /// Whether somebody who is no member has it, apart from what changes hand
     /// on whose makers knew more.
     others: Vec<bool>,
@@ -647,9 +577,8 @@ impl Links {
             let known = places(&hashes, change.known);
             let older = places(&hashes, change.older);
             let named = known.len() + older.len();
-            links
-                .knew_more
-                .push(named < change.known.len() + change.older.len());
+            let all = change.known.len() + change.older.len();
+            links.knew_more.push(named < all);
             let names = [&known[..], &older].concat();
             links.names.push(Named::new(names, here.len()));
             links.hands_on.push(older);
@@ -698,18 +627,102 @@ impl Links {
         said
     }
 
+    /// Rules 1 to 3.
+    fn offices(
+        &self,
+        here: &[Facts],
+        said: &BTreeMap<Id, Vec<Said>>,
+        storage_id: &[u8; 16],
+    ) -> Offices {
+        let signers = here.iter().map(|change| &change.signer);
+        let is_by_owner: Vec<bool> = signers.map(|who| is_owner(who, storage_id)).collect();
+        let mut made: BTreeMap<Id, Vec<usize>> = BTreeMap::new();
+        for (change, facts) in here.iter().enumerate() {
+            made.entry(facts.signer).or_default().push(change);
+        }
+        let mut offices = Offices {
+            counts: is_by_owner.clone(),
+            lowerings: Bits::below(here.len()),
+            admins: BTreeSet::new(),
+            former: BTreeSet::new(),
+            marked: BTreeSet::new(),
+        };
+        for (who, said) in said {
+            let by_owner = said.iter().filter(|said| is_by_owner[said.change]);
+            let by_owner: Vec<Said> = by_owner.copied().collect();
+            let in_force = self.in_force(by_owner.clone());
+            let all_give = |right: fn(&About) -> bool| {
+                !in_force.is_empty() && in_force.iter().all(|said| right(said.about))
+            };
+            if all_give(|about| about.mark) {
+                offices.marked.insert(*who);
+            }
+            if by_owner.iter().all(Said::is_below_admin) {
+                continue;
+            }
+            for said in by_owner.iter().filter(|said| said.is_below_admin()) {
+                offices.lowerings.insert(said.change);
+                offices.former.insert(*who);
+            }
+            if all_give(|about| about.role == Role::Admin) {
+                offices.admins.insert(*who);
+                offices.former.remove(who);
+            }
+            for change in self.made_in_office(made.remove(who).unwrap_or_default(), by_owner) {
+                offices.counts[change] = true;
+            }
+        }
+        offices
+    }
+
+    /// What changes that do not count say about `who`, for each Admin who made
+    /// them: if theirs counted, the role would not be `now`.
+    fn unheard(
+        &self,
+        here: &[Facts],
+        counts: &[bool],
+        who: Id,
+        now: Role,
+        said: &[Said],
+    ) -> Vec<Unheard> {
+        let (counting, others): (Vec<Said>, Vec<Said>) =
+            said.iter().partition(|said| counts[said.change]);
+        let mut by_admin: BTreeMap<Id, Vec<Said>> = BTreeMap::new();
+        for said in others {
+            let admin = here[said.change].signer;
+            by_admin.entry(admin).or_default().push(said);
+        }
+        let mut unheard = Vec::new();
+        for (admin, others) in by_admin {
+            // Somebody else can have known it and decided otherwise.
+            let mut last = self.in_force([&counting[..], &others].concat());
+            if lowest_role(&last) == now {
+                continue;
+            }
+            last.retain(|said| !counts[said.change]);
+            unheard.push(Unheard {
+                admin,
+                who,
+                wanted: lowest_role(&last),
+                now,
+                changes: last.iter().map(|said| here[said.change].hash).collect(),
+                files: files_in_all_lists(&last),
+            });
+        }
+        unheard
+    }
+
     /// Those of the changes `made` by one person that count (rule 3).
     /// `by_owner` is what the Owner has said about them.
-    fn made_in_office(&self, made: Option<&Vec<usize>>, mut by_owner: Vec<Said>) -> Vec<usize> {
-        let made = made.cloned().unwrap_or_default();
-        if made.is_empty() || !by_owner.iter().any(Said::is_lowering) {
+    fn made_in_office(&self, made: Vec<usize>, mut by_owner: Vec<Said>) -> Vec<usize> {
+        if made.is_empty() || !by_owner.iter().any(Said::is_below_admin) {
             return made;
         }
-        let mut places = vec![0; self.order.len()];
+        let mut place_in_order = vec![0; self.order.len()];
         for (place, change) in self.order.iter().enumerate() {
-            places[*change] = place;
+            place_in_order[*change] = place;
         }
-        by_owner.sort_by_key(|said| places[said.change]);
+        by_owner.sort_by_key(|said| place_in_order[said.change]);
 
         // Which of `by_owner` each of them answers, directly or by way of
         // others of them.
@@ -740,13 +753,13 @@ impl Links {
             let names = &self.names[*change];
             let mut answered = Bits::below(len);
             for (at, said) in by_owner.iter().enumerate().rev() {
-                if !said.is_lowering() && !answered.contains(at) && names.contains(said.change) {
+                if !said.is_below_admin() && !answered.contains(at) && names.contains(said.change) {
                     answered.add(&answers[at]);
                 }
             }
             let mut lowerings = by_owner.iter().enumerate();
             lowerings.all(|(at, said)| {
-                !said.is_lowering()
+                !said.is_below_admin()
                     || answered.contains(at)
                     || self.names[said.change].contains(*change)
             })
@@ -755,48 +768,74 @@ impl Links {
     }
 
     fn holders(&self, here: &[Facts], counts: &[bool], members: &[Id]) -> Holders {
-        let mut holders = Holders {
-            members: Vec::with_capacity(here.len()),
-            others: Vec::with_capacity(here.len()),
-        };
+        let mut with_it = Vec::with_capacity(here.len());
+        let mut others = Vec::with_capacity(here.len());
         for change in here {
-            let mut with_it = Bits::below(members.len());
+            let mut some = Bits::below(members.len());
             let to = places(members, change.to);
             for member in &to {
-                with_it.insert(*member as usize);
+                some.insert(*member as usize);
             }
             let maker = members.binary_search(&change.signer);
             if let Ok(maker) = maker {
-                with_it.insert(maker);
+                some.insert(maker);
             }
-            holders.members.push(with_it);
-            holders
-                .others
-                .push(to.len() < change.to.len() || maker.is_err());
+            with_it.push(some);
+            others.push(to.len() < change.to.len() || maker.is_err());
         }
         // The newest first: then it is known who has a root before it hands on
         // others.
         loop {
             let mut grew = false;
             for change in self.order.iter().rev().filter(|change| counts[**change]) {
-                let others_get_it = holders.others[*change] && !self.knew_more[*change];
-                for older in &self.hands_on[*change] {
-                    let older = *older as usize;
+                let others_get_it = others[*change] && !self.knew_more[*change];
+                for older in self.hands_on[*change].iter().map(|older| *older as usize) {
                     if older == *change {
                         continue;
                     }
-                    let [from, to] = (holders.members)
+                    let [from, to] = with_it
                         .get_disjoint_mut([*change, older])
                         .expect("two different ones");
                     grew |= to.add(from);
-                    grew |= others_get_it && !holders.others[older];
-                    holders.others[older] |= others_get_it;
+                    grew |= others_get_it && !others[older];
+                    others[older] |= others_get_it;
                 }
             }
             if !(grew && self.has_circle) {
                 break;
             }
         }
-        holders
+        let all_members = with_it.iter().map(|some| some.len() == members.len());
+        Holders {
+            all_members: all_members.collect(),
+            others,
+        }
+    }
+
+    /// The changes whose roots are good to write under for whoever can open
+    /// them (R1), the best one first.
+    fn good_roots(&self, here: &[Facts], offices: &Offices, holders: &Holders) -> Vec<usize> {
+        let mut must_know = offices.lowerings.clone();
+        for (change, facts) in here.iter().enumerate() {
+            let removes = facts.people.iter().any(|about| about.role == Role::Nobody);
+            if offices.counts[change] && removes {
+                must_know.insert(change);
+            }
+        }
+        let count = must_know.len();
+        let is_good = |change: &usize| {
+            let change = *change;
+            let holders_fit =
+                self.knew_more[change] || holders.all_members[change] && !holders.others[change];
+            let names = &self.names[change];
+            let is_itself = must_know.contains(change) && !names.contains(change);
+            offices.counts[change]
+                && holders_fit
+                && names.count_in(&must_know) + usize::from(is_itself) == count
+        };
+        let mut good: Vec<usize> = (0..here.len()).filter(is_good).collect();
+        // Of equal ones the first stays first: it has the smallest hash.
+        good.sort_by_key(|change| Reverse(self.names[*change].len()));
+        good
     }
 }
