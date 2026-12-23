@@ -116,7 +116,7 @@ impl PublicKeys {
     }
 
     pub fn decode(signing: &[u8], kem: &[u8]) -> Result<PublicKeys, FormatError> {
-        VerifyingKey::decode(signing)?;
+        VerifyingKey::check(signing)?;
         KemPublicKey::decode(kem)?;
         Ok(PublicKeys {
             id: id_of_encoded(signing, kem),
@@ -132,11 +132,11 @@ impl PublicKeys {
 
     pub fn signing(&self) -> &VerifyingKey {
         self.unpacked
-            .get_or_init(|| VerifyingKey::decode(&self.signing).expect("it was decoded before"))
+            .get_or_init(|| VerifyingKey::decode(&self.signing).expect("it was checked before"))
     }
 
     pub fn kem(&self) -> KemPublicKey {
-        KemPublicKey::decode(&self.kem).expect("it was decoded before")
+        KemPublicKey::decode(&self.kem).expect("it was checked before")
     }
 
     /// What people compare, see [`crate::fingerprint`].

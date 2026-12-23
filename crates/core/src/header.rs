@@ -128,14 +128,29 @@ impl VerifyingKey {
         [&self.ml_dsa.encode()[..], self.ed25519.as_bytes()].concat()
     }
 
+    /// Refuses what [`VerifyingKey::check`] refuses.
+    pub fn decode(bytes: &[u8]) -> Result<VerifyingKey, FormatError> {
+        let (ml_dsa, ed25519) = VerifyingKey::halves(bytes)?;
+        Ok(VerifyingKey {
+            ml_dsa: ml_dsa::VerifyingKey::decode(ml_dsa.into()),
+            ed25519,
+        })
+    }
+
+    /// Whether these are the bytes of a good key. The ML-DSA half is not
+    /// unpacked: that takes longest, and nothing in it can be wrong.
+    ///
     /// Refuses an Ed25519 key that is not the one encoding of its point, or is
     /// of small order. One that only has a part of small order is taken.
-    pub fn decode(bytes: &[u8]) -> Result<VerifyingKey, FormatError> {
-        if bytes.len() != VERIFYING_KEY_LEN {
-            return Err(FormatError::Malformed);
-        }
-        let (ml, ed) = bytes.split_at(ML_DSA_PUBLIC_LEN);
-        let ed = ed.try_into().expect("length checked");
+    pub(crate) fn check(bytes: &[u8]) -> Result<(), FormatError> {
+        VerifyingKey::halves(bytes).map(drop)
+    }
+
+    fn halves(
+        bytes: &[u8],
+    ) -> Result<(&[u8; ML_DSA_PUBLIC_LEN], ed25519_dalek::VerifyingKey), FormatError> {
+        let (ml_dsa, ed) = bytes.split_first_chunk().ok_or(FormatError::Malformed)?;
+        let ed = ed.try_into().map_err(|_| FormatError::Malformed)?;
         let ed25519 =
             ed25519_dalek::VerifyingKey::from_bytes(ed).map_err(|_| FormatError::Malformed)?;
         // The library also takes a second encoding of some points, which would
@@ -144,10 +159,7 @@ impl VerifyingKey {
         if ed25519.to_edwards().compress().as_bytes() != ed || ed25519.is_weak() {
             return Err(FormatError::Malformed);
         }
-        Ok(VerifyingKey {
-            ml_dsa: ml_dsa::VerifyingKey::decode(ml.try_into().expect("length checked")),
-            ed25519,
-        })
+        Ok((ml_dsa, ed25519))
     }
 
     /// Valid only if both signatures are valid.

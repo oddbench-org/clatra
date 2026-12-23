@@ -22,9 +22,7 @@ use clatra_core::{
     header::FileHeader,
     identity::Identity,
     memory::EntryMemory,
-    people::{
-        ChangeFile, HashList, KeyRing, NewChange, NewEntry, PublicKeys, Request, Role, WaysFile,
-    },
+    people::{ChangeFile, KeyRing, NewChange, NewEntry, PublicKeys, Request, Role, WaysFile},
 };
 use data_encoding::HEXLOWER;
 use sha2::{Digest, Sha256};
@@ -184,8 +182,8 @@ fn refusing_costs_little_memory() {
         assert!(cost < MIB, "{what}: {cost} bytes");
     }
 
-    // Many people with good keys, by somebody who has not signed it. Unpacked,
-    // their keys would take ten times as much as the file.
+    // What somebody has written down who did not sign it is not even copied.
+    // Unpacked, the keys would take ten times as much as the file.
     let people = (0..100).map(|_| NewEntry {
         keys: Arc::new(PublicKeys::of(&Identity::generate())),
         role: Role::Editor,
@@ -193,10 +191,11 @@ fn refusing_costs_little_memory() {
         mark: false,
     });
     let me = Identity::generate();
+    let known = (0..MIB / 32).map(|n| *Sha256::digest(n.to_be_bytes()).as_ref());
     let new = NewChange {
         storage_id: STORAGE,
         people: people.collect(),
-        known: HashList::from_iter([[1; 32]]),
+        known: known.collect(),
         older: [].into(),
         to: vec![Arc::new(PublicKeys::of(&me))],
         padding: None,
@@ -208,5 +207,6 @@ fn refusing_costs_little_memory() {
     let mut change = read_change(&bytes);
     let cost = cost_of(FormatError::BadSignature, || change.check(&ring));
     println!("{cost} bytes for a change of {}", bytes.len());
-    assert!(cost < 2 * bytes.len());
+    // Most of it is the unpacked key of the signer.
+    assert!(cost < bytes.len() / 8);
 }

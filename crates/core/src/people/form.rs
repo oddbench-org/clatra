@@ -11,7 +11,7 @@ use super::{
 use crate::{
     aead::{open, seal, sealed_len},
     cbor::{Reader, Writer},
-    header::{SIGNATURE_LEN, VERIFYING_KEY_LEN, VerifyingKey},
+    header::{SIGNATURE_LEN, VERIFYING_KEY_LEN},
     identity::{Identity, KEM_CT_LEN, KEM_PUBLIC_LEN, id_of_encoded, open_root, seal_root},
     keys::{LABEL_OLDER_ROOTS, check_of, fits, older_roots_key},
     types::{FormatError, Secret},
@@ -146,18 +146,17 @@ impl ChangeFile {
     ///   [`Start::signer`] has announced this version. What it says is not
     ///   known.
     pub fn check(&mut self, ring: &KeyRing) -> Result<Change, FormatError> {
-        let signer = self.start.signer;
-        let from_ring = ring.get(&signer);
         if self.start.version != VERSION {
             // Its body can have another form, so keys in it do not help.
-            self.verify(from_ring.ok_or(FormatError::UnknownSigner)?.signing())?;
+            let keys = ring.get(&self.start.signer);
+            self.verify(keys.ok_or(FormatError::UnknownSigner)?)?;
             return Err(FormatError::UnknownVersion(self.start.version));
         }
-        let change = self.change(ring)?;
-        let from_here = change.keys.iter().find(|keys| *keys.id() == signer);
-        let keys = from_ring.or(from_here);
-        self.verify(keys.ok_or(FormatError::UnknownSigner)?.signing())?;
-        Ok(change)
+        // Anybody can write down thousands of people. So before the signature
+        // is right nothing is copied, and only one of all keys is looked at.
+        let keys = self.keys_of_signer(ring)?;
+        self.verify(&keys)?;
+        self.change(ring)
     }
 
     /// Like [`ChangeFile::check`], but does not look at the signature. Only
@@ -170,11 +169,12 @@ impl ChangeFile {
         self.change(ring)
     }
 
-    fn verify(&mut self, key: &VerifyingKey) -> Result<(), FormatError> {
+    fn verify(&mut self, keys: &PublicKeys) -> Result<(), FormatError> {
         // The number of fields: the signed array lacks the last one.
         self.buffer[Self::ROOM_IN_FRONT] -= 1;
         let signed = &self.buffer[..self.body.end];
-        let result = key.verify_labelled(signed, &self.buffer[self.signature.clone()]);
+        let signature = &self.buffer[self.signature.clone()];
+        let result = keys.signing().verify_labelled(signed, signature);
         self.buffer[Self::ROOM_IN_FRONT] += 1;
         result
     }
@@ -183,7 +183,8 @@ impl ChangeFile {
         Body::read(&self.buffer[self.body.clone()])
     }
 
-    fn change(&self, ring: &KeyRing) -> Result<Change, FormatError> {
+    /// The body, if all holds that can be told without a look at the keys.
+    fn body_that_holds(&self) -> Result<Body<'_>, FormatError> {
         let body = self.read_body()?;
         body.check(&self.start)?;
         // Whoever is not the Owner was made an Admin by a change they knew.
@@ -191,10 +192,22 @@ impl ChangeFile {
         if knows_none && !is_owner(&self.start.signer, &self.start.storage_id) {
             return Err(FormatError::NotAMember);
         }
-        let keys = body.people.iter().map(|entry| match ring.get(&entry.id) {
-            Some(keys) => Ok(keys.clone()),
-            None => PublicKeys::decode(entry.verifying_key, entry.kem_public).map(Arc::new),
-        });
+        Ok(body)
+    }
+
+    fn keys_of_signer(&self, ring: &KeyRing) -> Result<Arc<PublicKeys>, FormatError> {
+        let body = self.body_that_holds()?;
+        let signer = &self.start.signer;
+        if let Some(keys) = ring.get(signer) {
+            return Ok(keys.clone());
+        }
+        let entry = body.people.iter().find(|entry| entry.id == *signer);
+        entry.ok_or(FormatError::UnknownSigner)?.keys(ring)
+    }
+
+    fn change(&self, ring: &KeyRing) -> Result<Change, FormatError> {
+        let body = self.body_that_holds()?;
+        let keys = body.people.iter().map(|entry| entry.keys(ring));
         Ok(Change {
             hash: self.hash,
             signer: self.start.signer,
@@ -346,6 +359,14 @@ impl<'a> Entry<'a> {
             .uint(entry.role as u8)
             .optional(entry.files, |w, files| w.bytes(files.as_flattened()))
             .uint(entry.mark)
+    }
+
+    /// Those in `ring` are known to be good.
+    fn keys(&self, ring: &KeyRing) -> Result<Arc<PublicKeys>, FormatError> {
+        if let Some(keys) = ring.get(&self.id) {
+            return Ok(keys.clone());
+        }
+        PublicKeys::decode(self.verifying_key, self.kem_public).map(Arc::new)
     }
 
     fn about(&self) -> About {
@@ -720,6 +741,36 @@ mod tests {
                 assert!(file.bytes() == bytes);
             }
         }
+    }
+
+    /// Anybody can write down thousands of people, and to look at their keys
+    /// takes much longer than to find that the signature is wrong.
+    #[test]
+    fn keys_of_others_are_looked_at_after_the_signature() {
+        let (owner, other) = (identity(1), identity(2));
+        let storage_id = storage_of(&owner);
+        let mut signing = other.signing.verifying_key().encode();
+        // Not the encoding of a good point.
+        signing[VERIFYING_KEY_LEN - 32..].fill(0);
+        let kem = other.kem.public_key().encode();
+        let (good, ..) = nothing_new(storage_id, &owner).sign(&owner).unwrap();
+        let mut body = good.read_body().unwrap();
+        body.people.push(Entry {
+            id: id_of_encoded(&signing, &kem),
+            verifying_key: &signing,
+            kem_public: &kem,
+            role: Role::Editor,
+            files: None,
+            mark: false,
+        });
+        let file = with_body(&owner, &storage_id, 1, &body.write());
+        let mut forged = file.bytes().to_vec();
+        *forged.last_mut().unwrap() ^= 1;
+        let check = |bytes: &[u8], ring| read(bytes, &storage_id).unwrap().check(ring).err();
+        let (known, nobody) = (KeyRing::of(&owner), KeyRing::default());
+        assert_eq!(check(&forged, &known), Some(FormatError::BadSignature));
+        assert_eq!(check(&forged, &nobody), Some(FormatError::UnknownSigner));
+        assert_eq!(check(file.bytes(), &known), Some(FormatError::Malformed));
     }
 
     /// What a caller can ask for by mistake. The rest is in the vectors.
