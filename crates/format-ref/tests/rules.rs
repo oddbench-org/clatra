@@ -467,12 +467,15 @@ fn every_branch_is_taken_and_noticed() {
         let probe = Probe::default();
         let view = View::with(&arrived, &probe);
         for (question, answer) in probe.taken() {
-            let mut wrong = View::with(&arrived, &Probe::always(question, !answer));
-            // The vectors do not say who knew more, only what follows from it.
-            wrong.knew_more = view.knew_more.clone();
             let (count, noticed) = taken.entry((question, answer)).or_default();
             *count += 1;
-            *noticed += u32::from(wrong != view);
+            // Working everything out again is slow, and five times are enough.
+            if *noticed < 5 {
+                let mut wrong = View::with(&arrived, &Probe::always(question, !answer));
+                // The vectors do not say who knew more, only what follows from it.
+                wrong.knew_more = view.knew_more.clone();
+                *noticed += u32::from(wrong != view);
+            }
         }
     }
     let questions: BTreeSet<_> = taken.keys().map(|(question, _)| *question).collect();
@@ -480,7 +483,7 @@ fn every_branch_is_taken_and_noticed() {
     for question in Question::ALL {
         for answer in [true, false] {
             let (count, noticed) = taken.get(&(question, answer)).unwrap_or(&(0, 0));
-            println!("{question:?} {answer}: {count}, noticed in {noticed}");
+            println!("{question:?} {answer}: {count}, noticed in {noticed} (counted up to 5)");
             assert!(*count >= 5, "{question:?} is {answer} only {count} times");
             assert!(
                 *noticed > 0,
