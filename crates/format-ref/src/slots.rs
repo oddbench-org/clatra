@@ -20,10 +20,10 @@ use crate::{
     types::{Entropy, FormatError, Secret, fill_random},
 };
 
-const LABEL_PASSWORD: &str = "clatra/v1/slot-password";
-const LABEL_RECOVERY: &str = "clatra/v1/slot-recovery";
-const LABEL_KEYFILE: &str = "clatra/v1/slot-keyfile";
-const LABEL_ROOT: &str = "clatra/v1/slot-root";
+pub(crate) const LABEL_PASSWORD: &str = "clatra/v1/slot-password";
+pub(crate) const LABEL_RECOVERY: &str = "clatra/v1/slot-recovery";
+pub(crate) const LABEL_KEYFILE: &str = "clatra/v1/slot-keyfile";
+pub(crate) const LABEL_ROOT: &str = "clatra/v1/slot-root";
 const LABEL_MEMBER: &str = "clatra/v1/member";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -324,7 +324,7 @@ pub(crate) fn seal_root(pk: &KemPublicKey, root: &Secret<32>, rng: Entropy<'_>) 
     }
 }
 
-fn open_root(sk: &KemSecretKey, sealed: &SealedRoot) -> Result<Secret<32>, FormatError> {
+pub(crate) fn open_root(sk: &KemSecretKey, sealed: &SealedRoot) -> Result<Secret<32>, FormatError> {
     let ct = sealed.kem_ct[..]
         .try_into()
         .map_err(|_| FormatError::Malformed)?;

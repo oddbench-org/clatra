@@ -90,6 +90,7 @@ pub(crate) fn unwrap_secret<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slots::{LABEL_KEYFILE, LABEL_PASSWORD, LABEL_RECOVERY, LABEL_ROOT};
 
     const VAULT: [u8; 16] = [7; 16];
 
@@ -134,10 +135,10 @@ mod tests {
             LABEL_ROOT_CHECK,
             LABEL_CONFIG_MAC,
             LABEL_EPOCH_CHAIN,
-            "clatra/v1/slot-root",
-            "clatra/v1/slot-password",
-            "clatra/v1/slot-recovery",
-            "clatra/v1/slot-keyfile",
+            LABEL_ROOT,
+            LABEL_PASSWORD,
+            LABEL_RECOVERY,
+            LABEL_KEYFILE,
         ];
         for (i, a) in labels.iter().enumerate() {
             for (j, b) in labels.iter().enumerate() {

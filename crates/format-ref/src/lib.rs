@@ -6,16 +6,19 @@
 mod aead;
 pub mod blocks;
 mod cbor;
+pub mod change_set;
 pub mod config;
 pub mod entry;
 pub mod fingerprint;
 pub mod header;
+pub mod invitation_request;
 pub mod keys;
 pub mod names;
 pub mod request;
 pub mod slots;
 pub mod types;
 pub mod vectors;
+pub mod ways;
 pub mod xwing;
 
 pub use types::{FormatError, Secret};

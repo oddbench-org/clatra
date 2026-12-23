@@ -71,6 +71,8 @@ pub enum FormatError {
     MissingHistory,
     /// A file cannot be this long.
     TooLarge,
+    /// Nothing here gives the public keys of whoever signed it.
+    UnknownSigner,
 }
 
 impl fmt::Display for FormatError {
@@ -93,6 +95,7 @@ impl fmt::Display for FormatError {
             FormatError::InvalidSuccessor => f.write_str("invalid configuration change"),
             FormatError::MissingHistory => f.write_str("intermediate configurations are missing"),
             FormatError::TooLarge => f.write_str("file is too large"),
+            FormatError::UnknownSigner => f.write_str("signer is not known here"),
         }
     }
 }
