@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Whether `check.py` notices what is wrong with vectors. The vectors themselves are never touched."""
+"""Whether `check.py` notices what is wrong with vectors. The vectors themselves are never touched.
+
+What is chosen by chance depends on a seed, which is printed. `SEED=number test_check.py` takes the same choices again.
+"""
 
 import contextlib
 import copy
 import io
 import json
+import os
 import random
 import shutil
 import sys
@@ -19,7 +23,12 @@ VECTORS = check.HERE.parents[1] / "vectors"
 
 
 def leaves(value, path=()):
-    """The places of all values that hold no others"""
+    """The places of all values that hold no others.
+
+    Not the name of a case: with one other digit it can be that of another case.
+    """
+    if path == ("name",):
+        return
     if not isinstance(value, (dict, list)):
         yield path
         return
@@ -51,7 +60,7 @@ class Tests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.files = {f: check.load(VECTORS / f"{f}.json") for f in check.FILES}
-        cls.seed = random.randrange(2**32)
+        cls.seed = int(os.environ.get("SEED") or random.randrange(2**32))
 
     def setUp(self):
         self.chance = random.Random(self.seed)
