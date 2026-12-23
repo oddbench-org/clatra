@@ -477,10 +477,26 @@ fn sets_of_what_the_lowering_did_not_know() {
     let none: &[u64] = &[];
     let expected: &[(&str, &[Asked])] = &[
         ("removal", &[(B, E, 0, 2, &[2], Some(&[1, 2]))]),
-        // The second does not count now, and 99 is not here.
+        // C's list has 1 and 3, that of B 1, 2 and 99.
         (
             "removal-lists-what-does-not-count-now",
             &[(B, E, 0, 1, &[3], Some(&[1]))],
+        ),
+        (
+            "removal-lists-what-is-not-here-or-by-another",
+            &[(B, E, 0, 2, &[2], Some(&[1, 3, 99]))],
+        ),
+        (
+            "removal-of-a-viewer-with-two-lists-in-force",
+            &[(B, E, 0, 1, &[4], Some(&[1, 99]))],
+        ),
+        (
+            "removal-of-a-viewer-with-a-later-list",
+            &[(B, E, 0, 1, &[4], Some(&[1, 2]))],
+        ),
+        (
+            "removal-of-an-editor-who-was-a-viewer",
+            &[(B, E, 0, 2, &[4], Some(&[1, 2]))],
         ),
         ("addition", &[(B, X, 2, 0, &[2], None)]),
         // E is a Viewer and would be an Editor if all of B counted, but it is H
@@ -501,11 +517,15 @@ fn sets_of_what_the_lowering_did_not_know() {
         ),
         (
             "two-last-words-at-once",
-            &[(B, E, 0, 2, &[2, 3], Some(&[1, 2, 3]))],
+            &[(B, E, 0, 2, &[2, 3], Some(&[2]))],
         ),
         (
             "two-last-words-with-two-roles",
-            &[(B, E, 0, 2, &[2, 3], Some(&[1, 2, 3]))],
+            &[(B, E, 0, 2, &[2, 3], Some(&[2]))],
+        ),
+        (
+            "two-last-words-and-one-list",
+            &[(B, E, 0, 2, &[2, 3], Some(&[1, 2]))],
         ),
         (
             "other-roles",
@@ -567,7 +587,7 @@ fn every_branch_is_taken_and_noticed() {
     let mut taken: BTreeMap<(Question, bool), (u32, u32)> = BTreeMap::new();
     let sets = vectors("sets.json");
     let is_random = |v: &&Value| v["name"].as_str().unwrap().starts_with("random-");
-    assert_eq!(sets.iter().filter(is_random).count(), 308);
+    assert_eq!(sets.iter().filter(is_random).count(), 318);
     for v in &sets {
         let arrived = arrived(&v["inputs"]);
         let probe = Probe::default();

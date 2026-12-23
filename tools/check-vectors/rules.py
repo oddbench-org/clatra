@@ -182,8 +182,11 @@ class State:
                 wanted = lowest(last, person)
                 asked = {"by": b, "who": person, "role": wanted, "now": now, "changes": sorted(c.id for c in last)}
                 if wanted < now:
-                    listed = set().union(*(c.people[person].files or () for c in last))
-                    asked["files"] = sorted(i for i, f in self.files.items() if f.signer == person and i in listed)
+                    # In every list of the last words, and of a Viewer also in every list in force. Only the lists
+                    # decide, not what is here.
+                    to_agree = last + (self.force[person] if now < 2 else [])
+                    lists = [c.people[person].files for c in to_agree if c.people[person].role < 2]
+                    asked["files"] = sorted(frozenset.intersection(*lists))
                 out.append(asked)
         return out
 

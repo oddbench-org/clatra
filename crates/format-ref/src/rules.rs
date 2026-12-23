@@ -253,7 +253,8 @@ questions! {
     IsAnAdminNow,
     RoleWouldBeTheSame,
     IsARemoval,
-    ListedByTheirWord,
+    InEveryListOfTheirs,
+    InEveryListInForce,
 }
 
 /// Remembers which answers were given, and can give a wrong one to a question,
@@ -337,8 +338,8 @@ pub struct Unheard {
     pub now: u8,
     /// The last word: more than one if none of them knows the others.
     pub changes: BTreeSet<Id>,
-    /// Only for a removal, which is every lower role: the files that count now
-    /// among those that were listed.
+    /// Only for a removal, which is every lower role: the `files` of the change
+    /// that confirms it.
     pub files: Option<BTreeSet<Id>>,
 }
 
@@ -635,7 +636,7 @@ impl<'a> Rules<'a> {
 
     /// "What the lowering did not know." Whoever made a change that does not
     /// count has been lowered, and may be an Admin again.
-    fn unheard(&self, counting_files: &[&FileSaid]) -> Vec<Unheard> {
+    fn unheard(&self) -> Vec<Unheard> {
         let without_effect = |change: &&&Said| !self.counting.iter().any(|c| c.hash == change.hash);
         let unheard: Vec<_> = (self.here.iter().filter(without_effect).copied()).collect();
         let signers: BTreeSet<Id> = unheard.iter().map(|change| change.signer).collect();
@@ -650,7 +651,7 @@ impl<'a> Rules<'a> {
             // "What B gave to B is left out."
             let others = |who: &&Id| !self.probe.ask(Question::IsAboutThemselves, *who == by);
             for who in about.iter().filter(others) {
-                out.extend(self.last_word(by, who, &of_them, counting_files));
+                out.extend(self.last_word(by, who, &of_them));
             }
         }
         out
@@ -658,13 +659,7 @@ impl<'a> Rules<'a> {
 
     /// "B's changes about them that do not count, and that neither another one
     /// by B nor one that counts answers, the lowest role."
-    fn last_word(
-        &self,
-        by: &Id,
-        who: &Id,
-        unheard: &[&'a Said],
-        counting_files: &[&FileSaid],
-    ) -> Option<Unheard> {
+    fn last_word(&self, by: &Id, who: &Id, unheard: &[&'a Said]) -> Option<Unheard> {
         use Question::*;
         let is_left = |word: &&&Said| {
             let mut by_them = self.here.iter().filter(|c| c.signer == *by);
@@ -688,19 +683,20 @@ impl<'a> Rules<'a> {
         {
             return None;
         }
-        let was_listed = |file: &&&FileSaid| {
-            let mut lists = words
-                .iter()
-                .filter_map(|word| word.people[who].files.as_ref());
-            let listed = lists.any(|list| list.contains(&file.hash));
-            file.signer == *who && self.probe.ask(ListedByTheirWord, listed)
+        // "The hashes that the lists in B's last words about W have in common and,
+        // if W is below Editor now, that all lists in force hold too, whether the
+        // header is here or not." About an Editor no list is in force.
+        let list = |word: &&'a Said| word.people[who].files.as_ref();
+        let theirs: Vec<_> = words.iter().copied().filter_map(list).collect();
+        let in_force = self.in_force(&self.counting, who);
+        let in_force: Vec<_> = in_force.iter().filter_map(list).collect();
+        let stays = |file: &&Id| {
+            let in_theirs = theirs.iter().all(|list| list.contains(*file));
+            let in_all = in_force.iter().all(|list| list.contains(*file));
+            self.probe.ask(InEveryListOfTheirs, in_theirs)
+                && self.probe.ask(InEveryListInForce, in_all)
         };
-        let files = || {
-            counting_files
-                .iter()
-                .filter(was_listed)
-                .map(|file| file.hash)
-        };
+        let files = || theirs.iter().copied().flatten().filter(stays).copied();
         Some(Unheard {
             by: *by,
             who: *who,
@@ -813,7 +809,7 @@ impl<'a> Rules<'a> {
             missing,
             root_to_write,
             makes_a_root,
-            unheard: self.unheard(&counting_files),
+            unheard: self.unheard(),
             counts,
             kept,
             holders,

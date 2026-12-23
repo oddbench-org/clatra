@@ -697,6 +697,42 @@ fn unheard() -> Vec<(String, Tale)> {
         tale.with([viewer, numbered(removing, 3), lowering])
     };
 
+    // The third file is by A, and 99 is not here.
+    let only_the_list_decides = {
+        let mut tale = start.clone().with_files(3);
+        tale.0.files[2].signer = id(A);
+        let removing = listing(tale.change(B, &[(E, NOBODY)]), E, &[1, 3, 99]);
+        then_lowered(&tale.with([removing]), &lower_b)
+    };
+    // C and H made E a Viewer at the same time, and B knew neither.
+    let of_a_viewer = {
+        let tale = start.clone().with_files(4);
+        let by_c = listing(tale.change(C, &[(E, VIEWER)]), E, &[1, 2, 99]);
+        let by_h = listing(tale.change(H, &[(E, VIEWER)]), E, &[1, 3, 99]);
+        let by_b = listing(tale.change(B, &[(E, NOBODY)]), E, &[1, 2, 3, 99]);
+        let made = [by_c, numbered(by_h, 3), numbered(by_b, 4)];
+        then_lowered(&tale.with(made), &lower_b)
+    };
+    // The list of C is in force no more, since C made E an Editor again.
+    let was_a_viewer = {
+        let tale = start.clone().with_files(2);
+        let viewer = listing(tale.change(C, &[(E, VIEWER)]), E, &[1]);
+        let tale = tale.with([viewer]).then(C, &[(E, EDITOR)]);
+        let lowering = numbered(tale.change(O, &lower_b), 5);
+        let removing = listing(tale.change(B, &[(E, NOBODY)]), E, &[1, 2]);
+        tale.with([removing, lowering])
+    };
+
+    // C has let in one more file since the first list.
+    let of_a_viewer_with_a_later_list = {
+        let tale = start.clone().with_files(2);
+        let viewer = listing(tale.change(C, &[(E, VIEWER)]), E, &[1]);
+        let by_c = tale.clone().with([viewer]);
+        let again = listing(by_c.change(C, &[(E, VIEWER)]), E, &[1, 2]);
+        let removing = listing(tale.change(B, &[(E, NOBODY)]), E, &[1, 2]);
+        then_lowered(&by_c.with([again, numbered(removing, 4)]), &lower_b)
+    };
+
     // H's word answers that of B and does not know the one by C, so E stays a
     // Viewer. If all of B counted, E would be an Editor.
     let all_answered = {
@@ -732,6 +768,13 @@ fn unheard() -> Vec<(String, Tale)> {
         let one = listing(tale.change(B, &[(E, NOBODY)]), E, &[1, 2]);
         let other = listing(tale.change(B, &[(E, other)]), E, &[2, 3]);
         then_lowered(&tale.with([one, numbered(other, 3)]), &lower_b)
+    };
+
+    let one_without_a_list = {
+        let tale = start.clone().with_files(2);
+        let removing = listing(tale.change(B, &[(E, NOBODY)]), E, &[1, 2]);
+        let editor = numbered(tale.change(B, &[(E, EDITOR)]), 3);
+        then_lowered(&tale.with([removing, editor]), &lower_b)
     };
 
     let there = one(&[(W, EDITOR), (E, VIEWER)]);
@@ -771,6 +814,16 @@ fn unheard() -> Vec<(String, Tale)> {
     let cases = [
         ("removal", removal),
         ("removal-lists-what-does-not-count-now", not_counting),
+        (
+            "removal-lists-what-is-not-here-or-by-another",
+            only_the_list_decides,
+        ),
+        ("removal-of-a-viewer-with-two-lists-in-force", of_a_viewer),
+        (
+            "removal-of-a-viewer-with-a-later-list",
+            of_a_viewer_with_a_later_list,
+        ),
+        ("removal-of-an-editor-who-was-a-viewer", was_a_viewer),
         ("addition", then_lowered(&one(&[(X, EDITOR)]), &lower_b)),
         ("everything-is-answered-by-others", all_answered),
         ("last-word-is-answered-by-another", answered),
@@ -779,6 +832,7 @@ fn unheard() -> Vec<(String, Tale)> {
         ("by-an-admin-who-is-one-again", admin_again),
         ("two-last-words-at-once", at_once(NOBODY)),
         ("two-last-words-with-two-roles", at_once(VIEWER)),
+        ("two-last-words-and-one-list", one_without_a_list),
         ("other-roles", then_lowered(&there, &lower_b)),
         ("other-roles-and-back", then_lowered(&and_back, &lower_b)),
         (
