@@ -37,9 +37,15 @@ pub struct Said {
     pub older: BTreeSet<Id>,
     /// Who has a wrapping in it.
     pub to: BTreeSet<Id>,
+    /// Those of them whose wrapping does not open, or gives another root. Only
+    /// they can see this.
+    pub broken_for: BTreeSet<Id>,
+    /// Whether `sealed` opens, for those who have the root.
+    pub sealed_opens: bool,
 }
 
 impl Said {
+    /// Without a secret nobody can tell what opens, so this says that all does.
     pub fn by(change: &Change) -> Said {
         let about = |entry: &crate::change_set::Entry| About {
             role: entry.role,
@@ -56,6 +62,8 @@ impl Said {
             known: body.known.iter().copied().collect(),
             older: body.root.older.iter().copied().collect(),
             to: body.root.wraps.iter().map(|wrap| wrap.id).collect(),
+            broken_for: BTreeSet::new(),
+            sealed_opens: true,
         }
     }
 
@@ -134,6 +142,10 @@ pub enum Question {
     HasAWrapping,
     NewerOneCounts,
     HasTheRootOfANewerOne,
+    // What a device can open.
+    ItsWrappingOpens,
+    OpenedOneIsKept,
+    SealedOpens,
     // R1.
     RootIsOfAChangeThatCounts,
     CanOpenIt,
@@ -146,6 +158,7 @@ pub enum Question {
     // R4.
     MayMakeARoot,
     ThereIsARootToWrite,
+    RootIsOfAKeptChange,
     AMemberLacksARoot,
     // Mark 1.
     OwnerAlwaysMarksThem,
@@ -207,7 +220,9 @@ pub struct View {
     pub missing: BTreeMap<Id, NamedBy>,
     /// Who has the root of each change that is here, as far as others can tell.
     pub holders: BTreeMap<Id, BTreeSet<Id>>,
-    /// By R1, for each person who has one: the change whose root they use.
+    /// The changes whose roots each person can open.
+    pub opens: BTreeMap<Id, BTreeSet<Id>>,
+    /// By R1, for each member who has one: the change whose root they use.
     pub root_to_write: BTreeMap<Id, Id>,
     /// Whose device has to make a new root for all, by R4. Nobody makes one
     /// while something is missing.
@@ -453,6 +468,34 @@ impl<'a> Rules<'a> {
         }
     }
 
+    /// "For reading a device uses every root that it can get from a kept change,
+    /// not from others", and none whose change is not here. Whoever made a
+    /// change needs a wrapping like everybody else.
+    fn opens(&self, me: &Id, kept: &BTreeSet<Id>) -> BTreeSet<Id> {
+        use Question::*;
+        let with_wrapping = self.here.iter().filter(|change| {
+            kept.contains(&change.hash)
+                && change.to.contains(me)
+                && (self.probe).ask(ItsWrappingOpens, !change.broken_for.contains(me))
+        });
+        let mut opens: BTreeSet<_> = with_wrapping.map(|change| change.hash).collect();
+        loop {
+            let before = opens.clone();
+            for change in &self.here {
+                if before.contains(&change.hash)
+                    && !change.older.is_empty()
+                    && (self.probe).ask(OpenedOneIsKept, kept.contains(&change.hash))
+                    && self.probe.ask(SealedOpens, change.sealed_opens)
+                {
+                    opens.extend(change.older.iter().filter(|older| self.is_here(older)));
+                }
+            }
+            if opens == before {
+                return opens;
+            }
+        }
+    }
+
     fn view(&self, files: &[FileSaid]) -> View {
         use Question::*;
         let people: BTreeSet<Id> = (self.here.iter())
@@ -508,6 +551,9 @@ impl<'a> Rules<'a> {
         }
 
         let holders = self.holders(&people);
+        let opens = (people.iter())
+            .map(|who| (*who, self.opens(who, &kept)))
+            .collect();
         let roots = Roots {
             rules: self,
             lowerings: people.iter().flat_map(|p| self.lowerings_of(p)).collect(),
@@ -518,8 +564,9 @@ impl<'a> Rules<'a> {
             counts: &counts,
             kept: &kept,
             holders: &holders,
+            opens: &opens,
         };
-        let root_to_write: BTreeMap<_, _> = (people.iter())
+        let root_to_write: BTreeMap<_, _> = (roots.members.iter())
             .filter_map(|who| Some((*who, roots.to_write(who)?)))
             .collect();
         let makes_a_root = (people.iter())
@@ -537,6 +584,7 @@ impl<'a> Rules<'a> {
             counts,
             kept,
             holders,
+            opens,
         }
     }
 }
@@ -550,6 +598,7 @@ struct Roots<'a> {
     counts: &'a BTreeSet<Id>,
     kept: &'a BTreeSet<Id>,
     holders: &'a BTreeMap<Id, BTreeSet<Id>>,
+    opens: &'a BTreeMap<Id, BTreeSet<Id>>,
 }
 
 impl Roots<'_> {
@@ -566,7 +615,7 @@ impl Roots<'_> {
                 RootIsOfAChangeThatCounts,
                 self.counts.contains(&change.hash),
             ) && probe.ask(ExactlyTheMembersHaveIt, *holders == self.members)
-                && probe.ask(CanOpenIt, holders.contains(me))
+                && probe.ask(CanOpenIt, self.opens[me].contains(&change.hash))
                 && self.lowerings.iter().all(|lowering| {
                     probe.ask(IsTheLowering, lowering.hash == change.hash)
                         || probe.ask(KnowsTheLowering, change.knows(&lowering.hash))
@@ -589,10 +638,9 @@ impl Roots<'_> {
     fn has_to_make_one(&self, me: &Id, role: u8, to_write: Option<&Id>) -> bool {
         use Question::*;
         let probe = self.rules.probe;
-        let mut mine = (self.kept.iter())
-            .map(|change| &self.holders[change])
-            .filter(|holders| holders.contains(me));
-        let is_lacking = mine.any(|holders| !self.members.is_subset(holders));
+        let mut mine = (self.opens[me].iter())
+            .filter(|change| probe.ask(RootIsOfAKeptChange, self.kept.contains(*change)));
+        let is_lacking = mine.any(|change| !self.members.is_subset(&self.holders[change]));
         probe.ask(MayMakeARoot, role >= ADMIN)
             && (!probe.ask(ThereIsARootToWrite, to_write.is_some())
                 || probe.ask(AMemberLacksARoot, is_lacking))
@@ -636,6 +684,8 @@ mod tests {
             known: BTreeSet::new(),
             older: ids(older),
             to: ids(to),
+            broken_for: BTreeSet::new(),
+            sealed_opens: true,
         }
     }
 
@@ -871,6 +921,45 @@ mod tests {
         let lacking = view(&[first(), other], &[]);
         assert_eq!(lacking.root_to_write[&id(V)], id(10));
         assert_eq!(lacking.makes_a_root, ids(&[O, A, B]));
+    }
+
+    /// Others see who should have a root, only a device sees what opens.
+    #[test]
+    fn what_a_device_can_open() {
+        let all = [O, A, B, E, V];
+        let mut newer = change(11, A, &[], &[10], &[O, B, E, V]);
+        newer.broken_for = ids(&[E]);
+        let mut newest = change(12, B, &[], &[11], &all);
+        newest.known = ids(&[10]);
+        newest.sealed_opens = false;
+        let of_two = view(&[first(), newer.clone()], &[]);
+        assert_eq!(of_two.holders[&id(11)], ids(&all));
+        // A made it and has no wrapping, that for E is broken.
+        for (who, root) in [(O, 11), (B, 11), (V, 11), (A, 10), (E, 10)] {
+            assert_eq!(of_two.root_to_write[&id(who)], id(root));
+        }
+        assert_eq!(of_two.opens[&id(V)], ids(&[10, 11]));
+        assert_eq!(of_two.opens[&id(E)], ids(&[10]));
+        // Now both have the newest, but not what is sealed in it.
+        let of_three = view(&[first(), newer, newest], &[]);
+        assert_eq!(of_three.opens[&id(E)], ids(&[10, 12]));
+        assert_eq!(of_three.opens[&id(V)], ids(&[10, 11, 12]));
+    }
+
+    /// The root of a change that is not kept can be in a kept one. A device
+    /// has it then, but it is no reason to make a new one, and leads nowhere.
+    #[test]
+    fn a_root_that_came_by_a_kept_change() {
+        let (all, some) = ([O, A, B, E, V], [O, B, E, V]);
+        let lost = change(11, O, &[], &[10], &all);
+        let lowering = change(12, O, &[(A, 0)], &[10, 11], &some);
+        let late = change(13, A, &[], &[10], &some);
+        let later = change(14, A, &[], &[10, 13], &some);
+        let by_b = change(15, B, &[], &[10, 11, 12, 14], &some);
+        let view = view(&[first(), lost, lowering, late, later, by_b], &[]);
+        assert_eq!(view.kept, ids(&[10, 11, 12, 14, 15]));
+        assert_eq!(view.opens[&id(E)], ids(&[10, 11, 12, 13, 14, 15]));
+        assert_eq!(view.opens[&id(A)], ids(&[10, 11]));
     }
 
     /// Of two that know as many, that with the smaller hash. One that does not
