@@ -5,6 +5,8 @@
 //! trusted. The signature only shows that the one who left it has the private
 //! key, and binds the keys to this storage. Whose keys they are, a member
 //! learns by comparing the fingerprint over another channel.
+//!
+//! Until the switch: then [`crate::people::Request`] takes its place.
 
 use data_encoding::HEXLOWER;
 
@@ -12,7 +14,7 @@ use crate::{
     cbor::{Reader, Writer},
     fingerprint::{FINGERPRINT_LEN, fingerprint_bytes},
     header::{SIGNATURE_LEN, VerifyingKey},
-    slots::{Identity, KemPublicKey, member_id},
+    identity::{Identity, KemPublicKey, member_id},
     types::FormatError,
 };
 

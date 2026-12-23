@@ -42,7 +42,40 @@ impl<const N: usize> Secret<N> {
 /// If the system generator is unavailable: continuing without randomness
 /// would be unsafe.
 pub(crate) fn fill_random(buf: &mut [u8]) {
+    #[cfg(test)]
+    if fixed::fill(buf) {
+        return;
+    }
     getrandom::fill(buf).expect("system random number generator is unavailable");
+}
+
+/// Given bytes in place of random ones, to make what the test vectors show.
+/// Only for tests inside this crate: nobody else can choose a nonce.
+#[cfg(test)]
+pub(crate) mod fixed {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LEFT: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `make`, which has to use up all of `bytes`.
+    pub(crate) fn with<T>(bytes: &[u8], make: impl FnOnce() -> T) -> T {
+        LEFT.set(Some(bytes.to_vec()));
+        let made = make();
+        assert_eq!(LEFT.take(), Some(Vec::new()), "not all of it was used");
+        made
+    }
+
+    pub(super) fn fill(buf: &mut [u8]) -> bool {
+        LEFT.with_borrow_mut(|left| {
+            let Some(left) = left else { return false };
+            assert!(buf.len() <= left.len(), "more is used than there is");
+            buf.copy_from_slice(&left[..buf.len()]);
+            left.drain(..buf.len());
+            true
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +91,8 @@ pub enum FormatError {
     Fork,
     /// Not a canonical encoding of the expected structure.
     Malformed,
+    /// What the data says of itself. No signature was looked at, so it proves
+    /// nothing about a newer program.
     UnknownVersion(u16),
     /// KDF parameters would exhaust the memory or time of the device.
     ExcessiveKdfParams,
@@ -75,6 +110,21 @@ pub enum FormatError {
     UnknownRoot,
     /// Signed by somebody whose entries are not used.
     DoesNotCount,
+    /// A new password with a character that this program does not know:
+    /// another one could normalize it differently, and it would not open the
+    /// storage there. To open with such a password is only tried.
+    InvalidPassword,
+    /// A new key file that is to open the storage alone. It is not stretched
+    /// as a password is, so a short one could be guessed.
+    ShortKeyFile,
+    /// The Owner's identity is kept under nothing else.
+    OnlyRecoveryKey,
+    /// A new file with ways to sign in would have none.
+    NoWayLeft,
+    /// A new file with ways to sign in would have more than fit.
+    TooManyWays,
+    /// A file or a root was given that belongs to another change.
+    NotOfThisChange,
 }
 
 impl FormatError {
@@ -113,6 +163,18 @@ impl fmt::Display for FormatError {
             FormatError::UnknownSigner => f.write_str("signer is not known here"),
             FormatError::UnknownRoot => f.write_str("the key of the storage it needs is not here"),
             FormatError::DoesNotCount => f.write_str("signed by somebody whose files do not count"),
+            FormatError::InvalidPassword => {
+                f.write_str("the password has a character that is not known here")
+            }
+            FormatError::ShortKeyFile => f.write_str(
+                "a key file that opens the storage without a password needs at least 32 bytes",
+            ),
+            FormatError::OnlyRecoveryKey => {
+                f.write_str("only a recovery key can open the keys of the Owner")
+            }
+            FormatError::NoWayLeft => f.write_str("no way to sign in would be left"),
+            FormatError::TooManyWays => f.write_str("too many ways to sign in"),
+            FormatError::NotOfThisChange => f.write_str("it belongs to another change"),
         }
     }
 }

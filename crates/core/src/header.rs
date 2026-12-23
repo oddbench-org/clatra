@@ -106,9 +106,13 @@ impl SigningKey {
 
     /// Both algorithms sign `label || message`; signing is deterministic.
     pub(crate) fn sign(&self, label: &str, message: &[u8]) -> Vec<u8> {
-        let message = [label.as_bytes(), message].concat();
-        let ml = ml_dsa::Signer::sign(&self.ml_dsa, &message).encode();
-        let ed = self.ed25519.sign(&message).to_bytes();
+        self.sign_labelled(&[label.as_bytes(), message].concat())
+    }
+
+    /// `message` begins with the label. So a long one is not copied for it.
+    pub(crate) fn sign_labelled(&self, message: &[u8]) -> Vec<u8> {
+        let ml = ml_dsa::Signer::sign(&self.ml_dsa, message).encode();
+        let ed = self.ed25519.sign(message).to_bytes();
         [&ml[..], &ed].concat()
     }
 }
@@ -127,11 +131,24 @@ impl VerifyingKey {
     /// Refuses an Ed25519 key that is not the one encoding of its point, or is
     /// of small order. One that only has a part of small order is taken.
     pub fn decode(bytes: &[u8]) -> Result<VerifyingKey, FormatError> {
-        if bytes.len() != VERIFYING_KEY_LEN {
-            return Err(FormatError::Malformed);
-        }
-        let (ml, ed) = bytes.split_at(ML_DSA_PUBLIC_LEN);
-        let ed = ed.try_into().expect("length checked");
+        let (ml_dsa, ed25519) = VerifyingKey::halves(bytes)?;
+        Ok(VerifyingKey {
+            ml_dsa: ml_dsa::VerifyingKey::decode(ml_dsa.into()),
+            ed25519,
+        })
+    }
+
+    /// Refuses what `decode` refuses. The ML-DSA half is not unpacked: that
+    /// takes longest, and nothing in it can be wrong.
+    pub(crate) fn check(bytes: &[u8]) -> Result<(), FormatError> {
+        VerifyingKey::halves(bytes).map(drop)
+    }
+
+    fn halves(
+        bytes: &[u8],
+    ) -> Result<(&[u8; ML_DSA_PUBLIC_LEN], ed25519_dalek::VerifyingKey), FormatError> {
+        let (ml_dsa, ed) = bytes.split_first_chunk().ok_or(FormatError::Malformed)?;
+        let ed = ed.try_into().map_err(|_| FormatError::Malformed)?;
         let ed25519 =
             ed25519_dalek::VerifyingKey::from_bytes(ed).map_err(|_| FormatError::Malformed)?;
         // The library also takes a second encoding of some points, which would
@@ -140,10 +157,7 @@ impl VerifyingKey {
         if ed25519.to_edwards().compress().as_bytes() != ed || ed25519.is_weak() {
             return Err(FormatError::Malformed);
         }
-        Ok(VerifyingKey {
-            ml_dsa: ml_dsa::VerifyingKey::decode(ml.try_into().expect("length checked")),
-            ed25519,
-        })
+        Ok((ml_dsa, ed25519))
     }
 
     /// Valid only if both signatures are valid.
@@ -153,18 +167,22 @@ impl VerifyingKey {
         message: &[u8],
         sig: &[u8],
     ) -> Result<(), FormatError> {
+        self.verify_labelled(&[label.as_bytes(), message].concat(), sig)
+    }
+
+    /// See [`SigningKey::sign_labelled`].
+    pub(crate) fn verify_labelled(&self, message: &[u8], sig: &[u8]) -> Result<(), FormatError> {
         if sig.len() != SIGNATURE_LEN {
             return Err(FormatError::BadSignature);
         }
-        let message = [label.as_bytes(), message].concat();
         let (ml, ed) = sig.split_at(ML_DSA_SIGNATURE_LEN);
         let ml = ml_dsa::Signature::try_from(ml).map_err(|_| FormatError::BadSignature)?;
         let ed = ed25519_dalek::Signature::from_bytes(ed.try_into().expect("length checked"));
         self.ml_dsa
-            .verify(&message, &ml)
+            .verify(message, &ml)
             .map_err(|_| FormatError::BadSignature)?;
         self.ed25519
-            .verify_strict(&message, &ed)
+            .verify_strict(message, &ed)
             .map_err(|_| FormatError::BadSignature)
     }
 }
@@ -189,7 +207,7 @@ pub struct FileHeader {
     pub meta_enc: Vec<u8>,
     pub wrapped_file_key: Vec<u8>,
     pub merkle_root: [u8; 32],
-    /// Id of the member who signed the header, see [`crate::slots::member_id`].
+    /// Id of the member who signed the header, see [`crate::identity::member_id`].
     pub signer: [u8; 32],
 }
 

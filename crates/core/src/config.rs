@@ -10,11 +10,12 @@ use crate::{
     aead::{seal, sealed_len},
     cbor::{Reader, Writer},
     header::{SIGNATURE_LEN, VerifyingKey},
+    identity::seal_root,
     keys::{derive_epoch_keys, unwrap_secret},
     names::SHORTEN_THRESHOLD,
     slots::{
         Argon2Params, Identity, KemPublicKey, SealedRoot, Slot, SlotPayload, fingerprint,
-        member_id, seal_recipient_slot, seal_root,
+        member_id, seal_recipient_slot,
     },
     types::{FormatError, SUITE, Secret, check_suite, fill_random},
 };

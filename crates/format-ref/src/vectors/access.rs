@@ -550,7 +550,7 @@ fn in_steps(
 }
 
 pub(super) const PASSWORD_TEXT: &str = "пароль e\u{301}";
-pub(super) const KEY_FILE_BYTES: &[u8] = b"key file contents";
+pub(super) const KEY_FILE_BYTES: &[u8] = b"contents of a key file, 32 bytes";
 
 /// The cheapest that is allowed. The three numbers differ, so that no two of
 /// them can be exchanged.

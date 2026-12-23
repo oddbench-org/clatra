@@ -120,6 +120,11 @@ impl<'a> Reader<'a> {
         read(self).map(Some)
     }
 
+    /// The number of bytes not read yet.
+    pub(crate) fn left(&self) -> usize {
+        self.rest.len()
+    }
+
     /// Fails if anything is left unread.
     pub(crate) fn end(self) -> Result<(), FormatError> {
         if self.rest.is_empty() {
@@ -138,6 +143,11 @@ impl<'a> Reader<'a> {
 pub(crate) struct Writer(Vec<u8>);
 
 impl Writer {
+    /// Writes behind `text`, as signatures need it with their label.
+    pub(crate) fn after(text: &str) -> Writer {
+        Writer(text.into())
+    }
+
     fn head(&mut self, major: u8, number: u64) -> &mut Self {
         let (code, len) = match number {
             0..24 => (number as u8, 0),

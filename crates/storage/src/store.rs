@@ -14,15 +14,13 @@ use crate::{
 /// planted file from filling the memory.
 pub const MAX_CONFIG_LEN: u64 = 16 << 20;
 /// A request is read before anything in it is checked, and anybody who can
-/// write to the folder can leave one.
-pub const MAX_REQUEST_LEN: u64 = 8192;
+/// write to the folder can leave one. This much takes one that carries the
+/// ways to sign in; the form that is in use now is shorter.
+pub const MAX_REQUEST_LEN: u64 = 32 << 10;
 /// A change of who belongs to the storage, see [`AccessKind::Change`].
 pub const MAX_CHANGE_LEN: u64 = 64 << 20;
 /// A file with the ways to sign in, see [`AccessKind::Ways`].
 pub const MAX_WAYS_LEN: u64 = 64 << 10;
-/// An invitation request that carries the ways to sign in. The form without
-/// them, which is the one in use, keeps [`MAX_REQUEST_LEN`].
-pub const MAX_INVITATION_REQUEST_LEN: u64 = 32 << 10;
 
 /// Header of the largest file: 34 bytes for each block of 1 TiB, and the rest.
 pub const MAX_ENTRY_LEN: u64 = (34 << 24) + (64 << 10);
@@ -1198,7 +1196,7 @@ pub(crate) mod tests {
     fn limits_of_the_new_files() {
         assert_eq!(MAX_CHANGE_LEN, 67_108_864);
         assert_eq!(MAX_WAYS_LEN, 65_536);
-        assert_eq!(MAX_INVITATION_REQUEST_LEN, 32_768);
+        assert_eq!(MAX_REQUEST_LEN, 32_768);
     }
 
     #[test]
