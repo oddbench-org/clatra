@@ -128,7 +128,8 @@ impl VerifyingKey {
         [&self.ml_dsa.encode()[..], self.ed25519.as_bytes()].concat()
     }
 
-    /// Refuses what [`VerifyingKey::check`] refuses.
+    /// Refuses an Ed25519 key that is not the one encoding of its point, or is
+    /// of small order. One that only has a part of small order is taken.
     pub fn decode(bytes: &[u8]) -> Result<VerifyingKey, FormatError> {
         let (ml_dsa, ed25519) = VerifyingKey::halves(bytes)?;
         Ok(VerifyingKey {
@@ -137,11 +138,8 @@ impl VerifyingKey {
         })
     }
 
-    /// Whether these are the bytes of a good key. The ML-DSA half is not
-    /// unpacked: that takes longest, and nothing in it can be wrong.
-    ///
-    /// Refuses an Ed25519 key that is not the one encoding of its point, or is
-    /// of small order. One that only has a part of small order is taken.
+    /// Refuses what `decode` refuses. The ML-DSA half is not unpacked: that
+    /// takes longest, and nothing in it can be wrong.
     pub(crate) fn check(bytes: &[u8]) -> Result<(), FormatError> {
         VerifyingKey::halves(bytes).map(drop)
     }
