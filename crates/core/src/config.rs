@@ -10,16 +10,16 @@ use hkdf::hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::{
-    aead::sealed_len,
+    aead::{seal, sealed_len},
     cbor::{self, Fields},
     header::{FileHeader, SIGNATURE_LEN, VerifyingKey, verify_header},
-    keys::{derive_epoch_keys, unwrap_secret, wrap_key},
+    keys::{derive_epoch_keys, unwrap_secret},
     names::SHORTEN_THRESHOLD,
     slots::{
         Argon2Params, Identity, KemPublicKey, SealedRoot, Slot, SlotPayload, fingerprint,
         member_id, seal_recipient_slot, seal_root,
     },
-    types::{FormatError, Secret, Suite, fill_random},
+    types::{FormatError, SUITE, Secret, check_suite, fill_random},
 };
 
 pub const FORMAT_VERSION: u16 = 1;
@@ -47,13 +47,12 @@ impl Member {
     /// A member known only by their public keys. Compare the fingerprint over
     /// an independent channel first.
     pub fn recipient(
-        suite: Suite,
         verifying_key: VerifyingKey,
         kem_public: KemPublicKey,
         root: &Secret<32>,
     ) -> Member {
         Member {
-            slots: vec![seal_recipient_slot(suite, &kem_public, root)],
+            slots: vec![seal_recipient_slot(&kem_public, root)],
             verifying_key,
             kem_public,
         }
@@ -73,7 +72,6 @@ impl Member {
 pub struct Config {
     pub format_version: u16,
     pub vault_id: [u8; 16],
-    pub suite_id: u16,
     pub epoch: u32,
     /// Grows by one with every configuration version.
     pub seq: u64,
@@ -110,12 +108,10 @@ impl Config {
             return Err(FormatError::UnknownVersion(format_version));
         }
         let vault_id = f.array()?;
-        let suite_id = f.int()?;
-        let suite = Suite::from_id(suite_id)?;
+        check_suite(f.int()?)?;
         let cfg = Config {
             format_version,
             vault_id,
-            suite_id,
             epoch: f.int()?,
             seq: f.int()?,
             prev_hash: f.optional_array()?,
@@ -132,23 +128,23 @@ impl Config {
         let mut ids: Vec<_> = cfg.members.iter().map(Member::id).collect();
         ids.sort_unstable();
         ids.dedup();
-        if ids.len() != cfg.members.len() || !cfg.has_valid_shape(suite) {
+        if ids.len() != cfg.members.len() || !cfg.has_valid_shape() {
             return Err(FormatError::Malformed);
         }
         Ok(cfg)
     }
 
     /// Checks lengths and numbers that do not need any key.
-    fn has_valid_shape(&self, suite: Suite) -> bool {
+    fn has_valid_shape(&self) -> bool {
         let roots = &self.wrapped_prev_roots;
         let slots = self.members.iter().flat_map(|m| &m.slots);
         self.signature.len() == SIGNATURE_LEN
             && self.prev_hash.is_none() == (self.seq == 0)
             && THRESHOLD_RANGE.contains(&self.shorten_threshold)
             && roots.len() as u64 == u64::from(self.epoch)
-            && roots.iter().all(|r| r.len() == sealed_len(suite, 32))
-            && self.wrapped_name_key.len() == sealed_len(suite, 64)
-            && slots.into_iter().all(|s| s.has_valid_shape(suite))
+            && roots.iter().all(|r| r.len() == sealed_len(32))
+            && self.wrapped_name_key.len() == sealed_len(64)
+            && slots.into_iter().all(|s| s.has_valid_shape())
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -188,7 +184,6 @@ impl Config {
         if epoch > self.epoch {
             return Err(FormatError::EpochRollback);
         }
-        let suite = Suite::from_id(self.suite_id)?;
         let mut current = Secret::from_bytes(*root.expose());
         for e in (epoch..self.epoch).rev() {
             let wrapped = self
@@ -197,7 +192,7 @@ impl Config {
                 .ok_or(FormatError::Malformed)?;
             let keys = derive_epoch_keys(&current, &self.vault_id, e + 1);
             let aad = prev_root_aad(&self.vault_id, e);
-            current = unwrap_secret(&keys.epoch_chain, suite, &aad, wrapped)?;
+            current = unwrap_secret(&keys.epoch_chain, &aad, wrapped)?;
         }
         Ok(current)
     }
@@ -206,7 +201,6 @@ impl Config {
         let keys = derive_epoch_keys(root, &self.vault_id, self.epoch);
         unwrap_secret(
             &keys.epoch_chain,
-            Suite::from_id(self.suite_id)?,
             &name_key_aad(&self.vault_id),
             &self.wrapped_name_key,
         )
@@ -223,7 +217,7 @@ impl Config {
         vec![
             self.format_version.into(),
             cbor::bytes(&self.vault_id),
-            self.suite_id.into(),
+            SUITE.into(),
             self.epoch.into(),
             self.seq.into(),
             self.prev_hash.map_or(Value::Null, |h| cbor::bytes(&h)),
@@ -278,7 +272,7 @@ impl Config {
 
 /// `padding` hides exact file sizes at a cost of up to 12 % more space. It
 /// cannot be changed later.
-pub fn create_vault(suite: Suite, padding: bool, first: Member, payload: &SlotPayload) -> Config {
+pub fn create_vault(padding: bool, first: Member, payload: &SlotPayload) -> Config {
     let mut vault_id = [0; 16];
     fill_random(&mut vault_id);
     let mut name_key = zeroize::Zeroizing::new([0; 64]);
@@ -288,7 +282,6 @@ pub fn create_vault(suite: Suite, padding: bool, first: Member, payload: &SlotPa
     Config {
         format_version: FORMAT_VERSION,
         vault_id,
-        suite_id: suite.id(),
         epoch: 0,
         seq: 0,
         prev_hash: None,
@@ -296,7 +289,7 @@ pub fn create_vault(suite: Suite, padding: bool, first: Member, payload: &SlotPa
         padding,
         members: vec![first],
         wrapped_prev_roots: Vec::new(),
-        wrapped_name_key: wrap_key(&keys.epoch_chain, suite, &aad, &*name_key),
+        wrapped_name_key: seal(&keys.epoch_chain, &aad, &*name_key),
         signer: [0; 32],
         signature: Vec::new(),
         mac: [0; 64],
@@ -329,8 +322,7 @@ pub fn replace_slots(
     if slots.is_empty() {
         return Err(FormatError::InvalidSuccessor);
     }
-    let suite = Suite::from_id(cur.suite_id)?;
-    if !slots.iter().all(|s| s.has_valid_shape(suite)) {
+    if !slots.iter().all(|s| s.has_valid_shape()) {
         return Err(FormatError::Malformed);
     }
     let mut next = cur.clone();
@@ -354,7 +346,6 @@ pub fn rotate(
     for id in remove {
         cur.member(id)?;
     }
-    let suite = Suite::from_id(cur.suite_id)?;
     let name_key = cur.name_key(&signer.root)?;
     let mut root = zeroize::Zeroizing::new([0; 32]);
     fill_random(&mut *root);
@@ -368,15 +359,15 @@ pub fn rotate(
     next.members.retain(|m| !remove.contains(&m.id()));
     for member in &mut next.members {
         for slot in &mut member.slots {
-            slot.set_root(seal_root(suite, &member.kem_public, &root));
+            slot.set_root(seal_root(&member.kem_public, &root));
         }
     }
     let chain = derive_epoch_keys(&root, &cur.vault_id, next.epoch).epoch_chain;
     let aad = prev_root_aad(&cur.vault_id, cur.epoch);
     next.wrapped_prev_roots
-        .push(wrap_key(&chain, suite, &aad, signer.root.expose()));
+        .push(seal(&chain, &aad, signer.root.expose()));
     let aad = name_key_aad(&cur.vault_id);
-    next.wrapped_name_key = wrap_key(&chain, suite, &aad, name_key.expose());
+    next.wrapped_name_key = seal(&chain, &aad, name_key.expose());
 
     link(cur, &mut next);
     Ok((next.seal(&signer.identity, &root), root))
@@ -396,7 +387,6 @@ fn seal_successor(prev: &Config, mut next: Config, signer: &SlotPayload) -> Conf
 pub fn verify_successor(prev: &Config, next: &Config) -> Result<(), FormatError> {
     let same_storage = next.format_version == prev.format_version
         && next.vault_id == prev.vault_id
-        && next.suite_id == prev.suite_id
         && next.shorten_threshold == prev.shorten_threshold
         && next.padding == prev.padding
         && prev.seq.checked_add(1) == Some(next.seq);
@@ -557,9 +547,6 @@ pub fn advance(
 
 /// Checks that a current member signed the file header.
 pub fn verify_file(cfg: &Config, h: &FileHeader, sig: &[u8]) -> Result<(), FormatError> {
-    if h.suite.id() != cfg.suite_id {
-        return Err(FormatError::UnknownSuite(h.suite.id()));
-    }
     // A file from a future epoch means that `cfg` itself is out of date.
     if h.epoch > cfg.epoch {
         return Err(FormatError::EpochRollback);
@@ -684,8 +671,6 @@ mod tests {
         slots::{Argon2Params, open_recipient_slot, seal_password_slot},
     };
 
-    const SUITE: Suite = Suite::Aes256Gcm;
-
     fn payload(root: &Secret<32>) -> SlotPayload {
         SlotPayload {
             root: Secret::from_bytes(*root.expose()),
@@ -695,17 +680,12 @@ mod tests {
 
     fn recipient(identity: &Identity, root: &Secret<32>) -> Member {
         let (vk, kem) = (identity.signing.verifying_key(), identity.kem.public_key());
-        Member::recipient(SUITE, vk, kem, root)
+        Member::recipient(vk, kem, root)
     }
 
     fn vault() -> (SlotPayload, Config) {
         let owner = payload(&Secret::random());
-        let cfg = create_vault(
-            SUITE,
-            false,
-            recipient(&owner.identity, &owner.root),
-            &owner,
-        );
+        let cfg = create_vault(false, recipient(&owner.identity, &owner.root), &owner);
         (owner, cfg)
     }
 
@@ -723,7 +703,6 @@ mod tests {
 
     fn signed_header(cfg: &Config, p: &SlotPayload, epoch: u32) -> (FileHeader, Vec<u8>) {
         let h = FileHeader {
-            suite: SUITE,
             kind: EntryKind::File,
             epoch,
             file_id: [1; 16],
@@ -754,12 +733,19 @@ mod tests {
 
     #[test]
     fn unknown_suite_rejected() {
-        let (_, mut cfg) = vault();
-        cfg.suite_id = 3;
-        assert_eq!(
-            Config::decode(&cfg.encode()).err(),
-            Some(FormatError::UnknownSuite(3))
-        );
+        let (_, cfg) = vault();
+        let good = cfg.encode();
+        // After the start of the array, the version and the id of 16 bytes.
+        let at = 1 + 1 + 17;
+        assert_eq!(good[at], 2);
+        for suite in [1, 3] {
+            let mut bytes = good.clone();
+            bytes[at] = suite;
+            assert_eq!(
+                Config::decode(&bytes).err(),
+                Some(FormatError::UnknownSuite(suite.into()))
+            );
+        }
     }
 
     #[test]
@@ -781,7 +767,7 @@ mod tests {
             p: 1,
             salt: [0; 16],
         };
-        let mut slot = seal_password_slot(SUITE, "pw", None, params, &owner).unwrap();
+        let mut slot = seal_password_slot("pw", None, params, &owner).unwrap();
         let Slot::Password { params, .. } = &mut slot else {
             unreachable!()
         };
@@ -972,7 +958,7 @@ mod tests {
     fn rotation_keeps_old_data_readable() {
         let (owner, c0) = vault();
         let (c1, r1) = rotate(&c0, &owner, &[]).unwrap();
-        let owner1 = open_recipient_slot(SUITE, &owner.identity, &c1.members[0].slots[0]).unwrap();
+        let owner1 = open_recipient_slot(&owner.identity, &c1.members[0].slots[0]).unwrap();
         assert_eq!(owner1.root.expose(), r1.expose());
         let (c2, r2) = rotate(&c1, &owner1, &[]).unwrap();
         assert_eq!(c2.epoch_root(&r2, 2).unwrap().expose(), r2.expose());
@@ -993,11 +979,10 @@ mod tests {
             p: 1,
             salt: [0; 16],
         };
-        base.members[0].slots =
-            vec![seal_password_slot(SUITE, "pw", None, params, &owner).unwrap()];
+        base.members[0].slots = vec![seal_password_slot("pw", None, params, &owner).unwrap()];
         let (next, root) = rotate(&base, &other, &[]).unwrap();
         let opened =
-            crate::slots::open_password_slot(SUITE, "pw", None, &next.members[0].slots[0]).unwrap();
+            crate::slots::open_password_slot("pw", None, &next.members[0].slots[0]).unwrap();
         assert_eq!(opened.root.expose(), root.expose());
     }
 
@@ -1008,7 +993,7 @@ mod tests {
         assert_eq!(verify_successor(&cfg, &next), Ok(()));
         assert_eq!(next.members.len(), 1);
         assert_eq!(
-            open_recipient_slot(SUITE, &other.identity, &next.members[0].slots[0]).err(),
+            open_recipient_slot(&other.identity, &next.members[0].slots[0]).err(),
             Some(FormatError::AuthFailed)
         );
         assert_eq!(next.open(&other).err(), Some(FormatError::NotAMember));
@@ -1091,7 +1076,6 @@ mod tests {
         assert_eq!(changed_rotation(|_| {}), Ok(()));
         assert_eq!(changed_rotation(|c| c.format_version += 1), INVALID);
         assert_eq!(changed_rotation(|c| c.vault_id[0] ^= 1), INVALID);
-        assert_eq!(changed_rotation(|c| c.suite_id = 2), INVALID);
         assert_eq!(changed_rotation(|c| c.shorten_threshold += 1), INVALID);
         assert_eq!(changed_rotation(|c| c.padding = true), INVALID);
         assert_eq!(changed_rotation(|c| c.seq += 1), INVALID);
@@ -1137,17 +1121,10 @@ mod tests {
     }
 
     #[test]
-    fn file_must_match_suite_and_known_epoch() {
+    fn file_of_a_later_epoch_is_rejected() {
         let (owner, cfg) = vault();
         let (h, sig) = signed_header(&cfg, &owner, 1);
         assert_eq!(verify_file(&cfg, &h, &sig), Err(FormatError::EpochRollback));
-        let (mut h, _) = signed_header(&cfg, &owner, 0);
-        h.suite = Suite::XChaCha20Poly1305;
-        let sig = sign_header(&h, &cfg.vault_id, &owner.identity.signing);
-        assert_eq!(
-            verify_file(&cfg, &h, &sig),
-            Err(FormatError::UnknownSuite(2))
-        );
     }
 
     #[test]
@@ -1191,22 +1168,20 @@ mod tests {
         use crate::slots::{open_recovery_slot, seal_recovery_slot};
         let (owner, other, mut cfg) = shared();
         let key = Secret::random();
-        cfg.members[1]
-            .slots
-            .push(seal_recovery_slot(SUITE, &key, &other));
+        cfg.members[1].slots.push(seal_recovery_slot(&key, &other));
         let cfg = cfg.seal(&owner.identity, &owner.root);
 
         let (kept, root) = rotate(&cfg, &owner, &[]).unwrap();
         let slots = &kept.members[1].slots;
-        let by_key = open_recovery_slot(SUITE, &key, &slots[1]).unwrap();
+        let by_key = open_recovery_slot(&key, &slots[1]).unwrap();
         assert_eq!(by_key.root.expose(), root.expose());
-        let by_identity = open_recipient_slot(SUITE, &other.identity, &slots[0]).unwrap();
+        let by_identity = open_recipient_slot(&other.identity, &slots[0]).unwrap();
         assert_eq!(by_identity.root.expose(), root.expose());
 
         let (revoked, _) = rotate(&cfg, &owner, &[id(&other)]).unwrap();
         for slot in revoked.members.iter().flat_map(|m| &m.slots) {
-            assert!(open_recovery_slot(SUITE, &key, slot).is_err());
-            assert!(open_recipient_slot(SUITE, &other.identity, slot).is_err());
+            assert!(open_recovery_slot(&key, slot).is_err());
+            assert!(open_recipient_slot(&other.identity, slot).is_err());
         }
     }
 
@@ -1218,8 +1193,8 @@ mod tests {
         let (owner, mallory, cfg) = shared();
         let key = Secret::random();
         let mut planted = cfg.clone();
-        let slot = seal_recovery_slot(SUITE, &key, &mallory);
-        assert!(open_recovery_slot(SUITE, &key, &slot).is_ok());
+        let slot = seal_recovery_slot(&key, &mallory);
+        assert!(open_recovery_slot(&key, &slot).is_ok());
         planted.members[0].slots.push(slot);
         let planted = seal_successor(&cfg, planted, &mallory);
         assert_eq!(verify_successor(&cfg, &planted), Ok(()));
@@ -1227,8 +1202,8 @@ mod tests {
         let (next, _) = rotate(&planted, &owner, &[id(&mallory)]).unwrap();
         assert_eq!(next.members[0].slots.len(), 2);
         for slot in &next.members[0].slots {
-            assert!(open_recovery_slot(SUITE, &key, slot).is_err());
-            assert!(open_recipient_slot(SUITE, &mallory.identity, slot).is_err());
+            assert!(open_recovery_slot(&key, slot).is_err());
+            assert!(open_recipient_slot(&mallory.identity, slot).is_err());
         }
     }
 
@@ -1244,7 +1219,7 @@ mod tests {
         };
         let vk = owner.identity.signing.verifying_key();
         let kem = mallory.identity.kem.public_key();
-        let fake = Member::recipient(SUITE, vk, kem, &mallory.root);
+        let fake = Member::recipient(vk, kem, &mallory.root);
         let back = add_member(&removed, &mallory, fake).unwrap();
         assert_ne!(back.members[1].id(), id(&owner));
         let (h, sig) = signed_header(&cfg, &owner, 0);
@@ -1303,7 +1278,7 @@ mod tests {
     fn decode_rejects_slots_of_wrong_length() {
         use crate::slots::seal_recovery_slot;
         let (owner, mut cfg) = vault();
-        let good = seal_recovery_slot(SUITE, &Secret::random(), &owner);
+        let good = seal_recovery_slot(&Secret::random(), &owner);
         let changes: [fn(&mut Vec<u8>, &mut SealedRoot); 3] = [
             |identity, _| identity.push(0),
             |_, root| root.kem_ct.push(0),
@@ -1332,21 +1307,20 @@ mod tests {
             p: 1,
             salt: [1; 16],
         };
-        let password = |text: &str, me: &SlotPayload| {
-            seal_password_slot(SUITE, text, None, params(), me).unwrap()
-        };
+        let password =
+            |text: &str, me: &SlotPayload| seal_password_slot(text, None, params(), me).unwrap();
         let (owner, other, cfg) = shared();
         let recovery = Secret::random();
-        let kept = seal_recovery_slot(SUITE, &recovery, &owner);
+        let kept = seal_recovery_slot(&recovery, &owner);
         let old = replace_slots(&cfg, &owner, vec![password("old", &owner), kept.clone()]).unwrap();
         let new = replace_slots(&old, &owner, vec![password("new", &owner), kept]).unwrap();
         assert_eq!(verify_successor(&cfg, &old), Ok(()));
         assert_eq!(verify_successor(&old, &new), Ok(()));
 
         let slots = &new.member(&id(&owner)).unwrap().slots;
-        assert!(open_password_slot(SUITE, "old", None, &slots[0]).is_err());
-        assert!(open_password_slot(SUITE, "new", None, &slots[0]).is_ok());
-        assert!(open_recovery_slot(SUITE, &recovery, &slots[1]).is_ok());
+        assert!(open_password_slot("old", None, &slots[0]).is_err());
+        assert!(open_password_slot("new", None, &slots[0]).is_ok());
+        assert!(open_recovery_slot(&recovery, &slots[1]).is_ok());
         let theirs = |c: &Config| c.member(&id(&other)).unwrap().slots.clone();
         assert_eq!(theirs(&new), theirs(&cfg));
     }

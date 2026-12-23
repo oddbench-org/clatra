@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     config::{Config, DeviceState, Member, Rejected, add_member, rotate, verify_successor},
     slots::{Identity, SlotPayload, seal_root},
-    types::{FormatError, Secret, Suite},
+    types::{FormatError, Secret},
 };
 
 type Hash = [u8; 32];
@@ -266,7 +266,6 @@ pub fn merge_fork(
     remove: &[[u8; 32]],
     admit: &[[u8; 32]],
 ) -> Result<(Vec<Config>, Secret<32>), FormatError> {
-    let suite = Suite::from_id(tip.suite_id)?;
     let additions = open_changes(fork, tip)?.additions;
     let admitted = admit.iter().map(|id| {
         let found = additions.iter().find(|a| a.member.id() == *id);
@@ -285,7 +284,7 @@ pub fn merge_fork(
     let mut versions = vec![next];
     for mut member in admitted {
         for slot in &mut member.slots {
-            slot.set_root(seal_root(suite, &member.kem_public, &root));
+            slot.set_root(seal_root(&member.kem_public, &root));
         }
         last = add_member(&last, &me, member)?;
         versions.push(last.clone());
@@ -445,10 +444,7 @@ mod tests {
     use crate::{
         config::{add_member, advance, create_vault, replace_slots, rotate},
         slots::{Identity, open_recipient_slot},
-        types::Suite,
     };
-
-    const SUITE: Suite = Suite::Aes256Gcm;
 
     struct Person(SlotPayload);
 
@@ -465,7 +461,6 @@ mod tests {
         fn member(&self) -> Member {
             let id = &self.0.identity;
             Member::recipient(
-                SUITE,
                 id.signing.verifying_key(),
                 id.kem.public_key(),
                 &self.0.root,
@@ -477,7 +472,7 @@ mod tests {
     fn shared() -> (Person, Person, Person, Vec<Config>) {
         let owner = Person::new(&Secret::random());
         let (bob, mallory) = (Person::new(&owner.0.root), Person::new(&owner.0.root));
-        let first = create_vault(SUITE, false, owner.member(), &owner.0);
+        let first = create_vault(false, owner.member(), &owner.0);
         let second = add_member(&first, &owner.0, bob.member()).unwrap();
         let third = add_member(&second, &owner.0, mallory.member()).unwrap();
         (owner, bob, mallory, vec![first, second, third])
@@ -671,7 +666,7 @@ mod tests {
         let forged = add_member(&files[2], &stranger.0, stranger.member()).unwrap();
         assert_eq!(look(&files[0], &[forged]), Update::UpToDate);
         // The same person has another storage, and its file got here.
-        let first = create_vault(SUITE, false, owner.member(), &owner.0);
+        let first = create_vault(false, owner.member(), &owner.0);
         let second = touch(&touch(&first, &owner), &owner);
         assert_eq!(look(&files[0], &[second]), Update::UpToDate);
     }
@@ -777,7 +772,7 @@ mod tests {
         assert_eq!(members, BTreeSet::from([owner.id(), bob.id(), carol.id()]));
         for person in [&owner, &bob, &carol] {
             let member = last.members.iter().find(|m| m.id() == person.id()).unwrap();
-            let opened = open_recipient_slot(SUITE, &person.0.identity, &member.slots[0]).unwrap();
+            let opened = open_recipient_slot(&person.0.identity, &member.slots[0]).unwrap();
             assert_eq!(opened.root.expose(), root.expose());
             assert!(last.open(&opened).is_ok());
         }
@@ -915,7 +910,7 @@ mod tests {
     #[test]
     fn rotations_by_two_devices_of_one_person_need_a_human() {
         let owner = Person::new(&Secret::random());
-        let first = create_vault(SUITE, false, owner.member(), &owner.0);
+        let first = create_vault(false, owner.member(), &owner.0);
         let one = rotate(&first, &owner.0, &[]).unwrap().0;
         let two = rotate(&first, &owner.0, &[]).unwrap().0;
         assert_eq!(fork(look(&first, &[one, two])).automatic, None);

@@ -17,7 +17,7 @@ use clatra_storage::{BlockFile, Place, disk::Disk, layout::ConfigName};
 use crate::{
     Content, Dir, Edit, Error, Item, Notice, Problem, Storage, Why,
     access::{configs, payload},
-    write::{check_parent, new_item},
+    write::{check_parent, new_item, sealed_len},
 };
 
 /// What is not encrypted for the current epoch, see [`Storage::old_entries`].
@@ -317,7 +317,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             file,
             blocks: BlockFile {
                 file_id,
-                sealed_len: self.sealed_len()?,
+                sealed_len: sealed_len(),
             },
             plain_len: entry.header.plain_len,
         };
@@ -603,10 +603,7 @@ fn subtree<'a>(first: &BTreeSet<[u8; 32]>, available: &'a [Config]) -> Vec<&'a C
 
 #[cfg(test)]
 mod tests {
-    use clatra_core::{
-        config::rotate,
-        types::{FormatError, Suite},
-    };
+    use clatra_core::{config::rotate, types::FormatError};
 
     use super::*;
     use clatra_storage::testing::TestDisk;
@@ -659,7 +656,6 @@ mod tests {
         let (world, bob) = (World::new(), Person::new());
         let mut a = world.create();
         let _b = bob.join(&world, &mut a);
-        let suite = Suite::from_id(a.config().suite_id).unwrap();
         let params = Argon2Params {
             m_kib: Argon2Params::MIN_M_KIB,
             t: Argon2Params::MIN_T,
@@ -667,7 +663,7 @@ mod tests {
             salt: [9; 16],
         };
         let first = params.clone();
-        a.replace_slots(|me| Ok(vec![seal_password_slot(suite, "first", None, first, me)?]))
+        a.replace_slots(|me| Ok(vec![seal_password_slot("first", None, first, me)?]))
             .unwrap();
         let base = a.config().clone();
         let me = a.me.identity.id();
@@ -682,7 +678,7 @@ mod tests {
         };
         let by_bob = OwnChange::ByOther { signer: bob.id() };
 
-        let slot = seal_password_slot(suite, "another", None, params, &a.me).unwrap();
+        let slot = seal_password_slot("another", None, params, &a.me).unwrap();
         let own = replace_slots(&base, &a.me, vec![slot]).unwrap();
         let found = own_changes(&me, [&own].into_iter(), &with(&[&own]));
         assert_eq!(found, [OwnChange::Password]);
@@ -724,7 +720,7 @@ mod tests {
             planted.signer = bob.id();
             // Alice then makes a recovery key, and keeps what else is there.
             let key = clatra_core::Secret::random();
-            let recovery = seal_recovery_slot(suite, &key, &a.me);
+            let recovery = seal_recovery_slot(&key, &a.me);
             let hers = replace_slots(&planted, &a.me, vec![changed, recovery]).unwrap();
             let available = with(&[&planted, &hers]);
             let found = own_changes(&me, [&planted, &hers].into_iter(), &available);
@@ -752,7 +748,6 @@ mod tests {
         let mut a = world.create();
         let mut b = bob.join(&world, &mut a);
         let base = a.config().clone();
-        let suite = Suite::from_id(base.suite_id).unwrap();
         let params = |salt| Argon2Params {
             m_kib: Argon2Params::MIN_M_KIB,
             t: Argon2Params::MIN_T,
@@ -761,8 +756,8 @@ mod tests {
         };
         let recovery = clatra_core::Secret::random();
         let slots = vec![
-            seal_password_slot(suite, "of the left one", None, params(1), &b.me).unwrap(),
-            seal_recovery_slot(suite, &recovery, &b.me),
+            seal_password_slot("of the left one", None, params(1), &b.me).unwrap(),
+            seal_recovery_slot(&recovery, &b.me),
         ];
         let by_b = replace_slots(&base, &b.me, slots).unwrap();
         let (by_a, _) = rotate(&base, &a.me, &[]).unwrap();
@@ -796,7 +791,7 @@ mod tests {
         assert!(refused(after_left(&Key::Recovery(&recovery))));
         assert!(refused(after_left(&password("another"))));
         let mut b = after_left(&password("of the left one")).unwrap();
-        b.set_ways(|me| Ok(vec![seal_password_slot(suite, "new", None, params(2), me)?]))
+        b.set_ways(|me| Ok(vec![seal_password_slot("new", None, params(2), me)?]))
             .unwrap();
         let b = b.into_storage().unwrap();
         assert_eq!(b.own_id(), bob.id());
@@ -822,14 +817,13 @@ mod tests {
             let mut a = world.create();
             let mut b = bob.join(&world, &mut a);
             let base = a.config().clone();
-            let suite = Suite::from_id(base.suite_id).unwrap();
             let params = |salt| Argon2Params {
                 m_kib: Argon2Params::MIN_M_KIB,
                 t: Argon2Params::MIN_T,
                 p: 1,
                 salt: [salt; 16],
             };
-            let slot = seal_password_slot(suite, "of the left one", None, params(1), &b.me);
+            let slot = seal_password_slot("of the left one", None, params(1), &b.me);
             let by_b = replace_slots(&base, &b.me, vec![slot.unwrap()]).unwrap();
             let (by_a, root) = rotate(&base, &a.me, &[]).unwrap();
             put_config(&world, &by_b);
@@ -844,7 +838,6 @@ mod tests {
             // Alice adds somebody before he comes back.
             let member = clatra_core::config::Member {
                 slots: vec![clatra_core::slots::seal_recipient_slot(
-                    suite,
                     &carol.identity.kem.public_key(),
                     &root,
                 )],
@@ -879,20 +872,12 @@ mod tests {
                 false => Ok(b),
             };
             // Meanwhile, on his other device.
-            let slot =
-                seal_password_slot(suite, "other device", None, params(2), &me(&bob.identity));
+            let slot = seal_password_slot("other device", None, params(2), &me(&bob.identity));
             let set = replace_slots(&with_carol, &me(&bob.identity), vec![slot.unwrap()]).unwrap();
             put_config(&world, &set);
 
-            let late = |me: &SlotPayload| {
-                Ok(vec![seal_password_slot(
-                    suite,
-                    "late",
-                    None,
-                    params(3),
-                    me,
-                )?])
-            };
+            let late =
+                |me: &SlotPayload| Ok(vec![seal_password_slot("late", None, params(3), me)?]);
             let refused = match &mut limbo {
                 Ok(storage) => storage.set_first_ways(late),
                 Err(opened) => opened.set_ways(late),
@@ -931,14 +916,13 @@ mod tests {
             let mut a = world.create();
             let mut b = bob.join(&world, &mut a);
             let base = a.config().clone();
-            let suite = Suite::from_id(base.suite_id).unwrap();
             let params = |salt| Argon2Params {
                 m_kib: Argon2Params::MIN_M_KIB,
                 t: Argon2Params::MIN_T,
                 p: 1,
                 salt: [salt; 16],
             };
-            let slot = seal_password_slot(suite, "of the left one", None, params(1), &b.me);
+            let slot = seal_password_slot("of the left one", None, params(1), &b.me);
             let by_b = replace_slots(&base, &b.me, vec![slot.unwrap()]).unwrap();
             let (by_a, root) = rotate(&base, &a.me, &[]).unwrap();
             put_config(&world, &by_b);
@@ -960,7 +944,7 @@ mod tests {
                 }
             } else {
                 let bob = me(&root, &bob.identity);
-                let slot = seal_password_slot(suite, "new", None, params(2), &bob).unwrap();
+                let slot = seal_password_slot("new", None, params(2), &bob).unwrap();
                 put_config(&world, &replace_slots(&by_a, &bob, vec![slot]).unwrap());
             }
 
@@ -996,14 +980,13 @@ mod tests {
             let mut a = world.create();
             let mut b = bob.join(&world, &mut a);
             let base = a.config().clone();
-            let suite = Suite::from_id(base.suite_id).unwrap();
             let params = |salt| Argon2Params {
                 m_kib: Argon2Params::MIN_M_KIB,
                 t: Argon2Params::MIN_T,
                 p: 1,
                 salt: [salt; 16],
             };
-            let slot = seal_password_slot(suite, "of the left one", None, params(1), &b.me);
+            let slot = seal_password_slot("of the left one", None, params(1), &b.me);
             let by_b = replace_slots(&base, &b.me, vec![slot.unwrap()]).unwrap();
             let (by_a, _) = rotate(&base, &a.me, &[]).unwrap();
             put_config(&world, &by_b);
@@ -1017,10 +1000,8 @@ mod tests {
             let refused = a.remove_left_branches(&[]);
             assert!(matches!(refused, Err(Error::OnlyWayIn(who)) if who == [bob.id()]));
             if returns {
-                b.set_first_ways(|me| {
-                    Ok(vec![seal_password_slot(suite, "new", None, params(2), me)?])
-                })
-                .unwrap();
+                b.set_first_ways(|me| Ok(vec![seal_password_slot("new", None, params(2), me)?]))
+                    .unwrap();
                 a.refresh().unwrap();
                 assert!(a.left_versions().unwrap().waiting.is_empty());
                 assert_eq!(a.remove_left_branches(&[]).unwrap(), 1);

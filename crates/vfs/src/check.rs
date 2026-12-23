@@ -28,7 +28,7 @@ use crate::{
     Asks, Dir, Error, Item, Problem, Storage, Why,
     copies::{Beside, Signer, Version, files_in_name},
     state::{Ignorable, State},
-    write::stored_len,
+    write::{sealed_len, stored_len},
 };
 
 /// The start of the hidden name under which a client stores a large file in
@@ -624,7 +624,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
             let blocks = BlockFile {
                 file_id,
-                sealed_len: self.sealed_len()?,
+                sealed_len: sealed_len(),
             };
             let len = store.blocks_len(&blocks)?;
             let aside = scan.aside.iter().find(|(_, named)| **named == file_id);
@@ -717,7 +717,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             };
             let blocks = BlockFile {
                 file_id: known.file_id,
-                sealed_len: self.sealed_len()?,
+                sealed_len: sealed_len(),
             };
             let why = match known.is_replaced {
                 false => {
@@ -2799,7 +2799,7 @@ mod tests {
         let mut s = world.create();
         let orphan = BlockFile {
             file_id: [9; 16],
-            sealed_len: s.sealed_len().unwrap(),
+            sealed_len: sealed_len(),
         };
         s.changes.store().create_blocks(&orphan).unwrap();
         world.disk.create("b/.syncthing.x.clb.tmp", b"x").unwrap();
@@ -2937,7 +2937,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "measures time, which means something only with --release"]
+    #[ignore = "measures time: run with --release --features clatra-core/unfinished-format"]
     fn copies_of_one_header_do_not_make_the_check_slow() {
         let world = World::new();
         let mut s = world.create();

@@ -13,7 +13,7 @@ use crate::{
     header::{FileHeader, SIGNATURE_LEN, check_length, merkle_root, unwrap_file_key},
     keys::derive_epoch_keys,
     names::{decrypt_name, shorten},
-    types::{Entropy, FormatError, Secret, Suite, fill_random},
+    types::{Entropy, FormatError, Secret, fill_random},
 };
 
 const LABEL_FILE_META: &str = "clatra/v1/file-meta";
@@ -131,37 +131,32 @@ pub(crate) fn meta_aad(file_id: &[u8; 16], kind: EntryKind) -> Vec<u8> {
     [LABEL_FILE_META.as_bytes(), file_id, &[kind as u8]].concat()
 }
 
-/// Encrypts under the file key, so it counts as one [`WriteCounter`] write.
-///
-/// [`WriteCounter`]: crate::blocks::WriteCounter
+/// Encrypts under the file key.
 pub fn seal_meta(
-    suite: Suite,
     file_key: &Secret<32>,
     file_id: &[u8; 16],
     meta: &EntryMeta,
 ) -> Result<Vec<u8>, FormatError> {
-    seal_meta_with(suite, file_key, file_id, meta, &mut fill_random)
+    seal_meta_with(file_key, file_id, meta, &mut fill_random)
 }
 
 pub(crate) fn seal_meta_with(
-    suite: Suite,
     file_key: &Secret<32>,
     file_id: &[u8; 16],
     meta: &EntryMeta,
     rng: Entropy<'_>,
 ) -> Result<Vec<u8>, FormatError> {
     let aad = meta_aad(file_id, meta.kind());
-    Ok(aead::seal(suite, file_key, &aad, &meta.encode()?, rng))
+    Ok(aead::seal_with(file_key, &aad, &meta.encode()?, rng))
 }
 
 pub fn open_meta(
-    suite: Suite,
     file_key: &Secret<32>,
     file_id: &[u8; 16],
     kind: EntryKind,
     sealed: &[u8],
 ) -> Result<EntryMeta, FormatError> {
-    let plain = aead::open(suite, file_key, &meta_aad(file_id, kind), sealed)?;
+    let plain = aead::open(file_key, &meta_aad(file_id, kind), sealed)?;
     EntryMeta::decode(kind, &plain)
 }
 
@@ -259,8 +254,8 @@ pub fn open_entry(
     let enc = entry.check_place(dir_id, disk_name, cfg.shorten_threshold)?;
     let name = decrypt_name(&cfg.name_key(root)?, dir_id, enc)?;
     let keys = derive_epoch_keys(&cfg.epoch_root(root, h.epoch)?, &cfg.vault_id, h.epoch);
-    let file_key = unwrap_file_key(&keys, h.suite, &h.file_id, &h.wrapped_file_key)?;
-    let meta = open_meta(h.suite, &file_key, &h.file_id, h.kind, &h.meta_enc)?;
+    let file_key = unwrap_file_key(&keys, &h.file_id, &h.wrapped_file_key)?;
+    let meta = open_meta(&file_key, &h.file_id, h.kind, &h.meta_enc)?;
     match &meta {
         EntryMeta::File { size, .. } => check_size(*size, h.plain_len, cfg.padding)?,
         EntryMeta::Directory { dir_id, .. } if *dir_id == cfg.vault_id => {
@@ -307,7 +302,6 @@ mod tests {
         slots::{Identity, SlotPayload, seal_recipient_slot},
     };
 
-    const SUITE: Suite = Suite::Aes256Gcm;
     const DIR: [u8; 16] = [2; 16];
 
     fn key() -> Secret<32> {
@@ -334,11 +328,10 @@ mod tests {
     /// A file entry with `blocks` full blocks, named `enc`.
     fn entry(enc: &str, blocks: u64) -> EntryFile {
         let leaves: Vec<_> = (0..blocks)
-            .map(|i| leaf_hash(&seal_block(SUITE, &key(), &[1; 16], i, b"data")))
+            .map(|i| leaf_hash(&seal_block(&key(), &[1; 16], i, b"data")))
             .collect();
         EntryFile {
             header: FileHeader {
-                suite: SUITE,
                 kind: EntryKind::File,
                 epoch: 0,
                 file_id: [1; 16],
@@ -347,8 +340,8 @@ mod tests {
                 version: 1,
                 plain_len: blocks * 65_536,
                 key_writes: 0,
-                meta_enc: vec![0; 44],
-                wrapped_file_key: vec![0; 60],
+                meta_enc: vec![0; 56],
+                wrapped_file_key: vec![0; 72],
                 merkle_root: merkle_root(&leaves),
                 signer: [0; 32],
             },
@@ -365,8 +358,8 @@ mod tests {
     #[test]
     fn meta_roundtrip_is_bound_to_file_and_kind() {
         for meta in metas() {
-            let sealed = seal_meta(SUITE, &key(), &[1; 16], &meta).unwrap();
-            let open = |id: &[u8; 16], kind| open_meta(SUITE, &key(), id, kind, &sealed);
+            let sealed = seal_meta(&key(), &[1; 16], &meta).unwrap();
+            let open = |id: &[u8; 16], kind| open_meta(&key(), id, kind, &sealed);
             assert_eq!(open(&[1; 16], meta.kind()), Ok(meta.clone()));
             assert_eq!(open(&[2; 16], meta.kind()), Err(FormatError::AuthFailed));
             for other in metas().map(|m| m.kind()) {
@@ -384,7 +377,7 @@ mod tests {
                 target,
                 mtime_ms: 0,
             };
-            seal_meta(SUITE, &key(), &[1; 16], &meta).map(drop)
+            seal_meta(&key(), &[1; 16], &meta).map(drop)
         };
         assert_eq!(seal("a".repeat(4095)), Ok(()));
         for bad in [String::new(), "a\0b".into(), "a".repeat(4096)] {
@@ -393,9 +386,9 @@ mod tests {
         // Another member may have written a target this code would refuse.
         let plain = [&0i64.to_be_bytes()[..], b"a\0b"].concat();
         let aad = meta_aad(&[1; 16], EntryKind::Symlink);
-        let sealed = aead::seal(SUITE, &key(), &aad, &plain, &mut fill_random);
+        let sealed = aead::seal_with(&key(), &aad, &plain, &mut fill_random);
         assert_eq!(
-            open_meta(SUITE, &key(), &[1; 16], EntryKind::Symlink, &sealed),
+            open_meta(&key(), &[1; 16], EntryKind::Symlink, &sealed),
             Err(FormatError::InvalidName)
         );
     }
@@ -431,7 +424,7 @@ mod tests {
         for kind in [EntryKind::Directory, EntryKind::Symlink] {
             let mut h = entry(&name(5), 0).header;
             h.kind = kind;
-            h.meta_enc = vec![0; 52];
+            h.meta_enc = vec![0; 64];
             assert_eq!(FileHeader::decode(&h.encode()), Ok(h.clone()));
             let mut bad = h.clone();
             bad.plain_len = 1;
@@ -522,8 +515,8 @@ mod tests {
         let malformed = |kind, meta_len: usize, key_len: usize| {
             let mut h = entry(&name(5), 0).header;
             h.kind = kind;
-            h.meta_enc = vec![0; 28 + meta_len];
-            h.wrapped_file_key = vec![0; 28 + key_len];
+            h.meta_enc = vec![0; 40 + meta_len];
+            h.wrapped_file_key = vec![0; 40 + key_len];
             FileHeader::decode(&h.encode()) == Err(FormatError::Malformed)
         };
         for (kind, min, max) in [
@@ -542,14 +535,14 @@ mod tests {
         let identity = Identity::generate();
         let root = Secret::random();
         let kem = identity.kem.public_key();
-        let slot = seal_recipient_slot(SUITE, &kem, &root);
+        let slot = seal_recipient_slot(&kem, &root);
         let member = Member {
             verifying_key: identity.signing.verifying_key(),
             kem_public: kem,
             slots: vec![slot],
         };
         let owner = SlotPayload { root, identity };
-        let cfg = create_vault(SUITE, member, &owner);
+        let cfg = create_vault(member, &owner);
         let name_key = cfg.name_key(&owner.root).unwrap();
         let enc = encrypt_name(&name_key, &cfg.vault_id, "name").unwrap();
         let keys = derive_epoch_keys(&owner.root, &cfg.vault_id, 0);
@@ -560,8 +553,8 @@ mod tests {
         h.plain_len = plain_len;
         e.leaves = vec![[0; 32]; plain_len.div_ceil(65_536) as usize];
         h.merkle_root = merkle_root(&e.leaves);
-        h.meta_enc = seal_meta(SUITE, &key(), &h.file_id, meta).unwrap();
-        h.wrapped_file_key = wrap_file_key(&keys, SUITE, &h.file_id, &key());
+        h.meta_enc = seal_meta(&key(), &h.file_id, meta).unwrap();
+        h.wrapped_file_key = wrap_file_key(&keys, &h.file_id, &key());
         h.signer = owner.identity.id();
         e.signature = sign_header(h, &cfg.vault_id, &owner.identity.signing);
         (cfg, owner, enc, e)

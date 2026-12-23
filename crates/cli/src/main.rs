@@ -738,7 +738,6 @@ mod tests {
         use clatra_core::{
             fingerprint::fingerprint_bytes,
             slots::{Argon2Params, seal_password_slot},
-            types::Suite,
         };
         use clatra_storage::disk::RealDisk;
         use clatra_vfs::{Key, Storage, USUAL_ATTEMPTS, leave_request};
@@ -771,22 +770,13 @@ mod tests {
         let mut offers = Storage::<_, RealDisk>::offers(disk(), &key, None).unwrap();
         let local = RealDisk::new(device.path("bob"));
         let mut joined = Storage::accept_offer(disk(), local, offers.remove(0)).unwrap();
-        let suite = Suite::from_id(joined.config().suite_id).unwrap();
         let params = Argon2Params {
             m_kib: Argon2Params::MIN_M_KIB,
             t: Argon2Params::MIN_T,
             p: 1,
             salt: [7; 16],
         };
-        let slots = |me: &_| {
-            Ok(vec![seal_password_slot(
-                suite,
-                "bob's own",
-                None,
-                params,
-                me,
-            )?])
-        };
+        let slots = |me: &_| Ok(vec![seal_password_slot("bob's own", None, params, me)?]);
         joined.finish_joining(&inviter, slots).unwrap();
         device.secret("bob password", "bob's own");
         (alice_id, bob.id())

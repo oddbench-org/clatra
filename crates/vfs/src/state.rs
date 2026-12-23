@@ -496,7 +496,6 @@ mod tests {
     use clatra_core::{
         entry::EntryKind,
         header::{FileHeader, SIGNATURE_LEN, merkle_root},
-        types::Suite,
     };
     use clatra_storage::{
         disk::RealDisk,
@@ -522,7 +521,6 @@ mod tests {
     fn entry(file_id: u8, version: u64) -> EntryFile {
         EntryFile {
             header: FileHeader {
-                suite: Suite::Aes256Gcm,
                 kind: EntryKind::File,
                 epoch: 0,
                 file_id: [file_id; 16],
@@ -530,9 +528,9 @@ mod tests {
                 enc_name_hash: [file_id; 32],
                 version,
                 plain_len: 0,
-                key_writes: 1,
-                meta_enc: vec![0; 44],
-                wrapped_file_key: vec![0; 60],
+                key_writes: 0,
+                meta_enc: vec![0; 56],
+                wrapped_file_key: vec![0; 72],
                 merkle_root: merkle_root(&[]),
                 signer: [0; 32],
             },

@@ -14,6 +14,9 @@ pub enum Error {
     Format(FormatError),
     /// There is no storage here, or it is not synced yet.
     NoStorage,
+    /// No configuration here can be read, and one is in a form of another
+    /// version of the program.
+    OtherVersion(FormatError),
     /// There is a storage here already.
     StorageExists,
     /// The password, key or identity opens nothing.
@@ -102,6 +105,12 @@ impl fmt::Display for Error {
             Error::State(e) => return e.fmt(f),
             Error::Storage(e) => return e.fmt(f),
             Error::Format(e) | Error::Unusable(e) => return e.fmt(f),
+            Error::OtherVersion(e) => {
+                return write!(
+                    f,
+                    "this storage was made by another version of Clatra ({e})"
+                );
+            }
             Error::TooMuchMemory { needed_kib } => {
                 let mib = needed_kib / 1024;
                 return write!(f, "wrong password, or it needs {mib} MiB of memory");

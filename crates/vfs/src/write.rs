@@ -11,7 +11,6 @@ use clatra_core::{
     entry::{EntryFile, EntryKind, EntryMeta, check_directory},
     file::{File, Target, WriteMode},
     memory::Alarm,
-    types::FormatError,
 };
 use clatra_storage::{BlockFile, Outcome, Place, Signed, Via, disk::Disk};
 use sha2::{Digest, Sha256};
@@ -64,7 +63,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let file = File::create(&self.config)?;
         let blocks = BlockFile {
             file_id: *file.file_id(),
-            sealed_len: self.sealed_len()?,
+            sealed_len: sealed_len(),
         };
         Ok(Edit {
             content: Content {
@@ -552,15 +551,14 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let h = &item.entry.header;
         Ok((h.kind == EntryKind::File).then_some(BlockFile {
             file_id: h.file_id,
-            sealed_len: self.sealed_len()?,
+            sealed_len: sealed_len(),
         }))
     }
+}
 
-    pub(crate) fn sealed_len(&self) -> Result<u32, FormatError> {
-        let suite = clatra_core::Suite::from_id(self.config.suite_id)?;
-        let len = sealed_block_len(suite, BLOCK_SIZE);
-        Ok(u32::try_from(len).expect("a little over 64 KiB"))
-    }
+/// Stored length of a whole block.
+pub(crate) fn sealed_len() -> u32 {
+    u32::try_from(sealed_block_len(BLOCK_SIZE)).expect("a little over 64 KiB")
 }
 
 fn place_of<'a>(dir: &Dir, item: &'a Item) -> Place<'a> {
@@ -606,7 +604,7 @@ pub(crate) fn stored_len(blocks: &BlockFile, plain_len: u64) -> u64 {
 mod tests {
     use std::collections::BTreeMap;
 
-    use clatra_core::{config::rotate, slots::Identity};
+    use clatra_core::{config::rotate, slots::Identity, types::FormatError};
     use clatra_storage::testing::{Fault, TestDisk};
 
     use super::*;

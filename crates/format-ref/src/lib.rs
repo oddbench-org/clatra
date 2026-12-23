@@ -17,4 +17,4 @@ pub mod slots;
 pub mod types;
 pub mod vectors;
 
-pub use types::{FormatError, Secret, Suite};
+pub use types::{FormatError, Secret};

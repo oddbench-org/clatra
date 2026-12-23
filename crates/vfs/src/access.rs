@@ -12,7 +12,7 @@ use clatra_core::{
         Argon2Params, Identity, Slot, SlotPayload, keyfile_slot_identity, password_slot_identity,
         recovery_slot_identity, with_root,
     },
-    types::{FormatError, Secret, Suite},
+    types::{FormatError, Secret},
 };
 use clatra_storage::{Changes, Outcome, Store, disk::Disk, layout::ConfigName};
 
@@ -140,7 +140,6 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
     pub fn create(
         disk: D,
         local: L,
-        suite: Suite,
         padding: bool,
         slots: impl FnOnce(&SlotPayload) -> Result<Vec<Slot>, FormatError>,
     ) -> Result<Storage<D, L>, Error> {
@@ -163,7 +162,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         if first.slots.is_empty() {
             return Err(FormatError::InvalidSuccessor.into());
         }
-        let config = create_vault(suite, padding, first, &me);
+        let config = create_vault(padding, first, &me);
         // The configuration is last: without it there is no storage.
         store.create_directory(&config.vault_id)?;
         let name = ConfigName::new(config.seq, &config.hash());
@@ -402,8 +401,7 @@ pub struct AfterLeft<D, L> {
 }
 
 impl<D: Disk, L: Disk> AfterLeft<D, L> {
-    /// For the suite the new slots are sealed with, and to describe the
-    /// notices.
+    /// To describe the notices.
     pub fn config(&self) -> &Config {
         &self.storage.config
     }
@@ -599,26 +597,31 @@ pub(crate) fn signer_fingerprint(config: &Config) -> Result<[u8; FINGERPRINT_LEN
 }
 
 /// All configurations whose content fits their names; others are not ours.
+/// If there are none, says whether one is of another version of the program.
 pub(crate) fn configs<D: Disk>(store: &Store<D>) -> Result<Vec<Config>, Error> {
     let found = store.configs().map_err(|e| match e.kind() {
         ErrorKind::NotFound => Error::NoStorage,
         _ => Error::Io(e),
     })?;
-    let mut configs = Vec::new();
+    let (mut configs, mut other) = (Vec::new(), None);
     for name in found.items {
         let bytes = match store.read_config(&name) {
             // Deleted meanwhile, or a planted giant.
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::FileTooLarge) => continue,
             bytes => bytes?,
         };
-        if let Ok(config) = Config::decode(&bytes)
-            && ConfigName::new(config.seq, &config.hash()) == name
-        {
-            configs.push(config);
+        match Config::decode(&bytes) {
+            Ok(config) if ConfigName::new(config.seq, &config.hash()) == name => {
+                configs.push(config);
+            }
+            Err(e @ (FormatError::UnknownSuite(_) | FormatError::UnknownVersion(_))) => {
+                other = Some(e);
+            }
+            _ => {}
         }
     }
     if configs.is_empty() {
-        return Err(Error::NoStorage);
+        return Err(other.map_or(Error::NoStorage, Error::OtherVersion));
     }
     Ok(configs)
 }
@@ -708,7 +711,6 @@ fn successors(device: &DeviceState, current: &Config, available: &[Config]) -> V
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Attempt<'a> {
     cost: u64,
-    suite: u16,
     /// Memory, passes, lanes and salt of a password.
     params: Option<(u32, u32, u32, [u8; 16])>,
     wrapped: &'a [u8],
@@ -736,7 +738,6 @@ fn unlock<'a>(configs: impl IntoIterator<Item = &'a Config>, key: &Key) -> Resul
             };
             let attempt = Attempt {
                 cost: params.map_or(0, |p| u64::from(p.m_kib) * u64::from(p.t)),
-                suite: config.suite_id,
                 params: params.map(|p| (p.m_kib, p.t, p.p, p.salt)),
                 wrapped,
             };
@@ -745,7 +746,6 @@ fn unlock<'a>(configs: impl IntoIterator<Item = &'a Config>, key: &Key) -> Resul
     }
     let (mut needed_kib, mut spent) = (None, 0);
     for (attempt, slot) in attempts {
-        let suite = Suite::from_id(attempt.suite)?;
         let identity = match key {
             Key::Password {
                 password,
@@ -763,10 +763,10 @@ fn unlock<'a>(configs: impl IntoIterator<Item = &'a Config>, key: &Key) -> Resul
                 if spent > one.saturating_mul((*max_attempts).into()) {
                     return Err(Error::TooManySlots);
                 }
-                password_slot_identity(suite, password, *keyfile, slot)
+                password_slot_identity(password, *keyfile, slot)
             }
-            Key::Recovery(key) => recovery_slot_identity(suite, key, slot),
-            Key::Keyfile(file) => keyfile_slot_identity(suite, file, slot),
+            Key::Recovery(key) => recovery_slot_identity(key, slot),
+            Key::Keyfile(file) => keyfile_slot_identity(file, slot),
             Key::Identity(_) => unreachable!("returned above"),
         };
         if let Ok(identity) = identity {
@@ -785,7 +785,7 @@ pub(crate) fn payload(config: &Config, identity: Identity) -> Result<SlotPayload
     let member = config.members.iter().find(|m| m.id() == id);
     let slots = &member.ok_or(FormatError::NotAMember)?.slots;
     let slot = slots.first().ok_or(FormatError::Malformed)?;
-    with_root(Suite::from_id(config.suite_id)?, identity, slot)
+    with_root(identity, slot)
 }
 
 #[cfg(test)]
@@ -802,8 +802,6 @@ mod tests {
         testing::{Test, World, put_file},
     };
 
-    const SUITE: Suite = Suite::Aes256Gcm;
-
     fn publish(disk: &TestDisk, config: &Config) {
         let name = ConfigName::new(config.seq, &config.hash());
         Store::new(disk)
@@ -813,7 +811,7 @@ mod tests {
 
     fn member(identity: &Identity, root: &Secret<32>) -> Member {
         let vk = identity.signing.verifying_key();
-        Member::recipient(SUITE, vk, identity.kem.public_key(), root)
+        Member::recipient(vk, identity.kem.public_key(), root)
     }
 
     fn device<'a>(
@@ -837,9 +835,9 @@ mod tests {
             salt: [1; 16],
         };
         let slots = |me: &SlotPayload| {
-            seal_password_slot(SUITE, "secret", None, params, me).map(|slot| vec![slot])
+            seal_password_slot("secret", None, params, me).map(|slot| vec![slot])
         };
-        let s = Storage::create(&disk, &local, SUITE, false, slots).unwrap();
+        let s = Storage::create(&disk, &local, false, slots).unwrap();
         let id = s.config().vault_id;
         drop(s);
         let open = |password, max_memory_kib| {
@@ -873,7 +871,7 @@ mod tests {
             Some(Error::State(state::Error::InUse))
         ));
         drop(s);
-        let again = Storage::create(&world.disk, &world.local, SUITE, false, |_| Ok(vec![]));
+        let again = Storage::create(&world.disk, &world.local, false, |_| Ok(vec![]));
         assert!(matches!(again.err(), Some(Error::StorageExists)));
         let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key), None);
         assert!(matches!(offers.err(), Some(Error::WrongKey)));
@@ -905,6 +903,41 @@ mod tests {
         )
         .map(drop);
         assert!(matches!(unknown, Err(Error::State(state::Error::Missing))));
+    }
+
+    /// Suite 1 is what storages got by default before.
+    #[test]
+    fn a_storage_of_another_version_is_said_to_be_one() {
+        let world = World::new();
+        drop(world.create());
+        let store = Store::new(&world.disk);
+        let name = store.configs().unwrap().items.remove(0);
+        let good = store.read_config(&name).unwrap();
+        let key = world.identity();
+        let offers = || Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key), None);
+        // The version is after the start of the array, the suite after the
+        // id that follows it.
+        assert_eq!((good[1], good[19]), (1, 2));
+        let changed = |at: usize, value| {
+            let mut bytes = good.clone();
+            bytes[at] = value;
+            bytes
+        };
+        for (bytes, what) in [
+            (changed(19, 1), "unknown algorithm suite 1"),
+            (changed(1, 2), "unknown format version 2"),
+        ] {
+            store.put_config(&name, &bytes).unwrap();
+            let said = format!("this storage was made by another version of Clatra ({what})");
+            assert_eq!(world.try_open().err().unwrap().to_string(), said);
+            assert_eq!(offers().err().unwrap().to_string(), said);
+        }
+        // One that can be read wins over one beside it.
+        store.put_config(&name, &good).unwrap();
+        let beside = ConfigName::new(1, &[7; 32]);
+        store.put_config(&beside, &changed(19, 1)).unwrap();
+        world.open();
+        assert_eq!(offers().unwrap().len(), 1);
     }
 
     #[test]
@@ -1114,8 +1147,8 @@ mod tests {
             file_id: entry.header.file_id,
         };
         let signed = Signed {
-            sealed_len: 12 + 65_536 + 16,
-            len: 12 + 4 + 16,
+            sealed_len: crate::write::sealed_len(),
+            len: 24 + 4 + 16,
         };
         let update = s.changes.update(place, signed, Via::Journal).unwrap();
         world.disk.fail_after(0, Fault::PowerLoss);
@@ -1146,9 +1179,9 @@ mod tests {
                 world.disk.fail_after(step, Fault::PowerLoss);
                 let slots = |me: &SlotPayload| {
                     let pk = me.identity.kem.public_key();
-                    Ok(vec![seal_recipient_slot(SUITE, &pk, &me.root)])
+                    Ok(vec![seal_recipient_slot(&pk, &me.root)])
                 };
-                let made = Storage::create(&world.disk, &world.local, SUITE, false, slots).is_ok();
+                let made = Storage::create(&world.disk, &world.local, false, slots).is_ok();
                 let is_over = world.disk.resume();
                 world.disk.restart(seed);
                 let is_there = Store::new(&world.disk)
@@ -1186,9 +1219,9 @@ mod tests {
 
     fn with_password<'a>(disk: &'a TestDisk, local: &'a TestDisk) -> Test<'a> {
         let slots = |me: &SlotPayload| {
-            seal_password_slot(SUITE, "secret", None, params(1), me).map(|slot| vec![slot])
+            seal_password_slot("secret", None, params(1), me).map(|slot| vec![slot])
         };
-        Storage::create(disk, local, SUITE, false, slots).unwrap()
+        Storage::create(disk, local, false, slots).unwrap()
     }
 
     #[test]
@@ -1273,7 +1306,7 @@ mod tests {
             .unwrap()
             .remove(0);
         drop(Storage::accept_offer(&disk, &second, offer).unwrap());
-        let slot = seal_password_slot(SUITE, "changed", None, params(2), &s.me).unwrap();
+        let slot = seal_password_slot("changed", None, params(2), &s.me).unwrap();
         publish(&disk, &replace_slots(&s.config, &s.me, vec![slot]).unwrap());
         s.refresh().unwrap();
 
@@ -1286,7 +1319,7 @@ mod tests {
         let mut state = State::open(&second, &id).unwrap();
         let mut large = params(3);
         large.m_kib *= 2;
-        let slot = seal_password_slot(SUITE, "large", None, large, &s.me).unwrap();
+        let slot = seal_password_slot("large", None, large, &s.me).unwrap();
         let third = replace_slots(&s.config, &s.me, vec![slot]).unwrap();
         publish(&disk, &third);
         state.set_device(DeviceState::of(&third));
@@ -1295,7 +1328,7 @@ mod tests {
         let known = Storage::open(&disk, &second, &id, &password("again"));
         assert!(matches!(known.err(), Some(Error::TooMuchMemory { .. })));
         let me = payload(&third, Identity::from_seed(&s.me.identity.seed())).unwrap();
-        let slot = seal_password_slot(SUITE, "again", None, params(4), &me).unwrap();
+        let slot = seal_password_slot("again", None, params(4), &me).unwrap();
         publish(&disk, &replace_slots(&third, &me, vec![slot]).unwrap());
         let opened = Storage::open(&disk, &second, &id, &password("again")).unwrap();
         assert_eq!(opened.config.seq, 3);

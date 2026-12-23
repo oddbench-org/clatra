@@ -147,6 +147,53 @@ mod tests {
         }
     }
 
+    /// The feature lifts the barrier against a release, see `clatra-core`.
+    #[test]
+    fn no_manifest_turns_the_unfinished_format_on() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut manifests = vec!["Cargo.toml".to_string()];
+        for member in fs::read_dir(root.join("crates")).unwrap() {
+            let name = member.unwrap().file_name().into_string().unwrap();
+            let manifest = format!("crates/{name}/Cargo.toml");
+            // Not so for what a file manager leaves there.
+            if root.join(&manifest).is_file() {
+                manifests.push(manifest);
+            }
+        }
+        let mut mentions = Vec::new();
+        for manifest in manifests {
+            let text = fs::read_to_string(root.join(&manifest)).unwrap();
+            let lines = text.lines().map(str::trim);
+            for line in lines.filter(|l| !l.starts_with('#') && l.contains("unfinished-format")) {
+                mentions.push(format!("{manifest}: {line}"));
+            }
+        }
+        // Only the line that declares it.
+        assert_eq!(mentions, ["crates/core/Cargo.toml: unfinished-format = []"]);
+    }
+
+    /// `aes-siv` uses `aes` for names and does not turn on the wiping of its
+    /// keys, so the crates of the format do. The lock file shows it.
+    #[test]
+    fn the_cipher_for_names_wipes_its_keys() {
+        let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let lock = fs::read_to_string(lock).unwrap();
+        let has = |package: &str, line: &str| package.lines().any(|l| l.trim() == line);
+        let packages = || lock.split("[[package]]");
+        let siv = packages().find(|p| has(p, r#"name = "aes-siv""#)).unwrap();
+        // With several versions of `aes`, `aes-siv` says which one it uses.
+        let wipes: Vec<_> = packages()
+            .filter(|p| has(p, r#"name = "aes""#))
+            .filter(|p| {
+                let version = p.lines().find_map(|l| l.strip_prefix("version = "));
+                let named = format!("\"aes {}\",", version.unwrap().trim_matches('"'));
+                has(siv, r#""aes","#) || has(siv, &named)
+            })
+            .map(|p| has(p, r#""zeroize","#))
+            .collect();
+        assert_eq!(wipes, [true], "the `aes` of `aes-siv` has no `zeroize`");
+    }
+
     #[test]
     fn complete_documents_pass() {
         let dir = TempDir::new("complete");

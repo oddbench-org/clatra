@@ -614,7 +614,6 @@ mod tests {
     use crate::{
         entry::EntryKind,
         header::{FileHeader, SIGNATURE_LEN, merkle_root},
-        types::Suite,
     };
 
     const FILE: EntryMeta = EntryMeta::File {
@@ -625,7 +624,6 @@ mod tests {
     fn entry(file_id: u8, version: u64, place: u8) -> EntryFile {
         EntryFile {
             header: FileHeader {
-                suite: Suite::Aes256Gcm,
                 kind: EntryKind::File,
                 epoch: 0,
                 file_id: [file_id; 16],
@@ -633,9 +631,9 @@ mod tests {
                 enc_name_hash: [place; 32],
                 version,
                 plain_len: 0,
-                key_writes: 1,
-                meta_enc: vec![0; 44],
-                wrapped_file_key: vec![0; 60],
+                key_writes: 0,
+                meta_enc: vec![0; 56],
+                wrapped_file_key: vec![0; 72],
                 merkle_root: merkle_root(&[]),
                 signer: [0; 32],
             },

@@ -40,19 +40,6 @@
   },
   {
     "expected": {
-      "wrapped": "bca584ba0fc634a27799babeb413faea9afe957cb71edec3771d8fd1dce02006dbb122f173f4bfcf8ca55dd12718b0cdf581292c44dda0230dc4a587"
-    },
-    "inputs": {
-      "aad": "6173736f6369617465642064617461",
-      "kek": "4ad3b8b4f805c688b88d547ea443ff50b51a3f0a7b95fe4e939be05e4017ca13",
-      "key": "88fc19ecba919cf5f70f06ec85c7299a7835aa1e335d734b67106cfd95d323d2",
-      "randomness": "bca584ba0fc634a27799babe",
-      "suite": 1
-    },
-    "name": "wrap-suite1"
-  },
-  {
-    "expected": {
       "wrapped": "3258f6aae2392e23a951b3a7e47b6a68c2a80fac240b73355f9ef0c86006998d96d811fcdb9d9283257153f7e781a8452383d5f3aab1e9d88feea73fb80be8e9cd4f7c793ab5d6bf"
     },
     "inputs": {

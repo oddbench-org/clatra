@@ -3,14 +3,15 @@
 use std::{fs, path::Path};
 
 use clatra_core::{
-    Secret, Suite,
+    Secret,
     blocks::open_block,
     config::{Config, Trust, verify_successor},
     entry::{EntryFile, EntryKind, EntryMeta, open_entry, open_meta, padded_len},
     fingerprint::{fingerprint_bytes, fingerprint_link, fingerprint_words, parse_fingerprint},
     header::{VerifyingKey, leaf_hash, merkle_root, unwrap_file_key, verify_header},
-    keys::{derive_epoch_keys, unwrap_key},
+    keys::derive_epoch_keys,
     names::{decrypt_name, encrypt_name, shorten},
+    open,
     request::{Request, open_request},
     slots::{
         Identity, Slot, SlotPayload, fingerprint, open_keyfile_slot, open_password_slot,
@@ -40,10 +41,6 @@ fn secret<const N: usize>(v: &Value) -> Secret<N> {
     Secret::from_bytes(array(v))
 }
 
-fn suite(inputs: &Value) -> Suite {
-    Suite::from_id(inputs["suite"].as_u64().unwrap() as u16).unwrap()
-}
-
 fn text(v: &Value) -> String {
     String::from_utf8(hex(v)).unwrap()
 }
@@ -67,12 +64,7 @@ fn keys() {
     for v in vectors("keys") {
         let (i, e) = (&v["inputs"], &v["expected"]);
         if i.get("kek").is_some() {
-            let opened = unwrap_key(
-                &secret(&i["kek"]),
-                suite(i),
-                &hex(&i["aad"]),
-                &hex(&e["wrapped"]),
-            );
+            let opened = open(&secret(&i["kek"]), &hex(&i["aad"]), &hex(&e["wrapped"]));
             assert_eq!(opened, Ok(hex(&i["key"])), "{}", v["name"]);
         } else {
             let epoch = i["epoch"].as_u64().unwrap() as u32;
@@ -91,7 +83,7 @@ fn blocks() {
         let sealed = hex(&e["sealed"]);
         let index = i["index"].as_u64().unwrap();
         let key = secret(&i["file_key"]);
-        let opened = open_block(suite(i), &key, &array(&i["file_id"]), index, &sealed);
+        let opened = open_block(&key, &array(&i["file_id"]), index, &sealed);
         assert_eq!(opened, Ok(hex(&i["plaintext"])), "{}", v["name"]);
         assert_eq!(leaf_hash(&sealed), array(&e["leaf_hash"]));
     }
@@ -153,7 +145,7 @@ fn headers() {
         );
 
         let keys = derive_epoch_keys(&secret(&i["root"]), &vault_id, h.epoch);
-        let key = unwrap_file_key(&keys, h.suite, &h.file_id, &h.wrapped_file_key).unwrap();
+        let key = unwrap_file_key(&keys, &h.file_id, &h.wrapped_file_key).unwrap();
         assert_eq!(key.expose(), &array(&i["file_key"]));
         let m = &i["meta"];
         let mtime_ms = m["mtime_ms"].as_i64().unwrap();
@@ -172,7 +164,7 @@ fn headers() {
             },
         };
         assert_eq!(
-            open_meta(h.suite, &key, &h.file_id, h.kind, &h.meta_enc),
+            open_meta(&key, &h.file_id, h.kind, &h.meta_enc),
             Ok(expected)
         );
     }
@@ -180,11 +172,11 @@ fn headers() {
 
 /// Slots are only encoded inside a configuration: puts `slot` in place of the
 /// only slot, which is for a recipient.
-fn decode_slot(suite: Suite, slot: &[u8]) -> Slot {
+fn decode_slot(slot: &[u8]) -> Slot {
     let start = [0x81, 0x83, 0x04, 0x59, 0x04, 0x60];
-    let slot_len = 5 + 1120 + 2 + suite.nonce_len() + 32 + 16;
+    let slot_len = 5 + 1120 + 2 + 24 + 32 + 16;
     let configs = vectors("config");
-    let created = |v: &&Value| v["inputs"]["suite"] == suite.id();
+    let created = |v: &&Value| v["name"] == "create-suite2";
     let config = hex(&configs.iter().find(created).unwrap()["expected"]["config"]);
     let at = config.windows(6).position(|w| w == start).unwrap() + 1;
     let spliced = [&config[..at], slot, &config[at + slot_len..]].concat();
@@ -214,18 +206,17 @@ fn slots() {
             assert_eq!(kem.encode(), hex(&e["kem_public"]));
             continue;
         }
-        let suite = suite(i);
-        let slot = decode_slot(suite, &hex(&e["slot"]));
+        let slot = decode_slot(&hex(&e["slot"]));
         let root: [u8; 32] = array(&i["root"]);
         let keyfile = i.get("keyfile").map(hex);
         let payload = if let Some(password) = i.get("password_utf8") {
-            open_password_slot(suite, &text(password), keyfile.as_deref(), &slot)
+            open_password_slot(&text(password), keyfile.as_deref(), &slot)
         } else if let Some(key) = i.get("recovery_key") {
-            open_recovery_slot(suite, &secret(key), &slot)
+            open_recovery_slot(&secret(key), &slot)
         } else if let Some(keyfile) = keyfile {
-            open_keyfile_slot(suite, &keyfile, &slot)
+            open_keyfile_slot(&keyfile, &slot)
         } else {
-            open_recipient_slot(suite, &identity, &slot)
+            open_recipient_slot(&identity, &slot)
         };
         let payload = payload.unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(payload.root.expose(), &root, "{name}");

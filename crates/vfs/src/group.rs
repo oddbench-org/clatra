@@ -8,7 +8,7 @@ use clatra_core::{
 };
 use clatra_storage::{Place, disk::Disk};
 
-use crate::{Dir, Error, Storage};
+use crate::{Dir, Error, Storage, write::sealed_len};
 
 /// What a crash can undo at once, and how many headers are in memory, some
 /// 5 KB each. With 64 the flushes take less than a tenth of the time already.
@@ -92,11 +92,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             file_id,
         };
         let mode = file.write_mode(&target);
-        let sealed_len = self.sealed_len()?;
         let mut signed = None;
         let added = self
             .changes
-            .add_file(&mut group.stored, &place, sealed_len, |write| {
+            .add_file(&mut group.stored, &place, sealed_len(), |write| {
                 let sink = |index, block: &[u8]| Ok(write(index, block)?);
                 let prepared = file.commit(&target, mode, nothing, sink)?;
                 let header = prepared.entry().encode();

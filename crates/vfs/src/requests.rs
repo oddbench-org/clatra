@@ -370,7 +370,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 #[cfg(test)]
 mod tests {
     use clatra_core::{
-        Secret, Suite,
+        Secret,
         fingerprint::fingerprint_bytes,
         slots::{Argon2Params, seal_password_slot, seal_recovery_slot},
     };
@@ -412,11 +412,11 @@ mod tests {
             p: 1,
             salt: [1; 16],
         };
-        seal_password_slot(Suite::Aes256Gcm, password, None, params, me)
+        seal_password_slot(password, None, params, me)
     }
 
     fn recovery_slot(key: &Secret<32>, me: &SlotPayload) -> Slot {
-        seal_recovery_slot(Suite::Aes256Gcm, key, me)
+        seal_recovery_slot(key, me)
     }
 
     /// The first opening of somebody who was approved.
