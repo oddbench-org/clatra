@@ -60,25 +60,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.publish(&replace_slots(&self.config, &self.me, slots)?)
     }
 
-    /// Sets the ways in of somebody who has none but their keys, as after
-    /// [`Storage::choose_branch`] left the branch their password was set in.
-    /// `WrongKey` if this person has another way in by now, read after the
-    /// storage was brought up to date: a password set on another device
-    /// meanwhile is the one to use, and is not replaced. Nothing is stored
-    /// then.
-    pub fn set_first_ways(
-        &mut self,
-        slots: impl FnOnce(&SlotPayload) -> Result<Vec<Slot>, FormatError>,
-    ) -> Result<(), Error> {
-        self.settle()?;
-        let is_recipient = |slot: &Slot| matches!(slot, Slot::Recipient { .. });
-        if !self.own_slots().iter().all(is_recipient) {
-            return Err(Error::WrongKey);
-        }
-        let slots = slots(&self.me)?;
-        self.publish(&replace_slots(&self.config, &self.me, slots)?)
-    }
-
     /// Takes access away. What these members could read before they may have
     /// kept; what is written from now on they cannot read, except for names.
     ///
@@ -136,6 +117,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     ///
     /// It can be repeated if it was interrupted.
     pub fn sign_known_again(&mut self) -> Result<SignedAgain, Error> {
+        self.finish_changes()?;
         let mut result = SignedAgain::default();
         let mut open = vec![self.root()];
         while let Some(dir) = open.pop() {
@@ -198,13 +180,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.remember(&entry, &meta)
     }
 
-    /// Makes sure that the configuration here is the latest one and that there
-    /// is nothing to decide about it.
+    /// Makes sure that the configuration here is the latest one and that it
+    /// can be built on.
     pub(crate) fn settle(&mut self) -> Result<(), Error> {
         self.finish_changes()?;
         self.refresh()?;
-        if self.fork().is_some() || self.is_behind() {
+        if self.is_split() {
             return Err(Error::Unsettled);
+        }
+        if self.is_behind() {
+            return Err(Error::NewerConfig);
         }
         Ok(())
     }
@@ -522,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn access_is_not_changed_while_a_fork_waits() {
+    fn access_is_not_changed_after_two_changes_at_once() {
         let (world, bob, carol) = (World::new(), Person::new(), Person::new());
         let mut a = world.create();
         let mut b = bob.join(&world, &mut a);
@@ -532,7 +517,7 @@ mod tests {
         let name = ConfigName::new(next.seq, &next.hash());
         b.changes.store().put_config(&name, &next.encode()).unwrap();
         assert!(matches!(b.refresh(), Ok(())));
-        assert!(b.fork().is_some());
+        assert!(b.is_split());
         let stored = || a.changes.store().configs().unwrap().items.len();
         let before = stored();
         assert!(matches!(carol.add(&mut b), Err(Error::Unsettled)));
@@ -552,7 +537,7 @@ mod tests {
             .unwrap();
         let (next, _) = rotate(&a.config, &a.me, &[bob.id()]).unwrap();
         assert!(matches!(a.publish(&next), Err(Error::Unsettled)));
-        assert!(a.fork().is_some());
+        assert!(a.is_split());
     }
 
     #[test]
@@ -810,7 +795,7 @@ mod tests {
             .unwrap();
         let (next, _) = rotate(&a.config, &a.me, &[bob.id()]).unwrap();
         assert!(matches!(a.publish(&next), Err(Error::Unsettled)));
-        assert!(a.fork().is_some());
+        assert!(a.is_split());
         // He sees his revocation in the folder and makes this.
         put_file(&b, &root, "forged", b"!", 0);
         assert_eq!(a.list(&root).unwrap().items.len(), 1);

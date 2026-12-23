@@ -148,9 +148,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if let Ok((_, name, meta)) = open_entry(&self.config, &self.me.root, &dir_id, stem, bytes) {
             return Some((name, meta));
         }
-        let other = self.open_other(&dir, stem, bytes).map(|(found, _)| found);
-        let found = other.or_else(|_| self.open_former(&dir, stem, bytes).map(|(found, _)| found));
-        found.ok().map(|(_, name, meta, _)| (name, meta))
+        let found = self.open_former(&dir, stem, bytes);
+        found.ok().map(|((_, name, meta, _), _)| (name, meta))
     }
 }
 

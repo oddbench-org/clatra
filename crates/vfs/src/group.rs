@@ -165,6 +165,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// Saves what this device remembers unless that is held, see
     /// [`Storage::hold_saves`].
     pub fn store_group<T>(&mut self, group: Group<T>) -> Vec<NotStored<T>> {
+        // The other change may have arrived since the entries were added.
+        if self.is_split() {
+            let entries = group.members.into_iter().map(|(entry, ..)| entry);
+            return not_stored(entries.collect(), Error::Unsettled)
+                .into_iter()
+                .collect();
+        }
         let state = &mut self.state;
         let reserve = || Ok::<_, Error>(state.save()?);
         let results = match self.changes.store_group(group.stored, reserve) {

@@ -1,9 +1,6 @@
 //! Storage configuration: members, epochs and the signed version chain.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::RangeInclusive,
-};
+use std::ops::RangeInclusive;
 
 use ciborium::Value;
 use hkdf::hmac::{Hmac, KeyInit, Mac};
@@ -432,12 +429,7 @@ pub struct DeviceState {
     pub epoch: u32,
     pub seq: u64,
     pub config_hash: [u8; 32],
-    pub rejected: Rejected,
 }
-
-/// Branches a device has decided against, see [`crate::history`]: the hash of
-/// the first version, and of the versions known then that a human has to judge.
-pub type Rejected = BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>;
 
 impl DeviceState {
     pub fn of(cfg: &Config) -> DeviceState {
@@ -446,7 +438,6 @@ impl DeviceState {
             epoch: cfg.epoch,
             seq: cfg.seq,
             config_hash: cfg.hash(),
-            rejected: Rejected::new(),
         }
     }
 
@@ -457,15 +448,6 @@ impl DeviceState {
             self.epoch.into(),
             self.seq.into(),
             cbor::bytes(&self.config_hash),
-            Value::Array(
-                self.rejected
-                    .iter()
-                    .map(|(first, removed)| {
-                        let removed = removed.iter().map(|id| cbor::bytes(id)).collect();
-                        Value::Array(vec![cbor::bytes(first), Value::Array(removed)])
-                    })
-                    .collect(),
-            ),
         ])
     }
 
@@ -474,25 +456,12 @@ impl DeviceState {
         if f.int::<u8>()? != STATE_VERSION {
             return Err(FormatError::Malformed);
         }
-        let mut state = DeviceState {
+        let state = DeviceState {
             vault_id: f.array()?,
             epoch: f.int()?,
             seq: f.int()?,
             config_hash: f.array()?,
-            rejected: Rejected::new(),
         };
-        let mut list = f.nested()?;
-        while !list.is_empty() {
-            let mut item = list.nested()?;
-            let first = item.array()?;
-            let ids: Vec<[u8; 32]> = decode_list(item.nested()?, Fields::array)?;
-            item.finish()?;
-            let last = state.rejected.last_key_value();
-            if last.is_some_and(|(last, _)| *last >= first) || !ids.is_sorted_by(|a, b| a < b) {
-                return Err(FormatError::Malformed);
-            }
-            state.rejected.insert(first, ids.into_iter().collect());
-        }
         f.finish()?;
         Ok(state)
     }
@@ -523,10 +492,7 @@ fn accept(state: &DeviceState, next: &Config) -> Result<DeviceState, FormatError
     if next.prev_hash != Some(state.config_hash) {
         return Err(FormatError::Fork);
     }
-    Ok(DeviceState {
-        rejected: state.rejected.clone(),
-        ..DeviceState::of(next)
-    })
+    Ok(DeviceState::of(next))
 }
 
 /// Moves the device from the accepted configuration `current` to `next`.
@@ -1347,22 +1313,10 @@ mod tests {
     #[test]
     fn device_state_roundtrip() {
         let (_, cfg) = vault();
-        let mut state = DeviceState::of(&cfg);
-        let ids = |list: &[u8]| list.iter().map(|b| [*b; 32]).collect();
-        state.rejected.insert([3; 32], ids(&[7, 8]));
-        state.rejected.insert([4; 32], ids(&[]));
+        let state = DeviceState::of(&cfg);
         let bytes = state.encode();
         assert_eq!(DeviceState::decode(&bytes), Ok(state));
         assert!(DeviceState::decode(b"").is_err());
-        let replace = |from: u8, to: u8| {
-            let mut bytes = bytes.clone();
-            let at = bytes.windows(32).position(|w| w == [from; 32]).unwrap();
-            bytes[at..at + 32].fill(to);
-            DeviceState::decode(&bytes)
-        };
-        assert!(replace(3, 2).is_ok());
-        assert_eq!(replace(3, 5), Err(FormatError::Malformed));
-        assert_eq!(replace(7, 9), Err(FormatError::Malformed));
-        assert_eq!(replace(7, 8), Err(FormatError::Malformed));
+        assert!(DeviceState::decode(&bytes[..bytes.len() - 1]).is_err());
     }
 }

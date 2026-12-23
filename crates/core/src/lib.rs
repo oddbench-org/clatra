@@ -18,7 +18,6 @@ pub mod entry;
 pub mod file;
 pub mod fingerprint;
 pub mod header;
-pub mod history;
 pub mod keys;
 pub mod memory;
 pub mod names;
@@ -26,6 +25,7 @@ pub mod request;
 pub mod slots;
 mod tree;
 pub mod types;
+pub mod update;
 
 pub use aead::open;
 pub use types::{FormatError, Secret};

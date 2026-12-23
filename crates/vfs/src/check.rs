@@ -115,8 +115,6 @@ pub enum Kind {
     Invalid,
     /// An entry signed by a former member.
     FormerMember,
-    /// An entry written in a branch of the configuration that was left.
-    OtherBranch,
     /// An entry written with a configuration that has not arrived yet.
     NewerConfig,
     /// A directory whose folder is not here yet.
@@ -167,7 +165,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 32] = [
+    pub const ALL: [Kind; 31] = [
         Kind::Tmp,
         Kind::Foreign,
         Kind::ConflictCopy,
@@ -180,7 +178,6 @@ impl Kind {
         Kind::Ignored,
         Kind::Invalid,
         Kind::FormerMember,
-        Kind::OtherBranch,
         Kind::NewerConfig,
         Kind::NotHere,
         Kind::Unreadable,
@@ -217,7 +214,6 @@ impl Kind {
             Kind::Ignored => "ignored",
             Kind::Invalid => "invalid",
             Kind::FormerMember => "former-member",
-            Kind::OtherBranch => "other-branch",
             Kind::NewerConfig => "newer-config",
             Kind::NotHere => "not-here",
             Kind::Unreadable => "unreadable",
@@ -1384,7 +1380,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                      has to look at it, then sign it again or ignore it"
                         .into(),
                 ),
-                Why::OtherBranch => (Kind::OtherBranch, Error::OtherBranch.to_string()),
                 Why::Io(e) => (Kind::Unreadable, e.to_string()),
             };
             if matches!(problem.why, Why::Invalid(_))
@@ -1563,7 +1558,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let found = match self.find(dir, disk_name) {
             Ok(Some(found)) => found,
             Err(Error::FormerMember) => self.open_former(dir, disk_name, bytes).ok()?.0,
-            Err(Error::OtherBranch) => self.open_other(dir, disk_name, bytes).ok()?.0,
             _ => {
                 let root = &self.me.root;
                 let opened = open_entry(&self.config, root, dir.id(), disk_name, bytes);
@@ -1818,6 +1812,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// it, and does nothing else. `InvalidInput` if there is none, `Changed` if
     /// the finding is no longer as it was shown.
     pub fn repair(&mut self, finding: &Finding) -> Result<(), Error> {
+        if self.is_split() {
+            return Err(Error::Unsettled);
+        }
         let Some(RightName { path, hash }) = &finding.right_name else {
             return Err(invalid_input("nothing can be repaired here"));
         };

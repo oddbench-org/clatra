@@ -21,9 +21,8 @@ use zeroize::Zeroizing;
 
 use crate::{
     failure::Failure,
-    fork,
     names::escape,
-    place,
+    place, reencrypt,
     secret::{self, Consent, Source},
     session::{Open, report},
 };
@@ -172,23 +171,16 @@ pub fn status(storage: &mut Open, full: bool) -> Result<(), Failure> {
             false => println!("  {print}"),
         }
     }
-    if let Some(fork) = storage.fork() {
-        println!(
-            "fork     {} branches wait for a choice: clatra fork show",
-            fork.branches.len()
-        );
+    if storage.is_split() {
+        println!("access   {}", Error::Unsettled);
     }
     // The whole tree is read for the rest: nothing else knows what is old.
     if !full {
         return Ok(());
     }
     let old = storage.old_entries()?;
-    if let Some(past) = fork::past_text(&old) {
+    if let Some(past) = reencrypt::past_text(&old) {
         println!("old keys {past}");
-    }
-    let left = old.other_branch.len() + old.outsiders.len();
-    if left > 0 {
-        println!("left     {left} written in a branch that was left: clatra fork changes");
     }
     if old.unread > 0 {
         println!(
@@ -196,8 +188,8 @@ pub fn status(storage: &mut Open, full: bool) -> Result<(), Failure> {
             old.unread
         );
     }
-    if old.past.is_empty() && left == 0 && old.unread == 0 {
-        println!("old keys nothing is under keys of an earlier epoch or of a branch that was left");
+    if old.past.is_empty() && old.unread == 0 {
+        println!("old keys nothing is under keys of an earlier epoch");
     }
     Ok(())
 }
@@ -272,7 +264,6 @@ pub fn why_text(why: &Why) -> String {
              `sign-again --confirm` or `ignore`"
                 .into()
         }
-        Why::OtherBranch => "written in a branch of the configuration that was left".into(),
         Why::Io(e) => format!("cannot be read: {e}"),
         Why::Foreign => {
             "not under the name of an entry: a copy made by a sync client, or no file of the \

@@ -266,6 +266,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// Deletes a request: one that is refused, or one that was answered and
     /// is not needed any more. Nothing happens if it is gone.
     pub fn discard_request(&mut self, member_id: &[u8; 32]) -> Result<(), Error> {
+        self.finish_changes()?;
         let store = self.changes.store();
         Ok(store.remove_request(&stem_of(member_id))?)
     }

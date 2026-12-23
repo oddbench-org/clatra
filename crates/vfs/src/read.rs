@@ -116,9 +116,6 @@ pub enum Why {
     FormerMember {
         is_known: bool,
     },
-    /// Written by a current member in a branch of the configuration that this
-    /// device has left. See [`Storage::adopt`].
-    OtherBranch,
     Io(std::io::Error),
     /// Not a file of the format, for example a copy made by a sync client.
     Foreign,
@@ -254,14 +251,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     let is_known = self.state.has_published(&signer.removed_by)
                         && self.state.memory().is_current(file_id, &found.3);
                     (Some(found.1), Why::FormerMember { is_known })
-                }
-                Err(Error::OtherBranch) => {
-                    let store = self.changes.store();
-                    let bytes = store.read_entry(dir.id(), &disk_name);
-                    let found = bytes
-                        .ok()
-                        .and_then(|b| self.open_other(dir, &disk_name, &b).ok());
-                    (found.map(|(found, _)| found.1), Why::OtherBranch)
                 }
                 Err(Error::Format(e)) => (None, Why::Invalid(e)),
                 Err(Error::Io(e)) => (None, Why::Io(e)),
@@ -473,16 +462,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             bytes => bytes?,
         };
         let opened = open_entry(&self.config, &self.me.root, dir.id(), disk_name, &bytes);
-        let other = || self.open_other(dir, disk_name, &bytes);
         let (entry, name, meta) = match opened {
-            Err(FormatError::AuthFailed | FormatError::EpochRollback) if other().is_ok() => {
-                let (found, _) = other()?;
-                // An old one is an alarm or a trace, wherever it was written.
-                return match self.state.memory().check(&found.0, &found.2) {
-                    Err(Alarm::Leftover | Alarm::Rollback | Alarm::Conflict) => Ok(Some(found)),
-                    Ok(()) | Err(Alarm::Reused) => Err(Error::OtherBranch),
-                };
-            }
             Err(FormatError::EpochRollback) => {
                 return Err(self.judge_epoch(dir, disk_name, &bytes)?);
             }
@@ -501,42 +481,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             check_directory(dir_id, &dir.ids)?;
         }
         Ok(Some((entry, name, meta, Sha256::digest(bytes).into())))
-    }
-
-    /// An entry written in a branch that was left, with the index of the
-    /// version in [`Storage::branches`] that opens it. Only if a current member
-    /// signed it: nobody else may write here.
-    pub(crate) fn open_other(
-        &self,
-        dir: &Dir,
-        disk_name: &str,
-        bytes: &[u8],
-    ) -> Result<(Found, usize), FormatError> {
-        let signer = EntryFile::decode(bytes)?.header.signer;
-        if self.config.members.iter().all(|m| m.id() != signer) {
-            return Err(FormatError::NotAMember);
-        }
-        self.open_in_branch(dir, disk_name, bytes)
-    }
-
-    /// As [`Storage::open_other`], whoever signed it.
-    pub(crate) fn open_in_branch(
-        &self,
-        dir: &Dir,
-        disk_name: &str,
-        bytes: &[u8],
-    ) -> Result<(Found, usize), FormatError> {
-        for (index, (config, me)) in self.branches.iter().enumerate() {
-            let Ok((entry, name, meta)) = open_entry(config, &me.root, dir.id(), disk_name, bytes)
-            else {
-                continue;
-            };
-            if let EntryMeta::Directory { dir_id, .. } = &meta {
-                check_directory(dir_id, &dir.ids)?;
-            }
-            return Ok(((entry, name, meta, Sha256::digest(bytes).into()), index));
-        }
-        Err(FormatError::AuthFailed)
     }
 
     /// An entry signed by a former member, with the key it was signed with.

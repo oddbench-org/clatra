@@ -16,7 +16,7 @@ use clatra_core::{
     types::FormatError,
 };
 use clatra_storage::{Outcome, Store, disk::RealDisk};
-use clatra_vfs::{Key, Notice, Offer, Storage, USUAL_ATTEMPTS, state::State};
+use clatra_vfs::{Error, Key, Notice, Offer, Storage, USUAL_ATTEMPTS, state::State};
 use data_encoding::HEXLOWER;
 
 use crate::{
@@ -28,25 +28,7 @@ use crate::{
 };
 
 pub type Open = Storage<RealDisk, RealDisk>;
-pub type OpenAfterLeft = clatra_vfs::AfterLeft<RealDisk, RealDisk>;
 
-/// What [`Opening::storage_by_secret_or_left`] gives.
-pub enum Opened {
-    Usual(Open),
-    /// With a password that is void here: only new ways in can be set.
-    AfterLeft(OpenAfterLeft),
-}
-
-impl Opened {
-    fn usual(self) -> Open {
-        match self {
-            Opened::Usual(storage) => storage,
-            Opened::AfterLeft(_) => unreachable!("only where it was asked for"),
-        }
-    }
-}
-
-/// How to open a storage.
 #[derive(Args)]
 pub struct Opening {
     /// The folder of the storage.
@@ -104,30 +86,17 @@ impl Opening {
 
     /// With a remembered identity if there is one, see [`keys`].
     pub fn storage(&self, state: &Path, keys: &dyn KeyStore) -> Result<Open, Failure> {
-        self.open(state, Some(keys), false).map(Opened::usual)
+        self.open(state, Some(keys))
     }
 
     /// For what changes who has access: always with the password or the
     /// recovery key. Otherwise whoever sits down at a device that remembers
     /// could set a password of their own, or put out the other members.
     pub fn storage_by_secret(&self, state: &Path) -> Result<Open, Failure> {
-        self.open(state, None, false).map(Opened::usual)
+        self.open(state, None)
     }
 
-    /// As [`Opening::storage_by_secret`], and for somebody whom
-    /// `fork choose` left with nothing but their keys, with the password of
-    /// the branch that was left: see [`Storage::open_after_left`]. Only for
-    /// the command that then sets a password.
-    pub fn storage_by_secret_or_left(&self, state: &Path) -> Result<Opened, Failure> {
-        self.open(state, None, true)
-    }
-
-    fn open(
-        &self,
-        state: &Path,
-        keys: Option<&dyn KeyStore>,
-        after_left: bool,
-    ) -> Result<Opened, Failure> {
+    fn open(&self, state: &Path, keys: Option<&dyn KeyStore>) -> Result<Open, Failure> {
         place::prepare(state, &self.storage)?;
         let signer = self.signer.as_deref().map(parse_signer).transpose()?;
         let mut ids = storage_ids(&self.storage)?;
@@ -185,7 +154,7 @@ impl Opening {
             place::bind(state, &self.storage, id)?;
             clear_reset_mark(state, id)?;
             report(&mut storage);
-            return Ok(Opened::Usual(storage));
+            return Ok(storage);
         }
         let password;
         let recovery;
@@ -225,18 +194,8 @@ impl Opening {
                     clear_reset_mark(state, id)?;
                     opened
                 }
-                // Read once: a password on a descriptor is gone after that.
-                Err(clatra_vfs::Error::WrongKey) if after_left => {
-                    let (disk, local) = (RealDisk::new(&self.storage), RealDisk::new(state));
-                    let opened = Storage::open_after_left(disk, local, id, &key);
-                    let mut opened = opened.map_err(|e| self.wrong_key(state, id, e))?;
-                    place::bind(state, &self.storage, id)?;
-                    let notices = opened.take_notices();
-                    report_notices(opened.config(), notices);
-                    return Ok(Opened::AfterLeft(opened));
-                }
                 opened => {
-                    let opened = opened.map_err(|e| self.wrong_key(state, id, e))?;
+                    let opened = opened?;
                     // Left by a run that was interrupted after the state was
                     // made: the consent was for that one loss.
                     clear_reset_mark(state, id)?;
@@ -256,24 +215,7 @@ impl Opening {
         };
         place::bind(state, &self.storage, &storage.config().vault_id)?;
         report(&mut storage);
-        Ok(Opened::Usual(storage))
-    }
-
-    /// A refused password or key, with how to go on if this device may be
-    /// where a `fork choose` was stopped before the new password was stored.
-    /// Whether the password was the one of the branch that was left is not
-    /// said: that would be an answer to somebody who guesses.
-    fn wrong_key(&self, state: &Path, id: &[u8; 16], error: clatra_vfs::Error) -> Failure {
-        let is_wrong = matches!(error, clatra_vfs::Error::WrongKey);
-        let (disk, local) = (RealDisk::new(&self.storage), RealDisk::new(state));
-        let is_waiting = is_wrong && Storage::is_somebody_waiting(disk, local, id);
-        Failure::from(error).with_if(
-            is_waiting,
-            "If a `clatra fork choose` on this device was stopped before your new password \
-             was stored: run `clatra fork choose` again, with the password you had in the \
-             branch that was left, and set the new one. No branch has to be named. A \
-             recovery key does not do for this, only the password",
-        )
+        Ok(storage)
     }
 
     /// `None` if nothing is remembered, or if it does not open the storage
@@ -572,20 +514,12 @@ pub fn storage_ids(path: &Path) -> Result<BTreeSet<[u8; 16]>, Failure> {
 }
 
 /// Tells the human what happened since the last time and what waits.
-pub fn report_notices(config: &Config, notices: Vec<Notice>) {
-    for notice in notices {
-        eprintln!("{}", describe(config, &notice));
-    }
-}
-
 pub fn report(storage: &mut Open) {
-    let notices = storage.take_notices();
-    report_notices(storage.config(), notices);
-    if storage.fork().is_some() {
-        eprintln!(
-            "warning: two members changed the access at the same time; a human has to choose \
-             which change to keep: see `clatra fork show`"
-        );
+    for notice in storage.take_notices() {
+        eprintln!("{}", describe(storage.config(), &notice));
+    }
+    if storage.is_split() {
+        eprintln!("warning: {}", Error::Unsettled);
     }
     if storage.is_behind() {
         eprintln!("warning: a newer configuration of the storage cannot be used yet");
