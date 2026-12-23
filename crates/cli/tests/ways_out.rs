@@ -794,6 +794,11 @@ fn access_changed_on_two_devices_at_once_leaves_the_storage_readable() {
         let read = files.into_iter().map(|f| (fs::read(&f).unwrap(), f));
         read.collect::<Vec<_>>()
     };
+    let tree = place.path("tree");
+    fs::create_dir_all(tree.join("inner")).unwrap();
+    fs::write(tree.join("one"), b"1").unwrap();
+    fs::write(tree.join("inner").join("two"), b"2").unwrap();
+    let tree = tree.to_str().unwrap();
     let before = stored();
     let told = Error::Unsettled.to_string();
     let from = place.path("content");
@@ -817,6 +822,142 @@ fn access_changed_on_two_devices_at_once_leaves_the_storage_readable() {
             assert_eq!(code, 1, "{who} {args:?}: {why}");
             assert!(why.contains(&told), "{who} {args:?}: {why}");
         }
+        let (code, why) = refused(place.run(who, &["import", tree]));
+        assert_eq!(code, 1, "{who}: {why}");
+        assert!(!why.lines().any(|line| line.starts_with("! ")), "{why}");
+        assert_eq!(why.matches(&told).count(), 2, "{why}");
     }
     assert!(stored() == before);
+}
+
+/// What a device in front of two versions must not say: nothing it waits for
+/// will change them.
+fn assert_not_late(said: &str) {
+    for wrong in [
+        "not here yet",
+        "syncing is over",
+        "has not arrived",
+        "only be late",
+    ] {
+        assert!(!said.contains(wrong), "{wrong}: {said}");
+    }
+}
+
+/// Carol is removed and signs a version of her own from a copy of the folder
+/// she had before. A device that has the removal leaves it alone and names it;
+/// a new one cannot tell the two apart until that file is taken away.
+#[test]
+fn version_planted_by_a_removed_member_is_told_and_can_be_taken_away() {
+    let place = Place::new();
+    let carol = place.add("carol");
+    place.put("alice", "plan", b"the plan");
+    ok(place.run("carol", &["ls"]));
+    copy_dir(&place.path("storage"), &place.path("kept by carol"));
+    let known = place.versions("storage");
+    ok(place.run(
+        "alice",
+        &["members", "revoke", &fingerprint_link(&carol), "--yes"],
+    ));
+    let removal = place.versions("storage");
+    let removal: Vec<_> = removal.difference(&known).collect();
+    let [removal] = removal[..] else {
+        panic!("{removal:?}")
+    };
+    place.put("alice", "after", b"not for Carol");
+
+    place.secret("carol new password", "another one of carol");
+    let new = place.path("carol new password");
+    let change = ["password", "--new-password-file", new.to_str().unwrap()];
+    ok(place.run_in("kept by carol", "carol", "carol", &change));
+    let planted = place.versions("kept by carol");
+    let planted: Vec<_> = planted.difference(&known).collect();
+    let [planted] = planted[..] else {
+        panic!("{planted:?}")
+    };
+    let from = place.path("kept by carol").join("config").join(planted);
+    fs::copy(from, place.path("storage").join("config").join(planted)).unwrap();
+
+    // A new device of Alice.
+    let run = |args: &[&str]| place.run_in("storage", "alice new", "alice", args);
+    let stored = || {
+        let files = files_in(&place.path("storage"));
+        let read = files.into_iter().map(|f| (fs::read(&f).unwrap(), f));
+        read.collect::<Vec<_>>()
+    };
+    let before = stored();
+    let told = Error::Unsettled.to_string();
+    let status = run(&["status"]);
+    let warned = text(&status.stderr);
+    assert!(warned.contains("clatra status"), "{warned}");
+    assert!(warned.contains("somebody who was removed"), "{warned}");
+    let status = ok(status);
+    let line = |name: &str| {
+        let mut lines = status.lines();
+        let found = lines.find(|line| line.contains(&format!("config/{name}")));
+        found.unwrap_or_else(|| panic!("no line for {name}: {status}"))
+    };
+    let (alice, carol) = (
+        fingerprint_groups(&place.alice()),
+        fingerprint_groups(&carol),
+    );
+    let honest = line(removal);
+    assert!(honest.contains(&format!("signed by {alice}")), "{status}");
+    assert!(honest.contains(&format!("removes {carol}")), "{status}");
+    let hers = line(planted);
+    assert!(hers.contains(&format!("signed by {carol}")), "{status}");
+    assert!(hers.contains("adds nobody, removes nobody"), "{status}");
+
+    let cat = run(&["cat", "plan"]);
+    assert_eq!(ok(cat), "the plan");
+    let (code, why) = refused(run(&["cat", "after"]));
+    assert_eq!(code, 1, "{why}");
+    assert!(why.contains(&told), "{why}");
+    assert_not_late(&why);
+    let listed = run(&["ls"]);
+    assert_not_late(&text(&listed.stderr));
+    assert!(
+        text(&listed.stderr).contains("! "),
+        "{}",
+        text(&listed.stderr)
+    );
+    let checked = run(&["check"]);
+    let checked = format!("{}{}", text(&checked.stdout), text(&checked.stderr));
+    assert_not_late(&checked);
+    assert!(checked.contains("clatra status"), "{checked}");
+    let content = place.path("content");
+    let (_, why) = refused(run(&["put", "new", content.to_str().unwrap()]));
+    assert!(why.contains(&told), "{why}");
+    assert!(stored() == before);
+
+    // The device that has the removal is not stopped, and names the file.
+    let out = place.run("alice", &["check"]);
+    let noted = ok(out);
+    assert!(noted.contains(&format!("config/{planted}")), "{noted}");
+    assert!(!ok(place.run("alice", &["status"])).contains(&told));
+
+    fs::remove_file(place.path("storage").join("config").join(planted)).unwrap();
+    assert_eq!(ok(run(&["cat", "after"])), "not for Carol");
+    assert_eq!(ok(run(&["cat", "plan"])), "the plan");
+    assert!(!ok(run(&["status"])).contains(&told));
+    ok(run(&["put", "new", content.to_str().unwrap()]));
+    ok(run(&["check"]));
+}
+
+#[test]
+fn damaged_version_is_not_said_to_be_missing() {
+    let place = Place::new();
+    let bob = fingerprint_link(&place.add("bob"));
+    ok(place.run("bob", &["ls"]));
+    place.secret("bob new password", "another one of bob");
+    let new = place.path("bob new password");
+    let change = ["password", "--new-password-file", new.to_str().unwrap()];
+    let mut versions = place.unsynced(|| {
+        ok(place.run("bob", &change));
+    });
+    // The last bytes of the file are not a part of its name.
+    *versions[0].1.last_mut().unwrap() ^= 1;
+    place.sync(versions);
+    let (_, why) = refused(place.run("alice", &["members", "revoke", &bob, "--yes"]));
+    assert!(why.contains("damaged or forged"), "{why}");
+    assert_not_late(&why);
 }

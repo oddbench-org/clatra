@@ -10,12 +10,13 @@ use std::{
 use clap::Args;
 use clatra_core::{
     entry::EntryMeta,
+    fingerprint::{FINGERPRINT_LEN, fingerprint_groups},
     slots::{Argon2Params, fingerprint, seal_password_slot, seal_recovery_slot},
     types::Secret,
 };
 use clatra_storage::disk::RealDisk;
 pub use clatra_vfs::UNFINISHED;
-use clatra_vfs::{Dir, Error, Item, Problem, Storage, Why};
+use clatra_vfs::{Competing, Dir, Error, Item, Problem, Storage, Why};
 use data_encoding::HEXLOWER;
 use zeroize::Zeroizing;
 
@@ -173,6 +174,9 @@ pub fn status(storage: &mut Open, full: bool) -> Result<(), Failure> {
     }
     if storage.is_split() {
         println!("access   {}", Error::Unsettled);
+        for version in storage.competing()? {
+            println!("{}", competing_line(&version));
+        }
     }
     // The whole tree is read for the rest: nothing else knows what is old.
     if !full {
@@ -192,6 +196,30 @@ pub fn status(storage: &mut Open, full: bool) -> Result<(), Failure> {
         println!("old keys nothing is under keys of an earlier epoch");
     }
     Ok(())
+}
+
+/// Indented below the one it follows.
+fn competing_line(version: &Competing) -> String {
+    let members = |prints: &[[u8; FINGERPRINT_LEN]]| {
+        let prints: Vec<_> = prints.iter().map(fingerprint_groups).collect();
+        match prints.is_empty() {
+            true => "nobody".into(),
+            false => prints.join(" and "),
+        }
+    };
+    let in_use = match version.is_in_use {
+        true => " (in use on this device)",
+        false => "",
+    };
+    format!(
+        "  {:indent$}{}  signed by {}; adds {}, removes {}{in_use}",
+        "",
+        version.path,
+        fingerprint_groups(&version.signer),
+        members(&version.added),
+        members(&version.removed),
+        indent = 2 * version.depth,
+    )
 }
 
 pub fn ls(storage: &mut Open, path: &str, null: bool) -> Result<(), Failure> {
@@ -256,6 +284,10 @@ pub fn why_text(why: &Why) -> String {
         ),
         Why::Invalid(e) => format!("damaged, forged or not by a member ({e:?})"),
         Why::NewerConfig => "written with a configuration that has not arrived yet".into(),
+        Why::Unsettled => {
+            "written under a version of the access that is not used here; see `clatra status`"
+                .into()
+        }
         Why::FormerMember { is_known: true } => {
             "signed by a former member before the revocation; sign it again".into()
         }

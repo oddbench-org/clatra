@@ -41,13 +41,19 @@ pub enum Error {
     /// The entry was written with a newer configuration, which has not arrived
     /// yet. Its signature is valid.
     NewerConfig,
+    /// A newer version of the configuration is here and is damaged or forged,
+    /// see [`crate::Notice::BadConfig`]. Who has access is not changed then.
+    BadConfig {
+        seq: u64,
+    },
     /// Signed by a former member. It can be from before the revocation or a
     /// forgery made since; a current member has to sign it again.
     FormerMember,
     /// Access was changed on two devices at the same time, see
-    /// [`crate::Storage::is_split`]: nothing is written. Also if somebody
-    /// has changed it at the same moment as this device; then both changes
-    /// are in the storage.
+    /// [`crate::Storage::is_split`]: nothing is written, and an entry written
+    /// under a version that this device does not use is not read. Also if
+    /// somebody has changed it at the same moment as this device; then both
+    /// changes are in the storage.
     Unsettled,
     /// Members were added or removed since the configuration was looked at, see
     /// [`crate::Notice::Members`]. Decide again with the new list.
@@ -106,6 +112,13 @@ impl fmt::Display for Error {
             Error::TooMuchMemory { needed_kib } => {
                 let mib = needed_kib / 1024;
                 return write!(f, "wrong password, or it needs {mib} MiB of memory");
+            }
+            Error::BadConfig { seq } => {
+                return write!(
+                    f,
+                    "version {seq} of the configuration is damaged or forged, so who has access \
+                     is not changed"
+                );
             }
             Error::TooLarge { needed } => {
                 return write!(f, "the change needs {needed} bytes of free space");

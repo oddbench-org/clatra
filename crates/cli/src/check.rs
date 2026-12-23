@@ -36,7 +36,8 @@ pub fn check(storage: &mut Open, json: bool, data: bool) -> Result<(), Failure> 
         }
     }
     out.flush()?;
-    verdict(report.findings.iter(), report.is_complete)
+    let is_split = storage.is_split();
+    verdict(report.findings.iter(), report.is_complete, is_split)
 }
 
 /// `agreed` is what `--yes` was given, which is not taken any more.
@@ -81,7 +82,8 @@ pub fn repair(storage: &mut Open, agreed: &[String]) -> Result<(), Failure> {
     for finding in &report.findings {
         println!("left      {}", line(finding));
     }
-    verdict(report.findings.iter(), report.is_complete)
+    let is_split = storage.is_split();
+    verdict(report.findings.iter(), report.is_complete, is_split)
 }
 
 /// Has this device tell something as ignored from now on, by the ids that
@@ -152,6 +154,7 @@ const MOST_ROUNDS: usize = 5;
 fn verdict<'a>(
     findings: impl Iterator<Item = &'a Finding>,
     is_complete: bool,
+    is_split: bool,
 ) -> Result<(), Failure> {
     let found: Vec<_> = findings.filter(|f| !f.is_note).collect();
     let alarms = found.iter().filter(|f| f.kind == Kind::Alarm).count();
@@ -162,7 +165,15 @@ fn verdict<'a>(
     if !is_complete {
         eprintln!(
             "warning: not everything could be read, so what looks unused or unreachable may \
-             only be late, and more may be wrong than is shown. Check again when syncing is over."
+             {}",
+            match is_split {
+                // Waiting brings nothing then.
+                true => "be in use under another version of the access: see `clatra status`.",
+                false => {
+                    "only be late, and more may be wrong than is shown. Check again when syncing \
+                     is over."
+                }
+            }
         );
     }
     if alarms > 0 {

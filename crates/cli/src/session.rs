@@ -29,6 +29,7 @@ use crate::{
 
 pub type Open = Storage<RealDisk, RealDisk>;
 
+/// How to open a storage.
 #[derive(Args)]
 pub struct Opening {
     /// The folder of the storage.
@@ -519,7 +520,11 @@ pub fn report(storage: &mut Open) {
         eprintln!("{}", describe(storage.config(), &notice));
     }
     if storage.is_split() {
-        eprintln!("warning: {}", Error::Unsettled);
+        eprintln!(
+            "warning: {} `clatra status` shows the versions. One of them can also be from \
+             somebody who was removed and still has access to the folder.",
+            Error::Unsettled
+        );
     }
     if storage.is_behind() {
         eprintln!("warning: a newer configuration of the storage cannot be used yet");

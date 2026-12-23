@@ -129,7 +129,6 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
             assert!(is_unsettled(a.reencrypt(&root, item, u64::MAX)));
         }
         assert!(is_unsettled(a.sign_again(&root, by_carol)));
-        assert!(is_unsettled(a.sign_known_again()));
         assert!(is_unsettled(a.repair(&misnamed)));
         let mut more = Group::default();
         assert!(is_unsettled(a.add_file(&mut more, &root, "y", b"", 1, ())));
@@ -248,6 +247,15 @@ fn removed_member_cannot_unsettle_who_has_the_removal() {
     }
     write(&mut a, &root, "f", b"goes on");
     assert_eq!(read(&mut b, &root, "f"), b"goes on");
+    // Her version is named, and is no finding.
+    let report = a.check(false).unwrap();
+    let named: Vec<_> = report.findings.iter().filter(|f| f.is_note).collect();
+    let planted = layout::ConfigName::new(by_carol.seq, &by_carol.hash()).path();
+    assert!(
+        matches!(named[..], [f] if f.kind == Kind::FormerConfig && f.disk_path == planted),
+        "{report:#?}"
+    );
+    assert!(a.competing().unwrap().is_empty());
 }
 
 /// The limit of that: a device that has not got the removal cannot tell
@@ -324,9 +332,7 @@ fn interrupted_change_waits_until_the_two_are_sorted_out() {
     drop(s);
 
     let name = layout::ConfigName::new(other.seq, &other.hash());
-    s = world.open();
-    s.changes.store().remove_config(&name).unwrap();
-    drop(s);
+    world.disk.remove_file(&name.path()).unwrap();
     let mut s = world.open();
     let notices = s.take_notices();
     assert!(

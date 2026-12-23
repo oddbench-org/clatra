@@ -53,7 +53,7 @@ The password is asked every time, at the terminal, or read with `--password-file
 | Command | What it does |
 | --- | --- |
 | `create` | Makes a new storage with a password and, unless you decline, a recovery key |
-| `status [--full]` | Shows the id of the storage, its version, its members, and whether access was changed on two devices at once. With `--full` it reads every directory and counts what is under old keys |
+| `status [--full]` | Shows the id of the storage, its version, its members, and whether access was changed on two devices at once, with the versions then. With `--full` it reads every directory and counts what is under old keys |
 | `ls`, `cat`, `put`, `mkdir`, `rm`, `mv` | Work on single files and directories |
 | `import`, `export` | Copy a directory tree in or out. After an interrupted `import`, run it again: it replaces what is there already |
 | `check` | Looks for what is damaged, missing or left behind |
@@ -83,7 +83,9 @@ Inviting somebody goes through the folder itself, and takes two messages outside
 
 Somebody whose access was taken away, or who has lost both the password and the recovery key, asks the same way from their own device with `clatra join request --again`: they get new keys, and the device keeps what it knows about the storage. Revoke the old fingerprint if the keys were lost.
 
-If who has access, or how one opens the storage, is changed on two devices before they have synced, for example two members each remove somebody, this version of the program cannot sort that out. `clatra status` says so, and so does every command that opens the storage. Reading goes on as before; nothing in the storage can be changed.
+If who has access, or how one opens the storage, is changed on two devices before they have synced, for example two members each remove somebody, this version of the program cannot sort that out. Nothing in the storage can be changed then. A device still reads what was written under the version it has; what was written under the other one it cannot read, or shows as damaged, though other devices may still read it. `clatra status` lists the versions: the file of each, who signed it, and whom it adds or removes, each indented below the one it follows.
+
+Somebody who was removed and still has access to the folder can bring this about too, by signing a new version after an old one. To get out of it, back up the folder first. Then take away the version that the removed person has signed beside their removal, with what is indented below it. Never take away the version that removes them, or one that it is indented below. A device that had accepted a version you took away does not open the storage any more.
 
 When one file is changed on two devices before they have synced, both versions carry the same number and only one is in the folder under the right name. Many sync clients put the other one beside it under a name of their own, its header and its content each for itself: `check` calls these `conflict-copy` and says what each of them is. Every device that saw the other one refuses that file, and only that file: `ls`, `check` and `export` go on and name it. `clatra alarm show PATH` says who signed what is there and what this device saw; `clatra alarm accept PATH --id ID` takes it, always with the password, and only the version whose id `alarm show` printed. Anything but that plain conflict is a possible rollback, for example a version older than the one this device saw, which can also be the lost update of a device that saved twice: at a terminal you confirm it by typing, a script adds `--rollback` to `--yes`. The same refusal is how an old version that somebody put back shows up, and `alarm show` tells these cases apart: read it before accepting. If you do not want that version, `clatra ignore ID` has this device leave it alone, and `check` calls it `ignored`. It is still not used, and nothing is deleted. That the version this device knows is not there is told by itself from then on (`header-missing`), and can be ignored in the same way. Any other version there is an alarm as before, and so is this one once the version this device knows, or a newer one, has been back in its place. Until then the name stays taken: to use it for something else, accept what is there and then remove it. `clatra ignore --undo ID` takes your decision back.
 
@@ -97,7 +99,7 @@ No program can tell for certain what is only left over from what a sync client i
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | Nothing to do. There can be notes: a file this device knew that is gone (`missing`), usually because another device has deleted it, though one that somebody keeps from you looks the same; what is left over or still arriving, a request that waits, what you have chosen to ignore |
+| 0 | Nothing to do. There can be notes: a file this device knew that is gone (`missing`), usually because another device has deleted it, though one that somebody keeps from you looks the same; what is left over or still arriving, a request that waits, what you have chosen to ignore, a version of the access signed by somebody who was removed since (`former-config`) |
 | 1 | Something to look at, such as a file without its content or a conflict copy, or not everything could be read. Also any other error |
 | 4 | Alarm: something contradicts what this device has seen |
 

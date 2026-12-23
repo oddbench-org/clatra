@@ -17,6 +17,9 @@ pub struct Update {
     pub versions: Vec<Config>,
     /// What is after the last of them.
     pub end: End,
+    /// Second successors of versions before the current one that are not
+    /// counted, see [`find_update`].
+    pub ignored: Vec<Config>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -66,12 +69,15 @@ pub fn find_update(current: &Config, available: &[Config]) -> Update {
 
     // The earliest version on the way here with a second successor.
     let (mut split, mut removed, mut child) = (None, BTreeSet::new(), current);
+    let mut ignored = Vec::new();
     while let Some(parent) = child.prev_hash.and_then(|h| by_hash.get(&h).copied()) {
         removed.extend(removed_between(parent, child));
         let own = child.hash();
-        let mut others = successors(parent).into_iter();
-        if others.any(|c| c.hash() != own && !removed.contains(&c.signer)) {
-            split = Some(parent);
+        for other in successors(parent).into_iter().filter(|c| c.hash() != own) {
+            match removed.contains(&other.signer) {
+                true => ignored.push(other.clone()),
+                false => split = Some(parent),
+            }
         }
         child = parent;
     }
@@ -79,6 +85,7 @@ pub fn find_update(current: &Config, available: &[Config]) -> Update {
         return Update {
             versions: Vec::new(),
             end: End::Split(all_after(parent)),
+            ignored,
         };
     }
 
@@ -104,7 +111,11 @@ pub fn find_update(current: &Config, available: &[Config]) -> Update {
             _ => break End::Split(all_after(last)),
         }
     };
-    Update { versions, end }
+    Update {
+        versions,
+        end,
+        ignored,
+    }
 }
 
 fn removed_between(parent: &Config, child: &Config) -> Vec<Hash> {
@@ -167,6 +178,7 @@ mod tests {
         Update {
             versions: versions.iter().map(|c| (*c).clone()).collect(),
             end: End::UpToDate,
+            ignored: Vec::new(),
         }
     }
 
@@ -307,7 +319,10 @@ mod tests {
         let (rogue, _) = rotate(&files[2], &mallory.0, &[owner.id()]).unwrap();
         let rogue2 = touch(&files[2], &mallory);
         let all = with(&files, &[&removed, &rogue, &rogue2]);
-        assert_eq!(find_update(&removed, &all), up_to_date(&[]));
+        let update = find_update(&removed, &all);
+        assert_eq!((update.versions, update.end), (Vec::new(), End::UpToDate));
+        let ignored: BTreeSet<_> = update.ignored.iter().map(Config::hash).collect();
+        assert_eq!(ignored, hashes(&[&rogue, &rogue2]));
         // Those who do not have the removal cannot tell which one counts.
         let (versions, found) = split(find_update(&files[2], &all));
         assert!(versions.is_empty());
@@ -330,6 +345,8 @@ mod tests {
         });
         let on_top = touch(&rogue, &bob_there);
         let all = with(&files, &[&removed, &rogue, &on_top]);
-        assert_eq!(find_update(&removed, &all), up_to_date(&[]));
+        let update = find_update(&removed, &all);
+        assert_eq!((update.versions, update.end), (Vec::new(), End::UpToDate));
+        assert_eq!(update.ignored, [rogue]);
     }
 }

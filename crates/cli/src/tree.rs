@@ -56,6 +56,10 @@ pub struct Export {
 }
 
 pub fn import(storage: &mut Open, args: &Import) -> Result<(), Failure> {
+    // Once, not for each thing there is to copy.
+    if storage.is_split() {
+        return Err(Error::Unsettled.into());
+    }
     let dir = storage.find_dir(&args.to)?;
     // Saved once at the end, before anything is reported as done.
     storage.hold_saves();

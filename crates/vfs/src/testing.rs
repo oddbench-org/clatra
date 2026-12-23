@@ -11,10 +11,10 @@ use clatra_core::{
     slots::{Identity, seal_recipient_slot},
     types::Secret,
 };
-use clatra_storage::testing::TestDisk;
+use clatra_storage::{disk::Disk, testing::TestDisk};
 use sha2::{Digest, Sha256};
 
-use crate::{Dir, Error, Key, Storage};
+use crate::{Dir, Error, Key, Problem, Storage, Why};
 
 pub type Test<'a> = Storage<&'a TestDisk, &'a TestDisk>;
 
@@ -85,6 +85,49 @@ impl World {
     pub fn try_open(&self) -> Result<Test<'_>, Error> {
         let key = self.identity();
         Storage::open(&self.disk, &self.local, &self.id(), &Key::Identity(&key))
+    }
+}
+
+/// What [`Storage::sign_known_again`] has done.
+#[derive(Debug, Default)]
+pub struct SignedAgain {
+    pub count: u64,
+    /// Entries of former members that this device has not seen before the
+    /// revocation.
+    pub left: Vec<(Dir, Problem)>,
+}
+
+impl<D: Disk, L: Disk> Storage<D, L> {
+    /// Signs what this device knew before a revocation again, in all
+    /// directories, as the program does afterwards.
+    pub fn sign_known_again(&mut self) -> Result<SignedAgain, Error> {
+        self.finish_changes()?;
+        let mut result = SignedAgain::default();
+        let mut open = vec![self.root()];
+        while let Some(dir) = open.pop() {
+            let mut listing = self.list(&dir)?;
+            let known = |p: &Problem| matches!(p.why, Why::FormerMember { is_known: true });
+            let (signed, others): (Vec<_>, Vec<_>) = listing.problems.into_iter().partition(known);
+            for problem in &signed {
+                self.sign_again(&dir, problem)?;
+                result.count += 1;
+            }
+            if !signed.is_empty() {
+                listing = self.list(&dir)?;
+                listing.problems.clear();
+            }
+            let is_former = |p: &Problem| matches!(p.why, Why::FormerMember { .. });
+            let left = others.into_iter().filter(is_former);
+            result.left.extend(left.map(|p| (dir.clone(), p)));
+            for item in &listing.items {
+                match self.enter(&dir, item) {
+                    Ok(inner) => open.push(inner),
+                    Err(Error::NotADirectory) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(result)
     }
 }
 

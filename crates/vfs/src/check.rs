@@ -15,6 +15,7 @@ use clatra_core::{
     header::verify_header,
     names::shorten,
     request::open_request,
+    update::find_update,
 };
 use clatra_storage::{
     BlockFile, MAX_CONFIG_LEN, MAX_ENTRY_LEN, MAX_REQUEST_LEN, Outcome,
@@ -115,8 +116,12 @@ pub enum Kind {
     Invalid,
     /// An entry signed by a former member.
     FormerMember,
-    /// An entry written with a configuration that has not arrived yet.
+    /// An entry written with a configuration that has not arrived yet, or
+    /// that is not used here, see [`Storage::is_split`].
     NewerConfig,
+    /// A version of the configuration beside those in use, signed by somebody
+    /// who was removed since. It is not counted.
+    FormerConfig,
     /// A directory whose folder is not here yet.
     NotHere,
     /// Something the disk did not give.
@@ -165,7 +170,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 31] = [
+    pub const ALL: [Kind; 32] = [
         Kind::Tmp,
         Kind::Foreign,
         Kind::ConflictCopy,
@@ -179,6 +184,7 @@ impl Kind {
         Kind::Invalid,
         Kind::FormerMember,
         Kind::NewerConfig,
+        Kind::FormerConfig,
         Kind::NotHere,
         Kind::Unreadable,
         Kind::Unfinished,
@@ -215,6 +221,7 @@ impl Kind {
             Kind::Invalid => "invalid",
             Kind::FormerMember => "former-member",
             Kind::NewerConfig => "newer-config",
+            Kind::FormerConfig => "former-config",
             Kind::NotHere => "not-here",
             Kind::Unreadable => "unreadable",
             Kind::Unfinished => "unfinished",
@@ -258,6 +265,7 @@ impl Kind {
             Kind::Unreadable,
             Kind::Unfinished,
             // What a human may want to know.
+            Kind::FormerConfig,
             Kind::Missing,
             Kind::Ignored,
             Kind::Kept,
@@ -575,15 +583,34 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             // Blocks and headers can be halfway between two versions.
             scan.blind += 1;
             let journal = format!("{}/journal", State::<L>::dir(&self.config.vault_id));
-            let detail = "changes of this device were interrupted and are not finished yet. To \
-                          look does not finish them, the next opening for anything else does; \
-                          that is best done when syncing is over";
+            let detail = match self.is_split() {
+                true => {
+                    "changes of this device were interrupted and are not finished. They wait \
+                     while access is changed on two devices, see `clatra status`"
+                }
+                false => {
+                    "changes of this device were interrupted and are not finished yet. To look \
+                     does not finish them, the next opening for anything else does; that is best \
+                     done when syncing is over"
+                }
+            };
             scan.add(Kind::Unfinished, None, journal, detail.into());
         }
         let top = self.changes.store().top()?;
         self.others(&mut scan, top);
         let configs = self.changes.store().configs()?;
         self.others(&mut scan, configs.other);
+        // With none under its name there is nothing beside them either.
+        let available = match crate::access::configs(self.changes.store()) {
+            Err(Error::NoStorage) => Vec::new(),
+            found => found?,
+        };
+        for ignored in find_update(&self.config, &available).ignored {
+            let path = ConfigName::new(ignored.seq, &ignored.hash()).path();
+            let detail = "a version of the configuration signed by somebody who was removed \
+                          since; it is not counted";
+            scan.add(Kind::FormerConfig, None, path, detail.into());
+        }
         let requests = self.changes.store().requests()?;
         self.others(&mut scan, requests.other);
         for stem in requests.items {
@@ -1370,6 +1397,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     format!("damaged, forged or not by a member ({e:?})"),
                 ),
                 Why::NewerConfig => (Kind::NewerConfig, Error::NewerConfig.to_string()),
+                Why::Unsettled => (
+                    Kind::NewerConfig,
+                    "written under a version of the configuration that is not used here, see \
+                     `clatra status`"
+                        .into(),
+                ),
                 Why::FormerMember { is_known: true } => (
                     Kind::FormerMember,
                     "signed by a former member before the revocation; sign it again".into(),
@@ -1389,7 +1422,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 continue;
             }
             let is_signed = !matches!(problem.why, Why::Invalid(_) | Why::Io(_));
-            if matches!(problem.why, Why::NewerConfig) {
+            if matches!(problem.why, Why::NewerConfig | Why::Unsettled) {
                 scan.blind += 1;
             }
             let ignorable = self.ignorable(dir, &problem);

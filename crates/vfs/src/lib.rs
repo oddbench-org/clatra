@@ -19,11 +19,10 @@ mod testing;
 mod unsettled;
 mod write;
 
-pub use access::{Key, Notice, Offer, Storage, USUAL_ATTEMPTS};
+pub use access::{Competing, Key, Notice, Offer, Storage, USUAL_ATTEMPTS};
 pub use check::{Finding, Fix, Kind, Report, UNFINISHED};
 pub use error::Error;
 pub use group::{Group, MOST_GROUPED, NotStored};
-pub use members::SignedAgain;
 pub use read::{Content, Dir, Item, Listing, Problem, Refused, Why};
 pub use reencrypt::OldEntries;
 pub use requests::{

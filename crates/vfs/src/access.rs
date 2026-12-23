@@ -1,6 +1,10 @@
 //! Creating and opening a storage, and following its configuration.
 
-use std::{collections::BTreeMap, io::ErrorKind};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::ErrorKind,
+    iter,
+};
 
 use clatra_core::{
     config::{Config, DeviceState, Member, Trust, advance, create_vault},
@@ -92,6 +96,22 @@ enum Behind {
     },
     /// See [`Storage::is_split`].
     Split,
+}
+
+/// One of the versions of the configuration where access was changed on two
+/// devices, see [`Storage::competing`].
+pub struct Competing {
+    /// Its file, as a path in the folder of the storage.
+    pub path: String,
+    /// How many of the others it follows.
+    pub depth: usize,
+    /// The fingerprint of the member who signed it.
+    pub signer: [u8; FINGERPRINT_LEN],
+    /// The fingerprints of the members it adds and removes.
+    pub added: Vec<[u8; FINGERPRINT_LEN]>,
+    pub removed: Vec<[u8; FINGERPRINT_LEN]>,
+    /// This device has accepted it.
+    pub is_in_use: bool,
 }
 
 /// A storage that this device does not know yet.
@@ -338,11 +358,69 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         )
     }
 
+    /// The number of the newer version that cannot be used, if that is why
+    /// this device [is behind](Storage::is_behind).
+    pub(crate) fn bad_version(&self) -> Option<u64> {
+        match self.behind {
+            Some(Behind::BadConfig { seq }) => Some(seq),
+            _ => None,
+        }
+    }
+
     /// Access was changed on two devices at the same time: two versions of
     /// the configuration follow the same one. The storage is read as before,
     /// and nothing that writes to it goes through, see [`Error::Unsettled`].
     pub fn is_split(&self) -> bool {
         self.behind == Some(Behind::Split)
+    }
+
+    /// While [`Storage::is_split`], the versions after the one where the two
+    /// part: each is followed by those made from it. Empty otherwise.
+    pub fn competing(&self) -> Result<Vec<Competing>, Error> {
+        let available = configs(self.changes.store())?;
+        let End::Split(after) = find_update(&self.config, &available).end else {
+            return Ok(Vec::new());
+        };
+        let all = available.iter().chain([&self.config]);
+        let by_hash: BTreeMap<_, _> = all.map(|c| (c.hash(), c)).collect();
+        let before = |c: &Config| c.prev_hash.and_then(|h| by_hash.get(&h).copied());
+        let in_use = iter::successors(Some(&self.config), |c| before(c));
+        let in_use: BTreeSet<_> = in_use.map(Config::hash).collect();
+        let listed: BTreeSet<_> = after.iter().map(Config::hash).collect();
+        // By the listed version they follow, the one in use last.
+        let mut next: BTreeMap<Option<[u8; 32]>, Vec<&Config>> = BTreeMap::new();
+        for version in &after {
+            let parent = version.prev_hash.filter(|h| listed.contains(h));
+            next.entry(parent).or_default().push(version);
+        }
+        for versions in next.values_mut() {
+            versions.sort_by_cached_key(|c| (in_use.contains(&c.hash()), c.hash()));
+        }
+
+        let print = |m: &Member| fingerprint_bytes(&m.kem_public, &m.verifying_key);
+        let only_in = |a: &Config, b: &Config| -> Vec<_> {
+            let is_new = |m: &&Member| b.members.iter().all(|o| o.id() != m.id());
+            a.members.iter().filter(is_new).map(print).collect()
+        };
+        let first = next.remove(&None).unwrap_or_default();
+        let mut todo: Vec<_> = first.into_iter().map(|c| (c, 0)).collect();
+        let mut found = Vec::new();
+        while let Some((version, depth)) = todo.pop() {
+            let hash = version.hash();
+            let follow = next.remove(&Some(hash)).unwrap_or_default();
+            todo.extend(follow.into_iter().map(|c| (c, depth + 1)));
+            let previous = before(version).ok_or(Error::ConfigMissing)?;
+            let signer = previous.members.iter().find(|m| m.id() == version.signer);
+            found.push(Competing {
+                path: ConfigName::new(version.seq, &hash).path(),
+                depth,
+                signer: print(signer.ok_or(FormatError::NotAMember)?),
+                added: only_in(version, previous),
+                removed: only_in(previous, version),
+                is_in_use: in_use.contains(&hash),
+            });
+        }
+        Ok(found)
     }
 
     fn recover(&mut self, finishing: bool) -> Result<(), Error> {
@@ -959,10 +1037,8 @@ mod tests {
         publish(&world.disk, &next);
         s.refresh().unwrap();
         drop(s);
-        let store = Store::new(&world.disk);
-        store
-            .remove_config(&ConfigName::new(1, &next.hash()))
-            .unwrap();
+        let name = ConfigName::new(1, &next.hash());
+        world.disk.remove_file(&name.path()).unwrap();
         assert!(matches!(world.try_open().err(), Some(Error::ConfigMissing)));
     }
 

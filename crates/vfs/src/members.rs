@@ -13,17 +13,7 @@ use clatra_core::{
 };
 use clatra_storage::{MAX_CONFIG_LEN, Place, disk::Disk, layout::ConfigName};
 
-use crate::{Dir, Error, Notice, Problem, Storage, Why, read::Found};
-
-/// What [`Storage::sign_known_again`] has done.
-#[derive(Debug, Default)]
-pub struct SignedAgain {
-    pub count: u64,
-    /// Entries of former members that this device has not seen before the
-    /// revocation, for [`Storage::sign_again`]. What is inside such a directory
-    /// is not listed.
-    pub left: Vec<(Dir, Problem)>,
-}
+use crate::{Dir, Error, Notice, Problem, Storage, read::Found};
 
 impl<D: Disk, L: Disk> Storage<D, L> {
     /// Gives somebody access to everything, also to the past. Before that
@@ -63,8 +53,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// Takes access away. What these members could read before they may have
     /// kept; what is written from now on they cannot read, except for names.
     ///
-    /// Afterwards their entries do not open until they are signed again: call
-    /// [`Storage::sign_known_again`].
+    /// Afterwards their entries do not open until they are signed again, see
+    /// [`Storage::sign_again`].
     ///
     /// `MembersChanged` if the list of members is no longer the one of
     /// [`Storage::config`]: whoever is to be revoked may have added somebody
@@ -111,41 +101,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.revoke(&[old])
     }
 
-    /// Signs the entries of former members again that this device knew before
-    /// the revocation, in all directories. Let one person do this: entries
-    /// signed by two of them at the same time are a conflict.
-    ///
-    /// It can be repeated if it was interrupted.
-    pub fn sign_known_again(&mut self) -> Result<SignedAgain, Error> {
-        self.finish_changes()?;
-        let mut result = SignedAgain::default();
-        let mut open = vec![self.root()];
-        while let Some(dir) = open.pop() {
-            let mut listing = self.list(&dir)?;
-            let known = |p: &Problem| matches!(p.why, Why::FormerMember { is_known: true });
-            let (signed, others): (Vec<_>, Vec<_>) = listing.problems.into_iter().partition(known);
-            for problem in &signed {
-                self.sign_again(&dir, problem)?;
-                result.count += 1;
-            }
-            if !signed.is_empty() {
-                listing = self.list(&dir)?;
-                listing.problems.clear();
-            }
-            let is_former = |p: &Problem| matches!(p.why, Why::FormerMember { .. });
-            let left = others.into_iter().filter(is_former);
-            result.left.extend(left.map(|p| (dir.clone(), p)));
-            for item in &listing.items {
-                match self.enter(&dir, item) {
-                    Ok(inner) => open.push(inner),
-                    Err(Error::NotADirectory) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        Ok(result)
-    }
-
     /// Signs an entry of a former member again, see [`Why::FormerMember`]. If
     /// it was not known, only after a human has looked at it: a former member
     /// can still make entries that look as if they were from before.
@@ -187,6 +142,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.refresh()?;
         if self.is_split() {
             return Err(Error::Unsettled);
+        }
+        if let Some(seq) = self.bad_version() {
+            return Err(Error::BadConfig { seq });
         }
         if self.is_behind() {
             return Err(Error::NewerConfig);
@@ -256,7 +214,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        Key, Notice,
+        Key, Notice, Why,
         testing::{Person, Test, World, put_file},
     };
 
@@ -800,7 +758,7 @@ mod tests {
         put_file(&b, &root, "forged", b"!", 0);
         assert_eq!(a.list(&root).unwrap().items.len(), 1);
         // His version is taken away again.
-        a.changes.store().remove_config(&name).unwrap();
+        world.disk.remove_file(&name.path()).unwrap();
         a.refresh().unwrap();
         assert_eq!((a.config().epoch, a.config().members.len()), (1, 1));
         assert_eq!(is_known(&mut a, &root), [false]);

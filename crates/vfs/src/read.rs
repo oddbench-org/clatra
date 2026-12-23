@@ -110,6 +110,9 @@ pub enum Why {
     Invalid(FormatError),
     /// See [`Error::NewerConfig`].
     NewerConfig,
+    /// Written under a version of the configuration that this device does not
+    /// use, while there are two, see [`Storage::is_split`].
+    Unsettled,
     /// See [`Error::FormerMember`]. `is_known` if the access was taken away on
     /// this device and it had accepted exactly this entry before. Otherwise a
     /// human has to look at it: see [`Storage::sign_again`].
@@ -237,6 +240,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 // Deleted meanwhile.
                 Ok(None) => continue,
                 Err(Error::NewerConfig) => (None, Why::NewerConfig),
+                Err(Error::Unsettled) => (None, Why::Unsettled),
                 Err(Error::FormerMember) => {
                     let store = self.changes.store();
                     // It was there a moment ago.
@@ -515,7 +519,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let signer = self.config.members.iter().find(|m| m.id() == h.signer);
         let key = &signer.ok_or(FormatError::NotAMember)?.verifying_key;
         verify_header(h, &self.config.vault_id, &entry.signature, key)?;
-        Ok(Error::NewerConfig)
+        // While there are two versions, waiting brings nothing.
+        match self.is_split() {
+            true => Ok(Error::Unsettled),
+            false => Ok(Error::NewerConfig),
+        }
     }
 
     /// Reads an entry without remembering it.

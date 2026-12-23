@@ -61,6 +61,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     Why::Alarm(_)
                     | Why::FormerMember { .. }
                     | Why::NewerConfig
+                    | Why::Unsettled
                     | Why::Io(_)
                     | Why::NotHere => found.unread += 1,
                     Why::Invalid(_) | Why::Foreign => {}
