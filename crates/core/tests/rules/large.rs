@@ -262,9 +262,22 @@ fn crowded(changes: usize, people: usize, headers: usize) -> (Large, Files) {
     (large, files(headers, 0..people, changes))
 }
 
+/// An Admin adds a great many people and leaves as many small changes, each
+/// with a wrapping for somebody else.
+fn crowd_and_small_changes(changes: usize, people: usize, headers: usize) -> (Large, Files) {
+    let mut large = Large::storage(20);
+    let crowd = (20..people).map(|who| about(who, Editor, []));
+    large.add(1, crowd.collect(), [change(0)]);
+    for number in 2..changes {
+        large.everybody = [somebody(number % people)].into_iter().collect();
+        large.add(1, Vec::new(), [change(0), change(number - 1)]);
+    }
+    (large, files(headers, 0..20, changes))
+}
+
 type History = fn(usize, usize, usize) -> (Large, Files);
 
-const HISTORIES: [(&str, History); 11] = [
+const HISTORIES: [(&str, History); 12] = [
     ("ordinary", ordinary),
     ("scattered", scattered),
     ("about everybody", about_everybody),
@@ -276,15 +289,40 @@ const HISTORIES: [(&str, History); 11] = [
     ("left by an Admin", left_by_an_admin),
     ("invented", invented),
     ("crowded", crowded),
+    ("crowd and small changes", crowd_and_small_changes),
 ];
 
 #[test]
 fn histories_are_as_the_text_says() {
     for (name, history) in HISTORIES {
         println!("{name}");
-        let (large, files) = history(40, 13, 60);
+        let (large, files) = history(40, 25, 60);
         let open: BTreeSet<Id> = (0..40).filter(|at| at % 9 > 0).map(change).collect();
         compare(&large.changes, &files, &open);
+    }
+}
+
+/// Members are worked through in blocks, and small sets have only one.
+#[test]
+fn one_of_many_members_who_lacks_a_root_is_found() {
+    for lacking in [None, Some(0), Some(511), Some(512), Some(1023), Some(1099)] {
+        let mut large = Large::storage(1100);
+        let everybody = large.everybody.clone();
+        let maker = somebody(1);
+        large.everybody = [maker].into_iter().collect();
+        large.add(1, Vec::new(), [change(0)]);
+        // Hands on the root that only its maker has.
+        let without = lacking.map(|at| everybody[at]);
+        assert_ne!(without, Some(maker));
+        let others = everybody.iter().filter(|who| Some(**who) != without);
+        large.everybody = others.copied().collect();
+        large.add(1, Vec::new(), [change(0), change(1)]);
+
+        let files = files(6, 0..6, 3);
+        let view = view(&large.changes, &files).unwrap();
+        assert_eq!(view.needs_new_root(|_| true), lacking.is_some());
+        let all = large.all().into_iter().collect();
+        compare(&large.changes, &files, &all);
     }
 }
 
@@ -320,7 +358,7 @@ fn thousand_changes_take_a_few_milliseconds() {
 #[test]
 #[ignore = "measures time, for release code only"]
 fn hostile_sets_end() {
-    let sizes: [(&str, History, usize, usize); 9] = [
+    let sizes: [(&str, History, usize, usize); 10] = [
         ("ordinary", ordinary, 5000, 256),
         ("scattered", scattered, 5000, 256),
         ("raised and lowered", raised_and_lowered, 5000, 256),
@@ -345,6 +383,12 @@ fn hostile_sets_end() {
             256,
         ),
         ("crowded", crowded, 1000, 400),
+        (
+            "crowd and small changes",
+            crowd_and_small_changes,
+            100_000,
+            200_000,
+        ),
     ];
     for (name, history, changes, people) in sizes {
         let (large, files) = history(changes, people, 100_000);

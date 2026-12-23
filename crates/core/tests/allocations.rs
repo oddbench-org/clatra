@@ -241,9 +241,26 @@ fn refusing_costs_little_memory() {
     let facts: Vec<Facts> = facts.collect();
     let before = NOW.load(Relaxed);
     PEAK.store(before, Relaxed);
-    let view = View::new(&STORAGE, facts, []).unwrap();
+    let view = View::new(&STORAGE, facts.iter().copied(), []).unwrap();
     assert_eq!(view.kept().count(), 2);
     let cost = (PEAK.load(Relaxed) - before) / count;
     println!("{cost} bytes for each change of a former Admin");
+    assert!(cost < 1024);
+    drop(view);
+
+    // In office they can add as many people. Bits for each of these with each
+    // change would take 5 KB for either.
+    let crowd: Vec<About> = (0..count).map(|n| about(id(n), Role::Editor)).collect();
+    let facts = facts.into_iter().enumerate().map(|(n, facts)| Facts {
+        people: if n == 1 { &crowd[1..] } else { facts.people },
+        ..facts
+    });
+    let before = NOW.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let view = View::new(&STORAGE, facts, []).unwrap();
+    assert_eq!(view.kept().count(), count);
+    assert_eq!(view.members().count(), count + 1);
+    let cost = (PEAK.load(Relaxed) - before) / count;
+    println!("{cost} bytes for each change and member");
     assert!(cost < 1024);
 }

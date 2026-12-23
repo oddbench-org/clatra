@@ -782,36 +782,55 @@ impl Links {
     }
 
     fn holders(&self, here: &[Facts], counts: &[bool], members: &[Id]) -> Holders {
-        let mut with_it = Vec::with_capacity(here.len());
-        let mut others = Vec::with_capacity(here.len());
-        for change in here {
-            let mut some = Bits::below(members.len());
-            let to = places(members, change.to);
-            for member in &to {
-                some.insert(*member as usize);
-            }
-            let maker = members.binary_search(&change.signer);
-            if let Ok(maker) = maker {
-                some.insert(maker);
-            }
-            with_it.push(some);
-            others.push(to.len() < change.to.len() || maker.is_err());
-        }
         // The newest first: then it is known who has a root before it hands on
         // others.
-        for change in self.order.iter().rev().filter(|change| counts[**change]) {
-            let others_get_it = others[*change] && !self.knew_more[*change];
-            for older in self.hands_on[*change].iter().map(|older| *older as usize) {
-                // No change hands itself on, except in a set made by hand.
-                if let Ok([from, to]) = with_it.get_disjoint_mut([*change, older]) {
-                    to.add(from);
-                }
-                others[older] |= others_get_it;
+        let newest_first = || self.order.iter().rev().filter(|change| counts[**change]);
+        let mut others = Vec::with_capacity(here.len());
+        let mut to_members = Vec::with_capacity(here.len());
+        for change in here {
+            let mut to = places(members, change.to);
+            let maker = members.binary_search(&change.signer);
+            others.push(to.len() < change.to.len() || maker.is_err());
+            to.extend(maker.ok().map(|maker| maker as u32));
+            to.sort_unstable();
+            to_members.push(to);
+        }
+        for change in newest_first().filter(|change| !self.knew_more[**change]) {
+            for older in &self.hands_on[*change] {
+                others[*older as usize] |= others[*change];
             }
         }
-        let all_members = with_it.iter().map(|some| some.len() == members.len());
+
+        // So many members at a time: an Admin can add a hundred thousand and
+        // leave as many changes, and bits for all pairs of them would take more
+        // than a gigabyte.
+        const BLOCK: usize = 512;
+        let mut all_members = vec![true; here.len()];
+        let mut left: Vec<&[u32]> = to_members.iter().map(|to| &to[..]).collect();
+        for first in (0..members.len()).step_by(BLOCK) {
+            let mut with_it = vec![[0u64; BLOCK / 64]; here.len()];
+            for (with_it, left) in with_it.iter_mut().zip(&mut left) {
+                let end = left.partition_point(|member| (*member as usize) < first + BLOCK);
+                for member in left.split_off(..end).expect("not behind the end") {
+                    let bit = *member as usize - first;
+                    with_it[bit / 64] |= 1 << (bit % 64);
+                }
+            }
+            for change in newest_first() {
+                let some = with_it[*change];
+                for older in &self.hands_on[*change] {
+                    let words = with_it[*older as usize].iter_mut();
+                    words.zip(some).for_each(|(word, some)| *word |= some);
+                }
+            }
+            let count = BLOCK.min(members.len() - first);
+            for (all, with_it) in all_members.iter_mut().zip(with_it) {
+                let some: u32 = with_it.iter().map(|word| word.count_ones()).sum();
+                *all &= some as usize == count;
+            }
+        }
         Holders {
-            all_members: all_members.collect(),
+            all_members,
             others,
         }
     }
