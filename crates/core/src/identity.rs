@@ -15,6 +15,7 @@ use crate::{
 const LABEL_ROOT: &str = "clatra/v1/slot-root";
 const LABEL_MEMBER: &str = "clatra/v1/member";
 
+pub(crate) const KEM_PUBLIC_LEN: usize = x_wing::ENCAPSULATION_KEY_SIZE;
 pub(crate) const KEM_CT_LEN: usize = x_wing::CIPHERTEXT_SIZE;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

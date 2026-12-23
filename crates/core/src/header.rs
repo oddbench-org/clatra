@@ -106,9 +106,13 @@ impl SigningKey {
 
     /// Both algorithms sign `label || message`; signing is deterministic.
     pub(crate) fn sign(&self, label: &str, message: &[u8]) -> Vec<u8> {
-        let message = [label.as_bytes(), message].concat();
-        let ml = ml_dsa::Signer::sign(&self.ml_dsa, &message).encode();
-        let ed = self.ed25519.sign(&message).to_bytes();
+        self.sign_labelled(&[label.as_bytes(), message].concat())
+    }
+
+    /// `message` begins with the label. So a long one is not copied for it.
+    pub(crate) fn sign_labelled(&self, message: &[u8]) -> Vec<u8> {
+        let ml = ml_dsa::Signer::sign(&self.ml_dsa, message).encode();
+        let ed = self.ed25519.sign(message).to_bytes();
         [&ml[..], &ed].concat()
     }
 }
@@ -153,18 +157,22 @@ impl VerifyingKey {
         message: &[u8],
         sig: &[u8],
     ) -> Result<(), FormatError> {
+        self.verify_labelled(&[label.as_bytes(), message].concat(), sig)
+    }
+
+    /// See [`SigningKey::sign_labelled`].
+    pub(crate) fn verify_labelled(&self, message: &[u8], sig: &[u8]) -> Result<(), FormatError> {
         if sig.len() != SIGNATURE_LEN {
             return Err(FormatError::BadSignature);
         }
-        let message = [label.as_bytes(), message].concat();
         let (ml, ed) = sig.split_at(ML_DSA_SIGNATURE_LEN);
         let ml = ml_dsa::Signature::try_from(ml).map_err(|_| FormatError::BadSignature)?;
         let ed = ed25519_dalek::Signature::from_bytes(ed.try_into().expect("length checked"));
         self.ml_dsa
-            .verify(&message, &ml)
+            .verify(message, &ml)
             .map_err(|_| FormatError::BadSignature)?;
         self.ed25519
-            .verify_strict(&message, &ed)
+            .verify_strict(message, &ed)
             .map_err(|_| FormatError::BadSignature)
     }
 }

@@ -1,8 +1,8 @@
 //! Keys derived from a root, and keys wrapped under others. What entries need
 //! of a root is in [`crate::access::RootKeys`].
 
-use hkdf::Hkdf;
-use sha2::Sha512;
+use hkdf::{Hkdf, hmac::digest::CtOutput};
+use sha2::{Sha256, Sha512};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -12,6 +12,8 @@ use crate::{
 
 const LABEL_NAME_KEY: &str = "clatra/v1/entry-name";
 const LABEL_ROOT_CHECK: &str = "clatra/v1/root-check";
+/// Also what the older roots are bound to, see [`crate::people`].
+pub(crate) const LABEL_OLDER_ROOTS: &str = "clatra/v1/older-roots";
 const LABEL_CONFIG_MAC: &str = "clatra/v1/config-mac";
 const LABEL_EPOCH_CHAIN: &str = "clatra/v1/epoch-chain";
 
@@ -24,6 +26,17 @@ pub fn name_key_of(root: &Secret<32>, storage_id: &[u8; 16]) -> Secret<64> {
 /// Public: shows whoever has a root that it is the right one.
 pub fn check_of(root: &Secret<32>, storage_id: &[u8; 16]) -> [u8; 32] {
     *hkdf_sha512(storage_id, root.expose(), LABEL_ROOT_CHECK, &[]).expose()
+}
+
+/// Whether `check` belongs to this root.
+pub(crate) fn fits(root: &Secret<32>, storage_id: &[u8; 16], check: &[u8; 32]) -> bool {
+    let own = CtOutput::<Sha256>::new(check_of(root, storage_id).into());
+    own == CtOutput::new((*check).into())
+}
+
+/// Encrypts the older roots that a change passes on.
+pub(crate) fn older_roots_key(root: &Secret<32>, storage_id: &[u8; 16]) -> Secret<32> {
+    hkdf_sha512(storage_id, root.expose(), LABEL_OLDER_ROOTS, &[])
 }
 
 /// Until the switch: what only the present configuration derives from a root.

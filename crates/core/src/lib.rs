@@ -23,6 +23,7 @@ pub mod identity;
 pub mod keys;
 pub mod memory;
 pub mod names;
+pub mod people;
 pub mod request;
 pub mod slots;
 mod tree;

@@ -42,7 +42,40 @@ impl<const N: usize> Secret<N> {
 /// If the system generator is unavailable: continuing without randomness
 /// would be unsafe.
 pub(crate) fn fill_random(buf: &mut [u8]) {
+    #[cfg(test)]
+    if fixed::fill(buf) {
+        return;
+    }
     getrandom::fill(buf).expect("system random number generator is unavailable");
+}
+
+/// Given bytes in place of random ones, to make what the test vectors show.
+/// Only for tests inside this crate: nobody else can choose a nonce.
+#[cfg(test)]
+pub(crate) mod fixed {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LEFT: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `make`, which has to use up all of `bytes`.
+    pub(crate) fn with<T>(bytes: &[u8], make: impl FnOnce() -> T) -> T {
+        LEFT.set(Some(bytes.to_vec()));
+        let made = make();
+        assert_eq!(LEFT.take(), Some(Vec::new()), "not all of it was used");
+        made
+    }
+
+    pub(super) fn fill(buf: &mut [u8]) -> bool {
+        LEFT.with_borrow_mut(|left| {
+            let Some(left) = left else { return false };
+            assert!(buf.len() <= left.len(), "more is used than there is");
+            buf.copy_from_slice(&left[..buf.len()]);
+            left.drain(..buf.len());
+            true
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
