@@ -5,23 +5,16 @@ use clatra_format_ref as reference;
 
 /// Writes a storage with one entry using one crate and returns plain bytes.
 ///
-/// The crates differ in how they take the keys of a root and its name:
-/// `$root_keys` makes them from the root and the id of the storage, `$field`
-/// are those of a header that only one of them has.
+/// The crates differ in how they take the keys of a root and its name, the
+/// `$change`: `$root_keys` makes them from the root and the id of the storage.
 macro_rules! write_storage {
-    (
-        $lib:ident,
-        $root_keys:expr,
-        $shorten:expr,
-        { $($field:ident: $value:expr),* }
-        $(, $padding:expr)?
-    ) => {{
+    ($lib:ident, $root_keys:expr, $change:expr $(, $padding:expr)?) => {{
         use $lib::{
             Secret,
             config::{Member, create_vault, rotate},
             entry::{EntryFile, EntryKind, EntryMeta, seal_meta},
             header::{FileHeader, leaf_hash, merkle_root, sign_header, wrap_file_key},
-            names::encrypt_name,
+            names::{encrypt_name, shorten},
             slots::{Identity, SlotPayload, seal_recovery_slot},
         };
         let recovery = Secret::random();
@@ -46,7 +39,7 @@ macro_rules! write_storage {
         let leaves = vec![leaf_hash(&block)];
         let header = FileHeader {
             kind: EntryKind::File,
-            $($field: $value,)*
+            root: $change,
             file_id,
             parent_dir_id: dir,
             enc_name_hash: {
@@ -68,7 +61,7 @@ macro_rules! write_storage {
             merkle_root: merkle_root(&leaves),
             signer: me.identity.id(),
         };
-        let disk_name = $shorten(&enc).unwrap();
+        let disk_name = shorten(&enc).unwrap();
         let entry = EntryFile {
             signature: sign_header(&header, &dir, &me.identity.signing),
             header,
@@ -139,8 +132,8 @@ fn core_root_keys(root: &core::Secret<32>, storage_id: &[u8; 16]) -> core::acces
 fn reference_root_keys(
     root: &reference::Secret<32>,
     vault_id: &[u8; 16],
-) -> reference::keys::EpochKeys {
-    reference::keys::derive_epoch_keys(root, vault_id, 1)
+) -> reference::keys::RootKeys {
+    reference::keys::RootKeys::of(root, vault_id)
 }
 
 #[test]
@@ -152,8 +145,7 @@ fn reference_reads_core() {
         write_storage!(
             core,
             core_root_keys,
-            core::names::shorten,
-            { root: core::access::change_of_epoch(1) },
+            core::access::change_of_epoch(1),
             false
         )
     );
@@ -173,8 +165,7 @@ fn core_reads_reference() {
         write_storage!(
             reference,
             reference_root_keys,
-            |enc: &str| reference::names::shorten(enc, 140),
-            { epoch: 1, key_writes: 0 }
+            reference::config::root_of_epoch(1)
         )
     );
 }

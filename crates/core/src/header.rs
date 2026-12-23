@@ -308,6 +308,7 @@ pub fn unwrap_file_key(
 #[cfg(test)]
 mod tests {
     use data_encoding::HEXLOWER;
+    use serde_json::Value;
 
     use super::*;
     use crate::blocks::seal_block;
@@ -484,111 +485,34 @@ mod tests {
         );
     }
 
-    /// Name, key, the halves of the signature of `clatra`, and whether it is
-    /// valid; `None` if the key is refused already.
-    type Ed25519Case = (
-        &'static str,
-        &'static str,
-        &'static str,
-        &'static str,
-        Option<bool>,
-    );
-
     /// Keys and signatures that libraries do not agree about.
-    const ED25519: [Ed25519Case; 10] = [
-        (
-            "ordinary",
-            "69131c86157777c837d7074bdb94a8dfa59ee7d49fb7ad874c7492588f392015",
-            "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb207",
-            "98b3e6ec48fa42f498a04d3b313337290d516656e60292b6d5fc21a9d4b4c402",
-            Some(true),
-        ),
-        (
-            "key with y = p + 3",
-            "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
-            "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb207",
-            "98b3e6ec48fa42f498a04d3b313337290d516656e60292b6d5fc21a9d4b4c402",
-            None,
-        ),
-        (
-            "key of order 8",
-            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
-            "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb207",
-            "98b3e6ec48fa42f498a04d3b313337290d516656e60292b6d5fc21a9d4b4c402",
-            None,
-        ),
-        (
-            "key 1, the neutral point",
-            "0100000000000000000000000000000000000000000000000000000000000000",
-            "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb207",
-            "98b3e6ec48fa42f498a04d3b313337290d516656e60292b6d5fc21a9d4b4c402",
-            None,
-        ),
-        (
-            "key 1 with the sign bit set",
-            "0100000000000000000000000000000000000000000000000000000000000080",
-            "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb207",
-            "98b3e6ec48fa42f498a04d3b313337290d516656e60292b6d5fc21a9d4b4c402",
-            None,
-        ),
-        (
-            "key with a part of small order, equation holds",
-            "0a06fdf8ce116e7c90d84c351a6c2769007c6bce6e082dd74eadffa304a62f08",
-            "69131c86157777c837d7074bdb94a8dfa59ee7d49fb7ad874c7492588f392015",
-            "ad84a0f523c575fffedbb0555913645419ba0ba358cf3f481c0c2b9a36a9b70c",
-            Some(true),
-        ),
-        (
-            "key with a part of small order, equation holds only with the cofactor",
-            "0a06fdf8ce116e7c90d84c351a6c2769007c6bce6e082dd74eadffa304a62f08",
-            "b3868b41748c1c321cde4d1ec5743e2bda83ba77cebbf5ac95015d4f217e76d2",
-            "b3e0c4ddbee286a9d17b7fdaffb822c9be097b11b5b560f93475e44a910ade0e",
-            Some(false),
-        ),
-        (
-            "R with a part of small order, equation holds only with the cofactor",
-            "69131c86157777c837d7074bdb94a8dfa59ee7d49fb7ad874c7492588f392015",
-            "06d2a8813067b6f84d8a7171829b25a1678dae10394b8ffb2b0225ff64a46940",
-            "f714666fb339e5ab5d1575d1e1b3bd115dca536d72e6e0cfc4309781a936150f",
-            Some(false),
-        ),
-        (
-            "R of small order, equation holds",
-            "69131c86157777c837d7074bdb94a8dfa59ee7d49fb7ad874c7492588f392015",
-            "0100000000000000000000000000000000000000000000000000000000000000",
-            "30c29d1570f03336ae30786a2593bd9ef1dc6862e60aab8c4f1cb5805f48330e",
-            Some(false),
-        ),
-        (
-            "S plus the group order",
-            "69131c86157777c837d7074bdb94a8dfa59ee7d49fb7ad874c7492588f392015",
-            "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb207",
-            "8587dc49635d554c6f3d45de0f2d163e0d516656e60292b6d5fc21a9d4b4c412",
-            Some(false),
-        ),
-    ];
-
     #[test]
     fn ed25519_keys_and_signatures_are_taken_by_one_rule() {
-        let hex = |text: &str| HEXLOWER.decode(text.as_bytes()).unwrap();
         // The other half is in order each time.
         let (sk, vk) = SigningKey::generate();
         let ml_key = &vk.encode()[..ML_DSA_PUBLIC_LEN];
         let ml_signature = &sk.sign("cla", b"tra")[..ML_DSA_SIGNATURE_LEN];
-        for (name, key, r, s, expected) in ED25519 {
-            let key = [ml_key, &hex(key)].concat();
-            let signature = [ml_signature, &hex(r), &hex(s)].concat();
+        let vectors: Vec<Value> =
+            serde_json::from_str(include_str!("../../../vectors/next/ed25519.json")).unwrap();
+        assert_eq!(vectors.len(), 10);
+        for v in vectors {
+            let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
+            let hex = |field: &str| HEXLOWER.decode(i[field].as_str().unwrap().as_bytes());
+            assert_eq!(hex("message").unwrap(), b"clatra");
+            let key = [ml_key, &hex("public_key").unwrap()].concat();
+            let signature = [ml_signature, &hex("signature").unwrap()].concat();
             let result = VerifyingKey::decode(&key);
-            let Some(is_valid) = expected else {
+            if e["key"] == "bad" {
                 assert_eq!(result, Err(FormatError::Malformed), "{name}");
                 continue;
-            };
-            let vk = result.expect(name);
+            }
+            let vk = result.unwrap();
             assert_eq!(vk.encode(), key, "{name}");
             let checked = vk.verify("cla", b"tra", &signature);
-            let expected = match is_valid {
-                true => Ok(()),
-                false => Err(FormatError::BadSignature),
+            let expected = match e["signature"].as_str() {
+                Some("valid") => Ok(()),
+                Some("invalid") => Err(FormatError::BadSignature),
+                other => panic!("{other:?}"),
             };
             assert_eq!(checked, expected, "{name}");
         }

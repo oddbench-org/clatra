@@ -1,4 +1,6 @@
-//! The core must read everything in `vectors/v1` and reject what is invalid.
+//! The core must read everything in `vectors` and reject what is invalid. The
+//! cases of `next/ed25519` and `next/xwing` are read in `header` and `slots`,
+//! which have the functions for them.
 
 use std::{fs, path::Path};
 
@@ -11,7 +13,7 @@ use clatra_core::{
     fingerprint::{fingerprint_bytes, fingerprint_link, fingerprint_words, parse_fingerprint},
     header::{VerifyingKey, leaf_hash, merkle_root, unwrap_file_key, verify_header, wrap_file_key},
     keys::{check_of, derive_epoch_keys, name_key_of},
-    names::{decrypt_name, encrypt_name, shorten},
+    names::{decrypt_name, encrypt_name, encrypt_name_to_find, shorten},
     open,
     request::{Request, open_request},
     slots::{
@@ -20,10 +22,16 @@ use clatra_core::{
     },
 };
 use data_encoding::HEXLOWER;
+use hkdf::Hkdf;
 use serde_json::Value;
+use sha2::Sha512;
 
 fn vectors(module: &str) -> Vec<Value> {
-    let path = format!("../../vectors/v1/{module}.json");
+    of_set("v1", module)
+}
+
+fn of_set(set: &str, module: &str) -> Vec<Value> {
+    let path = format!("../../vectors/{set}/{module}.json");
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
     let vectors: Vec<Value> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert!(!vectors.is_empty());
@@ -48,16 +56,19 @@ fn text(v: &Value) -> String {
 
 #[test]
 fn every_file_is_tested() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/v1");
-    let mut files: Vec<_> = fs::read_dir(dir)
-        .unwrap()
-        .map(|f| f.unwrap().file_name().into_string().unwrap())
-        .collect();
-    files.sort();
-    let tested = [
+    let v1 = [
         "blocks", "config", "header", "invalid", "keys", "names", "request", "slots",
     ];
-    assert_eq!(files, tested.map(|f| format!("{f}.json")));
+    for (set, tested) in [("v1", &v1[..]), ("next", &["ed25519", "keys", "xwing"])] {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors");
+        let mut files: Vec<_> = fs::read_dir(dir.join(set))
+            .unwrap()
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        let tested: Vec<_> = tested.iter().map(|f| format!("{f}.json")).collect();
+        assert_eq!(files, tested);
+    }
 }
 
 #[test]
@@ -69,24 +80,44 @@ fn keys() {
             assert_eq!(opened, Ok(hex(&i["key"])), "{}", v["name"]);
         } else {
             let (root, storage_id) = (secret(&i["root"]), array(&i["vault_id"]));
-            assert_eq!(
-                name_key_of(&root, &storage_id).expose(),
-                &array(&e["name_key"])
-            );
-            assert_eq!(check_of(&root, &storage_id), array(&e["check"]));
-            // The key for file keys is not given out, so it is used.
-            let keys = RootKeys::of(&root, &storage_id, [0; 32]);
-            let wrapped = wrap_file_key(&keys, &[1; 16], &Secret::from_bytes([2; 32]));
-            let aad = [&b"clatra/v1/file-key"[..], &[1; 16]].concat();
-            let opened = open(&secret(&e["file_wrap"]), &aad, &wrapped);
-            assert_eq!(opened, Ok(vec![2; 32]), "{}", v["name"]);
-            // Until the switch.
             let epoch = i["epoch"].as_u64().unwrap() as u32;
             let keys = derive_epoch_keys(&root, &storage_id, epoch);
             assert_eq!(keys.config_mac.expose(), &array(&e["config_mac"]));
             assert_eq!(keys.epoch_chain.expose(), &array(&e["epoch_chain"]));
         }
     }
+}
+
+#[test]
+fn keys_of_a_root() {
+    for v in of_set("next", "keys") {
+        let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
+        let (root, storage_id) = (secret(&i["root"]), array(&i["vault_id"]));
+        let name_key = name_key_of(&root, &storage_id);
+        assert_eq!(name_key.expose(), &array(&e["name_key"]), "{name}");
+        assert_eq!(check_of(&root, &storage_id), array(&e["check"]), "{name}");
+        assert!(wraps_with(&root, &storage_id, &e["file_wrap"]), "{name}");
+
+        // Nothing here needs the key for older roots yet, so only the text of
+        // the format is checked with it.
+        let (prk, hkdf) = Hkdf::<Sha512>::extract(Some(&storage_id), root.expose());
+        assert_eq!(prk.to_vec(), hex(&e["prk"]), "{name}");
+        assert_eq!(text(&e["info"]["older_roots"]), "clatra/v1/older-roots");
+        for (key, info) in e["info"].as_object().unwrap() {
+            let mut derived = vec![0; hex(&e[key]).len()];
+            hkdf.expand(&hex(info), &mut derived).unwrap();
+            assert_eq!(derived, hex(&e[key]), "{name}: {key}");
+        }
+    }
+}
+
+/// Whether the keys of `root` wrap file keys with `file_wrap`, which is not
+/// given out.
+fn wraps_with(root: &Secret<32>, storage_id: &[u8; 16], file_wrap: &Value) -> bool {
+    let keys = RootKeys::of(root, storage_id, [0; 32]);
+    let wrapped = wrap_file_key(&keys, &[1; 16], &Secret::from_bytes([2; 32]));
+    let aad = [&b"clatra/v1/file-key"[..], &[1; 16]].concat();
+    open(&secret(file_wrap), &aad, &wrapped) == Ok(vec![2; 32])
 }
 
 #[test]
@@ -105,16 +136,23 @@ fn blocks() {
 #[test]
 fn names() {
     for v in vectors("names") {
-        let (i, e) = (&v["inputs"], &v["expected"]);
+        let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
         let (key, dir) = (secret(&i["name_key"]), array(&i["parent_dir_id"]));
-        let encrypted = encrypt_name(&key, &dir, &text(&i["name_utf8"])).unwrap();
-        assert_eq!(e["encrypted"], encrypted, "{}", v["name"]);
-        let name = decrypt_name(&key, &dir, &encrypted).unwrap();
-        assert_eq!(e["normalized"], name);
-        assert_eq!(
-            e["shortened"].as_str().map(String::from),
-            shorten(&encrypted)
-        );
+        let of_root = name_key_of(&secret(&i["root"]), &array(&i["vault_id"]));
+        assert_eq!(of_root.expose(), key.expose(), "{name}");
+        let encrypted = e["encrypted"].as_str().unwrap();
+        let given = text(&i["name_utf8"]);
+        let made = encrypt_name(&key, &dir, &given);
+        if i["only_read"] == true {
+            assert_eq!(made, Err(FormatError::InvalidName), "{name}");
+        } else {
+            assert_eq!(made.as_deref(), Ok(encrypted), "{name}");
+        }
+        let looked_for = encrypt_name_to_find(&key, &dir, &given).unwrap();
+        assert_eq!(looked_for[0], encrypted, "{name}");
+        let read = decrypt_name(&key, &dir, encrypted).unwrap();
+        assert_eq!(e["normalized"], read, "{name}");
+        assert_eq!(e["shortened"].as_str(), shorten(encrypted).as_deref());
     }
 }
 
@@ -142,6 +180,9 @@ fn headers() {
         assert_eq!(entry.leaves, leaves(&i["leaves"]));
         let h = &entry.header;
         assert_eq!(h.encode(), hex(&e["header"]));
+        assert_eq!(h.hash(), array(&e["header_hash"]));
+        assert_eq!(h.root, array(&i["change"]));
+        assert_eq!(h.signer, array(&e["signer"]));
         assert_eq!(h.version, i["version"].as_u64().unwrap());
 
         let vault_id = array(&i["vault_id"]);
@@ -154,6 +195,7 @@ fn headers() {
             Ok(full)
         );
 
+        assert!(wraps_with(&secret(&i["root"]), &vault_id, &e["file_wrap"]));
         let root = RootKeys::of(&secret(&i["root"]), &vault_id, h.root);
         let key = unwrap_file_key(&root, &h.file_id, &h.wrapped_file_key).unwrap();
         assert_eq!(key.expose(), &array(&i["file_key"]));
@@ -299,6 +341,12 @@ fn invalid() {
             )
             .map(drop)
             .map_err(FormatError::in_present_words),
+            "encrypt_name" => encrypt_name(
+                &secret(&i["name_key"]),
+                &array(&i["parent_dir_id"]),
+                &text(&i["name_utf8"]),
+            )
+            .map(drop),
             "decode_request" => open_request(
                 &hex(&i["request"]),
                 &array(&i["vault_id"]),

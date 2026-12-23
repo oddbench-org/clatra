@@ -369,6 +369,9 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    use data_encoding::HEXLOWER;
+    use serde_json::Value;
+
     fn params() -> Argon2Params {
         Argon2Params {
             m_kib: 65_536,
@@ -557,26 +560,46 @@ mod tests {
         }
     }
 
-    /// Nobody has the private half, and whoever makes such a key harms only
-    /// themselves. What matters is that all programs do the same.
+    /// Also with a half of zeros on either side, whose shared secret is used
+    /// like any other: whoever makes such a key harms only themselves.
     #[test]
-    fn x25519_result_of_zeros_is_used_like_any_other() {
-        let me = Identity::generate();
-        let mut key = me.kem.public_key().encode();
-        key[1184..].fill(0);
-        let zeros = KemPublicKey::decode(&key).unwrap();
-        assert_eq!(zeros.encode(), key);
-        let sealed = seal_root(&zeros, &Secret::random());
-        assert_eq!(sealed.kem_ct.len(), x_wing::CIPHERTEXT_SIZE);
-
-        // The same on the other side: half of a ciphertext.
-        let mut kem_ct = sealed.kem_ct;
-        kem_ct[1088..].fill(0);
-        let shared = me.kem.0.decapsulate(&kem_ct[..].try_into().unwrap());
-        let kek = root_kek(&shared, &kem_ct, &me.kem.public_key());
-        let root = Secret::random();
-        let wrapped = seal(&kek, LABEL_ROOT.as_bytes(), root.expose());
-        let opened = open_root(&me.kem, &SealedRoot { kem_ct, wrapped }).unwrap();
-        assert_eq!(opened.expose(), root.expose());
+    fn x_wing_does_what_the_vectors_say() {
+        let vectors: Vec<Value> =
+            serde_json::from_str(include_str!("../../../vectors/next/xwing.json")).unwrap();
+        assert_eq!(vectors.len(), 7);
+        for v in vectors {
+            let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
+            // What is not given is a result.
+            let bytes = |field: &str| {
+                let value = i.get(field).or(e.get(field)).unwrap();
+                HEXLOWER.decode(value.as_str().unwrap().as_bytes()).unwrap()
+            };
+            let public_key = bytes("public_key");
+            let decoded = KemPublicKey::decode(&public_key);
+            if let Some(error) = e.get("error") {
+                assert_eq!(*error, format!("{:?}", decoded.err().unwrap()), "{name}");
+                continue;
+            }
+            let decoded = decoded.unwrap();
+            assert_eq!(decoded.encode(), public_key, "{name}");
+            let (kem_ct, shared) = (bytes("kem_ct"), bytes("shared"));
+            if i.get("randomness").is_some() {
+                let randomness: [u8; 64] = bytes("randomness").try_into().unwrap();
+                let made = decoded.0.encapsulate_deterministic(&randomness.into());
+                assert_eq!(made.0[..], kem_ct, "{name}");
+                assert_eq!(made.1[..], shared, "{name}");
+            }
+            if i.get("seed").is_some() {
+                let seed: [u8; 32] = bytes("seed").try_into().unwrap();
+                let secret = KemSecretKey(seed.into());
+                assert_eq!(secret.public_key().encode(), public_key, "{name}");
+                // Only with the right shared secret this opens.
+                let kek = root_kek(&shared, &kem_ct, &decoded);
+                let root = Secret::random();
+                let wrapped = seal(&kek, LABEL_ROOT.as_bytes(), root.expose());
+                let opened = open_root(&secret, &SealedRoot { kem_ct, wrapped });
+                assert_eq!(opened.unwrap().expose(), root.expose(), "{name}");
+            }
+        }
     }
 }
