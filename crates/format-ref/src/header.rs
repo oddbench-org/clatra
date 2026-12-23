@@ -13,7 +13,7 @@ use crate::{
     blocks::BLOCK_SIZE,
     cbor,
     entry::EntryKind,
-    keys::{EpochKeys, unwrap_secret},
+    keys::{RootKeys, unwrap_secret},
     types::{Entropy, FormatError, SUITE, Secret, check_suite, fill_random},
 };
 
@@ -122,11 +122,9 @@ impl VerifyingKey {
             return Err(FormatError::Malformed);
         }
         let (ml, ed) = bytes.split_at(ML_DSA_PUBLIC_LEN);
-        let ed = ed.try_into().expect("length checked");
         Ok(VerifyingKey {
             ml_dsa: ml_dsa::VerifyingKey::decode(ml.try_into().expect("length checked")),
-            ed25519: ed25519_dalek::VerifyingKey::from_bytes(ed)
-                .map_err(|_| FormatError::Malformed)?,
+            ed25519: decode_ed25519(ed.try_into().expect("length checked"))?,
         })
     }
 
@@ -143,20 +141,53 @@ impl VerifyingKey {
         let message = [label.as_bytes(), message].concat();
         let (ml, ed) = sig.split_at(ML_DSA_SIGNATURE_LEN);
         let ml = ml_dsa::Signature::try_from(ml).map_err(|_| FormatError::BadSignature)?;
-        let ed = ed25519_dalek::Signature::from_bytes(ed.try_into().expect("length checked"));
+        let ed = ed.try_into().expect("length checked");
         self.ml_dsa
             .verify(&message, &ml)
             .map_err(|_| FormatError::BadSignature)?;
-        self.ed25519
-            .verify_strict(&message, &ed)
-            .map_err(|_| FormatError::BadSignature)
+        verify_with_ed25519(&self.ed25519, &message, ed)
     }
+}
+
+/// Takes the one encoding of a point that is not of small order. A point that
+/// only has a part of small order is good.
+fn decode_ed25519(bytes: &[u8; 32]) -> Result<ed25519_dalek::VerifyingKey, FormatError> {
+    let key = ed25519_dalek::VerifyingKey::from_bytes(bytes).map_err(|_| FormatError::Malformed)?;
+    // The library also takes y + p and the sign of x = 0.
+    if key.to_edwards().compress().as_bytes() != bytes || key.is_weak() {
+        return Err(FormatError::Malformed);
+    }
+    Ok(key)
+}
+
+/// The equation without the cofactor: `R` has to be the encoding of
+/// `[S]B - [k]A` and not of small order, and `S` below the group order.
+fn verify_with_ed25519(
+    key: &ed25519_dalek::VerifyingKey,
+    message: &[u8],
+    sig: &[u8; 64],
+) -> Result<(), FormatError> {
+    key.verify_strict(message, &ed25519_dalek::Signature::from_bytes(sig))
+        .map_err(|_| FormatError::BadSignature)
+}
+
+/// The Ed25519 half of a signature on its own: a key that is not good is
+/// `Malformed`, a signature that is not valid `BadSignature`.
+pub fn verify_ed25519(
+    public_key: &[u8; 32],
+    message: &[u8],
+    sig: &[u8; 64],
+) -> Result<(), FormatError> {
+    verify_with_ed25519(&decode_ed25519(public_key)?, message, sig)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileHeader {
     pub kind: EntryKind,
-    pub epoch: u32,
+    /// Names the root that wraps the file key: the hash of the change that
+    /// brought it. Until the switch the number of the epoch, see
+    /// [`crate::config::root_of_epoch`].
+    pub root: [u8; 32],
     pub file_id: [u8; 16],
     pub parent_dir_id: [u8; 16],
     /// SHA-256 of the full encrypted name, before shortening.
@@ -166,9 +197,6 @@ pub struct FileHeader {
     /// Length of the content stream, including padding. The true size is in
     /// `meta_enc`.
     pub plain_len: u64,
-    /// Written as 0 and ignored: nothing counts encryptions. It goes with the
-    /// next form of the header.
-    pub key_writes: u64,
     /// Encrypted [`crate::entry::EntryMeta`].
     pub meta_enc: Vec<u8>,
     pub wrapped_file_key: Vec<u8>,
@@ -182,13 +210,12 @@ impl FileHeader {
         cbor::encode(vec![
             SUITE.into(),
             (self.kind as u8).into(),
-            self.epoch.into(),
+            cbor::bytes(&self.root),
             cbor::bytes(&self.file_id),
             cbor::bytes(&self.parent_dir_id),
             cbor::bytes(&self.enc_name_hash),
             self.version.into(),
             self.plain_len.into(),
-            self.key_writes.into(),
             cbor::bytes(&self.meta_enc),
             cbor::bytes(&self.wrapped_file_key),
             cbor::bytes(&self.merkle_root),
@@ -196,18 +223,23 @@ impl FileHeader {
         ])
     }
 
+    /// Names this version of the entry in the configuration. The signature is
+    /// not part of it.
+    pub fn hash(&self) -> [u8; 32] {
+        Sha256::digest(self.encode()).into()
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<FileHeader, FormatError> {
         let mut f = cbor::decode(bytes)?;
         check_suite(f.int()?)?;
         let header = FileHeader {
             kind: EntryKind::from_id(f.int()?)?,
-            epoch: f.int()?,
+            root: f.array()?,
             file_id: f.array()?,
             parent_dir_id: f.array()?,
             enc_name_hash: f.array()?,
             version: f.int()?,
             plain_len: f.int()?,
-            key_writes: f.int()?,
             meta_enc: f.bytes()?,
             wrapped_file_key: f.bytes()?,
             merkle_root: f.array()?,
@@ -262,12 +294,12 @@ pub fn check_length(h: &FileHeader, block_count: u64) -> Result<(), FormatError>
     Ok(())
 }
 
-pub fn wrap_file_key(keys: &EpochKeys, file_id: &[u8; 16], file_key: &Secret<32>) -> Vec<u8> {
+pub fn wrap_file_key(keys: &RootKeys, file_id: &[u8; 16], file_key: &Secret<32>) -> Vec<u8> {
     wrap_file_key_with(keys, file_id, file_key, &mut fill_random)
 }
 
 pub(crate) fn wrap_file_key_with(
-    keys: &EpochKeys,
+    keys: &RootKeys,
     file_id: &[u8; 16],
     file_key: &Secret<32>,
     rng: Entropy<'_>,
@@ -277,7 +309,7 @@ pub(crate) fn wrap_file_key_with(
 }
 
 pub fn unwrap_file_key(
-    keys: &EpochKeys,
+    keys: &RootKeys,
     file_id: &[u8; 16],
     wrapped: &[u8],
 ) -> Result<Secret<32>, FormatError> {
@@ -295,13 +327,12 @@ mod tests {
     fn header() -> FileHeader {
         FileHeader {
             kind: EntryKind::File,
-            epoch: 0,
+            root: [7; 32],
             file_id: [1; 16],
             parent_dir_id: [2; 16],
             enc_name_hash: [3; 32],
             version: 1,
             plain_len: 0,
-            key_writes: 0,
             meta_enc: vec![4; 56],
             wrapped_file_key: vec![5; 72],
             merkle_root: merkle_root(&[]),
@@ -425,6 +456,15 @@ mod tests {
     }
 
     #[test]
+    fn hash_covers_the_header_and_not_the_signature() {
+        let h = header();
+        assert_eq!(h.hash(), *Sha256::digest(h.encode()));
+        let mut other = h.clone();
+        other.root[31] ^= 1;
+        assert_ne!(h.hash(), other.hash());
+    }
+
+    #[test]
     fn header_of_another_suite_is_refused() {
         let good = header().encode();
         // The suite is the first field, right after the start of the array.
@@ -441,7 +481,7 @@ mod tests {
 
     #[test]
     fn file_key_is_bound_to_file() {
-        let keys = crate::keys::derive_epoch_keys(&Secret::from_bytes([1; 32]), &[0; 16], 0);
+        let keys = RootKeys::of(&Secret::from_bytes([1; 32]), &[0; 16]);
         let file_key = Secret::from_bytes([6; 32]);
         let wrapped = wrap_file_key(&keys, &[1; 16], &file_key);
         let opened = unwrap_file_key(&keys, &[1; 16], &wrapped).unwrap();

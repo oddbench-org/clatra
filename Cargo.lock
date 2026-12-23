@@ -340,11 +340,15 @@ dependencies = [
  "getrandom 0.4.4",
  "hkdf 0.13.0",
  "ml-dsa",
+ "ml-kem",
  "proptest",
  "serde_json",
  "sha2 0.11.0",
+ "sha3",
+ "shake",
  "unicode-normalization",
  "x-wing",
+ "x25519-dalek",
  "zeroize",
 ]
 

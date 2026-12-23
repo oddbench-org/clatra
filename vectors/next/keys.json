@@ -1,0 +1,42 @@
+[
+  {
+    "expected": {
+      "check": "cbab012b05b60e6b24db518adf2e04dc365ee0d2ee9db923ee6043e485d1d0ca",
+      "file_wrap": "5c53970ded418039493ccccca9e3bba145ad54f2fb13b700dce44bc4622c1805",
+      "info": {
+        "check": "636c617472612f76312f726f6f742d636865636b",
+        "file_wrap": "636c617472612f76312f66696c652d77726170",
+        "name_key": "636c617472612f76312f656e7472792d6e616d65",
+        "older_roots": "636c617472612f76312f6f6c6465722d726f6f7473"
+      },
+      "name_key": "6849274e710a2554dd42966436e3da2a607a76568e92d4614d7429e2583ebce9b659ad0300095fe6dd87da11c14378c03ec5bdc0164a04ffb1a649b938ae0166",
+      "older_roots": "4e7808259b9a884bf9062a1ecfc2a7f81e3f8cc2d13e33534bdc6255ac136990",
+      "prk": "ac8024c4d6d88fa175f9ef4b6d93d6f235149ecfa21bf83ca22d9a784e60e30f00e47ea8c7f41d42350b5d0470d1d8ab9f187e57a806e1577e9c20c33c480d98"
+    },
+    "inputs": {
+      "root": "46312edbfeeae6ead3a6d550482ffeb3350d0b456eb66fd9aeced39020a3564b",
+      "vault_id": "4e32de600783b486e8de52fcda7590fa"
+    },
+    "name": "root-keys-1"
+  },
+  {
+    "expected": {
+      "check": "ebfaf558aa9deb5311e81dc633e39f1c2af9dda2679c7fa5cf69ecad4f39b6c5",
+      "file_wrap": "72850fefef3419b529964649cb32731bb3cb74dc62d286802383660faec03935",
+      "info": {
+        "check": "636c617472612f76312f726f6f742d636865636b",
+        "file_wrap": "636c617472612f76312f66696c652d77726170",
+        "name_key": "636c617472612f76312f656e7472792d6e616d65",
+        "older_roots": "636c617472612f76312f6f6c6465722d726f6f7473"
+      },
+      "name_key": "376f2930d4049bd4098eb0aed7a697b78343bfdf1a7e16aeb24153706676ef0e7c9e6fc19eabaa873049b9a175159b5c8dd8a4d3efef44d838d6bb2c03498e86",
+      "older_roots": "5db75145d9bd162b4f3c787e12e53c52d0001fded8b14c5d163c2263a6c3cf9c",
+      "prk": "635809625dfeb38b7be983aeadc13f419842e06e72e7f00255bfe715c2b1be06870db887aa7d37c596a858359354450b231f7833ac43e938e83c3d784191f3d5"
+    },
+    "inputs": {
+      "root": "0c75bcfd265f978ff6e67e55d650d1c61c1b2995f5af0cde79cccbede71b6d78",
+      "vault_id": "4e32de600783b486e8de52fcda7590fa"
+    },
+    "name": "root-keys-2"
+  }
+]

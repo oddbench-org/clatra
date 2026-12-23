@@ -2,8 +2,7 @@
   {
     "expected": {
       "config_mac": "dd253e8a796fee6b7c3e16a48fa246b670577ec5b2944d1382884103cb6a1a14",
-      "epoch_chain": "f9006e955ecf15c09963cb944a8ec6001fc2380a6c7b8709fb5f4c89b31d48dd",
-      "file_wrap": "2a9009604c764b8d13cbd664a74faac6f6cef817ffb869ee2ee93d04ed2a5e1a"
+      "epoch_chain": "f9006e955ecf15c09963cb944a8ec6001fc2380a6c7b8709fb5f4c89b31d48dd"
     },
     "inputs": {
       "epoch": 0,
@@ -15,8 +14,7 @@
   {
     "expected": {
       "config_mac": "10227452e417eef6d6c059cfa338fc97e3c09027c666709766713cbab5df75ed",
-      "epoch_chain": "dbcb6f68e6b24d8e1293ea50b9f646fcb2bdce48e91777aaac96c4700459d7cc",
-      "file_wrap": "9b23d323a11bc3c28132566a32fb2e673641d0ee7170cb5729123c1d8a13045f"
+      "epoch_chain": "dbcb6f68e6b24d8e1293ea50b9f646fcb2bdce48e91777aaac96c4700459d7cc"
     },
     "inputs": {
       "epoch": 1,
@@ -28,8 +26,7 @@
   {
     "expected": {
       "config_mac": "281ca404d42aaa07ee0c1762578301f611c213b20299997ec7a80070c7eede96",
-      "epoch_chain": "fc6763420d7ff45fe27932f28577c9352918a93c268a851f21779f4a1b3ff7b2",
-      "file_wrap": "a026e95d7d55d73bf78bb1609d04cc9b4e2fb9cb58f39a3964d264768000ec07"
+      "epoch_chain": "fc6763420d7ff45fe27932f28577c9352918a93c268a851f21779f4a1b3ff7b2"
     },
     "inputs": {
       "epoch": 4294967295,

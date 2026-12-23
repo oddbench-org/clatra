@@ -1,0 +1,118 @@
+[
+  {
+    "expected": {
+      "key": "good",
+      "signature": "valid"
+    },
+    "inputs": {
+      "message": "636c61747261",
+      "public_key": "69131c86157777c837d7074bdb94a8dfa59ee7d49fb7ad874c7492588f392015",
+      "signature": "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb20798b3e6ec48fa42f498a04d3b313337290d516656e60292b6d5fc21a9d4b4c402"
+    },
+    "name": "ordinary"
+  },
+  {
+    "expected": {
+      "key": "bad"
+    },
+    "inputs": {
+      "message": "636c61747261",
+      "public_key": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "signature": "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb20798b3e6ec48fa42f498a04d3b313337290d516656e60292b6d5fc21a9d4b4c402"
+    },
+    "name": "key with y = p + 3"
+  },
+  {
+    "expected": {
+      "key": "bad"
+    },
+    "inputs": {
+      "message": "636c61747261",
+      "public_key": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+      "signature": "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb20798b3e6ec48fa42f498a04d3b313337290d516656e60292b6d5fc21a9d4b4c402"
+    },
+    "name": "key of order 8"
+  },
+  {
+    "expected": {
+      "key": "bad"
+    },
+    "inputs": {
+      "message": "636c61747261",
+      "public_key": "0100000000000000000000000000000000000000000000000000000000000000",
+      "signature": "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb20798b3e6ec48fa42f498a04d3b313337290d516656e60292b6d5fc21a9d4b4c402"
+    },
+    "name": "key 1, the neutral point"
+  },
+  {
+    "expected": {
+      "key": "bad"
+    },
+    "inputs": {
+      "message": "636c61747261",
+      "public_key": "0100000000000000000000000000000000000000000000000000000000000080",
+      "signature": "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb20798b3e6ec48fa42f498a04d3b313337290d516656e60292b6d5fc21a9d4b4c402"
+    },
+    "name": "key 1 with the sign bit set"
+  },
+  {
+    "expected": {
+      "key": "good",
+      "signature": "valid"
+    },
+    "inputs": {
+      "message": "636c61747261",
+      "public_key": "0a06fdf8ce116e7c90d84c351a6c2769007c6bce6e082dd74eadffa304a62f08",
+      "signature": "69131c86157777c837d7074bdb94a8dfa59ee7d49fb7ad874c7492588f392015ad84a0f523c575fffedbb0555913645419ba0ba358cf3f481c0c2b9a36a9b70c"
+    },
+    "name": "key with a part of small order, equation holds"
+  },
+  {
+    "expected": {
+      "key": "good",
+      "signature": "invalid"
+    },
+    "inputs": {
+      "message": "636c61747261",
+      "public_key": "0a06fdf8ce116e7c90d84c351a6c2769007c6bce6e082dd74eadffa304a62f08",
+      "signature": "b3868b41748c1c321cde4d1ec5743e2bda83ba77cebbf5ac95015d4f217e76d2b3e0c4ddbee286a9d17b7fdaffb822c9be097b11b5b560f93475e44a910ade0e"
+    },
+    "name": "key with a part of small order, equation holds only with the cofactor"
+  },
+  {
+    "expected": {
+      "key": "good",
+      "signature": "invalid"
+    },
+    "inputs": {
+      "message": "636c61747261",
+      "public_key": "69131c86157777c837d7074bdb94a8dfa59ee7d49fb7ad874c7492588f392015",
+      "signature": "06d2a8813067b6f84d8a7171829b25a1678dae10394b8ffb2b0225ff64a46940f714666fb339e5ab5d1575d1e1b3bd115dca536d72e6e0cfc4309781a936150f"
+    },
+    "name": "R with a part of small order, equation holds only with the cofactor"
+  },
+  {
+    "expected": {
+      "key": "good",
+      "signature": "invalid"
+    },
+    "inputs": {
+      "message": "636c61747261",
+      "public_key": "69131c86157777c837d7074bdb94a8dfa59ee7d49fb7ad874c7492588f392015",
+      "signature": "010000000000000000000000000000000000000000000000000000000000000030c29d1570f03336ae30786a2593bd9ef1dc6862e60aab8c4f1cb5805f48330e"
+    },
+    "name": "R of small order, equation holds"
+  },
+  {
+    "expected": {
+      "key": "good",
+      "signature": "invalid"
+    },
+    "inputs": {
+      "message": "636c61747261",
+      "public_key": "69131c86157777c837d7074bdb94a8dfa59ee7d49fb7ad874c7492588f392015",
+      "signature": "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb2078587dc49635d554c6f3d45de0f2d163e0d516656e60292b6d5fc21a9d4b4c412"
+    },
+    "name": "S plus the group order"
+  }
+]

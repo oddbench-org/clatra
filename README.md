@@ -40,6 +40,7 @@ Clatra implements no cryptographic primitives of its own: it uses the [RustCrypt
 | `crates/manifest-sim` | A prototype used to evaluate design options; not part of the product. |
 | `crates/xtask` | Development tasks. |
 | `vectors/v1` | Test vectors for the format. |
+| `vectors/next` | Test vectors for what the format is going to use and a storage does not yet. |
 
 Desktop and mobile clients are planned.
 

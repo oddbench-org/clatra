@@ -11,7 +11,7 @@ use crate::{
     aead, cbor,
     config::{Config, verify_file},
     header::{FileHeader, SIGNATURE_LEN, check_length, merkle_root, unwrap_file_key},
-    keys::derive_epoch_keys,
+    keys::RootKeys,
     names::{decrypt_name, shorten},
     types::{Entropy, FormatError, Secret, fill_random},
 };
@@ -220,10 +220,9 @@ impl EntryFile {
         &'a self,
         dir_id: &[u8; 16],
         disk_name: &'a str,
-        threshold: u16,
     ) -> Result<&'a str, FormatError> {
         let full = self.long_name.as_deref().unwrap_or(disk_name);
-        let on_disk = shorten(full, threshold);
+        let on_disk = shorten(full);
         let is_shortened = on_disk.is_some();
         if self.header.parent_dir_id != *dir_id
             || self.header.enc_name_hash != *Sha256::digest(full)
@@ -251,9 +250,9 @@ pub fn open_entry(
     let entry = EntryFile::decode(bytes)?;
     let h = &entry.header;
     verify_file(cfg, h, &entry.signature)?;
-    let enc = entry.check_place(dir_id, disk_name, cfg.shorten_threshold)?;
+    let enc = entry.check_place(dir_id, disk_name)?;
     let name = decrypt_name(&cfg.name_key(root)?, dir_id, enc)?;
-    let keys = derive_epoch_keys(&cfg.epoch_root(root, h.epoch)?, &cfg.vault_id, h.epoch);
+    let keys = RootKeys::of(&cfg.root_named(root, &h.root)?, &cfg.vault_id);
     let file_key = unwrap_file_key(&keys, &h.file_id, &h.wrapped_file_key)?;
     let meta = open_meta(&file_key, &h.file_id, h.kind, &h.meta_enc)?;
     match &meta {
@@ -296,7 +295,7 @@ mod tests {
     use super::*;
     use crate::{
         blocks::seal_block,
-        config::{Member, create_vault},
+        config::{Member, create_vault, root_of_epoch, rotate},
         header::{leaf_hash, sign_header, wrap_file_key},
         names::encrypt_name,
         slots::{Identity, SlotPayload, seal_recipient_slot},
@@ -333,20 +332,19 @@ mod tests {
         EntryFile {
             header: FileHeader {
                 kind: EntryKind::File,
-                epoch: 0,
+                root: root_of_epoch(0),
                 file_id: [1; 16],
                 parent_dir_id: DIR,
                 enc_name_hash: Sha256::digest(enc).into(),
                 version: 1,
                 plain_len: blocks * 65_536,
-                key_writes: 0,
                 meta_enc: vec![0; 56],
                 wrapped_file_key: vec![0; 72],
                 merkle_root: merkle_root(&leaves),
                 signer: [0; 32],
             },
             signature: vec![0; SIGNATURE_LEN],
-            long_name: shorten(enc, 140).map(|_| enc.into()),
+            long_name: shorten(enc).map(|_| enc.into()),
             leaves,
         }
     }
@@ -446,10 +444,9 @@ mod tests {
     #[test]
     fn place_is_checked() {
         let (short, long) = (name(5), name(200));
-        let hashed = shorten(&long, 140).unwrap();
-        let check = |e: &EntryFile, dir: &[u8; 16], disk: &str| {
-            e.check_place(dir, disk, 140).map(String::from)
-        };
+        let hashed = shorten(&long).unwrap();
+        let check =
+            |e: &EntryFile, dir: &[u8; 16], disk: &str| e.check_place(dir, disk).map(String::from);
         assert_eq!(check(&entry(&short, 0), &DIR, &short), Ok(short.clone()));
         assert_eq!(check(&entry(&long, 0), &DIR, &hashed), Ok(long.clone()));
         let wrong = Err(FormatError::AuthFailed);
@@ -545,7 +542,7 @@ mod tests {
         let cfg = create_vault(member, &owner);
         let name_key = cfg.name_key(&owner.root).unwrap();
         let enc = encrypt_name(&name_key, &cfg.vault_id, "name").unwrap();
-        let keys = derive_epoch_keys(&owner.root, &cfg.vault_id, 0);
+        let keys = RootKeys::of(&owner.root, &cfg.vault_id);
         let mut e = entry(&enc, 0);
         let h = &mut e.header;
         h.kind = meta.kind();
@@ -572,6 +569,31 @@ mod tests {
             let opened = open_entry(&cfg, &me.root, &cfg.vault_id, &enc, &e.encode()).unwrap();
             assert_eq!(opened, (e, "name".into(), meta));
         }
+    }
+
+    /// The entry stays as it is when the epoch changes, so its root is the one
+    /// that the field names and not the one in use.
+    #[test]
+    fn stored_entry_opens_under_an_older_root() {
+        let meta = &metas()[1];
+        let (cfg, me, enc, e) = stored(meta, 0);
+        let (next, root) = rotate(&cfg, &me, &[]).unwrap();
+        let open = |e: &EntryFile| {
+            open_entry(&next, &root, &next.vault_id, &enc, &e.encode()).map(|(_, _, meta)| meta)
+        };
+        assert_eq!(open(&e), Ok(meta.clone()));
+        let named = |root: [u8; 32]| {
+            let mut e = e.clone();
+            e.header.root = root;
+            e.signature = sign_header(&e.header, &next.vault_id, &me.identity.signing);
+            open(&e)
+        };
+        assert_eq!(named(root_of_epoch(1)), Err(FormatError::AuthFailed));
+        assert_eq!(named(root_of_epoch(2)), Err(FormatError::EpochRollback));
+        // The number of epoch 1 with the bytes in the other order.
+        let mut reversed = root_of_epoch(1);
+        reversed.reverse();
+        assert_eq!(named(reversed), Err(FormatError::EpochRollback));
     }
 
     #[test]

@@ -1,10 +1,13 @@
-//! Writes the test vectors: `emit-vectors <directory>`.
+//! Writes the test vectors: `emit-vectors vectors/v1 vectors/next`. Without the
+//! second directory it leaves out what the storage does not use yet.
 
-use std::{env, fs, io, path::Path, process::ExitCode};
+use std::{collections::BTreeMap, env, fs, io, path::Path, process::ExitCode};
 
-fn write_all(dir: &Path) -> io::Result<()> {
+use clatra_format_ref::vectors::{generate, generate_next};
+
+fn write_all(dir: &Path, files: BTreeMap<&str, String>) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    for (file, text) in clatra_format_ref::vectors::generate() {
+    for (file, text) in files {
         fs::write(dir.join(file), text)?;
     }
     Ok(())
@@ -12,15 +15,19 @@ fn write_all(dir: &Path) -> io::Result<()> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let [dir] = &args[..] else {
-        eprintln!("usage: emit-vectors <directory>");
-        return ExitCode::from(2);
+    let sets = match &args[..] {
+        [v1] => vec![(v1, generate())],
+        [v1, next] => vec![(v1, generate()), (next, generate_next())],
+        _ => {
+            eprintln!("usage: emit-vectors <directory> [<directory for the next form>]");
+            return ExitCode::from(2);
+        }
     };
-    match write_all(Path::new(dir)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
+    for (dir, files) in sets {
+        if let Err(e) = write_all(Path::new(dir), files) {
             eprintln!("{}: {e}", Path::new(dir).display());
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
         }
     }
+    ExitCode::SUCCESS
 }
