@@ -414,13 +414,22 @@ fn sets_of_devices_that_have_gone_on() {
     assert!(c.0.missing.is_empty() && c.opens(C).contains(&number(3)));
     assert_eq!((c.root(), nobody_makes_one(&c)), (Some(2), true));
     assert_eq!(next(name, C), (numbers([3]), numbers([1, 2, 4])));
-    // That of a former Admin whose change counts is one.
+    // Nor is that of a former Admin whose change counts.
     let name = "gone-on-former-admin-named-what-nobody-misses";
     let c = case(name);
-    assert!(c.0.missing.is_empty() && c.0.knew_more.is_empty());
-    assert_eq!(c.root(), Some(3));
-    assert_eq!(c.0.makes_a_root, numbers([O, D, C]));
-    assert_eq!(next(name, C), (numbers([]), numbers(1..=3)));
+    assert!(c.0.missing.is_empty() && c.0.counts.contains(&number(2)));
+    assert_eq!(c.0.knew_more, numbers([2]));
+    assert_eq!((c.root(), nobody_makes_one(&c)), (Some(3), true));
+    assert_eq!(next(name, C), (numbers([2]), numbers([1, 3])));
+    // M is removed, as only C knew, who is no Admin any more. M gets the root
+    // by the Owner, who does not know it, but not the one by C.
+    let name = "gone-on-without-a-removal-and-who-named-it-is-lowered";
+    let c = case(name);
+    assert_eq!(c.roles(&[C, M]), [2, 2]);
+    assert!(c.0.missing.is_empty() && c.0.counts.contains(&number(3)));
+    assert_eq!((c.root(), nobody_makes_one(&c)), (Some(4), true));
+    assert_eq!(c.opens(M), numbers([1, 4]));
+    assert_eq!(next(name, O), (numbers([3]), numbers([1, 4])));
 
     // The root by 4 is no root to write under. What 4 hands on does not count
     // against the one by 3 all the same.

@@ -219,8 +219,6 @@ questions! {
     HasTheRootOfANewerOne,
     NewerOneIsByWhoKnewMore,
     // "Roots of somebody who knew more."
-    KnowsAMissingOne,
-    CountsItself,
     KnowsWhatIsNotHere,
     // What a device can open.
     ItsWrappingOpens,
@@ -657,15 +655,11 @@ impl<'a> Rules<'a> {
             }
         }
 
-        // "Whoever made a change that knows a missing one knew more than this
-        // device, and so did whoever made a change that does not count and knows
-        // one that is not here."
+        // "Whoever made a change that names one that is not here knew more than
+        // this device", also if nobody misses that one.
         let knew_more = |change: &&&Said| {
-            let a_missing_one = change.names().any(|named| missing.contains_key(named));
             let not_here = change.names().any(|named| !self.is_here(named));
-            self.probe.ask(KnowsAMissingOne, a_missing_one)
-                || (!self.probe.ask(CountsItself, counts.contains(&change.hash))
-                    && self.probe.ask(KnowsWhatIsNotHere, not_here))
+            self.probe.ask(KnowsWhatIsNotHere, not_here)
         };
         let knew_more: BTreeSet<_> = (self.here.iter().filter(knew_more))
             .map(|change| change.hash)
@@ -1233,11 +1227,10 @@ mod tests {
         assert!(!complete.root_to_write.contains_key(&id(E)));
     }
 
-    /// By somebody without an office it is enough that anything is not here. A
-    /// former Admin whose change counts did not know more: nobody misses what
-    /// only that change names.
+    /// It is enough that something named is not here. What only a former Admin
+    /// names is not missing, but it can be a removal all the same.
     #[test]
-    fn who_knew_more_without_an_office() {
+    fn who_knew_more_whatever_counts_and_is_missing() {
         let ghost = 99;
         let naming = Said {
             known: ids(&[ghost]),
@@ -1250,9 +1243,9 @@ mod tests {
         assert_eq!(without.knew_more, ids(&[11]));
         let with = view(&[first(), naming.clone(), known.clone()], &[]);
         assert!(with.missing.is_empty() && with.counts.contains(&id(11)));
-        assert!(with.knew_more.is_empty());
-        // Unless a file names it as well.
+        assert_eq!(with.knew_more, ids(&[11]));
         let with = view(&[first(), naming, known], &[file(50, E, ghost)]);
+        assert!(with.missing.contains_key(&id(ghost)));
         assert_eq!(with.knew_more, ids(&[11]));
     }
 

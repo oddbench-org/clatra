@@ -502,6 +502,14 @@ fn gone_on() -> Vec<(String, Tale)> {
     // Here the lowering knows it, so nobody misses what it names.
     let former = start.clone().with([naming(2)]).then(O, &[(H, EDITOR)]);
 
+    // B removed M, which C knew and nobody else does. C is lowered before that
+    // arrives, so nobody misses it any more.
+    let lowered_who_named_it = {
+        let whole = start.clone().then(B, &[(M, NOBODY)]).then(C, &[]);
+        let of_o = start.clone().with([whole.0.changes[2].clone()]);
+        of_o.then(O, &[(C, EDITOR)])
+    };
+
     let twice = {
         let one = start.change(B, &[(M, NOBODY)]);
         let other = numbered(start.change(C, &[(M, NOBODY)]), 3);
@@ -569,6 +577,10 @@ fn gone_on() -> Vec<(String, Tale)> {
             without_office,
         ),
         ("gone-on-former-admin-named-what-nobody-misses", former),
+        (
+            "gone-on-without-a-removal-and-who-named-it-is-lowered",
+            lowered_who_named_it,
+        ),
         ("gone-on-who-knew-more-does-not-name-a-removal", handed_on),
         ("extra-two-remove-the-same-person-at-once", twice.clone()),
         (

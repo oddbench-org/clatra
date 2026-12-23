@@ -12,7 +12,7 @@ to go wrong in that.
   role    3 for an Admin; else the lowest role in force, 3 taken as 2; else 0
   file    counts if its signer has role 2 or more, or if every change in force that gives them less lists it
   kept    what counts, and what is here and named by something that counts
-  knew more    who made a change that names a missing one, or one that does not count and names anything not here
+  knew more    who made a change that names one that is not here, whether anybody misses that one or not
 """
 
 from collections import namedtuple
@@ -79,11 +79,7 @@ class State:
         ]:
             for i in ids - set(self.here):
                 self.missing.setdefault(i, {"changes": set(), "files": set()})[kind].add(name)
-        self.knew_more = {
-            i
-            for i, c in self.here.items()
-            if knows(c) & set(self.missing) or i not in self.counts and knows(c) - set(self.here)
-        }
+        self.knew_more = {i for i, c in self.here.items() if knows(c) - set(self.here)}
         self.holders = self.who_has()
         self.holders_by_equals = self.who_has(left_out=self.knew_more)
 
