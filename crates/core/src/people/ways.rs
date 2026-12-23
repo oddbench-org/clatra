@@ -40,6 +40,8 @@ pub const MAX_WAYS: usize = 16;
 pub const MIN_KEY_FILE_LEN: usize = 32;
 const MAX_FIELDS_LEN: usize = 1024;
 const WRAPPED_LEN: usize = sealed_len(96);
+/// With the head of its string.
+const SIGNATURE_FIELD_LEN: usize = 3 + SIGNATURE_LEN;
 
 /// Opens a way, or has to open one that is to be made. Not `Debug`: it is
 /// secret.
@@ -357,10 +359,21 @@ pub struct NewFile {
 /// The new file is read back, and each new way in it has been opened, so a
 /// password is stretched twice.
 ///
+/// What the caller asks for by mistake:
 /// - `OnlyRecoveryKey`: a new way for the Owner is of another kind.
-/// - `InvalidPassword`: see [`FormatError::InvalidPassword`].
-/// - `ShortKeyFile`: one that is to open a way alone.
-/// - `Malformed`: no way would be left, or more than [`MAX_WAYS`].
+/// - `NoWayLeft`, `TooManyWays`: with the ways that are kept there would be
+///   none, or more than [`MAX_WAYS`].
+/// - `InvalidPassword`: it has a character that is not known here.
+/// - `WeakKdfParams`, `ExcessiveKdfParams`: the cost is outside the limits, or
+///   this device does not have the memory.
+/// - `ShortKeyFile`: a file that is to open a way alone has less than
+///   [`MIN_KEY_FILE_LEN`] bytes.
+///
+/// What should not happen:
+/// - `TooLarge`: more than a thousand files are in use side by side, too many
+///   to name.
+/// - `AuthFailed`: a new way does not open. This program or the memory is at
+///   fault, and there is nothing to be stored.
 pub fn replace_ways(
     member: &Identity,
     storage_id: &[u8; 16],
@@ -380,36 +393,100 @@ pub fn replace_ways(
             ways.push(way.way.clone());
         }
     }
-    let kept = ways.len();
+    match ways.len() + new.len() {
+        0 => return Err(FormatError::NoWayLeft),
+        1..=MAX_WAYS => {}
+        _ => return Err(FormatError::TooManyWays),
+    }
     for new in new {
         ways.push(Way::seal(member, new)?);
     }
-    // Also what those name: a file between can be missing on another device.
-    let theirs = files.iter().filter(|file| file.member == id);
-    let replaces = theirs.flat_map(|file| file.replaces.iter().chain([&file.hash]));
-    let made = sign(member, storage_id, &replaces.copied().collect(), &ways);
 
-    let file = WaysFile::read(&made.bytes, &made.hash, storage_id, &KeyRing::of([member]))?;
-    for (way, new) in file.ways().skip(kept).zip(new) {
-        way.open(&new.key(), u32::MAX)?;
-    }
-    Ok(made)
+    let replaces = replaced_by_next(member, storage_id, files, &ways);
+    sign(member, storage_id, &replaces, &ways).read_back(member, storage_id, new)
 }
 
-fn sign(member: &Identity, storage_id: &[u8; 16], replaces: &HashList, ways: &[Way]) -> NewFile {
-    let buffer = Writer::after(LABEL_SIGN_WAYS)
+/// The files that the next one with these ways names: all of `member` that are
+/// here, and what they name, since one between can be missing on another
+/// device.
+///
+/// That list only grows, and one day not all of it fits. Then those in use
+/// come first. They name the others, so these stay replaced.
+fn replaced_by_next(
+    member: &Identity,
+    storage_id: &[u8; 16],
+    files: &[WaysFile],
+    ways: &[Way],
+) -> HashList {
+    let without_any = labelled(member, storage_id, &HashList::default(), ways).len();
+    let len = without_any - LABEL_SIGN_WAYS.len() + SIGNATURE_FIELD_LEN;
+    // The head of a long string takes two bytes more than that of an empty one.
+    let fit = MAX_WAYS_LEN.saturating_sub(len + 2) / size_of::<Id>();
+
+    let id = member.id();
+    let in_use = ways_in_use(files, &id);
+    let theirs = || files.iter().filter(|file| file.member == id);
+    let hashes = (in_use.iter().map(|file| &file.hash))
+        .chain(theirs().map(|file| &file.hash))
+        .chain(theirs().flat_map(|file| file.replaces.iter()));
+    let mut replaces = BTreeSet::new();
+    for hash in hashes {
+        if replaces.len() >= fit.max(in_use.len()) {
+            break;
+        }
+        replaces.insert(*hash);
+    }
+    replaces.into_iter().collect()
+}
+
+/// What is signed: the label and all fields but the signature.
+fn labelled(
+    member: &Identity,
+    storage_id: &[u8; 16],
+    replaces: &HashList,
+    ways: &[Way],
+) -> Vec<u8> {
+    Writer::after(LABEL_SIGN_WAYS)
         .array(5)
         .uint(VERSION)
         .bytes(storage_id)
         .bytes(&member.id())
         .bytes(replaces.as_flattened())
         .list(ways.iter(), Way::write)
-        .finish();
+        .finish()
+}
+
+fn sign(member: &Identity, storage_id: &[u8; 16], replaces: &HashList, ways: &[Way]) -> Unread {
+    let buffer = labelled(member, storage_id, replaces, ways);
     let mut bytes = sign_array(member, LABEL_SIGN_WAYS, buffer);
     bytes.drain(..LABEL_SIGN_WAYS.len());
-    NewFile {
+    Unread(NewFile {
         hash: Sha256::digest(&bytes).into(),
         bytes,
+    })
+}
+
+/// A file that has just been made. It must not be stored before it was read
+/// back: a mistake in it would show when nothing opens the storage any more.
+struct Unread(NewFile);
+
+impl Unread {
+    /// The file, if a reader takes it and each of `new` opens its way. Those
+    /// are the last ones in it.
+    fn read_back(
+        self,
+        member: &Identity,
+        storage_id: &[u8; 16],
+        new: &[NewWay<'_>],
+    ) -> Result<NewFile, FormatError> {
+        let Unread(made) = self;
+        let ring = KeyRing::of([member]);
+        let file = WaysFile::read(&made.bytes, &made.hash, storage_id, &ring)?;
+        let ways = file.ways().skip(file.ways.len() - new.len());
+        for (way, new) in ways.zip(new) {
+            way.open(&new.key(), u32::MAX)?;
+        }
+        Ok(made)
     }
 }
 
@@ -520,7 +597,7 @@ mod tests {
     }
 
     fn file_with(member: &Identity, storage_id: &[u8; 16], ways: &[Way]) -> WaysFile {
-        let made = sign(member, storage_id, &HashList::default(), ways);
+        let Unread(made) = sign(member, storage_id, &HashList::default(), ways);
         read(&made.bytes, storage_id, member).unwrap()
     }
 
@@ -575,7 +652,7 @@ mod tests {
                 assert_eq!(way.fields, hex(&e["fields"]), "{name}");
             }
             let replaces = i["replaces"].as_array().unwrap().iter().map(array);
-            let made = sign(&me, &storage_id, &replaces.collect(), &ways);
+            let Unread(made) = sign(&me, &storage_id, &replaces.collect(), &ways);
             assert!(made.bytes == hex(&e["ways_file"]), "{name}");
             assert_eq!(made.hash, array(&e["hash"]), "{name}");
             made_cases += 1;
@@ -853,6 +930,107 @@ mod tests {
         assert!(ways_in_use(&files, &identity(3).id()).is_empty());
     }
 
+    /// A file that says it is by `me`, for what does not look at signatures.
+    fn unsigned(me: &Identity, hash: Id, replaces: &[Id], ways: &[Way]) -> WaysFile {
+        WaysFile {
+            hash,
+            storage_id: STORAGE,
+            member: me.id(),
+            replaces: replaces.iter().copied().collect(),
+            ways: ways.to_vec(),
+        }
+    }
+
+    /// Each new file names one more. When the limit is reached, a member has
+    /// to be able to change the password all the same.
+    #[test]
+    fn new_file_names_as_many_as_fit() {
+        let (me, key) = (identity(1), Secret::random());
+        let hashes = |kind: u8| -> Vec<Id> {
+            let numbers = (0..2000u16).map(u16::to_be_bytes);
+            let hashes = numbers.map(|[a, b]| Sha256::digest([kind, a, b]).into());
+            hashes.collect()
+        };
+        let (of_one, of_other) = (hashes(1), hashes(2));
+        let (one, other, between) = ([1; 32], [2; 32], [3; 32]);
+        // Every length modulo that of a hash.
+        for len in 0..32 {
+            let unknown = Way {
+                kind: 9,
+                fields: vec![0; len],
+            };
+            let next = |files: &[WaysFile]| {
+                let new = [NewWay::Recovery(&key)];
+                let made = replace_ways(&me, &STORAGE, files, |_| false, &new).unwrap();
+                let len = made.bytes.len();
+                (read(&made.bytes, &STORAGE, &me).unwrap(), len)
+            };
+            // Few enough: all are named.
+            let few = unsigned(&me, one, &of_one[..1000], std::slice::from_ref(&unknown));
+            let (file, made_len) = next(&[few]);
+            assert_eq!(file.replaces.len(), 1001);
+            let most = 1001 + (MAX_WAYS_LEN - made_len) / 32;
+
+            let fit = unsigned(
+                &me,
+                one,
+                &of_one[..most - 1],
+                std::slice::from_ref(&unknown),
+            );
+            let (file, made_len) = next(&[fit]);
+            assert_eq!(file.replaces.len(), most);
+            assert!(made_len > MAX_WAYS_LEN - 32);
+
+            let files = [
+                unsigned(&me, one, &of_one, std::slice::from_ref(&unknown)),
+                unsigned(&me, other, &[&of_other[..], &[between]].concat(), &[]),
+                unsigned(&me, between, &[], &[]),
+            ];
+            let (file, _) = next(&files);
+            assert_eq!(file.replaces.len(), most);
+            // Those that are here come before those that are only named.
+            for hash in [one, other, between] {
+                assert!(file.replaces.contains(&hash));
+            }
+            let all: Vec<_> = files.into_iter().chain([file.clone()]).collect();
+            assert_eq!(ways_in_use(&all, &me.id()), [&file]);
+        }
+
+        // All in use have to be named, or an old password would stay in use.
+        let files: Vec<_> = (of_one.iter())
+            .map(|hash| unsigned(&me, *hash, &[], &[]))
+            .collect();
+        let new = [NewWay::Recovery(&key)];
+        let made = replace_ways(&me, &STORAGE, &files, |_| false, &new);
+        assert_eq!(made, Err(FormatError::TooLarge));
+    }
+
+    #[test]
+    fn file_is_not_given_out_if_a_new_way_does_not_open() {
+        let (me, other) = (identity(1), identity(2));
+        let (key, wrong) = (Secret::random(), Secret::random());
+        let new = [NewWay::Recovery(&key), NewWay::KeyFile(FILE)];
+        let good = new.map(|new| Way::seal(&me, &new).unwrap());
+        let make = |ways: &[&Way]| {
+            let ways: Vec<Way> = ways.iter().map(|way| (*way).clone()).collect();
+            sign(&me, &STORAGE, &HashList::default(), &ways).read_back(&me, &STORAGE, &new)
+        };
+        let kept = Way {
+            kind: 9,
+            fields: Vec::new(),
+        };
+        assert!(make(&[&kept, &good[0], &good[1]]).is_ok());
+        let under_wrong_key = Way::seal(&me, &NewWay::Recovery(&wrong)).unwrap();
+        let of_other = Way::seal(&other, &new[1]).unwrap();
+        for ways in [
+            [&good[0], &good[1], &kept],
+            [&kept, &under_wrong_key, &good[1]],
+            [&kept, &good[0], &of_other],
+        ] {
+            assert_eq!(make(&ways), Err(FormatError::AuthFailed));
+        }
+    }
+
     /// Two devices have each made a file without the other's.
     #[test]
     fn ways_of_files_side_by_side_are_kept_once() {
@@ -877,8 +1055,8 @@ mod tests {
         let key = Secret::random();
         let new = [NewWay::Recovery(&key); MAX_WAYS];
         assert!(keep(&files, &new[..7]).is_ok());
-        assert_eq!(keep(&files, &new[..8]), Err(FormatError::Malformed));
-        assert_eq!(keep(&[], &[]), Err(FormatError::Malformed));
+        assert_eq!(keep(&files, &new[..8]), Err(FormatError::TooManyWays));
+        assert_eq!(keep(&[], &[]), Err(FormatError::NoWayLeft));
     }
 
     /// A buffer that grows leaves a part of the password behind.
@@ -913,8 +1091,7 @@ mod tests {
             let me = Identity::from_seed(&Secret::from_bytes(array(&v["inputs"]["identity"])));
             let storage_id = array(&v["inputs"]["vault_id"]);
             let mut bytes = hex(&v["expected"]["ways_file"]);
-            // The signature, and the head of its string.
-            let signed = bytes.len() - SIGNATURE_LEN - 3;
+            let signed = bytes.len() - SIGNATURE_FIELD_LEN;
             if is_signed {
                 bytes.truncate(signed);
             }
@@ -938,7 +1115,8 @@ mod tests {
                 }
             }
             if let Ok(file) = read(&bytes, &storage_id, &me) {
-                prop_assert_eq!(&sign(&me, &storage_id, &file.replaces, &file.ways).bytes, &bytes);
+                let Unread(again) = sign(&me, &storage_id, &file.replaces, &file.ways);
+                prop_assert_eq!(&again.bytes, &bytes);
                 for way in file.ways() {
                     let _ = way.open(&WayKey::Recovery(&Secret::from_bytes([1; 32])), 0);
                     let _ = way.open(&password("pw"), 0);

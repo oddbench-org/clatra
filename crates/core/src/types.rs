@@ -119,6 +119,10 @@ pub enum FormatError {
     ShortKeyFile,
     /// The Owner's identity is kept under nothing else.
     OnlyRecoveryKey,
+    /// A new file with ways to sign in would have none.
+    NoWayLeft,
+    /// A new file with ways to sign in would have more than fit.
+    TooManyWays,
     /// A file or a root was given that belongs to another change.
     NotOfThisChange,
 }
@@ -168,6 +172,8 @@ impl fmt::Display for FormatError {
             FormatError::OnlyRecoveryKey => {
                 f.write_str("only a recovery key can open the keys of the Owner")
             }
+            FormatError::NoWayLeft => f.write_str("no way to sign in would be left"),
+            FormatError::TooManyWays => f.write_str("too many ways to sign in"),
             FormatError::NotOfThisChange => f.write_str("it belongs to another change"),
         }
     }
