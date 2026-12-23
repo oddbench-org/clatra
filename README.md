@@ -155,7 +155,7 @@ Clatra has no tracking and no ads. If you would like to help it along, you can d
 | Bitcoin | `bc1qedjx3xmrk6qmv8jvqz473asnx0g3amkct2gshd` |
 | Monero | `894pA3Ddjd3jbrxsqszxiCWi2a4KBPuNs6UDYqfmKcmodDQEJJLGCbKABphz6fHXxaApfVAgekX3N9GKnF3rN7eGTv1RrcM` |
 
-Send USDT and USDC on the Ethereum network only. Before sending, compare the address with the one on [the project page](https://oddbench-org.github.io/clatra/#donate).
+Send USDT and USDC on the Ethereum network only. Before sending, compare the address with the one on [clatra.oddbench.org](https://clatra.oddbench.org/#donate).
 
 ## Licence
 
