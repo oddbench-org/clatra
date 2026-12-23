@@ -4,7 +4,11 @@
 //! are read here and made in `people`: only inside the crate can random bytes
 //! be given.
 
-use std::{fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 use clatra_core::{
     FormatError, Secret,
@@ -18,8 +22,8 @@ use clatra_core::{
     names::{decrypt_name, encrypt_existing_name, encrypt_name, shorten},
     open,
     people::{
-        self, Change, ChangeFile, Checked, KeyRing, OlderRoot, PublicKeys, WayKey, WayKind,
-        WaysFile, ways_in_use,
+        self, About, Change, ChangeFile, Checked, Facts, FileRef, HashList, Id, KeyRing, OlderRoot,
+        PublicKeys, Role, View, WayKey, WayKind, WaysFile, ways_in_use,
     },
     request::{Request, open_request},
     slots::{
@@ -29,7 +33,7 @@ use clatra_core::{
 };
 use data_encoding::HEXLOWER;
 use hkdf::Hkdf;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::Sha512;
 
 fn vectors(module: &str) -> Vec<Value> {
@@ -65,7 +69,6 @@ fn every_file_is_tested() {
     let v1 = [
         "blocks", "config", "header", "invalid", "keys", "names", "request", "slots",
     ];
-    // Of these only the reference reads `sets` and `signed-sets` so far.
     let next = [
         "config",
         "ed25519",
@@ -710,4 +713,323 @@ fn open_change(file: &ChangeFile, change: &Change, i: &Value) -> (String, Value)
         Err(error) => vec![format!("{error:?}"); change.older.len()],
     };
     (words(&root), older.into())
+}
+
+/// A change of `sets.json`.
+struct GivenChange {
+    hash: Id,
+    signer: Id,
+    people: Vec<About>,
+    known: HashList,
+    older: HashList,
+    to: HashList,
+    broken_for: HashList,
+    sealed_opens: bool,
+}
+
+impl GivenChange {
+    fn read(v: &Value) -> GivenChange {
+        let hashes = |v: &Value| list(v).iter().map(numbered_hash).collect();
+        let ids = |v: &Value| list(v).iter().map(numbered_person).collect();
+        let people = list(&v["people"]).iter().map(|about| About {
+            who: numbered_person(&about["who"]),
+            role: Role::try_from(about["role"].as_u64().unwrap()).unwrap(),
+            files: about.get("files").map(hashes),
+            mark: about.get("mark").is_some(),
+        });
+        GivenChange {
+            hash: numbered_hash(&v["hash"]),
+            signer: numbered_person(&v["signer"]),
+            people: people.collect(),
+            known: hashes(&v["known"]),
+            older: hashes(&v["older"]),
+            to: ids(&v["to"]),
+            broken_for: v.get("broken_for").map(ids).unwrap_or_default(),
+            sealed_opens: v.get("sealed_opens").is_none(),
+        }
+    }
+
+    fn facts(&self) -> Facts<'_> {
+        Facts {
+            hash: self.hash,
+            signer: self.signer,
+            people: &self.people,
+            known: &self.known,
+            older: &self.older,
+            to: &self.to,
+        }
+    }
+}
+
+fn numbered_hash(v: &Value) -> Id {
+    let mut id = [0; 32];
+    id[24..].copy_from_slice(&v.as_u64().unwrap().to_be_bytes());
+    id
+}
+
+/// The number is in the first half, since that of the Owner names the storage.
+fn numbered_person(v: &Value) -> Id {
+    let mut id = numbered_hash(v);
+    id.rotate_left(16);
+    id
+}
+
+/// The changes that `me` can open: a wrapping or a list of older roots is used
+/// only out of a change that is kept.
+fn opens(view: &View, changes: &[GivenChange], me: &Id) -> BTreeSet<Id> {
+    let mut open = BTreeSet::new();
+    let kept = || changes.iter().filter(|one| view.is_kept(&one.hash));
+    for change in kept() {
+        if change.to.contains(me) && !change.broken_for.contains(me) {
+            open.insert(change.hash);
+        }
+    }
+    let mut before = 0;
+    while open.len() != before {
+        before = open.len();
+        for change in kept().filter(|one| one.sealed_opens) {
+            if open.contains(&change.hash) {
+                open.extend(change.older.iter().filter(|older| view.is_here(older)));
+            }
+        }
+    }
+    open
+}
+
+/// What a view says, as the vectors write it. `person` and `hash` are the
+/// names that they give to people and to changes and files.
+fn said_by(
+    view: Option<&View>,
+    changes: &[Facts],
+    files: &[FileRef],
+    opens: impl Fn(&View, &Id) -> BTreeSet<Id>,
+    person: impl Fn(&Id) -> Value,
+    hash: impl Fn(&Id) -> Value,
+) -> Value {
+    let people = |ids: BTreeSet<Id>| ids.iter().map(&person).collect::<Value>();
+    let hashes = |ids: BTreeSet<Id>| ids.iter().map(&hash).collect::<Value>();
+    let those = |is_so: fn(&View, &Id) -> bool| -> BTreeSet<Id> {
+        let all = changes.iter().map(|change| change.hash);
+        all.filter(|change| view.is_some_and(|view| is_so(view, change)))
+            .collect()
+    };
+    let here = those(View::is_here);
+    let mut everybody: BTreeSet<Id> = files.iter().map(|file| file.signer).collect();
+    for change in changes.iter().filter(|change| here.contains(&change.hash)) {
+        everybody.insert(change.signer);
+        everybody.extend(change.people.iter().map(|about| about.who));
+        everybody.extend(change.to.iter());
+    }
+    let mut missing: BTreeMap<Id, [BTreeSet<Id>; 2]> = BTreeMap::new();
+    if let Some(view) = view {
+        for (by, names) in view.changes_naming_missing() {
+            for change in names {
+                missing.entry(*change).or_default()[0].insert(*by);
+            }
+        }
+        for (file, change) in view.files_naming_missing() {
+            missing.entry(*change).or_default()[1].insert(*file);
+        }
+        let kept: Vec<Id> = view.kept().copied().collect();
+        assert_eq!(kept.len(), those(View::is_kept).len());
+        assert!(kept.iter().all(|change| view.is_kept(change)));
+    }
+    let missing = missing.into_iter().map(|(change, [changes, files])| {
+        json!({"change": hash(&change), "changes": hashes(changes), "files": hashes(files)})
+    });
+    let holders = here.iter().map(|change| {
+        let who = view.unwrap().holders(change);
+        json!({"change": hash(change), "who": people(who)})
+    });
+    let one = |who: &Id| {
+        let role = view.map_or(Role::Nobody, |view| view.role(who));
+        let open = view.map(|view| opens(view, who)).unwrap_or_default();
+        let mut one = json!({"who": person(who), "role": role as u64});
+        if let Some(view) = view
+            && role > Role::Nobody
+        {
+            let can_open = |change: &Id| open.contains(change);
+            let root = view.root_to_write(can_open);
+            one["root_to_write"] = root.as_ref().map_or(Value::Null, &hash);
+            let makes_one = role >= Role::Admin && view.needs_new_root(can_open);
+            one["makes_a_root"] = makes_one.into();
+        }
+        one["opens"] = hashes(open);
+        one
+    };
+    let counting = files.iter().filter(|file| {
+        let view = view.as_ref();
+        view.is_some_and(|view| view.accepts(&file.signer, &file.hash))
+    });
+    json!({
+        "here": hashes(here.clone()),
+        "counts": hashes(those(View::counts)),
+        "kept": hashes(those(View::is_kept)),
+        "files": hashes(counting.map(|file| file.hash).collect()),
+        "marked": people(view.into_iter().flat_map(View::marked).collect()),
+        "missing": missing.collect::<Value>(),
+        "holders": holders.collect::<Value>(),
+        "people": everybody.iter().map(one).collect::<Value>(),
+    })
+}
+
+/// `items` in the order in which they arrive the other time.
+fn in_other_order<T: Clone>(items: &[T], order: &Value) -> Vec<T> {
+    let places = list(order).iter().map(|at| at.as_u64().unwrap() as usize);
+    places.map(|at| items[at].clone()).collect()
+}
+
+#[test]
+fn sets() {
+    let number = |id: &[u8]| Value::from(u64::from_be_bytes(id.try_into().unwrap()));
+    let mut wrong = Vec::new();
+    for v in of_set("next", "sets") {
+        let (i, mut expected, name) = (&v["inputs"], v["expected"].clone(), &v["name"]);
+        expected.as_object_mut().unwrap().remove("digest");
+        let storage_id = numbered_person(&i["owner"])[..16].try_into().unwrap();
+        let changes: Vec<_> = list(&i["changes"]).iter().map(GivenChange::read).collect();
+        let facts: Vec<Facts> = changes.iter().map(GivenChange::facts).collect();
+        let files = list(&i["files"]).iter().map(|file| FileRef {
+            hash: numbered_hash(&file["hash"]),
+            signer: numbered_person(&file["signer"]),
+            root: numbered_hash(&file["root"]),
+        });
+        let files: Vec<FileRef> = files.collect();
+
+        let view = View::new(&storage_id, facts.clone(), &files);
+        let order = &i["other_order"];
+        let other = View::new(
+            &storage_id,
+            in_other_order(&facts, &order["changes"]),
+            &in_other_order(&files, &order["files"]),
+        );
+        assert_eq!(view, other, "{name}");
+        let mut said = said_by(
+            view.as_ref(),
+            &facts,
+            &files,
+            |view, me| opens(view, &changes, me),
+            |id| number(&id[8..16]),
+            |id| number(&id[24..]),
+        );
+        if expected.get("next_changes").is_some() {
+            let view = view.as_ref().unwrap();
+            let next = view.members().filter(|(_, role)| *role >= Role::Admin);
+            let next = next.map(|(who, _)| {
+                let open = opens(view, &changes, &who);
+                let none = BTreeSet::new();
+                let next = view.knowledge(|change| open.contains(change), &none, &none);
+                let numbers = |hashes: &HashList| {
+                    hashes.iter().map(|id| number(&id[24..])).collect::<Value>()
+                };
+                json!({
+                    "who": number(&who[8..16]),
+                    "known": numbers(&next.known),
+                    "older": numbers(&next.older),
+                })
+            });
+            said["next_changes"] = next.collect();
+        }
+        if said != expected {
+            wrong.push(format!("{name}\n  {said}\n  {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The changes that are here after the files have arrived in this order, with
+/// the keys that they bring.
+fn read_in(files: &[&Value], storage_id: &Value) -> (KeyRing, BTreeMap<Id, (ChangeFile, Change)>) {
+    let mut ring = KeyRing::default();
+    let mut here = BTreeMap::new();
+    let mut waiting = files.to_vec();
+    let mut before = usize::MAX;
+    while waiting.len() != before {
+        before = waiting.len();
+        waiting.retain(|v| {
+            let read = read_change(&hex(&v["change"]), &v["file_name"], storage_id, &ring);
+            match read {
+                Ok((file, change)) if ring.add(&change) => {
+                    here.insert(change.hash, (file, change));
+                    false
+                }
+                Ok(_) | Err(FormatError::UnknownSigner) => true,
+                Err(error) => panic!("{}: {error}", v["file_name"]),
+            }
+        });
+    }
+    assert!(waiting.is_empty());
+    (ring, here)
+}
+
+#[test]
+fn signed_sets() {
+    for v in of_set("next", "signed-sets") {
+        let (i, mut expected, name) = (&v["inputs"], v["expected"].clone(), &v["name"]);
+        let roots = expected.as_object_mut().unwrap().remove("roots").unwrap();
+        let roots: BTreeMap<Id, Value> = (list(&roots).iter())
+            .map(|root| (array(&root["change"]), root["root"].clone()))
+            .collect();
+        let storage_id = array(&i["vault_id"]);
+        let arrived: Vec<&Value> = list(&i["changes"]).iter().collect();
+        let headers: Vec<&Value> = list(&i["files"]).iter().collect();
+        let order = &i["other_order"];
+
+        let read = |arrived: &[&Value], headers: &[&Value]| {
+            let (ring, here) = read_in(arrived, &i["vault_id"]);
+            let files = headers.iter().map(|header| {
+                let entry = EntryFile::decode(&hex(header)).unwrap();
+                let header = &entry.header;
+                let keys = ring.get(&header.signer).unwrap();
+                verify_header(header, &storage_id, &entry.signature, keys.signing()).unwrap();
+                FileRef {
+                    hash: header.hash(),
+                    signer: header.signer,
+                    root: header.root,
+                }
+            });
+            let files: Vec<FileRef> = files.collect();
+            let facts = here.values().map(|(_, change)| Facts::from(change));
+            let view = View::new(&storage_id, facts, &files).unwrap();
+            (view, here, files)
+        };
+        let (view, here, files) = read(&arrived, &headers);
+        let (other, ..) = read(
+            &in_other_order(&arrived, &order["changes"]),
+            &in_other_order(&headers, &order["files"]),
+        );
+        assert_eq!(view, other, "{name}");
+
+        let identities: Vec<Identity> = list(&i["identities"]).iter().map(identity).collect();
+        // What really opens, and to the right root.
+        let opens = |view: &View, me: &Id| {
+            let me = identities.iter().find(|one| one.id() == *me).unwrap();
+            let mut open: BTreeMap<Id, Secret<32>> = BTreeMap::new();
+            for change in view.kept() {
+                let (file, change) = &here[change];
+                if let Some(root) = change.open_root(file, me).unwrap() {
+                    open.insert(change.hash, root);
+                }
+                let Some(root) = open.get(&change.hash) else {
+                    continue;
+                };
+                let check = |id: &Id| here.get(id).map(|(_, change)| change.check);
+                for (id, root) in change.open_older_roots(file, root, check).unwrap() {
+                    if let OlderRoot::Right(root) = root {
+                        open.insert(id, root);
+                    }
+                }
+            }
+            for (change, root) in &open {
+                assert_eq!(root.expose(), &array(&roots[change]), "{name}");
+            }
+            open.into_keys().collect()
+        };
+        let facts: Vec<Facts> = (here.values())
+            .map(|(_, change)| Facts::from(change))
+            .collect();
+        let hex = |id: &Id| Value::from(HEXLOWER.encode(id));
+        let said = said_by(Some(&view), &facts, &files, opens, hex, hex);
+        assert_eq!(said, expected, "{name}");
+    }
 }
