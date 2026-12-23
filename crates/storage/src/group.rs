@@ -164,7 +164,7 @@ fn encode_list<'a>(items: impl Iterator<Item = &'a Item>) -> Vec<u8> {
         bytes.extend([id, item.dir_id].concat());
         bytes.extend(item.hash);
         bytes.extend(len.to_be_bytes());
-        // The name of an entry is not longer than 250 bytes.
+        // The name of an entry is not longer than 140 bytes.
         bytes.push(item.name.len() as u8);
         bytes.extend(item.name.as_bytes());
     }

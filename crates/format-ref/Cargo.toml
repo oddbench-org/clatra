@@ -28,5 +28,12 @@ unicode-normalization = "0.1.26"
 x-wing = { version = "0.1.1", features = ["hazmat", "zeroize"] }
 zeroize = { version = "1.9.2", features = ["derive"] }
 
+# X-Wing is put together from its parts beside the crate `x-wing`, to give the
+# values in between and to check that crate. It brings all four in anyway.
+ml-kem = { version = "0.3.7", default-features = false, features = ["hazmat", "zeroize"] }
+sha3 = { version = "0.12.0", default-features = false }
+shake = { version = "0.1.0", default-features = false }
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+
 [dev-dependencies]
 proptest = "1.11.0"

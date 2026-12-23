@@ -369,6 +369,9 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    use data_encoding::HEXLOWER;
+    use serde_json::Value;
+
     fn params() -> Argon2Params {
         Argon2Params {
             m_kib: 65_536,
@@ -523,5 +526,80 @@ mod tests {
         assert!(groups.iter().all(|g| g.len() == 4));
         assert_eq!(print(&id), print(&Identity::from_seed(&id.seed())));
         assert_ne!(print(&id), print(&Identity::generate()));
+    }
+
+    /// Coefficients of 12 bits, which must be below 3329.
+    #[test]
+    fn kem_key_with_a_coefficient_out_of_range_is_refused() {
+        let good = kem_generate().1.encode();
+        let largest = [0x00, 0x0d];
+        for (first, is_good) in [
+            (largest, true),
+            ([0x01, 0x0d], false),
+            ([0xff, 0x0f], false),
+        ] {
+            // The first one, and the last one before the seed of the matrix.
+            let mut start = good.clone();
+            start[0] = first[0];
+            start[1] = start[1] & 0xf0 | first[1];
+            let mut end = good.clone();
+            let number = u16::from_le_bytes(first);
+            end[1150] = end[1150] & 0x0f | (number << 4) as u8;
+            end[1151] = (number >> 4) as u8;
+            for key in [start, end] {
+                let result = KemPublicKey::decode(&key);
+                assert_eq!(result.is_ok(), is_good, "{number}");
+                if let Ok(key_again) = result {
+                    assert_eq!(key_again.encode(), key);
+                }
+            }
+        }
+        for len in [1215, 1217] {
+            let result = KemPublicKey::decode(&vec![0; len]);
+            assert_eq!(result.err(), Some(FormatError::Malformed));
+        }
+    }
+
+    /// Also with a half of zeros on either side, whose shared secret is used
+    /// like any other: whoever makes such a key harms only themselves.
+    #[test]
+    fn x_wing_does_what_the_vectors_say() {
+        let vectors: Vec<Value> =
+            serde_json::from_str(include_str!("../../../vectors/next/xwing.json")).unwrap();
+        assert_eq!(vectors.len(), 7);
+        for v in vectors {
+            let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
+            // What is not given is a result.
+            let bytes = |field: &str| {
+                let value = i.get(field).or(e.get(field)).unwrap();
+                HEXLOWER.decode(value.as_str().unwrap().as_bytes()).unwrap()
+            };
+            let public_key = bytes("public_key");
+            let decoded = KemPublicKey::decode(&public_key);
+            if let Some(error) = e.get("error") {
+                assert_eq!(*error, format!("{:?}", decoded.err().unwrap()), "{name}");
+                continue;
+            }
+            let decoded = decoded.unwrap();
+            assert_eq!(decoded.encode(), public_key, "{name}");
+            let (kem_ct, shared) = (bytes("kem_ct"), bytes("shared"));
+            if i.get("randomness").is_some() {
+                let randomness: [u8; 64] = bytes("randomness").try_into().unwrap();
+                let made = decoded.0.encapsulate_deterministic(&randomness.into());
+                assert_eq!(made.0[..], kem_ct, "{name}");
+                assert_eq!(made.1[..], shared, "{name}");
+            }
+            if i.get("seed").is_some() {
+                let seed: [u8; 32] = bytes("seed").try_into().unwrap();
+                let secret = KemSecretKey(seed.into());
+                assert_eq!(secret.public_key().encode(), public_key, "{name}");
+                // Only with the right shared secret this opens.
+                let kek = root_kek(&shared, &kem_ct, &decoded);
+                let root = Secret::random();
+                let wrapped = seal(&kek, LABEL_ROOT.as_bytes(), root.expose());
+                let opened = open_root(&secret, &SealedRoot { kem_ct, wrapped });
+                assert_eq!(opened.unwrap().expose(), root.expose(), "{name}");
+            }
+        }
     }
 }

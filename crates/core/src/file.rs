@@ -12,7 +12,7 @@ use crate::{
     access::{Access, RootKeys, check_root, root_of, verify_file},
     aead::sealed_len,
     blocks::{BLOCK_SIZE, open_block, seal_block},
-    change::sign,
+    change::{place_of, sign},
     entry::{EntryFile, EntryKind, EntryMeta, check_size, open_meta, padded_len, seal_meta},
     header::{FileHeader, leaf_hash, unwrap_file_key, wrap_file_key},
     slots::Identity,
@@ -36,6 +36,8 @@ pub struct File {
     /// the same name: two devices can each start an epoch with one number.
     root: [u8; 32],
     root_key: Option<Secret<32>>,
+    /// Where the last signed version lies; only a rename puts a file elsewhere.
+    place: Option<([u8; 16], [u8; 32])>,
     version: u64,
     /// Highest version ever given out. A prepared version that was not stored
     /// may still have reached another device, so its number is not used again.
@@ -89,6 +91,12 @@ pub struct Target<'a> {
     pub version_at_place: u64,
 }
 
+impl Target<'_> {
+    pub(crate) fn place(&self) -> ([u8; 16], [u8; 32]) {
+        (self.dir_id, Sha256::digest(self.enc_name).into())
+    }
+}
+
 /// A signed new version that is not in force yet. After storing the header
 /// file call [`Prepared::confirm`]. Dropping it instead leaves the changes in
 /// the file, to be committed again.
@@ -112,8 +120,9 @@ impl Prepared<'_> {
         if let Some(key) = self.new_key {
             file.key = key;
         }
-        file.root = self.entry.header.root();
+        file.root = self.entry.header.root;
         file.root_key = Some(self.root_key);
+        file.place = Some(place_of(&self.entry.header));
         file.version = self.entry.header.version;
         file.kept = self.signed.size;
         file.signed = self.signed;
@@ -134,6 +143,7 @@ impl File {
             key: Secret::random(),
             root: root.change,
             root_key: None,
+            place: None,
             version: 0,
             used_version: 0,
             signed: Signed {
@@ -153,7 +163,7 @@ impl File {
         let h = &entry.header;
         verify_file(access, h, &entry.signature)?;
         let root = root_of(access, h)?;
-        let key = unwrap_file_key(&root.keys, &h.file_id, &h.wrapped_file_key)?;
+        let key = unwrap_file_key(root, &h.file_id, &h.wrapped_file_key)?;
         let meta = open_meta(&key, &h.file_id, h.kind, &h.meta_enc)?;
         let EntryMeta::File { size, .. } = meta else {
             return Err(FormatError::Malformed);
@@ -174,7 +184,8 @@ impl File {
             padding: access.padding(),
             key,
             root: root.change,
-            root_key: Some(copy(&root.keys.file_wrap)),
+            root_key: Some(copy(&root.file_wrap)),
+            place: Some(place_of(h)),
             version: h.version,
             used_version: h.version,
             signed: Signed {
@@ -343,6 +354,9 @@ impl File {
             return Err(FormatError::EpochRollback.into());
         }
         check_root(*access, root)?;
+        if self.place.is_some_and(|place| place != target.place()) {
+            return Err(FormatError::Malformed.into());
+        }
         if self.write_mode(target) != mode {
             return Err(FormatError::WriteModeChanged.into());
         }
@@ -378,15 +392,14 @@ impl File {
         };
         let header = FileHeader {
             kind: EntryKind::File,
-            epoch: root.epoch(),
+            root: root.change,
             file_id: self.file_id,
             parent_dir_id: target.dir_id,
             enc_name_hash: Sha256::digest(target.enc_name).into(),
             version,
             plain_len,
-            key_writes: 0,
             meta_enc: seal_meta(key, &self.file_id, &meta)?,
-            wrapped_file_key: wrap_file_key(&root.keys, &self.file_id, key),
+            wrapped_file_key: wrap_file_key(root, &self.file_id, key),
             merkle_root: tree.root(),
             signer: signer.id(),
         };
@@ -401,7 +414,7 @@ impl File {
             file: self,
             entry,
             new_key,
-            root_key: copy(&root.keys.file_wrap),
+            root_key: copy(&root.file_wrap),
             signed,
         })
     }
@@ -473,9 +486,9 @@ mod tests {
 
     use super::*;
     use crate::{
+        access::change_of_epoch,
         config::{Config, EpochAccess, Member, create_vault, rotate},
         entry::open_entry,
-        header::sign_header,
         names::encrypt_name,
         slots::{SlotPayload, seal_recipient_slot},
     };
@@ -612,6 +625,32 @@ mod tests {
         file.write(0, data, disk.fetch()).unwrap();
         disk.commit(&mut file);
         (disk, file)
+    }
+
+    /// Else the header at the old place would stay beside the new one.
+    #[test]
+    fn stored_file_is_committed_only_where_it_is() {
+        let (disk, mut file) = disk_with(b"content", false);
+        let enc = disk.enc();
+        for file in [&mut file, &mut disk.open()] {
+            file.write(0, b"C", disk.fetch()).unwrap();
+            let elsewhere = Target {
+                dir_id: [9; 16],
+                ..disk.target(&enc)
+            };
+            for target in [elsewhere, disk.target("other")] {
+                let mode = file.write_mode(&target);
+                let nothing = |_, _: &[u8]| -> Result<(), FormatError> { panic!("written") };
+                let result = file.commit(&target, mode, disk.fetch(), nothing);
+                assert_eq!(result.err(), Some(FormatError::Malformed));
+            }
+            let mode = disk.mode(file);
+            let target = disk.target(&enc);
+            assert!(
+                file.commit(&target, mode, disk.fetch(), |_, _| Ok(()))
+                    .is_ok()
+            );
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -802,19 +841,13 @@ mod tests {
 
     #[test]
     fn a_block_overwritten_many_times_keeps_its_file_key() {
-        let (mut disk, file) = disk_with(&vec![1; 3 * BLOCK_SIZE], false);
+        let (mut disk, mut file) = disk_with(&vec![1; 3 * BLOCK_SIZE], false);
         let key = *file.key.expose();
-        // No count of the writes is kept, whatever an entry says.
-        let entry = disk.entry.as_mut().unwrap();
-        entry.header.key_writes = u64::MAX;
-        entry.signature = sign_header(&entry.header, &disk.cfg.vault_id, &disk.me.identity.signing);
-        let mut file = disk.open();
         for byte in 2..6 {
             file.write(0, &[byte], disk.fetch()).unwrap();
             assert_eq!(disk.mode(&file), WriteMode::Overwrite);
             assert_eq!(disk.commit(&mut file), [0]);
             assert_eq!(file.key.expose(), &key);
-            assert_eq!(disk.entry.as_ref().unwrap().header.key_writes, 0);
         }
         assert_eq!(disk.open().read(0, 2, disk.fetch()), Ok(vec![5, 1]));
     }
@@ -904,6 +937,20 @@ mod tests {
         assert_eq!(disk.read_all(&disk.open()), b"data");
     }
 
+    /// The blocks may have reached others with the first key.
+    #[test]
+    fn new_file_that_was_not_stored_gets_another_key_after_a_removal() {
+        let mut disk = Disk::new(false);
+        let mut file = disk.create();
+        file.write(0, b"data", disk.fetch()).unwrap();
+        disk.commit_or_lose(&mut file, true);
+        let old = *file.key.expose();
+        disk.follow(rotate(&disk.cfg, &disk.me, &[]).unwrap());
+        disk.commit(&mut file);
+        assert_ne!(file.key.expose(), &old);
+        assert_eq!(disk.read_all(&disk.open()), b"data");
+    }
+
     #[test]
     fn unexpected_write_mode_stops_before_the_first_block() {
         let (mut disk, mut file) = disk_with(&vec![1; BLOCK_SIZE], false);
@@ -938,7 +985,7 @@ mod tests {
         let (mut disk, mut file) = disk_with(b"data", false);
         let old = Secret::from_bytes(*disk.me.root.expose());
         disk.follow(rotate(&disk.cfg, &disk.me, &[]).unwrap());
-        let root = RootKeys::of_epoch(&old, &disk.cfg.vault_id, 1);
+        let root = RootKeys::of(&old, &disk.cfg.vault_id, change_of_epoch(1));
         let target = Target {
             root: &root,
             ..disk.target("name")
@@ -951,9 +998,10 @@ mod tests {
     #[test]
     fn version_exceeds_the_one_at_the_place() {
         let (disk, mut file) = disk_with(b"data", false);
+        let enc = disk.enc();
         let target = Target {
             version_at_place: 7,
-            ..disk.target("name")
+            ..disk.target(&enc)
         };
         let prepared = file.commit(&target, WriteMode::Append, disk.fetch(), |_, _| {
             Ok::<_, FormatError>(())

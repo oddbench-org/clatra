@@ -87,8 +87,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.finish_changes()?;
         let file_id = item.entry.header.file_id;
         self.check_current(&file_id, &item.hash)?;
-        let (enc_name, _) = self.disk_name(dir, &item.name)?;
-        let target = self.target_at(&file_id, dir, &enc_name, 0);
+        let target = self.target_at(&file_id, dir, item.enc_name(), 0);
         let entry = reseal(&target, &item.entry, &item.meta)?;
         self.state.reserve(&entry)?;
         let place = Place {
@@ -111,12 +110,14 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     fn is_under_current_root(&self, item: &Item) -> bool {
-        item.entry.header.root() == self.access.current_root().change
+        item.entry.header.root == self.access.current_root().change
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use clatra_core::access::change_of_epoch;
+
     use super::*;
     use crate::testing::{Person, Test, World};
 
@@ -153,7 +154,7 @@ mod tests {
         assert_eq!(old.bytes, 8);
         for (dir, item) in &old.past {
             let new = a.reencrypt(dir, item, u64::MAX).unwrap();
-            assert_eq!(new.entry.header.epoch, 1);
+            assert_eq!(new.entry.header.root, change_of_epoch(1));
             assert_eq!(new.entry.header.file_id, item.entry.header.file_id);
             assert_eq!(new.meta, item.meta);
             // Nothing to do any more.

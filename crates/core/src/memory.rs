@@ -626,13 +626,12 @@ mod tests {
         EntryFile {
             header: FileHeader {
                 kind: EntryKind::File,
-                epoch: 0,
+                root: [0; 32],
                 file_id: [file_id; 16],
                 parent_dir_id: [1; 16],
                 enc_name_hash: [place; 32],
                 version,
                 plain_len: 0,
-                key_writes: 0,
                 meta_enc: vec![0; 56],
                 wrapped_file_key: vec![0; 72],
                 merkle_root: merkle_root(&[]),

@@ -6,7 +6,7 @@ use hkdf::hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::{
-    access::{Access, RootKeys},
+    access::{Access, RootKeys, change_of_epoch},
     aead::{seal, sealed_len},
     cbor::{Reader, Writer},
     header::{SIGNATURE_LEN, VerifyingKey},
@@ -77,6 +77,8 @@ pub struct Config {
     pub seq: u64,
     /// `None` only in the first version.
     pub prev_hash: Option<[u8; 32]>,
+    /// Until the switch: has to be in [`THRESHOLD_RANGE`] and to stay as it is,
+    /// but does nothing. Names keep to [`SHORTEN_THRESHOLD`].
     pub shorten_threshold: u16,
     pub padding: bool,
     pub members: Vec<Member>,
@@ -288,7 +290,7 @@ pub fn create_vault(padding: bool, first: Member, payload: &SlotPayload) -> Conf
         epoch: 0,
         seq: 0,
         prev_hash: None,
-        shorten_threshold: SHORTEN_THRESHOLD,
+        shorten_threshold: SHORTEN_THRESHOLD as u16,
         padding,
         members: vec![first],
         wrapped_prev_roots: Vec::new(),
@@ -518,7 +520,6 @@ pub fn advance(
 /// What a configuration and its root answer to entries and files.
 pub struct EpochAccess {
     storage_id: [u8; 16],
-    shorten_threshold: u16,
     padding: bool,
     name_key: Secret<64>,
     members: BTreeMap<[u8; 32], VerifyingKey>,
@@ -533,10 +534,11 @@ impl EpochAccess {
         // Also tells a configuration that was changed after it was made.
         cfg.check_root(root)?;
         let name_key = cfg.name_key(root)?;
+        let keys = |root: &_, epoch| RootKeys::of(root, &cfg.vault_id, change_of_epoch(epoch));
         // With room for all: a list that grows leaves the keys behind in the
         // memory that it gives back.
         let mut roots = Vec::with_capacity(cfg.epoch as usize + 1);
-        roots.push(RootKeys::of_epoch(root, &cfg.vault_id, cfg.epoch));
+        roots.push(keys(root, cfg.epoch));
         let mut next = Secret::from_bytes(*root.expose());
         for epoch in (0..cfg.epoch).rev() {
             // Whoever started an epoch may have wrapped something else than
@@ -545,7 +547,7 @@ impl EpochAccess {
             next = cfg
                 .root_before(&next, epoch)
                 .unwrap_or_else(|_| Secret::random());
-            roots.push(RootKeys::of_epoch(&next, &cfg.vault_id, epoch));
+            roots.push(keys(&next, epoch));
         }
         roots.reverse();
         Ok(EpochAccess::of(cfg, name_key, roots))
@@ -555,7 +557,6 @@ impl EpochAccess {
         let members = cfg.members.iter();
         EpochAccess {
             storage_id: cfg.vault_id,
-            shorten_threshold: cfg.shorten_threshold,
             padding: cfg.padding,
             name_key,
             members: members.map(|m| (m.id(), m.verifying_key.clone())).collect(),
@@ -583,10 +584,6 @@ impl Access for EpochAccess {
 
     fn padding(&self) -> bool {
         self.padding
-    }
-
-    fn shorten_threshold(&self) -> u16 {
-        self.shorten_threshold
     }
 
     fn name_key(&self) -> &Secret<64> {
@@ -738,7 +735,6 @@ fn decode_list<'a, T>(
 mod tests {
     use super::*;
     use crate::{
-        access::change_of_epoch,
         entry::EntryKind,
         header::{FileHeader, merkle_root, sign_header},
         slots::{Argon2Params, open_recipient_slot, seal_password_slot},
@@ -777,13 +773,12 @@ mod tests {
     fn signed_header(cfg: &Config, p: &SlotPayload, epoch: u32) -> (FileHeader, Vec<u8>) {
         let h = FileHeader {
             kind: EntryKind::File,
-            epoch,
+            root: change_of_epoch(epoch),
             file_id: [1; 16],
             parent_dir_id: [2; 16],
             enc_name_hash: [3; 32],
             version: 1,
             plain_len: 0,
-            key_writes: 0,
             meta_enc: vec![],
             wrapped_file_key: vec![],
             merkle_root: merkle_root(&[]),
@@ -795,7 +790,7 @@ mod tests {
 
     /// Asks the interface, as entries do. The root is not needed for that.
     fn verify_file(cfg: &Config, h: &FileHeader, sig: &[u8]) -> Result<(), FormatError> {
-        let root = |epoch| RootKeys::of_epoch(&Secret::random(), &cfg.vault_id, epoch);
+        let root = |epoch| RootKeys::of(&Secret::random(), &cfg.vault_id, change_of_epoch(epoch));
         let roots = (0..=cfg.epoch).map(root).collect();
         let access = EpochAccess::of(cfg, Secret::random(), roots);
         let checked = crate::access::verify_file(&access, h, sig);
@@ -1129,7 +1124,7 @@ mod tests {
         let (owner, other, cfg) = shared();
         let (next, _) = rotate(&cfg, &owner, &[id(&other)]).unwrap();
         let (h, sig) = signed_header(&cfg, &other, 0);
-        assert!(h.epoch < next.epoch);
+        assert!(h.root < change_of_epoch(next.epoch));
         assert_eq!(verify_file(&next, &h, &sig), Err(FormatError::NotAMember));
         // A remaining member's old file stays valid.
         let (h, sig) = signed_header(&cfg, &owner, 0);

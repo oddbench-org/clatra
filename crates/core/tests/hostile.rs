@@ -3,10 +3,11 @@
 
 use std::{fs, path::Path, sync::LazyLock};
 
+use ciborium::Value as Cbor;
 use clatra_core::{
     FormatError,
     config::{Config, DeviceState},
-    entry::{EntryFile, EntryMeta},
+    entry::{EntryFile, EntryKind, EntryMeta},
     header::FileHeader,
     memory::EntryMemory,
     request::Request,
@@ -36,8 +37,9 @@ fn check(bytes: &[u8]) {
     if let Ok(v) = EntryFile::decode(bytes) {
         assert_eq!(v.encode(), bytes);
     }
+    // It leaves out what is no longer needed, so the bytes can differ.
     if let Ok(v) = EntryMemory::decode(bytes) {
-        assert_eq!(v.encode(), bytes);
+        assert_eq!(EntryMemory::decode(&v.encode()), Ok(v));
     }
     if let Ok(v) = DeviceState::decode(bytes) {
         assert_eq!(v.encode(), bytes);
@@ -141,14 +143,14 @@ fn valid_data_is_accepted() {
 #[test]
 fn missing_and_extra_fields_are_refused() {
     for bytes in VALID.iter() {
-        let fields: ciborium::Value = ciborium::from_reader(&bytes[..]).unwrap();
+        let fields: Cbor = ciborium::from_reader(&bytes[..]).unwrap();
         let fields = fields.into_array().unwrap();
         let (mut short, mut long) = (fields.clone(), fields);
         short.pop();
-        long.push(ciborium::Value::Null);
+        long.push(Cbor::Null);
         for fields in [short, long] {
             let mut bytes = Vec::new();
-            ciborium::into_writer(&ciborium::Value::Array(fields), &mut bytes).unwrap();
+            ciborium::into_writer(&Cbor::Array(fields), &mut bytes).unwrap();
             assert!(!is_accepted(&bytes));
         }
     }
@@ -207,7 +209,7 @@ fn a_byte_too_many_is_refused() {
         assert!(!is_accepted(&[&bytes[..], &[0]].concat()));
         // Also after the header, which is a structure of its own.
         if EntryFile::decode(bytes).is_ok() {
-            let mut entry: ciborium::Value = ciborium::from_reader(&bytes[..]).unwrap();
+            let mut entry: Cbor = ciborium::from_reader(&bytes[..]).unwrap();
             let header = entry.as_array_mut().unwrap()[0].as_bytes_mut().unwrap();
             header.push(0);
             let mut bytes = Vec::new();
@@ -234,12 +236,81 @@ fn version_and_suite_are_told_before_other_faults() {
     assert_eq!(config(&damaged(0x8e, 2)), FormatError::UnknownVersion(2));
     assert_eq!(request(&damaged(0x87, 2)), FormatError::UnknownVersion(2));
 
-    // Fifteen fields and not fourteen, and then the right number.
+    // Another number of fields, and then the right one.
     assert_eq!(config(&with_id(0x8f, 7)), FormatError::UnknownSuite(7));
     assert_eq!(config(&with_id(0x8e, 7)), FormatError::UnknownSuite(7));
     assert_eq!(header(&[0x82, 7, 0]), FormatError::UnknownSuite(7));
     assert_eq!(header(&damaged(0x8d, 7)), FormatError::UnknownSuite(7));
+    assert_eq!(header(&damaged(0x8c, 7)), FormatError::UnknownSuite(7));
     assert_eq!(header(&[0x80, 7]), FormatError::Malformed);
+}
+
+/// Each field of a header, one after the other, in a form that it must not
+/// have. The rest is in order each time.
+#[test]
+fn header_with_one_wrong_field_is_refused() {
+    let good = FileHeader {
+        kind: EntryKind::File,
+        root: [1; 32],
+        file_id: [2; 16],
+        parent_dir_id: [3; 16],
+        enc_name_hash: [4; 32],
+        version: 5,
+        plain_len: 6,
+        meta_enc: vec![7; 24 + 16 + 16],
+        wrapped_file_key: vec![8; 24 + 32 + 16],
+        merkle_root: [9; 32],
+        signer: [10; 32],
+    };
+    let bytes = good.encode();
+    assert_eq!(FileHeader::decode(&bytes), Ok(good));
+    let fields: Cbor = ciborium::from_reader(&bytes[..]).unwrap();
+    let fields = fields.into_array().unwrap();
+    assert_eq!(fields.len(), 12);
+    let refused = |fields: Vec<Cbor>, what: &str| {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&Cbor::Array(fields), &mut bytes).unwrap();
+        let result = FileHeader::decode(&bytes);
+        assert_eq!(result, Err(FormatError::Malformed), "{what}");
+    };
+    for (at, field) in fields.iter().enumerate() {
+        let mut wrong = vec![Cbor::Null, Cbor::Text("x".into()), Cbor::Array(Vec::new())];
+        match field {
+            Cbor::Bytes(bytes) => {
+                wrong.push(1.into());
+                wrong.push(Cbor::Bytes(Vec::new()));
+                wrong.push(Cbor::Bytes(bytes[1..].to_vec()));
+                wrong.push(Cbor::Bytes([&bytes[..], &[0]].concat()));
+            }
+            _ => wrong.extend([(-1).into(), Cbor::Bytes(vec![1])]),
+        }
+        for wrong in wrong {
+            let mut fields = fields.clone();
+            fields[at] = wrong;
+            refused(fields, &format!("field {at}"));
+        }
+        // Without the first one the kind stands for a suite.
+        if at == 0 {
+            continue;
+        }
+        let mut fields = fields.clone();
+        let removed = fields.remove(at);
+        refused(fields.clone(), &format!("without field {at}"));
+        fields.insert(at, removed.clone());
+        fields.insert(at, removed);
+        refused(fields, &format!("field {at} twice"));
+    }
+    for kind in [0, 4] {
+        let mut fields = fields.clone();
+        fields[1] = kind.into();
+        refused(fields, "kind");
+    }
+    // The form before: the number of an epoch, and a counter after the length.
+    let mut earlier = fields.clone();
+    earlier[2] = 1.into();
+    refused(earlier.clone(), "epoch");
+    earlier.insert(8, 0.into());
+    refused(earlier, "form of an earlier version");
 }
 
 #[test]

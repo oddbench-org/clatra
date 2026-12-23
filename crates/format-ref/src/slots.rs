@@ -72,6 +72,8 @@ impl KemPublicKey {
         self.0.to_bytes().to_vec()
     }
 
+    /// The library checks the ML-KEM half as FIPS 203, 7.2 says: every
+    /// coefficient is below the modulus. The X25519 half may be any 32 bytes.
     pub fn decode(bytes: &[u8]) -> Result<KemPublicKey, FormatError> {
         x_wing::EncapsulationKey::try_from(bytes)
             .map(KemPublicKey)

@@ -17,8 +17,8 @@ const RENAMING_EXT: &str = ".clr";
 
 /// An authentication tag and one character, or a hash for a long name.
 const MIN_NAME_BYTES: usize = 17;
-/// Highest threshold a configuration may set for shortening names.
-const MAX_NAME_LEN: usize = 250;
+/// A longer encrypted name is replaced by a hash.
+const MAX_NAME_LEN: usize = 140;
 
 /// What the name of a configuration file claims. The content decides: skip the
 /// file if its number or hash differs.
@@ -602,7 +602,7 @@ mod tests {
     #[test]
     fn renaming_path_leads_back_to_the_right_one() {
         let rest = "ab".repeat(15);
-        let name = BASE64URL_NOPAD.encode(&[7; 187]);
+        let name = BASE64URL_NOPAD.encode(&[7; 105]);
         let paths = [
             "d".to_string(),
             "config".to_string(),
@@ -632,7 +632,7 @@ mod tests {
         assert_eq!(renamed_path(&format!("{change}.clr")), None);
         // The longest name of an entry stays as long as it was.
         let longest = format!("{name}.clh");
-        assert_eq!(renaming_path(&longest).len(), 254);
+        assert_eq!(renaming_path(&longest).len(), 144);
         for path in ["notes.clr", "d/xy.clr", "d/ab/junk.clr", "x/y.clr", "d"] {
             assert_eq!(renamed_path(path), None, "{path}");
         }

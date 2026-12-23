@@ -10,7 +10,7 @@ use clatra_core::{
     },
     file::File,
     memory::{Acceptance, Alarm, Cause},
-    names::{encrypt_name, shorten},
+    names::{encrypt_existing_name, shorten},
     types::FormatError,
 };
 use clatra_storage::{BlockFile, Store, disk::Disk};
@@ -51,6 +51,12 @@ impl Item {
     /// Name of the header file without extension.
     pub fn disk_name(&self) -> &str {
         &self.disk_name
+    }
+
+    /// The full encrypted name it was found under, which it keeps. It is not
+    /// made again from `name`.
+    pub(crate) fn enc_name(&self) -> &str {
+        self.entry.full_name(&self.disk_name)
     }
 
     pub fn version(&self) -> u64 {
@@ -170,6 +176,11 @@ pub(crate) fn mismatch(e: Error) -> Error {
         Error::Format(FormatError::AuthFailed) => Error::BlockMismatch,
         e => e,
     }
+}
+
+/// The name of the header file, without extension, for a full encrypted name.
+pub(crate) fn on_disk(enc_name: &str) -> String {
+    shorten(enc_name).unwrap_or_else(|| enc_name.into())
 }
 
 /// For an entry that was asked for by its name.
@@ -317,13 +328,14 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     /// One entry of a directory.
     pub fn get(&mut self, dir: &Dir, name: &str) -> Result<Item, Error> {
-        let (_, disk_name) = self.disk_name(dir, name)?;
-        let found = self.find(dir, &disk_name).map_err(unusable)?;
+        let enc_name = encrypt_existing_name(self.access.name_key(), dir.id(), name)?;
+        let disk_name = &on_disk(&enc_name);
+        let found = self.find(dir, disk_name).map_err(unusable)?;
         let found = found.ok_or(Error::NotFound)?;
-        let item = match self.admit(dir, &disk_name, found) {
+        let item = match self.admit(dir, disk_name, found) {
             // The file is now somewhere else.
             Err(Error::Alarm(Alarm::Leftover)) => {
-                Err(match self.judge_leftover(dir, &disk_name)? {
+                Err(match self.judge_leftover(dir, disk_name)? {
                     Some(alarm) => Error::Alarm(alarm),
                     None => Error::NotFound,
                 })
@@ -451,14 +463,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(self.state.save()?)
     }
 
-    /// The full encrypted name and the one on the disk.
-    pub(crate) fn disk_name(&self, dir: &Dir, name: &str) -> Result<(String, String), Error> {
-        let full = encrypt_name(self.access.name_key(), dir.id(), name)?;
-        let short = shorten(&full, self.access.shorten_threshold());
-        let on_disk = short.unwrap_or_else(|| full.clone());
-        Ok((full, on_disk))
-    }
-
     /// Reads and verifies an entry; `None` if there is none.
     pub(crate) fn find(&self, dir: &Dir, disk_name: &str) -> Result<Option<Found>, Error> {
         let bytes = match self.changes.store().read_entry(dir.id(), disk_name) {
@@ -496,7 +500,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let Ok(entry) = EntryFile::decode(bytes) else {
             return Err(error.into());
         };
-        if self.access.root(&entry.header.root()).is_none() {
+        if self.access.root(&entry.header.root).is_none() {
             return Err(self.judge_root(dir, disk_name, &entry)?);
         }
         if self.does_count(&entry) {
@@ -521,7 +525,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let header = EntryFile::decode(bytes)?.header;
         let signer = self.former.get(&header.signer);
         let signer = signer.ok_or(FormatError::NotAMember)?;
-        if header.root() > signer.last_root {
+        if header.root > signer.last_root {
             return Err(FormatError::NotAMember);
         }
         let (entry, name, meta) =
@@ -540,7 +544,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         disk_name: &str,
         entry: &EntryFile,
     ) -> Result<Error, FormatError> {
-        entry.check_place(dir.id(), disk_name, self.access.shorten_threshold())?;
+        entry.check_place(dir.id(), disk_name)?;
         if !self.does_count(entry) {
             return Err(FormatError::NotAMember);
         }
@@ -632,10 +636,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
             // It may wait to be signed again after a revocation.
             let hash = Sha256::digest(&bytes).into();
-            let threshold = self.access.shorten_threshold();
             if self.state.memory().is_current(&old.header.file_id, &hash)
-                && EntryFile::decode(&bytes)
-                    .is_ok_and(|e| e.check_place(&dir_id, &name, threshold).is_ok())
+                && EntryFile::decode(&bytes).is_ok_and(|e| e.check_place(&dir_id, &name).is_ok())
             {
                 return Ok(None);
             }
@@ -647,8 +649,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 #[cfg(test)]
 mod tests {
     use clatra_core::{
+        access::change_of_epoch,
         config::{replace_slots, rotate},
         header::sign_header,
+        names::encrypt_name,
         slots::{Identity, SlotPayload},
     };
 
@@ -924,7 +928,7 @@ mod tests {
         let name = &listing.problems[0].disk_name;
         let good = EntryFile::decode(&store.read_entry(root.id(), name).unwrap()).unwrap();
         let mut forged = good.clone();
-        forged.header.epoch += 1;
+        forged.header.root = change_of_epoch(2);
         store.put_entry(root.id(), name, &forged.encode()).unwrap();
         let invalid = |s: &mut crate::testing::Test<'_>| match s.get(&root, "a") {
             Err(Error::Unusable(e)) => e,
@@ -952,7 +956,7 @@ mod tests {
         let name = encrypt_name(s.access.name_key(), &[9; 16], "a").unwrap();
         let mut put = |epoch| {
             let h = &mut entry.header;
-            h.epoch = epoch;
+            h.root = change_of_epoch(epoch);
             h.enc_name_hash = Sha256::digest(&name).into();
             entry.signature = sign_header(h, s.access.storage_id(), &s.me.identity.signing);
             let store = s.changes.store();
@@ -978,7 +982,7 @@ mod tests {
         let mut entry = put_file(&c, &root, "a", b"", 0);
         s.revoke(&[carol.id()]).unwrap();
         // Not signed again, so the signature is not that of this header.
-        entry.header.epoch = s.config.epoch + 1;
+        entry.header.root = change_of_epoch(s.config.epoch + 1);
         let (_, name) = s.disk_name(&root, "a").unwrap();
         let store = s.changes.store();
         store.put_entry(root.id(), &name, &entry.encode()).unwrap();

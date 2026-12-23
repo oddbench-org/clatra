@@ -124,7 +124,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// that of the entry which is there.
     fn stem_in(&self, file: &str, entry: &EntryFile) -> Option<String> {
         if let Some(full) = &entry.long_name {
-            return shorten(full, self.access.shorten_threshold());
+            return shorten(full);
         }
         let ends = (1..=file.len()).filter(|end| file.is_char_boundary(*end));
         let mut starts = ends.map(|end| &file[..end]);

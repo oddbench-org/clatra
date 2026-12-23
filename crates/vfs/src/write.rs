@@ -6,11 +6,13 @@
 use std::io::ErrorKind;
 
 use clatra_core::{
+    access::Access,
     blocks::{BLOCK_SIZE, sealed_block_len},
     change::{create_directory, create_symlink, relocate},
     entry::{EntryFile, EntryKind, EntryMeta, check_directory},
     file::{File, Target, WriteMode},
     memory::Alarm,
+    names::encrypt_name,
     types::FormatError,
 };
 use clatra_storage::{BlockFile, Outcome, Place, Signed, Via, disk::Disk};
@@ -18,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Content, Dir, Error, Item, Storage,
-    read::{fetch, mismatch, unusable},
+    read::{fetch, mismatch, on_disk, unusable},
 };
 
 /// A file being changed. The changes are in memory until
@@ -87,7 +89,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             content: self.open_file(item)?,
             dir: dir.clone(),
             name: item.name.clone(),
-            enc_name: self.disk_name(dir, &item.name)?.0,
+            enc_name: item.enc_name().into(),
             disk_name: item.disk_name.clone(),
             current: Some(item.hash),
             version: item.version(),
@@ -441,12 +443,21 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
     }
 
-    /// An entry that cannot be trusted is an error: it is not overwritten.
+    /// For an entry that gets this name now. One there that cannot be trusted
+    /// is an error: it is not overwritten.
     pub(crate) fn spot(&mut self, dir: &Dir, name: &str) -> Result<Spot, Error> {
-        let (enc_name, disk_name) = self.disk_name(dir, name)?;
+        let enc_name = match encrypt_name(self.access.name_key(), dir.id(), name) {
+            Ok(enc_name) => enc_name,
+            // It is not a new name if an entry has it already.
+            Err(e) => match self.get(dir, name) {
+                Ok(item) => item.enc_name().into(),
+                Err(Error::NotFound) => return Err(e.into()),
+                Err(e) => return Err(e),
+            },
+        };
         let mut spot = Spot {
+            disk_name: on_disk(&enc_name),
             enc_name,
-            disk_name,
             hash: None,
             version: 0,
             item: None,
@@ -609,13 +620,13 @@ pub(crate) fn stored_len(blocks: &BlockFile, plain_len: u64) -> u64 {
 mod tests {
     use std::collections::BTreeMap;
 
-    use clatra_core::{config::rotate, slots::Identity};
+    use clatra_core::{access::change_of_epoch, config::rotate, slots::Identity};
     use clatra_storage::testing::{Fault, TestDisk};
 
     use super::*;
     use crate::{
         Key, Notice, Why, state,
-        testing::{Test, World},
+        testing::{Person, Test, World, put_dir, put_file},
     };
 
     const MAX: u64 = u64::MAX;
@@ -808,19 +819,160 @@ mod tests {
         s.use_config(next, root_key);
         let moved = s.rename(&root, &old, &root, "b", 9).unwrap();
         let (before, after) = (&old.entry.header, &moved.entry.header);
-        assert_eq!((after.epoch, moved.meta.clone()), (0, old.meta));
+        assert_eq!(after.root, change_of_epoch(0));
+        assert_eq!(after.meta_enc, before.meta_enc);
+        assert_eq!(moved.meta, old.meta);
         assert_eq!(after.wrapped_file_key, before.wrapped_file_key);
         assert_eq!(load(&mut s, &root, "b").unwrap(), b"old");
         let changed = save(&mut s, &root, "b", b"old and new").unwrap();
-        assert_eq!(changed.entry.header.epoch, 1);
+        assert_eq!(changed.entry.header.root, change_of_epoch(1));
         assert_ne!(
             changed.entry.header.wrapped_file_key,
             before.wrapped_file_key
         );
         assert_eq!(load(&mut s, &root, "b").unwrap(), b"old and new");
         let dir = s.rename(&root, &dir, &root, "e", 9).unwrap();
-        assert_eq!(dir.entry.header.epoch, 1);
+        assert_eq!(dir.entry.header.root, change_of_epoch(1));
         assert!(matches!(dir.meta, EntryMeta::Directory { mtime_ms: 9, .. }));
+    }
+
+    /// Whoever was removed has every root but the current one.
+    #[test]
+    fn everything_new_is_written_under_the_current_root() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut s = world.create();
+        let root = s.root();
+        for epoch in 0..2 {
+            if epoch == 1 {
+                drop(bob.join(&world, &mut s));
+                s.revoke(&[bob.id()]).unwrap();
+            }
+            let current = change_of_epoch(epoch);
+            assert_eq!(s.access.current_root().change, current);
+            let name = |what: &str| format!("{what} {epoch}");
+            let file = save(&mut s, &root, &name("file"), b"1").unwrap();
+            // One from before the removal, with new content.
+            let again = save(&mut s, &root, "file 0", b"more").unwrap();
+            let dir = s.create_dir(&root, &name("dir"), 1).unwrap();
+            let link = s.create_link(&root, &name("link"), "x", 1).unwrap();
+            let moved = s.rename(&root, &link, &root, &name("moved"), 1);
+            for item in [file, again, dir, link, moved.unwrap()] {
+                assert_eq!(item.entry.header.root, current, "{}", item.name);
+            }
+        }
+        // What was there keeps its root until it is written again.
+        let old = s.get(&root, "dir 0").unwrap();
+        assert_eq!(old.entry.header.root, change_of_epoch(0));
+        let moved = s.rename(&root, &old, &root, "dir", 1).unwrap();
+        assert_eq!(moved.entry.header.root, change_of_epoch(1));
+    }
+
+    #[test]
+    fn name_with_an_unknown_character_is_not_made() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let name = "new \u{378}";
+        let is_refused = |result: Result<Item, Error>| {
+            matches!(result, Err(Error::Format(FormatError::InvalidName)))
+        };
+        assert!(is_refused(save(&mut s, &root, name, b"1")));
+        assert!(is_refused(s.create_dir(&root, name, 1)));
+        assert!(is_refused(s.create_link(&root, name, "x", 1)));
+        let other = save(&mut s, &root, "other", b"1").unwrap();
+        assert!(is_refused(s.rename(&root, &other, &root, name, 1)));
+        assert_eq!(names(&mut s, &root), ["other"]);
+    }
+
+    /// A newer program, which knows the last character, may have made these.
+    #[test]
+    fn entry_with_an_unknown_character_in_its_name_is_worked_on_where_it_is() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let b = bob.join(&world, &mut a);
+        let long = "\u{e9}".repeat(100) + "\u{ffff}";
+        let files = ["\u{e9}\u{ffff}", "n\u{ffff}", &long];
+        let folders = ["\u{e9}d\u{ffff}", "d\u{ffff}"].map(String::from);
+        for name in files {
+            put_file(&b, &root, name, name.as_bytes(), 0);
+        }
+        for name in &folders {
+            put_dir(&b, &root, name, 1);
+        }
+        /// Every entry is at its place and nowhere else, and is found there.
+        fn look(s: &mut Test<'_>, folders: &[String], files: &[(&str, &[u8])]) {
+            let root = s.root();
+            let all = files.iter().map(|(name, _)| *name);
+            let mut all: Vec<_> = all.chain(folders.iter().map(|name| &name[..])).collect();
+            let places = all.iter().map(|name| s.disk_name(&root, name).unwrap().1);
+            let mut places: Vec<_> = places.collect();
+            places.sort();
+            let mut there = store_names(s, &root);
+            there.sort();
+            assert_eq!(there, places);
+            all.sort();
+            assert_eq!(names(s, &root), all);
+            for (name, content) in files {
+                assert_eq!(s.get(&root, name).unwrap().name, *name);
+                assert_eq!(load(s, &root, name).unwrap(), *content, "{name:?}");
+            }
+            for name in folders {
+                assert_eq!(s.get(&root, name).unwrap().name, *name);
+            }
+            let report = s.check(true).unwrap();
+            assert!(report.findings.is_empty(), "{report:?}");
+        }
+        let before = files.map(|name| (name, name.as_bytes()));
+        look(&mut a, &folders, &before);
+        // As a human may type it.
+        assert_eq!(a.get(&root, "e\u{301}\u{ffff}").unwrap().name, files[0]);
+
+        a.revoke(&[bob.id()]).unwrap();
+        assert_eq!(a.sign_known_again().unwrap().count, 5);
+        look(&mut a, &folders, &before);
+
+        let old = a.old_entries().unwrap().past;
+        assert_eq!(old.len(), 5);
+        for (dir, item) in &old {
+            a.reencrypt(dir, item, MAX).unwrap();
+        }
+        assert!(a.old_entries().unwrap().past.is_empty());
+        look(&mut a, &folders, &before);
+
+        let contents = [&b"1"[..], b"2", b"3"];
+        for (name, content) in files.into_iter().zip(contents) {
+            save(&mut a, &root, name, content).unwrap();
+        }
+        look(
+            &mut a,
+            &folders,
+            &[0, 1, 2].map(|i| (files[i], contents[i])),
+        );
+
+        // As a large file is replaced. The name is there, so it is not new.
+        let contents = [&b"4"[..], b"5", b"6"];
+        for (name, content) in files.into_iter().zip(contents) {
+            assert!(matches!(a.create_file(&root, name), Err(Error::Exists)));
+            let part = save(&mut a, &root, "part", content).unwrap();
+            a.rename(&root, &part, &root, name, 1).unwrap();
+        }
+        look(
+            &mut a,
+            &folders,
+            &[0, 1, 2].map(|i| (files[i], contents[i])),
+        );
+
+        for (from, to) in [(files[0], "a"), (&folders[0], "b")] {
+            let item = a.get(&root, from).unwrap();
+            a.rename(&root, &item, &root, to, 1).unwrap();
+        }
+        let left = [("a", contents[0]), (files[1], contents[1])];
+        for name in [files[2], &folders[1]] {
+            let item = a.get(&root, name).unwrap();
+            a.remove(&root, &item).unwrap();
+        }
+        look(&mut a, &["b".into()], &left);
     }
 
     #[test]

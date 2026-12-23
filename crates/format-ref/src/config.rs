@@ -29,6 +29,14 @@ const LABEL_SIGN_CONFIG: &str = "clatra/v1/sign-config";
 const LABEL_NAME_KEY: &str = "clatra/v1/name-key";
 const LABEL_PREV_ROOT: &str = "clatra/v1/prev-root";
 
+/// Until the switch: the field `root` of a header holds the number of the
+/// epoch, big-endian.
+pub fn root_of_epoch(epoch: u32) -> [u8; 32] {
+    let mut root = [0; 32];
+    root[28..].copy_from_slice(&epoch.to_be_bytes());
+    root
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Member {
     pub verifying_key: VerifyingKey,
@@ -194,6 +202,28 @@ impl Config {
         Ok(current)
     }
 
+    /// The epoch a header names. A number above the present one, however large,
+    /// means that this configuration itself is out of date. Until the switch.
+    fn epoch_named(&self, root: &[u8; 32]) -> Result<u32, FormatError> {
+        let (high, low) = root.split_at(28);
+        let epoch = u32::from_be_bytes(low.try_into().expect("four bytes are left"));
+        if high.iter().any(|b| *b != 0) || epoch > self.epoch {
+            return Err(FormatError::EpochRollback);
+        }
+        Ok(epoch)
+    }
+
+    /// The root that the field `root` of a header names, given the current one.
+    pub fn root_named(
+        &self,
+        current: &Secret<32>,
+        name: &[u8; 32],
+    ) -> Result<Secret<32>, FormatError> {
+        self.epoch_root(current, self.epoch_named(name)?)
+    }
+
+    /// The key for all names of the storage, until the switch. It is random and
+    /// comes from no root.
     pub fn name_key(&self, root: &Secret<32>) -> Result<Secret<64>, FormatError> {
         let keys = derive_epoch_keys(root, &self.vault_id, self.epoch);
         unwrap_secret(
@@ -456,10 +486,7 @@ pub fn advance(
 
 /// Checks that a current member signed the file header.
 pub fn verify_file(cfg: &Config, h: &FileHeader, sig: &[u8]) -> Result<(), FormatError> {
-    // A file from a future epoch means that `cfg` itself is out of date.
-    if h.epoch > cfg.epoch {
-        return Err(FormatError::EpochRollback);
-    }
+    cfg.epoch_named(&h.root)?;
     verify_header(h, &cfg.vault_id, sig, &cfg.member(&h.signer)?.verifying_key)
 }
 
@@ -613,13 +640,12 @@ mod tests {
     fn signed_header(cfg: &Config, p: &SlotPayload, epoch: u32) -> (FileHeader, Vec<u8>) {
         let h = FileHeader {
             kind: EntryKind::File,
-            epoch,
+            root: root_of_epoch(epoch),
             file_id: [1; 16],
             parent_dir_id: [2; 16],
             enc_name_hash: [3; 32],
             version: 1,
             plain_len: 0,
-            key_writes: 0,
             meta_enc: vec![],
             wrapped_file_key: vec![],
             merkle_root: merkle_root(&[]),
@@ -919,7 +945,7 @@ mod tests {
         let (owner, other, cfg) = shared();
         let (next, _) = rotate(&cfg, &owner, &[id(&other)]).unwrap();
         let (h, sig) = signed_header(&cfg, &other, 0);
-        assert!(h.epoch < next.epoch);
+        assert!(h.root < root_of_epoch(next.epoch));
         assert_eq!(verify_file(&next, &h, &sig), Err(FormatError::NotAMember));
         // A remaining member's old file stays valid.
         let (h, sig) = signed_header(&cfg, &owner, 0);

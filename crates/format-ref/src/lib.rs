@@ -16,5 +16,6 @@ pub mod request;
 pub mod slots;
 pub mod types;
 pub mod vectors;
+pub mod xwing;
 
 pub use types::{FormatError, Secret};

@@ -1,4 +1,4 @@
-//! Key hierarchy: epoch root key → purpose keys → wrapped keys.
+//! Key hierarchy: root key → purpose keys → wrapped keys.
 
 use hkdf::Hkdf;
 use sha2::Sha512;
@@ -9,13 +9,42 @@ use crate::{
     types::{FormatError, Secret},
 };
 
-const LABEL_FILE_WRAP: &str = "clatra/v1/file-wrap";
+pub(crate) const LABEL_FILE_WRAP: &str = "clatra/v1/file-wrap";
+pub(crate) const LABEL_OLDER_ROOTS: &str = "clatra/v1/older-roots";
+pub(crate) const LABEL_ENTRY_NAME: &str = "clatra/v1/entry-name";
+pub(crate) const LABEL_ROOT_CHECK: &str = "clatra/v1/root-check";
+// Until the switch.
 const LABEL_CONFIG_MAC: &str = "clatra/v1/config-mac";
 const LABEL_EPOCH_CHAIN: &str = "clatra/v1/epoch-chain";
 
-pub struct EpochKeys {
-    /// Wraps per-file keys.
+/// Everything that is derived from one root. The context is empty: neither an
+/// epoch nor a change goes into it.
+pub struct RootKeys {
+    /// Wraps the keys of files.
     pub file_wrap: Secret<32>,
+    /// Wraps the older roots that a change passes on.
+    pub older_roots: Secret<32>,
+    /// Encrypts names. Until the switch the configuration has a name key of
+    /// its own, see [`crate::config::Config::name_key`].
+    pub name_key: Secret<64>,
+    /// Public. Shows that a root is the right one.
+    pub check: [u8; 32],
+}
+
+impl RootKeys {
+    pub fn of(root: &Secret<32>, vault_id: &[u8; 16]) -> RootKeys {
+        let root = root.expose();
+        RootKeys {
+            file_wrap: hkdf_sha512(vault_id, root, LABEL_FILE_WRAP, &[]),
+            older_roots: hkdf_sha512(vault_id, root, LABEL_OLDER_ROOTS, &[]),
+            name_key: hkdf_sha512(vault_id, root, LABEL_ENTRY_NAME, &[]),
+            check: *hkdf_sha512(vault_id, root, LABEL_ROOT_CHECK, &[]).expose(),
+        }
+    }
+}
+
+/// What the configuration with epochs needs besides, until the switch.
+pub struct EpochKeys {
     /// Authenticates the configuration.
     pub config_mac: Secret<32>,
     /// Wraps the previous epoch root and the name key.
@@ -25,18 +54,24 @@ pub struct EpochKeys {
 pub fn derive_epoch_keys(root: &Secret<32>, vault_id: &[u8; 16], epoch: u32) -> EpochKeys {
     let derive = |label: &str| hkdf_sha512(vault_id, root.expose(), label, &epoch.to_be_bytes());
     EpochKeys {
-        file_wrap: derive(LABEL_FILE_WRAP),
         config_mac: derive(LABEL_CONFIG_MAC),
         epoch_chain: derive(LABEL_EPOCH_CHAIN),
     }
 }
 
-/// HKDF-SHA-512 with `info = label || context`.
-pub(crate) fn hkdf_sha512(salt: &[u8], ikm: &[u8], label: &str, context: &[u8]) -> Secret<32> {
-    let mut okm = Zeroizing::new([0; 32]);
+/// HKDF-SHA-512 with `info = label || context`: `KDF` with a result of 32
+/// bytes, `KDF64` with one of 64.
+pub(crate) fn hkdf_sha512<const N: usize>(
+    salt: &[u8],
+    ikm: &[u8],
+    label: &str,
+    context: &[u8],
+) -> Secret<N> {
+    const { assert!(N == 32 || N == 64) };
+    let mut okm = Zeroizing::new([0; N]);
     Hkdf::<Sha512>::new(Some(salt), ikm)
         .expand_multi_info(&[label.as_bytes(), context], &mut *okm)
-        .expect("32 bytes is a valid HKDF-SHA-512 output length");
+        .expect("a valid HKDF-SHA-512 output length");
     Secret::from_bytes(*okm)
 }
 
@@ -63,24 +98,64 @@ mod tests {
     }
 
     #[test]
-    fn epoch_keys_are_distinct() {
-        let k = derive_epoch_keys(&root(), &VAULT, 0);
-        assert_ne!(k.file_wrap.expose(), k.config_mac.expose());
-        assert_ne!(k.file_wrap.expose(), k.epoch_chain.expose());
-        assert_ne!(k.config_mac.expose(), k.epoch_chain.expose());
+    fn keys_of_a_root_are_distinct() {
+        let k = RootKeys::of(&root(), &VAULT);
+        let short = [k.file_wrap.expose(), k.older_roots.expose(), &k.check];
+        for (i, a) in short.iter().enumerate() {
+            assert!(short[..i].iter().all(|b| a != b));
+            assert_ne!(a[..], k.name_key.expose()[..32]);
+        }
     }
 
     #[test]
-    fn epoch_changes_keys() {
-        let a = derive_epoch_keys(&root(), &VAULT, 0);
-        let b = derive_epoch_keys(&root(), &VAULT, 1);
-        assert_ne!(a.file_wrap.expose(), b.file_wrap.expose());
+    fn root_and_storage_change_every_key() {
+        let all = |root: [u8; 32], vault_id| {
+            let k = RootKeys::of(&Secret::from_bytes(root), vault_id);
+            [
+                k.file_wrap.expose().to_vec(),
+                k.older_roots.expose().to_vec(),
+                k.name_key.expose().to_vec(),
+                k.check.to_vec(),
+            ]
+        };
+        let keys = all([1; 32], &VAULT);
+        for other in [all([2; 32], &VAULT), all([1; 32], &[8; 16])] {
+            assert!(keys.iter().zip(&other).all(|(a, b)| a != b));
+        }
+    }
+
+    /// Otherwise two labels with their contexts could give the same `info`.
+    #[test]
+    fn no_label_begins_another() {
+        let labels = [
+            LABEL_FILE_WRAP,
+            LABEL_OLDER_ROOTS,
+            LABEL_ENTRY_NAME,
+            LABEL_ROOT_CHECK,
+            LABEL_CONFIG_MAC,
+            LABEL_EPOCH_CHAIN,
+            "clatra/v1/slot-root",
+            "clatra/v1/slot-password",
+            "clatra/v1/slot-recovery",
+            "clatra/v1/slot-keyfile",
+        ];
+        for (i, a) in labels.iter().enumerate() {
+            for (j, b) in labels.iter().enumerate() {
+                assert!(i == j || !a.starts_with(b), "{a} {b}");
+            }
+        }
     }
 
     #[test]
-    fn vault_id_changes_keys() {
+    fn epoch_and_storage_change_keys_of_epochs() {
         let a = derive_epoch_keys(&root(), &VAULT, 0);
-        let b = derive_epoch_keys(&root(), &[8; 16], 0);
-        assert_ne!(a.file_wrap.expose(), b.file_wrap.expose());
+        assert_ne!(a.config_mac.expose(), a.epoch_chain.expose());
+        for b in [
+            derive_epoch_keys(&root(), &VAULT, 1),
+            derive_epoch_keys(&root(), &[8; 16], 0),
+        ] {
+            assert_ne!(a.config_mac.expose(), b.config_mac.expose());
+            assert_ne!(a.epoch_chain.expose(), b.epoch_chain.expose());
+        }
     }
 }

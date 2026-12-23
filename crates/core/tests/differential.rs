@@ -4,14 +4,16 @@ use clatra_core as core;
 use clatra_format_ref as reference;
 
 /// Writes a storage with one entry using one crate and returns plain bytes.
+///
+/// The crates differ in how they take the keys of a root and its name, the
+/// `$change`: `$root_keys` makes them from the root and the id of the storage.
 macro_rules! write_storage {
-    ($lib:ident $(, $padding:expr)?) => {{
+    ($lib:ident, $root_keys:expr, $change:expr $(, $padding:expr)?) => {{
         use $lib::{
             Secret,
             config::{Member, create_vault, rotate},
             entry::{EntryFile, EntryKind, EntryMeta, seal_meta},
             header::{FileHeader, leaf_hash, merkle_root, sign_header, wrap_file_key},
-            keys::derive_epoch_keys,
             names::{encrypt_name, shorten},
             slots::{Identity, SlotPayload, seal_recovery_slot},
         };
@@ -31,13 +33,13 @@ macro_rules! write_storage {
         let dir = rotated.vault_id;
         let enc =
             encrypt_name(&rotated.name_key(&root).unwrap(), &dir, &"имя ".repeat(20)).unwrap();
-        let keys = derive_epoch_keys(&root, &dir, 1);
+        let keys = $root_keys(&root, &dir);
         let (file_id, file_key) = ([3; 16], Secret::random());
         let block = $lib::blocks::seal_block(&file_key, &file_id, 0, b"content");
         let leaves = vec![leaf_hash(&block)];
         let header = FileHeader {
             kind: EntryKind::File,
-            epoch: 1,
+            root: $change,
             file_id,
             parent_dir_id: dir,
             enc_name_hash: {
@@ -46,7 +48,6 @@ macro_rules! write_storage {
             },
             version: 1,
             plain_len: 7,
-            key_writes: 0,
             meta_enc: seal_meta(
                 &file_key,
                 &file_id,
@@ -60,7 +61,7 @@ macro_rules! write_storage {
             merkle_root: merkle_root(&leaves),
             signer: me.identity.id(),
         };
-        let disk_name = shorten(&enc, rotated.shorten_threshold).unwrap();
+        let disk_name = shorten(&enc).unwrap();
         let entry = EntryFile {
             signature: sign_header(&header, &dir, &me.identity.signing),
             header,
@@ -80,13 +81,12 @@ macro_rules! write_storage {
 
 /// Reads it with the other crate, starting from the recovery key only.
 macro_rules! read_storage {
-    ($lib:ident, $open:expr, $storage:expr) => {{
+    ($lib:ident, $open:expr, $root_keys:expr, $storage:expr) => {{
         use $lib::{
             Secret,
             config::{Config, Trust, verify_successor},
             entry::EntryMeta,
             header::unwrap_file_key,
-            keys::derive_epoch_keys,
             slots::open_recovery_slot,
         };
         let s: Storage = $storage;
@@ -108,7 +108,7 @@ macro_rules! read_storage {
             }
         );
         let h = &entry.header;
-        let keys = derive_epoch_keys(&me.root, &cfg.vault_id, h.epoch);
+        let keys = $root_keys(&me.root, &cfg.vault_id);
         let key = unwrap_file_key(&keys, &h.file_id, &h.wrapped_file_key).unwrap();
         let block = $lib::blocks::open_block(&key, &h.file_id, 0, &s.block);
         assert_eq!(block.unwrap(), b"content");
@@ -124,12 +124,30 @@ struct Storage {
     block: Vec<u8>,
 }
 
+/// Of the second epoch.
+fn core_root_keys(root: &core::Secret<32>, storage_id: &[u8; 16]) -> core::access::RootKeys {
+    core::access::RootKeys::of(root, storage_id, core::access::change_of_epoch(1))
+}
+
+fn reference_root_keys(
+    root: &reference::Secret<32>,
+    vault_id: &[u8; 16],
+) -> reference::keys::RootKeys {
+    reference::keys::RootKeys::of(root, vault_id)
+}
+
 #[test]
 fn reference_reads_core() {
     read_storage!(
         reference,
         reference::entry::open_entry,
-        write_storage!(core, false)
+        reference_root_keys,
+        write_storage!(
+            core,
+            core_root_keys,
+            core::access::change_of_epoch(1),
+            false
+        )
     );
 }
 
@@ -140,7 +158,16 @@ fn core_reads_reference() {
         let access = core::config::EpochAccess::new(cfg, root)?;
         core::entry::open_entry(&access, dir_id, name, bytes)
     };
-    read_storage!(core, open, write_storage!(reference));
+    read_storage!(
+        core,
+        open,
+        core_root_keys,
+        write_storage!(
+            reference,
+            reference_root_keys,
+            reference::config::root_of_epoch(1)
+        )
+    );
 }
 
 /// A request written by one crate, and the fingerprint in each of its forms.

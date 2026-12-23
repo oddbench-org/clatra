@@ -9,19 +9,19 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
-    access::change_of_epoch,
+    access::RootKeys,
     aead::{seal, sealed_len},
     blocks::BLOCK_SIZE,
     cbor::{Reader, Writer},
     entry::EntryKind,
-    keys::{EpochKeys, unwrap_secret},
+    keys::unwrap_secret,
     types::{FormatError, SUITE, Secret, check_suite},
 };
 
 const LABEL_SIGN_FILE: &str = "clatra/v1/sign-file";
 const LABEL_FILE_KEY: &str = "clatra/v1/file-key";
 
-const HEADER_FIELDS: usize = 13;
+const HEADER_FIELDS: usize = 12;
 
 const ML_DSA_SIGNATURE_LEN: usize = 3309;
 const ML_DSA_PUBLIC_LEN: usize = 1952;
@@ -124,16 +124,25 @@ impl VerifyingKey {
         [&self.ml_dsa.encode()[..], self.ed25519.as_bytes()].concat()
     }
 
+    /// Refuses an Ed25519 key that is not the one encoding of its point, or is
+    /// of small order. One that only has a part of small order is taken.
     pub fn decode(bytes: &[u8]) -> Result<VerifyingKey, FormatError> {
         if bytes.len() != VERIFYING_KEY_LEN {
             return Err(FormatError::Malformed);
         }
         let (ml, ed) = bytes.split_at(ML_DSA_PUBLIC_LEN);
         let ed = ed.try_into().expect("length checked");
+        let ed25519 =
+            ed25519_dalek::VerifyingKey::from_bytes(ed).map_err(|_| FormatError::Malformed)?;
+        // The library also takes a second encoding of some points, which would
+        // give one key two ids, and points of small order, for which anybody
+        // can sign.
+        if ed25519.to_edwards().compress().as_bytes() != ed || ed25519.is_weak() {
+            return Err(FormatError::Malformed);
+        }
         Ok(VerifyingKey {
             ml_dsa: ml_dsa::VerifyingKey::decode(ml.try_into().expect("length checked")),
-            ed25519: ed25519_dalek::VerifyingKey::from_bytes(ed)
-                .map_err(|_| FormatError::Malformed)?,
+            ed25519,
         })
     }
 
@@ -163,7 +172,10 @@ impl VerifyingKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileHeader {
     pub kind: EntryKind,
-    pub epoch: u32,
+    /// The root that wraps the file key, by the name of the change that
+    /// brought it. Until the switch that is the number of an epoch, see
+    /// [`crate::access::change_of_epoch`].
+    pub root: [u8; 32],
     pub file_id: [u8; 16],
     pub parent_dir_id: [u8; 16],
     /// SHA-256 of the full encrypted name, before shortening.
@@ -173,9 +185,6 @@ pub struct FileHeader {
     /// Length of the content stream, including padding. The true size is in
     /// `meta_enc`.
     pub plain_len: u64,
-    /// Written as 0 and ignored: nothing counts encryptions. It goes with the
-    /// next form of the header.
-    pub key_writes: u64,
     /// Encrypted [`crate::entry::EntryMeta`].
     pub meta_enc: Vec<u8>,
     pub wrapped_file_key: Vec<u8>,
@@ -190,13 +199,12 @@ impl FileHeader {
             .array(HEADER_FIELDS)
             .uint(SUITE)
             .uint(self.kind as u8)
-            .uint(self.epoch)
+            .bytes(&self.root)
             .bytes(&self.file_id)
             .bytes(&self.parent_dir_id)
             .bytes(&self.enc_name_hash)
             .uint(self.version)
             .uint(self.plain_len)
-            .uint(self.key_writes)
             .bytes(&self.meta_enc)
             .bytes(&self.wrapped_file_key)
             .bytes(&self.merkle_root)
@@ -218,13 +226,12 @@ impl FileHeader {
         }
         let header = FileHeader {
             kind: EntryKind::from_id(f.uint()?)?,
-            epoch: f.uint()?,
+            root: *f.fixed()?,
             file_id: *f.fixed()?,
             parent_dir_id: *f.fixed()?,
             enc_name_hash: *f.fixed()?,
             version: f.uint()?,
             plain_len: f.uint()?,
-            key_writes: f.uint()?,
             meta_enc: f.bytes()?.to_vec(),
             wrapped_file_key: f.bytes()?.to_vec(),
             merkle_root: *f.fixed()?,
@@ -246,12 +253,6 @@ impl FileHeader {
     /// SHA-256 of the encoding, without the signature.
     pub fn hash(&self) -> [u8; 32] {
         Sha256::digest(self.encode()).into()
-    }
-
-    /// The name of the root that wraps the file key: the change that brought
-    /// it. Until the switch that is the number of the epoch.
-    pub fn root(&self) -> [u8; 32] {
-        change_of_epoch(self.epoch)
     }
 
     /// Plaintext length of block `index`, `None` past the end.
@@ -290,22 +291,25 @@ pub fn check_length(h: &FileHeader, block_count: u64) -> Result<(), FormatError>
     Ok(())
 }
 
-pub fn wrap_file_key(keys: &EpochKeys, file_id: &[u8; 16], file_key: &Secret<32>) -> Vec<u8> {
+pub fn wrap_file_key(root: &RootKeys, file_id: &[u8; 16], file_key: &Secret<32>) -> Vec<u8> {
     let aad = [LABEL_FILE_KEY.as_bytes(), file_id].concat();
-    seal(&keys.file_wrap, &aad, file_key.expose())
+    seal(&root.file_wrap, &aad, file_key.expose())
 }
 
 pub fn unwrap_file_key(
-    keys: &EpochKeys,
+    root: &RootKeys,
     file_id: &[u8; 16],
     wrapped: &[u8],
 ) -> Result<Secret<32>, FormatError> {
     let aad = [LABEL_FILE_KEY.as_bytes(), file_id].concat();
-    unwrap_secret(&keys.file_wrap, &aad, wrapped)
+    unwrap_secret(&root.file_wrap, &aad, wrapped)
 }
 
 #[cfg(test)]
 mod tests {
+    use data_encoding::HEXLOWER;
+    use serde_json::Value;
+
     use super::*;
     use crate::blocks::seal_block;
 
@@ -314,13 +318,12 @@ mod tests {
     fn header() -> FileHeader {
         FileHeader {
             kind: EntryKind::File,
-            epoch: 0,
+            root: [7; 32],
             file_id: [1; 16],
             parent_dir_id: [2; 16],
             enc_name_hash: [3; 32],
             version: 1,
             plain_len: 0,
-            key_writes: 0,
             meta_enc: vec![4; 56],
             wrapped_file_key: vec![5; 72],
             merkle_root: merkle_root(&[]),
@@ -460,13 +463,13 @@ mod tests {
 
     #[test]
     fn file_key_is_bound_to_file() {
-        let keys = crate::keys::derive_epoch_keys(&Secret::from_bytes([1; 32]), &[0; 16], 0);
+        let root = RootKeys::of(&Secret::from_bytes([1; 32]), &[0; 16], [7; 32]);
         let file_key = Secret::from_bytes([6; 32]);
-        let wrapped = wrap_file_key(&keys, &[1; 16], &file_key);
-        let opened = unwrap_file_key(&keys, &[1; 16], &wrapped).unwrap();
+        let wrapped = wrap_file_key(&root, &[1; 16], &file_key);
+        let opened = unwrap_file_key(&root, &[1; 16], &wrapped).unwrap();
         assert_eq!(opened.expose(), file_key.expose());
         assert_eq!(
-            unwrap_file_key(&keys, &[2; 16], &wrapped).err(),
+            unwrap_file_key(&root, &[2; 16], &wrapped).err(),
             Some(FormatError::AuthFailed)
         );
     }
@@ -480,5 +483,38 @@ mod tests {
             verify_header(&h, &[8; 16], &sig, &vk),
             Err(FormatError::BadSignature)
         );
+    }
+
+    /// Keys and signatures that libraries do not agree about.
+    #[test]
+    fn ed25519_keys_and_signatures_are_taken_by_one_rule() {
+        // The other half is in order each time.
+        let (sk, vk) = SigningKey::generate();
+        let ml_key = &vk.encode()[..ML_DSA_PUBLIC_LEN];
+        let ml_signature = &sk.sign("cla", b"tra")[..ML_DSA_SIGNATURE_LEN];
+        let vectors: Vec<Value> =
+            serde_json::from_str(include_str!("../../../vectors/next/ed25519.json")).unwrap();
+        assert_eq!(vectors.len(), 10);
+        for v in vectors {
+            let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
+            let hex = |field: &str| HEXLOWER.decode(i[field].as_str().unwrap().as_bytes());
+            assert_eq!(hex("message").unwrap(), b"clatra");
+            let key = [ml_key, &hex("public_key").unwrap()].concat();
+            let signature = [ml_signature, &hex("signature").unwrap()].concat();
+            let result = VerifyingKey::decode(&key);
+            if e["key"] == "bad" {
+                assert_eq!(result, Err(FormatError::Malformed), "{name}");
+                continue;
+            }
+            let vk = result.unwrap();
+            assert_eq!(vk.encode(), key, "{name}");
+            let checked = vk.verify("cla", b"tra", &signature);
+            let expected = match e["signature"].as_str() {
+                Some("valid") => Ok(()),
+                Some("invalid") => Err(FormatError::BadSignature),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(checked, expected, "{name}");
+        }
     }
 }

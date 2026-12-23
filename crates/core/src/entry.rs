@@ -208,6 +208,11 @@ impl EntryFile {
         })
     }
 
+    /// The full encrypted name of an entry that lies under `disk_name`.
+    pub fn full_name<'a>(&'a self, disk_name: &'a str) -> &'a str {
+        self.long_name.as_deref().unwrap_or(disk_name)
+    }
+
     /// Checks that the entry lies where its header says: in the directory
     /// `dir_id` under the name `disk_name` (without extension). Returns the
     /// full encrypted name.
@@ -215,10 +220,9 @@ impl EntryFile {
         &'a self,
         dir_id: &[u8; 16],
         disk_name: &'a str,
-        threshold: u16,
     ) -> Result<&'a str, FormatError> {
-        let full = self.long_name.as_deref().unwrap_or(disk_name);
-        let on_disk = shorten(full, threshold);
+        let full = self.full_name(disk_name);
+        let on_disk = shorten(full);
         let is_shortened = on_disk.is_some();
         if self.header.parent_dir_id != *dir_id
             || self.header.enc_name_hash != *Sha256::digest(full)
@@ -272,10 +276,10 @@ fn open_verified(
     entry: EntryFile,
 ) -> Result<(EntryFile, String, EntryMeta), FormatError> {
     let h = &entry.header;
-    let enc = entry.check_place(dir_id, disk_name, access.shorten_threshold())?;
+    let enc = entry.check_place(dir_id, disk_name)?;
     let name = decrypt_name(access.name_key(), dir_id, enc)?;
     let root = root_of(access, h)?;
-    let file_key = unwrap_file_key(&root.keys, &h.file_id, &h.wrapped_file_key)?;
+    let file_key = unwrap_file_key(root, &h.file_id, &h.wrapped_file_key)?;
     let meta = open_meta(&file_key, &h.file_id, h.kind, &h.meta_enc)?;
     match &meta {
         EntryMeta::File { size, .. } => check_size(*size, h.plain_len, access.padding())?,
@@ -325,10 +329,10 @@ pub fn check_size(size: u64, plain_len: u64, padding: bool) -> Result<(), Format
 mod tests {
     use super::*;
     use crate::{
+        access::{RootKeys, change_of_epoch},
         blocks::seal_block,
         config::{EpochAccess, Member, create_vault},
         header::{leaf_hash, sign_header, wrap_file_key},
-        keys::derive_epoch_keys,
         names::encrypt_name,
         slots::{Identity, SlotPayload, seal_recipient_slot},
     };
@@ -364,20 +368,19 @@ mod tests {
         EntryFile {
             header: FileHeader {
                 kind: EntryKind::File,
-                epoch: 0,
+                root: change_of_epoch(0),
                 file_id: [1; 16],
                 parent_dir_id: DIR,
                 enc_name_hash: Sha256::digest(enc).into(),
                 version: 1,
                 plain_len: blocks * 65_536,
-                key_writes: 0,
                 meta_enc: vec![0; 56],
                 wrapped_file_key: vec![0; 72],
                 merkle_root: merkle_root(&leaves),
                 signer: [0; 32],
             },
             signature: vec![0; SIGNATURE_LEN],
-            long_name: shorten(enc, 140).map(|_| enc.into()),
+            long_name: shorten(enc).map(|_| enc.into()),
             leaves,
         }
     }
@@ -477,10 +480,9 @@ mod tests {
     #[test]
     fn place_is_checked() {
         let (short, long) = (name(5), name(200));
-        let hashed = shorten(&long, 140).unwrap();
-        let check = |e: &EntryFile, dir: &[u8; 16], disk: &str| {
-            e.check_place(dir, disk, 140).map(String::from)
-        };
+        let hashed = shorten(&long).unwrap();
+        let check =
+            |e: &EntryFile, dir: &[u8; 16], disk: &str| e.check_place(dir, disk).map(String::from);
         assert_eq!(check(&entry(&short, 0), &DIR, &short), Ok(short.clone()));
         assert_eq!(check(&entry(&long, 0), &DIR, &hashed), Ok(long.clone()));
         let wrong = Err(FormatError::AuthFailed);
@@ -576,7 +578,7 @@ mod tests {
         let cfg = create_vault(false, member, &owner);
         let name_key = cfg.name_key(&owner.root).unwrap();
         let enc = encrypt_name(&name_key, &cfg.vault_id, "name").unwrap();
-        let keys = derive_epoch_keys(&owner.root, &cfg.vault_id, 0);
+        let root = RootKeys::of(&owner.root, &cfg.vault_id, change_of_epoch(0));
         let mut e = entry(&enc, 0);
         let h = &mut e.header;
         h.kind = meta.kind();
@@ -585,7 +587,7 @@ mod tests {
         e.leaves = vec![[0; 32]; plain_len.div_ceil(65_536) as usize];
         h.merkle_root = merkle_root(&e.leaves);
         h.meta_enc = seal_meta(&key(), &h.file_id, meta).unwrap();
-        h.wrapped_file_key = wrap_file_key(&keys, &h.file_id, &key());
+        h.wrapped_file_key = wrap_file_key(&root, &h.file_id, &key());
         h.signer = owner.identity.id();
         e.signature = sign_header(h, &cfg.vault_id, &owner.identity.signing);
         (EpochAccess::new(&cfg, &owner.root).unwrap(), enc, e)

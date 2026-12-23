@@ -5,25 +5,34 @@
 use std::collections::BTreeMap;
 
 use data_encoding::HEXLOWER;
+use hkdf::Hkdf;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 
 use crate::{
     aead::{seal_with, sealed_len},
     blocks::{BLOCK_SIZE, seal_block_with},
     cbor,
-    config::{Config, Member, create_vault_with, encode_slot, rotate_with, verify_successor},
+    config::{
+        Config, Member, create_vault_with, encode_slot, root_of_epoch, rotate_with,
+        verify_successor,
+    },
     entry::{EntryFile, EntryKind, EntryMeta, meta_aad, open_entry, padded_len, seal_meta_with},
     fingerprint::{fingerprint_bytes, fingerprint_link, fingerprint_words},
     header::{FileHeader, leaf_hash, merkle_root, sign_header, wrap_file_key_with},
-    keys::derive_epoch_keys,
-    names::{SHORTEN_THRESHOLD, encrypt_name, shorten},
+    keys::{
+        LABEL_ENTRY_NAME, LABEL_FILE_WRAP, LABEL_OLDER_ROOTS, LABEL_ROOT_CHECK, RootKeys,
+        derive_epoch_keys,
+    },
+    names::{decrypt_name, encrypt_name, seal_name, shorten},
     request::{MAX_REQUEST_LEN, Request, open_request},
     slots::{
-        Argon2Params, Identity, Slot, SlotPayload, fingerprint, seal_keyfile_slot_with,
-        seal_password_slot_with, seal_recipient_slot_with, seal_recovery_slot_with,
+        Argon2Params, Identity, KemPublicKey, Slot, SlotPayload, fingerprint,
+        seal_keyfile_slot_with, seal_password_slot_with, seal_recipient_slot_with,
+        seal_recovery_slot_with,
     },
     types::{SUITE, Secret},
+    xwing,
 };
 
 /// Ends the names of the vectors that depend on the suite.
@@ -70,9 +79,9 @@ fn vector(name: impl Into<String>, inputs: Value, expected: Value) -> Value {
     json!({ "name": name.into(), "inputs": inputs, "expected": expected })
 }
 
-/// File name → contents.
+/// File name → contents, for `vectors/v1`.
 pub fn generate() -> BTreeMap<&'static str, String> {
-    let files = [
+    write([
         ("keys.json", keys()),
         ("names.json", names()),
         ("blocks.json", blocks()),
@@ -81,7 +90,19 @@ pub fn generate() -> BTreeMap<&'static str, String> {
         ("config.json", configs()),
         ("request.json", requests()),
         ("invalid.json", invalid()),
-    ];
+    ])
+}
+
+/// The same for `vectors/next`: what the storage does not use yet.
+pub fn generate_next() -> BTreeMap<&'static str, String> {
+    write([
+        ("ed25519.json", ed25519()),
+        ("keys.json", root_keys()),
+        ("xwing.json", xwings()),
+    ])
+}
+
+fn write<const N: usize>(files: [(&'static str, Vec<Value>); N]) -> BTreeMap<&'static str, String> {
     files
         .into_iter()
         .map(|(file, vectors)| {
@@ -100,7 +121,6 @@ fn keys() -> Vec<Value> {
             format!("epoch-keys-{epoch}"),
             json!({ "root": hex(&root), "vault_id": hex(&vault_id), "epoch": epoch }),
             json!({
-                "file_wrap": hex(k.file_wrap.expose()),
                 "config_mac": hex(k.config_mac.expose()),
                 "epoch_chain": hex(k.epoch_chain.expose()),
             }),
@@ -125,32 +145,307 @@ fn keys() -> Vec<Value> {
     out
 }
 
-fn names() -> Vec<Value> {
-    let (name_key, dir) = (fixed::<64>("name key"), fixed::<16>("directory"));
-    let long = "long name ".repeat(12);
+/// The root, the storage and what is derived from both, for the vectors of
+/// names and headers.
+fn root_and_keys() -> ([u8; 32], [u8; 16], RootKeys) {
+    let (root, vault_id) = (fixed::<32>("root"), fixed::<16>("vault id"));
+    let keys = RootKeys::of(&Secret::from_bytes(root), &vault_id);
+    (root, vault_id, keys)
+}
+
+fn root_keys() -> Vec<Value> {
+    let vault_id = fixed::<16>("vault id");
+    let roots = [fixed::<32>("root"), fixed("another root")];
+    let of_root = |(i, root): (usize, &[u8; 32])| {
+        let k = RootKeys::of(&Secret::from_bytes(*root), &vault_id);
+        let (prk, _) = Hkdf::<Sha512>::extract(Some(&vault_id), root);
+        vector(
+            format!("root-keys-{}", i + 1),
+            json!({ "root": hex(root), "vault_id": hex(&vault_id) }),
+            json!({
+                "prk": hex(&prk),
+                "info": {
+                    "file_wrap": hex(LABEL_FILE_WRAP.as_bytes()),
+                    "older_roots": hex(LABEL_OLDER_ROOTS.as_bytes()),
+                    "name_key": hex(LABEL_ENTRY_NAME.as_bytes()),
+                    "check": hex(LABEL_ROOT_CHECK.as_bytes()),
+                },
+                "file_wrap": hex(k.file_wrap.expose()),
+                "older_roots": hex(k.older_roots.expose()),
+                "name_key": hex(k.name_key.expose()),
+                "check": hex(&k.check),
+            }),
+        )
+    };
+    roots.iter().enumerate().map(of_root).collect()
+}
+
+/// Private key and randomness of the cases in the appendix of
+/// draft-connolly-cfrg-xwing-kem-11.
+const XWING_DRAFT: [[&str; 3]; 3] = [
     [
+        "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26",
+        "3cb1eea988004b93103cfb0aeefd2a686e01fa4a58e8a3639ca8a1e3f9ae57e2",
+        "35b8cc873c23dc62b8d260169afa2f75ab916a58d974918835d25e6a435085b2",
+    ],
+    [
+        "badfd6dfaac359a5efbb7bcc4b59d538df9a04302e10c8bc1cbf1a0b3a5120ea",
+        "17cda7cfad765f5623474d368ccca8af0007cd9f5e4c849f167a580b14aabdef",
+        "aee7eef47cb0fca9767be1fda69419dfb927e9df07348b196691abaeb580b32d",
+    ],
+    [
+        "ef58538b8d23f87732ea63b02b4fa0f4873360e2841928cd60dd4cee8cc0d4c9",
+        "22a96188d032675c8ac850933c7aff1533b94c834adbb69c6115bad4692d8619",
+        "f90b0cdf8a7b9c264029ac185b70b83f2801f2f4b3f70c593ea3aeeb613a7f1b",
+    ],
+];
+
+fn xwings() -> Vec<Value> {
+    let bytes = |text: &str| HEXLOWER.decode(text.as_bytes()).expect("written above");
+    let exchange = |e: &xwing::Exchange| {
+        json!({
+            "ss_m": hex(&e.ss_m), "ss_x": hex(&e.ss_x), "ct_x": hex(&e.ct_x),
+            "kem_ct": hex(&e.kem_ct()), "shared": hex(&e.shared),
+        })
+    };
+    // With what the private key stands for.
+    let with_keys = |mut expected: Value, seed: &[u8; 32]| {
+        let expanded = xwing::expand(seed);
+        expected["d_z"] = hex(&expanded.d_z).into();
+        expected["sk_x"] = hex(&expanded.sk_x).into();
+        expected["public_key"] = hex(&xwing::public_key(seed)).into();
+        expected
+    };
+    let mut out = Vec::new();
+    for (i, [seed, for_ml_kem, for_x25519]) in XWING_DRAFT.iter().enumerate() {
+        let seed: [u8; 32] = bytes(seed).try_into().expect("32 bytes");
+        let randomness = [bytes(for_ml_kem), bytes(for_x25519)].concat();
+        let randomness: [u8; 64] = randomness.try_into().expect("64 bytes");
+        let made = xwing::encapsulate(&xwing::public_key(&seed), &randomness).expect("own key");
+        out.push(vector(
+            format!("draft-{}", i + 1),
+            json!({ "seed": hex(&seed), "randomness": hex(&randomness) }),
+            with_keys(exchange(&made), &seed),
+        ));
+    }
+
+    let seed = fixed::<32>("X-Wing seed");
+    let randomness = fixed::<64>("X-Wing randomness");
+    let good = xwing::public_key(&seed);
+    let at = xwing::PUBLIC_KEY_LEN - 32;
+    let zeros = [&good[..at], &[0; 32]].concat();
+    let made = xwing::encapsulate(&zeros, &randomness).expect("any X25519 half is good");
+    out.push(vector(
+        "public-x25519-half-of-zeros",
+        json!({ "public_key": hex(&zeros), "randomness": hex(&randomness) }),
+        exchange(&made),
+    ));
+    // The same for the one who decapsulates.
+    let made = xwing::encapsulate(&good, &randomness).expect("own key");
+    let kem_ct = [&made.ct_m[..], &[0; 32]].concat();
+    let opened = xwing::decapsulate(&seed, &kem_ct[..].try_into().expect("1120 bytes"));
+    out.push(vector(
+        "x25519-half-of-kem-ct-of-zeros",
+        json!({ "seed": hex(&seed), "kem_ct": hex(&kem_ct) }),
+        with_keys(exchange(&opened), &seed),
+    ));
+
+    // Two coefficients of 12 bits each are in three bytes, the first one in
+    // the low bits. The modulus is 3329, 0xd01.
+    let mut modulus = good.clone();
+    modulus[0] = 0x01;
+    modulus[1] = modulus[1] & 0xf0 | 0x0d;
+    // The last coefficient, before the 32 bytes of the seed of the matrix.
+    let mut largest = good;
+    largest[at - 34] |= 0xf0;
+    largest[at - 33] = 0xff;
+    for (name, public_key) in [
+        ("first-coefficient-is-the-modulus", modulus),
+        ("last-coefficient-is-4095", largest),
+    ] {
+        let error = KemPublicKey::decode(&public_key).expect_err(name);
+        out.push(vector(
+            name,
+            json!({ "public_key": hex(&public_key) }),
+            json!({ "error": format!("{error:?}") }),
+        ));
+    }
+    out
+}
+
+/// Name, public key, message, signature, whether the key is good and whether
+/// the signature is valid. Some of them only somebody can make who picks the
+/// points, so all are written down.
+const ED25519: [(&str, &str, &str, &str, bool, bool); 10] = [
+    (
+        "ordinary",
+        "69131c86157777c837d7074bdb94a8dfa59ee7d49fb7ad874c7492588f392015",
+        "636c61747261",
+        "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb20798b3e6ec48fa42f498a04d3b313337290d516656e60292b6d5fc21a9d4b4c402",
+        true,
+        true,
+    ),
+    (
+        "key with y = p + 3",
+        "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "636c61747261",
+        "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb20798b3e6ec48fa42f498a04d3b313337290d516656e60292b6d5fc21a9d4b4c402",
+        false,
+        false,
+    ),
+    (
+        "key of order 8",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "636c61747261",
+        "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb20798b3e6ec48fa42f498a04d3b313337290d516656e60292b6d5fc21a9d4b4c402",
+        false,
+        false,
+    ),
+    (
+        "key 1, the neutral point",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "636c61747261",
+        "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb20798b3e6ec48fa42f498a04d3b313337290d516656e60292b6d5fc21a9d4b4c402",
+        false,
+        false,
+    ),
+    (
+        "key 1 with the sign bit set",
+        "0100000000000000000000000000000000000000000000000000000000000080",
+        "636c61747261",
+        "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb20798b3e6ec48fa42f498a04d3b313337290d516656e60292b6d5fc21a9d4b4c402",
+        false,
+        false,
+    ),
+    (
+        "key with a part of small order, equation holds",
+        "0a06fdf8ce116e7c90d84c351a6c2769007c6bce6e082dd74eadffa304a62f08",
+        "636c61747261",
+        "69131c86157777c837d7074bdb94a8dfa59ee7d49fb7ad874c7492588f392015ad84a0f523c575fffedbb0555913645419ba0ba358cf3f481c0c2b9a36a9b70c",
+        true,
+        true,
+    ),
+    (
+        "key with a part of small order, equation holds only with the cofactor",
+        "0a06fdf8ce116e7c90d84c351a6c2769007c6bce6e082dd74eadffa304a62f08",
+        "636c61747261",
+        "b3868b41748c1c321cde4d1ec5743e2bda83ba77cebbf5ac95015d4f217e76d2b3e0c4ddbee286a9d17b7fdaffb822c9be097b11b5b560f93475e44a910ade0e",
+        true,
+        false,
+    ),
+    (
+        "R with a part of small order, equation holds only with the cofactor",
+        "69131c86157777c837d7074bdb94a8dfa59ee7d49fb7ad874c7492588f392015",
+        "636c61747261",
+        "06d2a8813067b6f84d8a7171829b25a1678dae10394b8ffb2b0225ff64a46940f714666fb339e5ab5d1575d1e1b3bd115dca536d72e6e0cfc4309781a936150f",
+        true,
+        false,
+    ),
+    (
+        "R of small order, equation holds",
+        "69131c86157777c837d7074bdb94a8dfa59ee7d49fb7ad874c7492588f392015",
+        "636c61747261",
+        "010000000000000000000000000000000000000000000000000000000000000030c29d1570f03336ae30786a2593bd9ef1dc6862e60aab8c4f1cb5805f48330e",
+        true,
+        false,
+    ),
+    (
+        "S plus the group order",
+        "69131c86157777c837d7074bdb94a8dfa59ee7d49fb7ad874c7492588f392015",
+        "636c61747261",
+        "865ca826cf4701ca5a27c8d04dcc4240b481831b5c8fa53119dd063b123eb2078587dc49635d554c6f3d45de0f2d163e0d516656e60292b6d5fc21a9d4b4c412",
+        true,
+        false,
+    ),
+];
+
+fn ed25519() -> Vec<Value> {
+    ED25519
+        .into_iter()
+        .map(|(name, public_key, message, signature, good, valid)| {
+            let mut expected = json!({ "key": if good { "good" } else { "bad" } });
+            if good {
+                expected["signature"] = if valid { "valid" } else { "invalid" }.into();
+            }
+            vector(
+                name,
+                json!({ "public_key": public_key, "message": message, "signature": signature }),
+                expected,
+            )
+        })
+        .collect()
+}
+
+fn names() -> Vec<Value> {
+    let (root, vault_id, keys) = root_and_keys();
+    let (key, dir) = (&keys.name_key, fixed::<16>("directory"));
+    let case = |label: &str, name: &str, encrypted: String| {
+        let normalized = decrypt_name(key, &dir, &encrypted).expect("own output");
+        vector(
+            label,
+            json!({
+                "root": hex(&root), "vault_id": hex(&vault_id),
+                "name_key": hex(key.expose()), "parent_dir_id": hex(&dir),
+                "name_utf8": hex(name.as_bytes()),
+            }),
+            json!({
+                "normalized": normalized, "shortened": shorten(&encrypted),
+                "encrypted": encrypted,
+            }),
+        )
+    };
+    let mut out: Vec<Value> = [
         ("ascii", "report.txt"),
         ("decomposed", "e\u{301}.txt"),
         ("composed", "\u{e9}.txt"),
         ("cyrillic", "Отчёт.pdf"),
-        ("shortened", &long),
+        ("shortened", &"long name ".repeat(12)),
+        // No encrypted name has 141 characters.
+        ("140-characters", &"n".repeat(89)),
+        ("142-characters", &"n".repeat(90)),
+        // 1536 bytes, of which 1024 are left after normalization.
+        ("longest", &"e\u{301}".repeat(512)),
+        ("private-use", "\u{e000}.txt"),
     ]
     .into_iter()
     .map(|(label, name)| {
-        let key = Secret::from_bytes(name_key);
-        let encrypted = encrypt_name(&key, &dir, name).expect("valid name");
-        let normalized = crate::names::decrypt_name(&key, &dir, &encrypted).expect("own output");
+        let encrypted = encrypt_name(key, &dir, name).expect("valid name");
+        case(label, name, encrypted)
+    })
+    .collect();
+    // With a code point that no version of Unicode assigns.
+    let name = "\u{e9}\u{ffff}";
+    let mut unknown = case("unknown-code-point", name, seal_name(key, &dir, name));
+    unknown["inputs"]["only_read"] = true.into();
+    out.push(unknown);
+    out
+}
+
+/// Names that nobody may make.
+fn invalid_names() -> Vec<Value> {
+    let (_, _, keys) = root_and_keys();
+    let dir = fixed::<16>("directory");
+    [
+        ("empty", ""),
+        ("dot", "."),
+        ("two-dots", ".."),
+        ("slash", "a/b"),
+        ("zero-byte", "a\0b"),
+        ("1025-bytes", &"n".repeat(1025)),
+        // 513 bytes, which become 1026.
+        ("1026-bytes-when-normalized", &"\u{958}".repeat(171)),
+        ("unknown-code-point", "a\u{ffff}"),
+    ]
+    .into_iter()
+    .map(|(label, name)| {
+        let error = encrypt_name(&keys.name_key, &dir, name).expect_err(label);
         vector(
-            label,
+            format!("encrypt-name-{label}"),
             json!({
-                "name_key": hex(&name_key), "parent_dir_id": hex(&dir),
-                "name_utf8": hex(name.as_bytes()),
-                "threshold": SHORTEN_THRESHOLD,
+                "operation": "encrypt_name", "name_key": hex(keys.name_key.expose()),
+                "parent_dir_id": hex(&dir), "name_utf8": hex(name.as_bytes()),
             }),
-            json!({
-                "normalized": normalized, "shortened": shorten(&encrypted, SHORTEN_THRESHOLD),
-                "encrypted": encrypted,
-            }),
+            json!({ "error": format!("{error:?}") }),
         )
     })
     .collect()
@@ -193,20 +488,16 @@ fn headers() -> Vec<Value> {
     }
     let identity = fixed::<96>("identity");
     let signing = Identity::from_seed(&Secret::from_bytes(identity)).signing;
-    let (root, vault_id) = (fixed::<32>("root"), fixed::<16>("vault id"));
+    let (root, vault_id, keys) = root_and_keys();
     let (file_key, file_id) = (fixed::<32>("file key"), fixed::<16>("file id"));
     let long_name = encrypt_name(
-        &Secret::from_bytes(fixed("name key")),
+        &keys.name_key,
         &fixed("directory"),
         &"long name ".repeat(12),
     )
     .expect("valid name");
-    let short_name = encrypt_name(
-        &Secret::from_bytes(fixed("name key")),
-        &fixed("directory"),
-        "short",
-    )
-    .expect("valid name");
+    let short_name =
+        encrypt_name(&keys.name_key, &fixed("directory"), "short").expect("valid name");
     let metas = [
         EntryMeta::File {
             size: BLOCK_SIZE as u64 + 1,
@@ -228,7 +519,6 @@ fn headers() -> Vec<Value> {
             _ => &long_name,
         };
         let mut rng = Recorder::new(&format!("header {LABEL} {kind:?}"));
-        let keys = derive_epoch_keys(&Secret::from_bytes(root), &vault_id, 1);
         let key = Secret::from_bytes(file_key);
         let wrapped = wrap_file_key_with(&keys, &file_id, &key, &mut |b| rng.fill(b));
         let meta_enc =
@@ -252,13 +542,12 @@ fn headers() -> Vec<Value> {
         };
         let h = FileHeader {
             kind,
-            epoch: 1,
+            root: fixed("change"),
             file_id,
             parent_dir_id: fixed("directory"),
             enc_name_hash: Sha256::digest(name).into(),
             version: 7,
             plain_len,
-            key_writes: 3,
             meta_enc,
             wrapped_file_key: wrapped,
             merkle_root: merkle_root(&leaves),
@@ -267,22 +556,24 @@ fn headers() -> Vec<Value> {
         let entry = EntryFile {
             signature: sign_header(&h, &vault_id, &signing),
             header: h.clone(),
-            long_name: shorten(name, SHORTEN_THRESHOLD).map(|_| name.clone()),
+            long_name: shorten(name).map(|_| name.clone()),
             leaves: leaves.clone(),
         };
         out.push(vector(
             format!("entry-{kind:?}-{LABEL}").to_lowercase(),
             json!({
                 "suite": SUITE, "kind": kind as u8, "root": hex(&root),
-                "vault_id": hex(&vault_id), "epoch": h.epoch, "file_key": hex(&file_key),
+                "vault_id": hex(&vault_id), "change": hex(&h.root), "file_key": hex(&file_key),
                 "file_id": hex(&file_id), "parent_dir_id": hex(&h.parent_dir_id),
-                "encrypted_name": name, "threshold": SHORTEN_THRESHOLD, "version": h.version,
-                "plain_len": h.plain_len, "key_writes": h.key_writes, "meta": meta_json,
+                "encrypted_name": name, "version": h.version,
+                "plain_len": h.plain_len, "meta": meta_json,
                 "leaves": leaves.iter().map(|l| hex(l)).collect::<Vec<_>>(),
                 "signer_identity": hex(&identity), "randomness": hex(&rng.bytes),
             }),
             json!({
-                "header": hex(&h.encode()), "signer": hex(&h.signer),
+                "file_wrap": hex(keys.file_wrap.expose()),
+                "header": hex(&h.encode()), "header_hash": hex(&h.hash()),
+                "signer": hex(&h.signer),
                 "verifying_key": hex(&signing.verifying_key().encode()),
                 "signature": hex(&entry.signature), "file": hex(&entry.encode()),
             }),
@@ -733,13 +1024,12 @@ fn invalid() -> Vec<Value> {
 
     let header = FileHeader {
         kind: EntryKind::File,
-        epoch: 0,
+        root: root_of_epoch(0),
         file_id: [1; 16],
         parent_dir_id: created.vault_id,
         enc_name_hash: [2; 32],
         version: 1,
         plain_len: 1,
-        key_writes: 0,
         meta_enc: vec![0; sealed_len(16)],
         wrapped_file_key: vec![0; sealed_len(32)],
         merkle_root: merkle_root(&[leaf_hash(b"0")]),
@@ -793,7 +1083,15 @@ fn invalid() -> Vec<Value> {
         ));
     }
 
-    out.extend(invalid_in_place(&created, &payload));
+    out.extend(invalid_forms(&entry, &created.vault_id, &payload.identity));
+    out.extend(invalid_names());
+
+    // In epoch 1, so that a number read from the wrong end is told apart.
+    let me = SlotPayload {
+        root: Secret::from_bytes(*root.expose()),
+        identity: Identity::from_seed(&payload.identity.seed()),
+    };
+    out.extend(invalid_in_place(&rotated, &me));
 
     let mut unsigned = rotated.clone();
     unsigned.signature[0] ^= 1;
@@ -826,16 +1124,67 @@ fn invalid() -> Vec<Value> {
     out
 }
 
+/// Header files in which only the form of the header is wrong: the signature is
+/// one over the bytes that are there.
+fn invalid_forms(entry: &EntryFile, vault_id: &[u8; 16], signer: &Identity) -> Vec<Value> {
+    let header = ciborium::from_reader::<ciborium::Value, _>(&entry.header.encode()[..])
+        .expect("it was just encoded");
+    let fields = header.into_array().expect("headers are arrays");
+    let with = |change: &dyn Fn(&mut Vec<ciborium::Value>)| {
+        let mut fields = fields.clone();
+        change(&mut fields);
+        cbor::encode(fields)
+    };
+    let root = |len: usize| with(&|f| f[2] = cbor::bytes(&vec![7; len]));
+    let cases = [
+        // `[suite, kind, epoch, file_id, parent_dir_id, H(enc), version,
+        // plain_len, key_writes, meta, file key, tree, signer]`
+        (
+            "header-from-before",
+            with(&|f| {
+                f[2] = 1.into();
+                f.insert(8, 0.into());
+            }),
+        ),
+        ("root-of-31-bytes", root(31)),
+        ("root-of-33-bytes", root(33)),
+        ("header-missing-field", with(&|f| drop(f.pop()))),
+        (
+            "header-extra-field",
+            with(&|f| f.push(ciborium::Value::Null)),
+        ),
+    ];
+    cases
+        .into_iter()
+        .map(|(name, header)| {
+            let message = [&vault_id[..], &header].concat();
+            let signature = signer.signing.sign("clatra/v1/sign-file", &message);
+            let file = cbor::encode(vec![
+                cbor::bytes(&header),
+                cbor::bytes(&signature),
+                ciborium::Value::Null,
+                cbor::bytes(&entry.leaves.concat()),
+            ]);
+            let error = EntryFile::decode(&file).expect_err(name);
+            vector(
+                format!("decode-entry-{name}"),
+                json!({ "operation": "decode_entry", "file": hex(&file) }),
+                json!({ "error": format!("{error:?}") }),
+            )
+        })
+        .collect()
+}
+
 /// Well-formed entries that do not belong where they were found.
 fn invalid_in_place(cfg: &Config, me: &SlotPayload) -> Vec<Value> {
     let mut rng = Recorder::new("invalid in place");
     let file_id = [1; 16];
     let file_key = Secret::from_bytes(fixed("file key"));
     let name_key = cfg.name_key(&me.root).expect("own storage");
-    let keys = derive_epoch_keys(&me.root, &cfg.vault_id, cfg.epoch);
+    let keys = RootKeys::of(&me.root, &cfg.vault_id);
     let encrypt = |name: &str| encrypt_name(&name_key, &cfg.vault_id, name).expect("valid name");
     let (short, long) = (encrypt("short"), encrypt(&"long name ".repeat(12)));
-    let hashed = shorten(&long, cfg.shorten_threshold).expect("above the threshold");
+    let hashed = shorten(&long).expect("above the threshold");
 
     let mut seal = |aad_kind: EntryKind, plain: &[u8]| {
         let aad = meta_aad(&file_id, aad_kind);
@@ -851,15 +1200,18 @@ fn invalid_in_place(cfg: &Config, me: &SlotPayload) -> Vec<Value> {
         &[&1u64.to_be_bytes()[..], &[0; 8]].concat(),
     );
     let wrapped = wrap_file_key_with(&keys, &file_id, &file_key, &mut |b| rng.fill(b));
+    // It is known too, but the header does not name it.
+    let earlier = cfg.epoch_root(&me.root, 0).expect("own storage");
+    let earlier = RootKeys::of(&earlier, &cfg.vault_id);
+    let wrapped_earlier = wrap_file_key_with(&earlier, &file_id, &file_key, &mut |b| rng.fill(b));
     let header = FileHeader {
         kind: EntryKind::Symlink,
-        epoch: cfg.epoch,
+        root: root_of_epoch(cfg.epoch),
         file_id,
         parent_dir_id: cfg.vault_id,
         enc_name_hash: Sha256::digest(&short).into(),
         version: 1,
         plain_len: 0,
-        key_writes: 0,
         meta_enc: good_link,
         wrapped_file_key: wrapped,
         merkle_root: merkle_root(&[]),
@@ -879,8 +1231,17 @@ fn invalid_in_place(cfg: &Config, me: &SlotPayload) -> Vec<Value> {
     };
     let mut other_storage = good.clone();
     other_storage.signature = sign_header(&header, &[0; 16], &me.identity.signing);
-    let mut long_header = header.clone();
-    long_header.enc_name_hash = Sha256::digest(&long).into();
+    let header_named = |enc: &str| FileHeader {
+        enc_name_hash: Sha256::digest(enc).into(),
+        ..header.clone()
+    };
+    let named = |enc: &str| sign(header_named(enc), None);
+    let long_header = header_named(&long);
+    // Names that another member could have written.
+    let seal_any = |name: &str| seal_name(&name_key, &cfg.vault_id, name);
+    let (decomposed, slash) = (seal_any("e\u{301}"), seal_any("a/b"));
+    let unknown = seal_any("e\u{301}\u{ffff}");
+    let too_long = seal_any(&"n".repeat(1025));
     let directory = |meta: &[u8]| {
         changed(&|h| {
             h.kind = EntryKind::Directory;
@@ -902,7 +1263,39 @@ fn invalid_in_place(cfg: &Config, me: &SlotPayload) -> Vec<Value> {
             &short,
             changed(&|h| h.signer = [0; 32]),
         ),
-        ("future-epoch", here, &short, changed(&|h| h.epoch += 1)),
+        (
+            "future-epoch",
+            here,
+            &short,
+            changed(&|h| h.root = root_of_epoch(cfg.epoch + 1)),
+        ),
+        // The last four bytes are those of the present epoch.
+        (
+            "root-of-no-epoch",
+            here,
+            &short,
+            changed(&|h| h.root[0] = 1),
+        ),
+        (
+            "key-under-another-root",
+            here,
+            &short,
+            changed(&|h| h.wrapped_file_key = wrapped_earlier.clone()),
+        ),
+        ("name-not-normalized", here, &decomposed, named(&decomposed)),
+        (
+            "unknown-code-point-not-normalized",
+            here,
+            &unknown,
+            named(&unknown),
+        ),
+        ("name-with-slash", here, &slash, named(&slash)),
+        (
+            "name-of-1025-bytes",
+            here,
+            &shorten(&too_long).expect("above the threshold"),
+            sign(header_named(&too_long), Some(&too_long)),
+        ),
         ("other-directory", [0; 16], &short, good.clone()),
         ("other-name", here, &encrypt("other"), good.clone()),
         (

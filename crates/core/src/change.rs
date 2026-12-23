@@ -61,7 +61,7 @@ pub fn relocate(
     let h = &entry.header;
     verify_file(target.access, h, &entry.signature)?;
     let root = root_of(target.access, h)?;
-    let key = unwrap_file_key(&root.keys, &h.file_id, &h.wrapped_file_key)?;
+    let key = unwrap_file_key(root, &h.file_id, &h.wrapped_file_key)?;
     let mut meta = open_meta(&key, &h.file_id, h.kind, &h.meta_enc)?;
     let version = next_version(h.version.max(target.version_at_place))?;
     if let EntryMeta::Directory { mtime_ms, .. } = &mut meta {
@@ -95,9 +95,7 @@ pub fn sign_again(
     let h = &entry.header;
     verify_header(h, target.access.storage_id(), &entry.signature, signer)?;
     check_root(target.access, target.root)?;
-    let is_same_place = h.parent_dir_id == target.dir_id
-        && h.enc_name_hash == <[u8; 32]>::from(Sha256::digest(target.enc_name));
-    if !is_same_place || root_of(target.access, h).is_err() {
+    if place_of(h) != target.place() || root_of(target.access, h).is_err() {
         return Err(FormatError::Malformed);
     }
     let header = FileHeader {
@@ -118,11 +116,16 @@ pub fn reseal(
     meta: &EntryMeta,
 ) -> Result<EntryFile, FormatError> {
     let h = &entry.header;
-    if h.kind == EntryKind::File || meta.kind() != h.kind {
+    if h.kind == EntryKind::File || meta.kind() != h.kind || place_of(h) != target.place() {
         return Err(FormatError::Malformed);
     }
     let version = next_version(h.version.max(target.version_at_place))?;
     seal(target, h.file_id, meta, version)
+}
+
+/// The directory of an entry and the hash of its full encrypted name.
+pub(crate) fn place_of(h: &FileHeader) -> ([u8; 16], [u8; 32]) {
+    (h.parent_dir_id, h.enc_name_hash)
 }
 
 fn next_version(used: u64) -> Result<u64, FormatError> {
@@ -140,15 +143,14 @@ fn seal(
     let key = Secret::random();
     let header = FileHeader {
         kind: meta.kind(),
-        epoch: target.root.epoch(),
+        root: target.root.change,
         file_id,
         parent_dir_id: target.dir_id,
         enc_name_hash: Sha256::digest(target.enc_name).into(),
         version,
         plain_len: 0,
-        key_writes: 0,
         meta_enc: seal_meta(&key, &file_id, meta)?,
-        wrapped_file_key: wrap_file_key(&target.root.keys, &file_id, &key),
+        wrapped_file_key: wrap_file_key(target.root, &file_id, &key),
         merkle_root: merkle_root(&[]),
         signer: target.signer.id(),
     };
@@ -156,7 +158,7 @@ fn seal(
 }
 
 pub(crate) fn sign(target: &Target<'_>, header: FileHeader, leaves: Vec<[u8; 32]>) -> EntryFile {
-    let is_long = shorten(target.enc_name, target.access.shorten_threshold()).is_some();
+    let is_long = shorten(target.enc_name).is_some();
     EntryFile {
         signature: sign_header(&header, target.access.storage_id(), &target.signer.signing),
         header,
@@ -169,10 +171,10 @@ pub(crate) fn sign(target: &Target<'_>, header: FileHeader, leaves: Vec<[u8; 32]
 mod tests {
     use super::*;
     use crate::{
-        access::{Access, RootKeys},
+        access::{Access, RootKeys, change_of_epoch},
         config::{Config, EpochAccess, Member, create_vault, rotate},
         entry::open_entry,
-        keys::derive_epoch_keys,
+        file::File,
         names::encrypt_name,
         slots::{Identity, SlotPayload, seal_recipient_slot},
     };
@@ -237,7 +239,8 @@ mod tests {
         for (version_at_place, version) in [(0, 6), (9, 10)] {
             let place = target(&access, &me, [2; 16], &to, version_at_place);
             let (moved, meta) = relocate(&place, &dir).unwrap();
-            assert_eq!((moved.header.version, moved.header.epoch), (version, 1));
+            assert_eq!(moved.header.version, version);
+            assert_eq!(moved.header.root, change_of_epoch(1));
             assert_eq!(
                 (moved.header.file_id, &meta),
                 (dir.header.file_id, &dir_meta)
@@ -250,7 +253,7 @@ mod tests {
         forged.header.version = 3;
         let result = relocate(&target(&access, &me, [2; 16], &to, 0), &forged);
         assert_eq!(result.unwrap_err(), FormatError::BadSignature);
-        let old_root = RootKeys::of_epoch(&me.root, &cfg.vault_id, 1);
+        let old_root = RootKeys::of(&me.root, &cfg.vault_id, change_of_epoch(1));
         let result = create_directory(&Target {
             root: &old_root,
             ..target(&access, &me, [2; 16], &to, 0)
@@ -291,6 +294,45 @@ mod tests {
         assert_eq!(result.unwrap_err(), FormatError::Malformed);
     }
 
+    /// A key that a former member may know must not get under a newer root, and
+    /// two devices must make the same header.
+    #[test]
+    fn renaming_and_signing_again_keep_what_is_sealed() {
+        let (cfg, access, me) = vault();
+        let name = enc_name(&access, &[1; 16], "name");
+        let mut file = File::create(&access, access.current_root()).unwrap();
+        let here = target(&access, &me, [1; 16], &name, 0);
+        let none = |_| -> Result<Vec<u8>, FormatError> { panic!("nothing is stored") };
+        file.write(0, b"content", none).unwrap();
+        let mode = file.write_mode(&here);
+        let prepared = file.commit(&here, mode, none, |_, _| Ok(()));
+        let old = prepared.unwrap().confirm();
+
+        let (cfg, root) = rotate(&cfg, &me, &[]).unwrap();
+        let access = EpochAccess::new(&cfg, &root).unwrap();
+        let other = enc_name(&access, &[2; 16], "other");
+        let there = target(&access, &me, [2; 16], &other, 0);
+        let (moved, _) = relocate(&there, &old).unwrap();
+        let here = target(&access, &me, [1; 16], &name, 0);
+        let key = me.identity.signing.verifying_key();
+        let signed = sign_again(&here, &old, &key).unwrap();
+        assert_ne!(here.root.change, old.header.root);
+        for new in [&moved, &signed] {
+            let (new_h, old_h) = (&new.header, &old.header);
+            assert_eq!(new_h.root, change_of_epoch(0));
+            assert_eq!(new_h.root, old_h.root);
+            assert_eq!(new_h.wrapped_file_key, old_h.wrapped_file_key);
+            assert_eq!(new_h.meta_enc, old_h.meta_enc);
+            assert_eq!(new_h.plain_len, old_h.plain_len);
+            assert_eq!(new_h.merkle_root, old_h.merkle_root);
+            assert_eq!(new_h.file_id, old_h.file_id);
+            assert_eq!(new.leaves, old.leaves);
+            assert_eq!(new_h.version, 2);
+        }
+        let read = open_entry(&access, &[2; 16], &other, &moved.encode());
+        assert_eq!(read.unwrap().1, "other");
+    }
+
     /// Also where nothing is wrapped under the root, so that no other step
     /// would notice.
     #[test]
@@ -300,7 +342,7 @@ mod tests {
         let here = target(&access, &me, [1; 16], &name, 0);
         let (dir, _) = create_directory(&here).unwrap();
         let h = &dir.header;
-        let key = unwrap_file_key(&here.root.keys, &h.file_id, &h.wrapped_file_key).unwrap();
+        let key = unwrap_file_key(here.root, &h.file_id, &h.wrapped_file_key).unwrap();
         let meta = EntryMeta::File {
             size: 0,
             mtime_ms: 7,
@@ -315,7 +357,7 @@ mod tests {
         assert!(relocate(&here, &file).is_ok());
         assert!(sign_again(&here, &file, &signer).is_ok());
 
-        let unknown = RootKeys::of_epoch(&Secret::random(), &cfg.vault_id, 0);
+        let unknown = RootKeys::of(&Secret::random(), &cfg.vault_id, change_of_epoch(0));
         let here = Target {
             root: &unknown,
             ..here
@@ -335,12 +377,12 @@ mod tests {
         let new = reseal(&here, &old, &meta).unwrap();
         let h = &new.header;
         assert_eq!(
-            (h.file_id, h.version, h.epoch),
-            (old.header.file_id, 5, cfg.epoch)
+            (h.file_id, h.version, h.root),
+            (old.header.file_id, 5, change_of_epoch(cfg.epoch))
         );
         assert_ne!(h.wrapped_file_key, old.header.wrapped_file_key);
         let key = unwrap_file_key(
-            &derive_epoch_keys(&me.root, &cfg.vault_id, cfg.epoch),
+            &RootKeys::of(&me.root, &cfg.vault_id, change_of_epoch(cfg.epoch)),
             &h.file_id,
             &h.wrapped_file_key,
         )
@@ -358,6 +400,11 @@ mod tests {
             reseal(&here, &old, &link).unwrap_err(),
             FormatError::Malformed
         );
+        for (dir_id, name) in [([2; 16], &name[..]), ([1; 16], "other")] {
+            let elsewhere = target(&access, &me, dir_id, name, 0);
+            let result = reseal(&elsewhere, &old, &meta);
+            assert_eq!(result.unwrap_err(), FormatError::Malformed);
+        }
         let mut file = old.clone();
         file.header.kind = EntryKind::File;
         assert_eq!(

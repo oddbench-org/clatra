@@ -75,7 +75,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let store = self.changes.store();
         let bytes = store.read_entry(dir.id(), &problem.disk_name)?;
         let (found, signer) = self.open_former(dir, &problem.disk_name, &bytes)?;
-        let (entry, name, meta, hash): Found = found;
+        let (entry, _, meta, hash): Found = found;
         if problem.hash != Some(hash) {
             return Err(clatra_storage::Error::Changed.into());
         }
@@ -85,8 +85,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             Ok(()) | Err(Alarm::Reused) => {}
             Err(alarm) => return Err(Error::Alarm(alarm)),
         }
-        let (enc_name, _) = self.disk_name(dir, &name)?;
-        let target = self.target_at(&file_id, dir, &enc_name, 0);
+        let target = self.target_at(&file_id, dir, entry.full_name(&problem.disk_name), 0);
         let entry = sign_again(&target, &entry, &signer.key)?;
         self.state.reserve(&entry)?;
         let place = Place {
@@ -170,6 +169,7 @@ fn check_opens(config: &Config, identity: &Identity) -> Result<(), FormatError> 
 #[cfg(test)]
 mod tests {
     use clatra_core::{
+        access::change_of_epoch,
         entry::EntryFile,
         slots::{Argon2Params, seal_password_slot, seal_recipient_slot, seal_recovery_slot},
     };
@@ -325,7 +325,10 @@ mod tests {
         assert!(again.count == 0 && again.left.is_empty());
         // The first new content gets a new key.
         write(&mut a, &d, "known", b"3");
-        assert_eq!(a.get(&d, "known").unwrap().entry.header.epoch, 1);
+        assert_eq!(
+            a.get(&d, "known").unwrap().entry.header.root,
+            change_of_epoch(1)
+        );
     }
 
     #[test]
@@ -646,7 +649,7 @@ mod tests {
         a.revoke(&[bob.id()]).unwrap();
         write(&mut a, &root, "new", b"secret");
         let item = a.get(&root, "new").unwrap();
-        assert_eq!(item.entry.header.epoch, 1);
+        assert_eq!(item.entry.header.root, change_of_epoch(1));
 
         // Bob does not know the root of epoch 1. He copies what he sees.
         let (enc_name, disk_name) = a.disk_name(&root, "moved by bob").unwrap();

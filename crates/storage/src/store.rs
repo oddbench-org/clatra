@@ -1125,9 +1125,9 @@ pub(crate) mod tests {
     fn longest_name_passes_through_the_renaming_on_the_real_disk() {
         let dir = TempDir::new();
         let store = Store::new(RealDisk::new(dir.path()));
-        let name = BASE64URL_NOPAD.encode(&[0x1b; 187]);
+        let name = BASE64URL_NOPAD.encode(&[0x1b; 105]);
         let lower = name.to_ascii_lowercase();
-        assert_eq!((name.len(), name == lower), (250, false));
+        assert_eq!((name.len(), name == lower), (140, false));
         store.create_directory(&DIR).unwrap();
         store.put_entry(&DIR, &name, b"header").unwrap();
         let right = layout::entry_path(&DIR, &name);
@@ -1553,8 +1553,8 @@ pub(crate) mod tests {
     fn longest_name_fits_on_the_real_disk() {
         let dir = TempDir::new();
         let store = Store::new(RealDisk::new(dir.path()));
-        let name = BASE64URL_NOPAD.encode(&[7; 187]);
-        assert_eq!(name.len(), 250);
+        let name = BASE64URL_NOPAD.encode(&[7; 105]);
+        assert_eq!(name.len(), 140);
         store.create_directory(&DIR).unwrap();
         for content in [b"1", b"2"] {
             store.put_entry(&DIR, &name, content).unwrap();
