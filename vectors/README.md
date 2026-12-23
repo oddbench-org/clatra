@@ -87,7 +87,7 @@ All changes are well-formed. A program calculates by itself which of them are he
 - `here`; `counts`, the changes that count; `files`, the files that count; `kept`; `marked`, who has mark 1.
 - `missing` in the sense of R2: the `change`, and which `changes` and `files` name it.
 - `holders`: who has the root of each change that is here, as far as others can tell.
-- `people`: everybody who signs or occurs in a change that is here, or signs a file, also with role 0. `opens` are the changes whose roots a device of this person can open; R1 and R4 start from it. Members also have `root_to_write` by R1, or `null`, and `makes_a_root`: whether their device has to make a new root by R4. It is there also while something is missing, when no device writes anything.
+- `people`: everybody who signs a change that is here, or has an entry or a wrapping in one, or signs a file, also with role 0. `opens` are the changes whose roots a device of this person can open; R1 and R4 start from it. Members also have `root_to_write` by R1, or `null`, and `makes_a_root`: whether their device has to make a new root by R4. It is there also while something is missing, when no device writes anything.
 - `digest`: SHA-256 over the CBOR array `[name, owner, changes, files, order of changes, order of files]`, only to notice a slip in what has no effect on the rest. A change is `[hash, signer, people, known, older, to, broken_for, sealed_opens]`, an entry `[who, role, files or null, mark]`, a file `[hash, signer, root]`. A list of numbers is an array here.
 
 The cases:
