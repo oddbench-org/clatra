@@ -24,6 +24,20 @@ pub(crate) fn bytes(b: &[u8]) -> Value {
     Value::Bytes(b.to_vec())
 }
 
+/// A list of hashes is one byte string. The caller has them in order.
+pub(crate) fn hashes(list: &[[u8; 32]]) -> Value {
+    Value::Bytes(list.concat())
+}
+
+/// In ascending order, none twice.
+fn split_hashes(bytes: &[u8]) -> Result<Vec<[u8; 32]>, FormatError> {
+    let (list, rest) = bytes.as_chunks::<32>();
+    if !rest.is_empty() || !list.is_sorted_by(|a, b| a < b) {
+        return Err(FormatError::Malformed);
+    }
+    Ok(list.to_vec())
+}
+
 /// Reads array items in order.
 #[derive(Debug)]
 pub(crate) struct Fields(std::vec::IntoIter<Value>);
@@ -79,6 +93,23 @@ impl Fields {
         }
     }
 
+    pub(crate) fn optional_bool(&mut self) -> Result<Option<bool>, FormatError> {
+        match self.next()? {
+            Value::Null => Ok(None),
+            Value::Bool(b) => Ok(Some(b)),
+            _ => Err(FormatError::Malformed),
+        }
+    }
+
+    pub(crate) fn hashes(&mut self) -> Result<Vec<[u8; 32]>, FormatError> {
+        split_hashes(&self.bytes()?)
+    }
+
+    pub(crate) fn optional_hashes(&mut self) -> Result<Option<Vec<[u8; 32]>>, FormatError> {
+        let bytes = self.optional_bytes()?;
+        bytes.map(|bytes| split_hashes(&bytes)).transpose()
+    }
+
     pub(crate) fn nested(&mut self) -> Result<Fields, FormatError> {
         let items = self.next()?.into_array();
         Ok(Fields(
@@ -117,5 +148,15 @@ mod tests {
             Some(FormatError::Malformed)
         );
         assert_eq!(decode(&[]).err(), Some(FormatError::Malformed));
+    }
+
+    #[test]
+    fn lists_of_hashes_are_in_order_and_whole() {
+        let (a, b) = ([1; 32], [2; 32]);
+        assert_eq!(split_hashes(&[]), Ok(vec![]));
+        assert_eq!(split_hashes(&[a, b].concat()), Ok(vec![a, b]));
+        for bad in [&[b, a].concat()[..], &[a, a].concat(), &[1; 31], &[1; 33]] {
+            assert_eq!(split_hashes(bad), Err(FormatError::Malformed));
+        }
     }
 }

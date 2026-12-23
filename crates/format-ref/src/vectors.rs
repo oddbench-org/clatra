@@ -2,6 +2,9 @@
 //! randomness is replaced by bytes recorded in `inputs.randomness`, in the
 //! order in which the operation consumes them.
 
+mod access;
+mod refused;
+
 use std::collections::BTreeMap;
 
 use data_encoding::HEXLOWER;
@@ -95,9 +98,14 @@ pub fn generate() -> BTreeMap<&'static str, String> {
 
 /// The same for `vectors/next`: what the storage does not use yet.
 pub fn generate_next() -> BTreeMap<&'static str, String> {
+    let story = access::Story::tell();
     write([
+        ("config.json", story.vectors()),
         ("ed25519.json", ed25519()),
+        ("invalid.json", refused::all(&story)),
         ("keys.json", root_keys()),
+        ("request.json", access::requests()),
+        ("ways.json", access::ways()),
         ("xwing.json", xwings()),
     ])
 }
