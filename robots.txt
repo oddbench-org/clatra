@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://oddbench-org.github.io/clatra/sitemap.xml
+Sitemap: https://clatra.oddbench.org/sitemap.xml

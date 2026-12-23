@@ -1,6 +1,6 @@
 import base64, random, os, json, html
 OUT = os.path.dirname(os.path.abspath(__file__))
-SITE = 'https://oddbench-org.github.io/clatra'
+SITE = 'https://clatra.oddbench.org'
 REPO = 'https://github.com/oddbench-org/clatra'
 rnd = random.Random(7)
 def cipher(n):
