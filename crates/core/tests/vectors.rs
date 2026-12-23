@@ -59,10 +59,18 @@ fn every_file_is_tested() {
     let v1 = [
         "blocks", "config", "header", "invalid", "keys", "names", "request", "slots",
     ];
-    // Of these only the reference reads `config`, `invalid`, `request` and
-    // `ways` so far: nothing here knows that form yet.
+    // Of these only the reference reads `config`, `invalid`, `request`, `sets`,
+    // `signed-sets` and `ways` so far: nothing here knows that form yet.
     let next = [
-        "config", "ed25519", "invalid", "keys", "request", "ways", "xwing",
+        "config",
+        "ed25519",
+        "invalid",
+        "keys",
+        "request",
+        "sets",
+        "signed-sets",
+        "ways",
+        "xwing",
     ];
     for (set, tested) in [("v1", &v1[..]), ("next", &next)] {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors");

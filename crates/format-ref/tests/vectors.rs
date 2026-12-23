@@ -32,8 +32,16 @@ const FILES: [&str; 8] = [
 ];
 
 /// What the storage does not use yet, see `vectors/next`.
-const NEXT: [&str; 7] = [
-    "config", "ed25519", "invalid", "keys", "request", "ways", "xwing",
+const NEXT: [&str; 9] = [
+    "config",
+    "ed25519",
+    "invalid",
+    "keys",
+    "request",
+    "sets",
+    "signed-sets",
+    "ways",
+    "xwing",
 ];
 
 fn stored(set: &str) -> BTreeMap<String, Vec<u8>> {

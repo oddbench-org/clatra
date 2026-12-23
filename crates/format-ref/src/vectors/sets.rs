@@ -1,0 +1,776 @@
+//! Sets of changes with what holds in them. `sets` has them without keys:
+//! persons, changes and headers are numbers. `signed_sets` has some of them as
+//! files, so that the way from bytes to the rules is covered too.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Map, Value, json};
+
+use super::{Recorder, access::Person, fixed, hex, vector};
+use crate::{
+    cbor,
+    change_set::{
+        ADMIN, Draft, EDITOR, Entry, NOBODY, OWNER, VIEWER, file_hash, make_change_with,
+        read_change,
+    },
+    entry::{EntryFile, EntryKind, EntryMeta, seal_meta_with},
+    header::{FileHeader, merkle_root, sign_header, wrap_file_key_with},
+    keys::RootKeys,
+    names::encrypt_name,
+    rules::{About, Arrived, FileSaid, Id, Said, View, Wanted, make},
+    types::Secret,
+};
+
+/// The file that is made here. The inputs of its cases `random-…` come from
+/// nowhere else: they are taken over, and only what holds in them is new.
+const SETS: &str = include_str!("../../../../vectors/next/sets.json");
+
+const O: u64 = 1;
+/// The Owner's identity for every day.
+const D: u64 = 2;
+/// Admins.
+const B: u64 = 3;
+const C: u64 = 4;
+const H: u64 = 5;
+/// Editors.
+const A: u64 = 6;
+const E: u64 = 7;
+const M: u64 = 8;
+/// A Viewer.
+const W: u64 = 9;
+/// Somebody who comes later.
+const X: u64 = 10;
+const N: u64 = 11;
+
+const EVERYBODY: [(u64, u8); 8] = [
+    (D, ADMIN),
+    (B, ADMIN),
+    (C, ADMIN),
+    (H, ADMIN),
+    (A, EDITOR),
+    (E, EDITOR),
+    (M, EDITOR),
+    (W, VIEWER),
+];
+
+/// A number as 32 bytes, the most significant first, so that "the smallest
+/// hash" is the smallest number.
+fn id(number: u64) -> Id {
+    let mut id = [0; 32];
+    id[24..].copy_from_slice(&number.to_be_bytes());
+    id
+}
+
+fn number(id: &Id) -> u64 {
+    let (_, number) = id.split_at(24);
+    u64::from_be_bytes(number.try_into().expect("8 of 32 bytes"))
+}
+
+fn ids(numbers: impl IntoIterator<Item = u64>) -> BTreeSet<Id> {
+    numbers.into_iter().map(id).collect()
+}
+
+/// A storage as one device sees it. Its changes have the numbers 1, 2, 3 in the
+/// order in which they are made.
+#[derive(Clone)]
+struct Tale(Arrived);
+
+impl Tale {
+    /// The first change. D has mark 1.
+    fn begin(others: &[(u64, u8)]) -> Tale {
+        let mut tale = Tale(Arrived {
+            owner: id(O),
+            changes: Vec::new(),
+            files: Vec::new(),
+        });
+        let everybody = others.iter().chain(&[(O, OWNER)]);
+        let first = by_hand(1, O, everybody.clone().copied(), []);
+        tale.0.changes.push(Said {
+            to: everybody.map(|(who, _)| id(*who)).collect(),
+            ..marked(first, D)
+        });
+        tale
+    }
+
+    fn change(&self, signer: u64, people: &[(u64, u8)]) -> Said {
+        self.change_without(signer, people, &[])
+    }
+
+    /// What a program makes that keeps to the rules. It has the next number,
+    /// but has not arrived yet.
+    fn change_without(&self, signer: u64, people: &[(u64, u8)], taken_back: &[u64]) -> Said {
+        let wanted = Wanted {
+            hash: id(self.next()),
+            signer: id(signer),
+            people: people
+                .iter()
+                .map(|(p, role)| (id(*p), (*role, 0)))
+                .collect(),
+            taken_back: ids(taken_back.iter().copied()),
+        };
+        make(&self.0, &wanted)
+    }
+
+    fn next(&self) -> u64 {
+        1 + (self.0.changes.iter())
+            .map(|c| number(&c.hash))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn with(mut self, changes: impl IntoIterator<Item = Said>) -> Tale {
+        self.0.changes.extend(changes);
+        self
+    }
+
+    fn then(self, signer: u64, people: &[(u64, u8)]) -> Tale {
+        let change = self.change(signer, people);
+        self.with([change])
+    }
+
+    /// `count` more files by E under the root of the first change.
+    fn with_files(mut self, count: u64) -> Tale {
+        let before = self.0.files.len() as u64;
+        (self.0.files).extend((before + 1..=before + count).map(|hash| FileSaid {
+            hash: id(hash),
+            signer: id(E),
+            root: id(1),
+        }));
+        self
+    }
+}
+
+/// A change by somebody who keeps to nothing. `known` is what it knows.
+fn by_hand(
+    hash: u64,
+    signer: u64,
+    people: impl IntoIterator<Item = (u64, u8)>,
+    known: impl IntoIterator<Item = u64>,
+) -> Said {
+    let about = |role: u8| About {
+        role,
+        files: (role <= VIEWER).then(BTreeSet::new),
+        mark: 0,
+    };
+    Said {
+        hash: id(hash),
+        signer: id(signer),
+        people: (people.into_iter())
+            .map(|(who, role)| (id(who), about(role)))
+            .collect(),
+        known: ids(known),
+        older: BTreeSet::new(),
+        to: ids([signer]),
+        broken_for: BTreeSet::new(),
+        sealed_opens: true,
+    }
+}
+
+fn marked(mut change: Said, who: u64) -> Said {
+    let about = change.people.get_mut(&id(who));
+    about.expect("an entry for them").mark = 1;
+    change
+}
+
+fn numbered(change: Said, hash: u64) -> Said {
+    Said {
+        hash: id(hash),
+        ..change
+    }
+}
+
+/// B removes M, the Owner knows it and lowers B: M stays out.
+fn removal_that_the_lowering_knows(cast: &[(u64, u8)]) -> Tale {
+    Tale::begin(cast)
+        .then(B, &[(M, NOBODY)])
+        .then(O, &[(B, EDITOR)])
+}
+
+/// B adds X and gives them all roots. The Owner lowers B without knowing it.
+fn addition_that_the_lowering_does_not_know(cast: &[(u64, u8)]) -> Tale {
+    let tale = Tale::begin(cast);
+    let adding = tale.change(B, &[(X, EDITOR)]);
+    let lowering = numbered(tale.change(O, &[(B, EDITOR)]), 3);
+    tale.with([adding, lowering])
+}
+
+/// H removed E. The Owner takes that back by lowering H.
+fn removal_taken_back(cast: &[(u64, u8)]) -> Tale {
+    let tale = Tale::begin(cast).then(H, &[(E, NOBODY)]);
+    let lowering = tale.change_without(O, &[(H, VIEWER)], &[2]);
+    tale.with([lowering])
+}
+
+/// Two people are removed at the same moment, so each new root goes to one who
+/// is gone.
+fn two_removals_at_once(cast: &[(u64, u8)]) -> Tale {
+    let tale = Tale::begin(cast);
+    let one = tale.change(B, &[(M, NOBODY)]);
+    let other = numbered(tale.change(O, &[(E, NOBODY)]), 3);
+    tale.with([one, other])
+}
+
+/// E has signed `all` files and becomes a Viewer. C, on whose device only
+/// `some` of them have arrived, removes E.
+fn second_removal_with_fewer_files(cast: &[(u64, u8)], all: u64, some: usize) -> Tale {
+    let tale = Tale::begin(cast).with_files(all).then(B, &[(E, VIEWER)]);
+    let mut of_c = tale.clone();
+    of_c.0.files.truncate(some);
+    let removing = of_c.change(C, &[(E, NOBODY)]);
+    tale.with([removing])
+}
+
+/// One password for everybody, so D is an Editor. Then N is invited and becomes
+/// an Admin with mark 1, and at the end removes D.
+fn one_shared_password() -> [Tale; 3] {
+    let shared = Tale::begin(&[(D, EDITOR)]);
+    let inviting = marked(shared.change(O, &[(D, EDITOR), (N, ADMIN)]), N);
+    let invited = shared.clone().with([inviting]);
+    let ended = invited.clone().then(N, &[(D, NOBODY)]);
+    [shared, invited, ended]
+}
+
+/// H is no Admin any more and goes on all the same: each change removes E, adds
+/// X and names a change that does not exist.
+fn former_admin_goes_on(count: u64) -> Tale {
+    let tale = Tale::begin(&EVERYBODY).then(O, &[(H, EDITOR)]);
+    let invented = (0..count).map(|i| Said {
+        to: ids([H, X]),
+        ..by_hand(3 + i, H, [(E, NOBODY), (X, EDITOR)], [1, 2, 1001 + i])
+    });
+    tale.with(invented)
+}
+
+/// The twelve cases that show what the rules are for. The number of a case
+/// stands in front of its name; some have more than one state.
+fn named() -> Vec<(String, Tale)> {
+    let not_known = {
+        let tale = Tale::begin(&EVERYBODY);
+        let removing = tale.change(B, &[(M, NOBODY)]);
+        let lowering = numbered(tale.change(O, &[(B, EDITOR)]), 3);
+        tale.with([removing, lowering])
+    };
+    let back_in_office = former_admin_goes_on(5).then(O, &[(H, ADMIN)]);
+    let at_once = two_removals_at_once(&EVERYBODY);
+    let kept_away = {
+        let tale = Tale::begin(&EVERYBODY);
+        let removing = tale.change(O, &[(M, NOBODY)]);
+        let next = tale.clone().with([removing]).change(B, &[(X, VIEWER)]);
+        tale.with([next])
+    };
+    let twice = second_removal_with_fewer_files(&EVERYBODY, 100, 40);
+    let [shared, invited, ended] = one_shared_password();
+    let cases = [
+        (
+            "1-removal-that-the-lowering-knows",
+            removal_that_the_lowering_knows(&EVERYBODY),
+        ),
+        (
+            "2-removal-that-the-lowering-does-not-know",
+            not_known.clone(),
+        ),
+        (
+            "2-and-another-admin-removes-them",
+            not_known.then(C, &[(M, NOBODY)]),
+        ),
+        (
+            "3-former-admin-makes-199-changes",
+            former_admin_goes_on(199),
+        ),
+        ("4-former-admin-is-admin-again", back_in_office.clone()),
+        (
+            "4-and-removes-somebody",
+            back_in_office.then(H, &[(E, NOBODY)]),
+        ),
+        (
+            "5-addition-that-the-lowering-does-not-know",
+            addition_that_the_lowering_does_not_know(&EVERYBODY),
+        ),
+        (
+            "6-removal-taken-back-by-the-owner",
+            removal_taken_back(&EVERYBODY),
+        ),
+        ("7-two-removals-at-the-same-moment", at_once.clone()),
+        ("7-and-a-new-root-for-all", at_once.then(C, &[])),
+        ("8-removal-that-is-kept-away", kept_away),
+        ("9-second-removal-with-fewer-files", twice.clone()),
+        ("10-file-signed-after-the-removal", twice.with_files(1)),
+        ("11-one-shared-password", shared),
+        ("11-first-invitation", invited),
+        ("11-shared-password-has-ended", ended),
+        // Bodies that break the conditions for marks are in `invalid`. This is
+        // the good one beside them.
+        (
+            "12-exactly-one-has-mark-1",
+            Tale::begin(&[(D, ADMIN), (A, EDITOR)]),
+        ),
+    ];
+    let named = cases.map(|(name, tale)| (name.to_string(), tale));
+    named.into()
+}
+
+/// What the random sets have never or less than five times.
+fn extra() -> Vec<(String, Tale)> {
+    // H is lowered, and is an Admin again only by way of others. What H signs
+    // knows nothing but that last change.
+    let by_way_of = |between: &[(u64, u8)]| {
+        let mut tale = Tale::begin(&EVERYBODY).then(O, &[(H, NOBODY)]);
+        for (who, role) in between.iter().chain(&[(H, ADMIN)]) {
+            let hash = tale.next();
+            let answer = by_hand(hash, O, [(*who, *role)], [hash - 1]);
+            tale = tale.with([answer]);
+        }
+        let hash = tale.next();
+        tale.with([by_hand(hash, H, [(E, NOBODY)], [hash - 1])])
+    };
+    let marks = |people: &[(u64, u8)], who: u64| {
+        let tale = Tale::begin(&EVERYBODY);
+        marked(tale.change(O, people), who)
+    };
+    let to_a = marks(&[(D, ADMIN), (A, EDITOR)], A);
+    let to_c = numbered(marks(&[(D, ADMIN), (C, ADMIN)], C), 3);
+    let to_d_again = numbered(marks(&[(D, EDITOR)], D), 3);
+    let a_is_removed = numbered(Tale::begin(&EVERYBODY).change(O, &[(A, NOBODY)]), 3);
+    let two_first = {
+        let other = [(O, OWNER), (D, EDITOR), (X, EDITOR)];
+        Said {
+            to: ids([O, D, X]),
+            ..marked(by_hand(2, O, other, []), D)
+        }
+    };
+    // The change of the lowered H counts for nobody. M has a wrapping in it, and
+    // C has named it, so M can open the root that all others write under.
+    let handed_over = {
+        let tale = removal_that_the_lowering_knows(&EVERYBODY);
+        let lowering = tale.change(O, &[(H, EDITOR)]);
+        let tale = tale.with([lowering]);
+        let handing = Said {
+            older: ids([1, 4]),
+            to: ids([H, M]),
+            ..by_hand(5, H, [], [])
+        };
+        let naming = by_hand(6, C, [], 1..=5);
+        tale.with([handing, naming])
+    };
+    let cases = [
+        (
+            "admin-again-by-way-of-one-other-change",
+            by_way_of(&[(H, VIEWER)]),
+        ),
+        (
+            "admin-again-by-way-of-two-other-changes",
+            by_way_of(&[(H, EDITOR), (H, ADMIN)]),
+        ),
+        (
+            "change-between-is-about-somebody-else",
+            by_way_of(&[(E, VIEWER)]),
+        ),
+        (
+            "mark-1-goes-to-two-at-the-same-time",
+            Tale::begin(&EVERYBODY).with([to_a.clone(), to_c]),
+        ),
+        (
+            "mark-1-is-taken-and-confirmed-at-the-same-time",
+            Tale::begin(&EVERYBODY).with([to_a.clone(), to_d_again]),
+        ),
+        (
+            "mark-1-is-left-with-nobody",
+            Tale::begin(&EVERYBODY).with([to_a, a_is_removed]),
+        ),
+        (
+            "two-changes-with-an-entry-for-the-owner",
+            Tale::begin(&EVERYBODY).with([two_first]),
+        ),
+        (
+            "nothing-is-here-without-an-entry-for-the-owner",
+            Tale(Arrived {
+                changes: Tale::begin(&EVERYBODY).then(O, &[(X, ADMIN)]).0.changes[1..].to_vec(),
+                ..Tale::begin(&[(D, ADMIN)]).0
+            }),
+        ),
+        ("root-in-use-is-handed-to-somebody-removed", handed_over),
+    ];
+    let named = cases.map(|(name, tale)| (format!("extra-{name}"), tale));
+    named.into()
+}
+
+fn random() -> Vec<(String, Tale)> {
+    let sets: Vec<Value> = serde_json::from_str(SETS).expect("the file of this module");
+    let random = sets.iter().filter_map(|set| {
+        let name = set["name"].as_str()?;
+        let arrived = Tale(arrived(&set["inputs"]));
+        name.starts_with("random-").then(|| (name.into(), arrived))
+    });
+    random.collect()
+}
+
+/// The inverse of [`inputs`].
+fn arrived(inputs: &Value) -> Arrived {
+    let one = |v: &Value| id(v.as_u64().expect("a number"));
+    let list =
+        |v: &Value| -> BTreeSet<Id> { v.as_array().into_iter().flatten().map(one).collect() };
+    let items = |v: &Value| v.as_array().cloned().expect("a list");
+    let about = |entry: &Value| About {
+        role: entry["role"].as_u64().expect("a role") as u8,
+        files: entry.get("files").map(list),
+        mark: entry["mark"].as_u64().unwrap_or(0) as u8,
+    };
+    let change = |change: &Value| Said {
+        hash: one(&change["hash"]),
+        signer: one(&change["signer"]),
+        people: (items(&change["people"]).iter())
+            .map(|entry| (one(&entry["who"]), about(entry)))
+            .collect(),
+        known: list(&change["known"]),
+        older: list(&change["older"]),
+        to: list(&change["to"]),
+        broken_for: list(&change["broken_for"]),
+        sealed_opens: change["sealed_opens"].as_bool().unwrap_or(true),
+    };
+    let file = |file: &Value| FileSaid {
+        hash: one(&file["hash"]),
+        signer: one(&file["signer"]),
+        root: one(&file["root"]),
+    };
+    Arrived {
+        owner: one(&inputs["owner"]),
+        changes: items(&inputs["changes"]).iter().map(change).collect(),
+        files: items(&inputs["files"]).iter().map(file).collect(),
+    }
+}
+
+/// For `sets.json`.
+pub(super) fn all() -> Vec<Value> {
+    let sets = named().into_iter().chain(extra()).chain(random());
+    let case = |(name, Tale(arrived)): (String, Tale)| {
+        let order = Order::of(&name, &arrived);
+        let mut expected = holds(&name, &arrived, &order, &|id| number(id).into());
+        expected["digest"] = hex(&digest(&name, &arrived, &order)).into();
+        vector(name, inputs(&arrived, &order), expected)
+    };
+    sets.map(case).collect()
+}
+
+fn numbers<'a>(ids: impl IntoIterator<Item = &'a Id>) -> Value {
+    ids.into_iter().map(number).collect()
+}
+
+/// What is the rule is left out: no mark, and that everything opens.
+fn inputs(arrived: &Arrived, order: &Order) -> Value {
+    let entry = |(who, about): (&Id, &About)| {
+        let mut entry = json!({ "who": number(who), "role": about.role });
+        if let Some(files) = &about.files {
+            entry["files"] = numbers(files);
+        }
+        if about.mark == 1 {
+            entry["mark"] = 1.into();
+        }
+        entry
+    };
+    let change = |said: &Said| {
+        let mut change = json!({
+            "hash": number(&said.hash),
+            "signer": number(&said.signer),
+            "people": said.people.iter().map(entry).collect::<Value>(),
+            "known": numbers(&said.known),
+            "older": numbers(&said.older),
+            "to": numbers(&said.to),
+        });
+        if !said.broken_for.is_empty() {
+            change["broken_for"] = numbers(&said.broken_for);
+        }
+        if !said.sealed_opens {
+            change["sealed_opens"] = false.into();
+        }
+        change
+    };
+    let file = |file: &FileSaid| {
+        let [hash, signer, root] = [&file.hash, &file.signer, &file.root].map(number);
+        json!({ "hash": hash, "signer": signer, "root": root })
+    };
+    json!({
+        "owner": number(&arrived.owner),
+        "changes": arrived.changes.iter().map(change).collect::<Value>(),
+        "files": arrived.files.iter().map(file).collect::<Value>(),
+        "other_order": order.value(),
+    })
+}
+
+/// Another order in which the same things arrive: positions in the lists.
+struct Order {
+    changes: Vec<usize>,
+    files: Vec<usize>,
+}
+
+impl Order {
+    fn of(name: &str, arrived: &Arrived) -> Order {
+        let mix = |what: &str, count: usize| {
+            let mut order: Vec<_> = (0..count).collect();
+            order.sort_by_key(|i| fixed::<8>(&format!("order of {name}, {what} {i}")));
+            if order.is_sorted() {
+                order.reverse();
+            }
+            order
+        };
+        Order {
+            changes: mix("change", arrived.changes.len()),
+            files: mix("file", arrived.files.len()),
+        }
+    }
+
+    fn value(&self) -> Value {
+        json!({ "changes": self.changes, "files": self.files })
+    }
+
+    fn apply(&self, arrived: &Arrived) -> Arrived {
+        Arrived {
+            owner: arrived.owner,
+            changes: (self.changes.iter())
+                .map(|i| arrived.changes[*i].clone())
+                .collect(),
+            files: self
+                .files
+                .iter()
+                .map(|i| arrived.files[*i].clone())
+                .collect(),
+        }
+    }
+}
+
+/// Much of a set has no effect on what holds, so a slip in copying it would not
+/// be noticed. This is the hash of all of it, as CBOR.
+fn digest(name: &str, arrived: &Arrived, order: &Order) -> [u8; 32] {
+    use ciborium::Value;
+    let one = |id: &Id| Value::from(number(id));
+    let list = |ids: &BTreeSet<Id>| Value::Array(ids.iter().map(one).collect());
+    let places = |places: &[usize]| {
+        let places = places.iter().map(|i| Value::from(*i as u64));
+        Value::Array(places.collect())
+    };
+    let entry = |(who, about): (&Id, &About)| {
+        Value::Array(vec![
+            one(who),
+            about.role.into(),
+            about.files.as_ref().map_or(Value::Null, list),
+            about.mark.into(),
+        ])
+    };
+    let change = |said: &Said| {
+        Value::Array(vec![
+            one(&said.hash),
+            one(&said.signer),
+            Value::Array(said.people.iter().map(entry).collect()),
+            list(&said.known),
+            list(&said.older),
+            list(&said.to),
+            list(&said.broken_for),
+            said.sealed_opens.into(),
+        ])
+    };
+    let file = |f: &FileSaid| Value::Array([&f.hash, &f.signer, &f.root].map(one).into());
+    file_hash(&cbor::encode(vec![
+        name.into(),
+        one(&arrived.owner),
+        Value::Array(arrived.changes.iter().map(change).collect()),
+        Value::Array(arrived.files.iter().map(file).collect()),
+        places(&order.changes),
+        places(&order.files),
+    ]))
+}
+
+/// What holds, and the same in the other order. `show` writes an identifier or
+/// a hash.
+fn holds(name: &str, arrived: &Arrived, order: &Order, show: &dyn Fn(&Id) -> Value) -> Value {
+    let view = View::of(arrived);
+    assert_eq!(View::of(&order.apply(arrived)), view, "{name}");
+    let list = |ids: &BTreeSet<Id>| ids.iter().map(show).collect::<Value>();
+    let person = |(who, role): (&Id, &u8)| {
+        let mut person = Map::new();
+        person.insert("who".into(), show(who));
+        person.insert("role".into(), (*role).into());
+        person.insert("opens".into(), list(&view.opens[who]));
+        // Whoever is no member writes nothing.
+        if *role >= VIEWER {
+            let root = view.root_to_write.get(who).map_or(Value::Null, show);
+            person.insert("root_to_write".into(), root);
+            let makes = view.makes_a_root.contains(who);
+            person.insert("makes_a_root".into(), makes.into());
+        }
+        Value::Object(person)
+    };
+    let missing = view.missing.iter().map(|(change, by)| {
+        json!({ "change": show(change), "changes": list(&by.changes), "files": list(&by.files) })
+    });
+    let holders = (view.holders.iter())
+        .map(|(change, who)| json!({ "change": show(change), "who": list(who) }));
+    json!({
+        "here": list(&view.here),
+        "counts": list(&view.counts),
+        "files": list(&view.files),
+        "kept": list(&view.kept),
+        "missing": missing.collect::<Value>(),
+        "people": view.roles.iter().map(person).collect::<Value>(),
+        "marked": list(&view.marked),
+        "holders": holders.collect::<Value>(),
+    })
+}
+
+/// For `signed-sets.json`: only as many people and files as each case needs,
+/// because a key takes 3 KB.
+pub(super) fn signed() -> Vec<Value> {
+    let few = |who: &[u64]| -> Vec<_> {
+        let is_there = |(p, _): &(u64, u8)| who.contains(p);
+        EVERYBODY.into_iter().filter(is_there).collect()
+    };
+    let [.., shared_password] = one_shared_password();
+    let cases = [
+        (
+            "1-removal-that-the-lowering-knows",
+            removal_that_the_lowering_knows(&few(&[D, B, M])),
+        ),
+        (
+            "5-addition-that-the-lowering-does-not-know",
+            addition_that_the_lowering_does_not_know(&few(&[D, B])),
+        ),
+        (
+            "6-removal-taken-back-by-the-owner",
+            removal_taken_back(&few(&[D, H, E])),
+        ),
+        (
+            "7-and-a-new-root-for-all",
+            two_removals_at_once(&few(&[D, B, C, E, M])).then(C, &[]),
+        ),
+        (
+            "9-second-removal-with-fewer-files",
+            second_removal_with_fewer_files(&few(&[D, B, C, E]), 5, 2).with_files(1),
+        ),
+        ("11-shared-password-has-ended", shared_password),
+    ];
+    cases.map(|(name, tale)| sign(name, &tale.0)).into()
+}
+
+fn person(number: u64) -> Person {
+    Person::new(&match number {
+        O => "owner".into(),
+        D => "owner for every day".into(),
+        _ => format!("person {number}"),
+    })
+}
+
+/// The same set as files. Its changes have to be in the order in which they
+/// were made.
+fn sign(name: &str, set: &Arrived) -> Value {
+    let changes = || set.changes.iter();
+    let people: BTreeMap<Id, Person> = changes()
+        .flat_map(|change| change.people.keys())
+        .map(|who| (*who, person(number(who))))
+        .collect();
+    let vault_id: [u8; 16] = *people[&set.owner].id.first_chunk().expect("16 of 32");
+    let keys: Vec<_> = people.values().map(|p| p.keys.clone()).collect();
+
+    // From the numbers to the hashes, and to the root of each change.
+    let mut made: BTreeMap<Id, (Id, [u8; 32])> = BTreeMap::new();
+    let mut headers: BTreeMap<Id, Id> = BTreeMap::new();
+    let mut signed = Arrived {
+        owner: people[&set.owner].id,
+        changes: Vec::new(),
+        files: Vec::new(),
+    };
+    let (mut change_files, mut entry_files) = (Vec::new(), Vec::new());
+    for said in changes() {
+        let mut rng = Recorder::new(&format!("signed set {name}, change {}", number(&said.hash)));
+        let entry = |(who, about): (&Id, &About)| Entry {
+            keys: people[who].keys.clone(),
+            role: about.role,
+            files: (about.files.as_ref())
+                .map(|files| files.iter().map(|file| headers[file]).collect()),
+            mark: about.mark,
+        };
+        let draft = Draft {
+            vault_id,
+            people: said.people.iter().map(entry).collect(),
+            known: said.known.iter().map(|change| made[change].0).collect(),
+            older: (said.older.iter())
+                .map(|change| (made[change].0, Secret::from_bytes(made[change].1)))
+                .collect(),
+            to: (said.to.iter())
+                .map(|who| (people[who].id, people[who].keys.kem.clone()))
+                .collect(),
+            padding: said.people.contains_key(&set.owner).then_some(false),
+        };
+        let signer = &people[&said.signer].identity;
+        let (file, root) = make_change_with(draft, signer, &mut |b| rng.fill(b)).expect(name);
+        let stem = hex(&file_hash(&file));
+        let change = read_change(&file, &stem, &vault_id, &keys).expect(name);
+        made.insert(said.hash, (change.hash, *root.expose()));
+        signed.changes.push(Said::by(&change));
+        change_files.push(json!({ "file_name": format!("{stem}.clc"), "change": hex(&file) }));
+
+        for file in set.files.iter().filter(|file| file.root == said.hash) {
+            let number = number(&file.hash);
+            let signer = &people[&file.signer];
+            let entry = empty_file(name, number, signer, &vault_id, &made[&file.root]);
+            headers.insert(file.hash, entry.header.hash());
+            signed.files.push(FileSaid {
+                hash: entry.header.hash(),
+                signer: signer.id,
+                root: entry.header.root,
+            });
+            entry_files.push(hex(&entry.encode()));
+        }
+    }
+    let order = Order::of(name, &signed);
+    let mut expected = holds(name, &signed, &order, &|id| hex(id).into());
+    let mut roots: Vec<_> = made.values().collect();
+    roots.sort();
+    expected["roots"] = (roots.iter())
+        .map(|(change, root)| json!({ "change": hex(change), "root": hex(root) }))
+        .collect();
+    let identities: Value = people.values().map(|person| hex(&person.seed)).collect();
+    let inputs = json!({
+        "vault_id": hex(&vault_id),
+        "identities": identities,
+        "changes": change_files,
+        "files": entry_files,
+        "other_order": order.value(),
+    });
+    vector(name, inputs, expected)
+}
+
+/// The header file of a file without content, in the root directory.
+fn empty_file(
+    set: &str,
+    number: u64,
+    signer: &Person,
+    vault_id: &[u8; 16],
+    (change, root): &(Id, [u8; 32]),
+) -> EntryFile {
+    let mut rng = Recorder::new(&format!("signed set {set}, file {number}"));
+    let keys = RootKeys::of(&Secret::from_bytes(*root), vault_id);
+    let file_id = fixed(&format!("signed set {set}, id of file {number}"));
+    let key = Secret::from_bytes(fixed(&format!("signed set {set}, key of file {number}")));
+    let name = encrypt_name(&keys.name_key, vault_id, &format!("file {number}"));
+    let meta = EntryMeta::File {
+        size: 0,
+        mtime_ms: 1_700_000_000_000,
+    };
+    let header = FileHeader {
+        kind: EntryKind::File,
+        root: *change,
+        file_id,
+        parent_dir_id: *vault_id,
+        enc_name_hash: file_hash(name.expect("a good name").as_bytes()),
+        version: 1,
+        plain_len: 0,
+        wrapped_file_key: wrap_file_key_with(&keys, &file_id, &key, &mut |b| rng.fill(b)),
+        meta_enc: seal_meta_with(&key, &file_id, &meta, &mut |b| rng.fill(b)).expect("good data"),
+        merkle_root: merkle_root(&[]),
+        signer: signer.id,
+    };
+    EntryFile {
+        signature: sign_header(&header, vault_id, &signer.identity.signing),
+        header,
+        long_name: None,
+        leaves: Vec::new(),
+    }
+}
