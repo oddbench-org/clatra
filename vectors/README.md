@@ -16,9 +16,9 @@ Every file is a JSON array of cases `{name, inputs, expected}`.
 
 | `error` | Meaning |
 | --- | --- |
-| `TooLarge`, `Truncated`, `Malformed` | The length or the form is wrong |
+| `TooLarge`, `Truncated`, `Malformed` | The length or the form is wrong, or the name of a `.clc` or `.clw` file is not its `hash` |
 | `UnknownVersion(n)`, `UnknownSuite(n)` | A version or suite that this form does not have. For a higher version of a `.clw` or `.clq` file the fields after the version do not matter |
-| `AuthFailed` | The name of the file or the storage is another one, or something does not decrypt |
+| `AuthFailed` | The storage is another one, the name of any other file does not fit what is in it, or something does not decrypt |
 | `UnknownSigner` | Nothing here gives the public keys of the signer |
 | `BadSignature` | The signature is not right |
 | `NotAMember` | The signer has no right to sign this |
