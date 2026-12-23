@@ -111,6 +111,10 @@ impl Request {
         }
         let mut f = Reader::new(bytes);
         let fields = f.array()?;
+        // It has no version at all.
+        if fields == 0 {
+            return Err(FormatError::Malformed);
+        }
         let version = f.uint()?;
         if version != VERSION {
             return Err(FormatError::UnknownVersion(version));

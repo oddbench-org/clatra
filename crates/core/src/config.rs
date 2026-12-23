@@ -103,6 +103,10 @@ impl Config {
     pub fn decode(bytes: &[u8]) -> Result<Config, FormatError> {
         let mut f = Reader::new(bytes);
         let fields = f.array()?;
+        // It has no version at all.
+        if fields == 0 {
+            return Err(FormatError::Malformed);
+        }
         let format_version = f.uint()?;
         if format_version != FORMAT_VERSION {
             return Err(FormatError::UnknownVersion(format_version));
@@ -544,7 +548,7 @@ fn decode_member(f: &mut Reader) -> Result<Member, FormatError> {
 }
 
 /// `[type, sealed root, type-specific fields...]`
-pub(crate) fn encode_slot<'a>(w: &'a mut Writer, slot: &Slot) -> &'a mut Writer {
+fn encode_slot<'a>(w: &'a mut Writer, slot: &Slot) -> &'a mut Writer {
     let (kind, root) = match slot {
         Slot::Password { root, .. } => (1u8, root),
         Slot::Recovery { root, .. } => (2, root),
@@ -625,7 +629,10 @@ fn decode_prev_root(f: &mut Reader) -> Result<Vec<u8>, FormatError> {
     Ok(root.to_vec())
 }
 
-/// `read` must refuse an item that takes much more memory than its bytes.
+/// Nothing is reserved in advance, so the list costs what `read` accepts. A slot
+/// or a root takes about as much memory as its bytes. A member takes about ten
+/// times as much, because its keys are kept unpacked: a configuration full of
+/// valid members still costs that much.
 fn decode_list<'a, T>(
     f: &mut Reader<'a>,
     read: impl Fn(&mut Reader<'a>) -> Result<T, FormatError>,

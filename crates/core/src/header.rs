@@ -206,6 +206,10 @@ impl FileHeader {
     pub fn decode(bytes: &[u8]) -> Result<FileHeader, FormatError> {
         let mut f = Reader::new(bytes);
         let fields = f.array()?;
+        // It has no suite at all.
+        if fields == 0 {
+            return Err(FormatError::Malformed);
+        }
         check_suite(f.uint()?)?;
         // Only now: another suite can have another number of them.
         if fields != HEADER_FIELDS {

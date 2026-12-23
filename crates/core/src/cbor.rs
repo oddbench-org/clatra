@@ -130,8 +130,10 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Writes items one after the other. Its buffer is not wiped: secrets are
-/// encrypted before they come here.
+/// Writes items one after the other. Its buffer is not wiped, so secret keys and
+/// passwords must never come here unless they are encrypted. The ids of
+/// directories, which the provider must not learn, do come here in clear, for
+/// the local state of the device.
 #[derive(Debug, Default)]
 pub(crate) struct Writer(Vec<u8>);
 
@@ -157,10 +159,12 @@ impl Writer {
     /// An array of all `items`, each written by `write`.
     pub(crate) fn list<T>(
         &mut self,
-        items: impl Iterator<Item = T> + Clone,
+        items: impl Iterator<Item = T>,
         write: impl Fn(&mut Self, T) -> &mut Self,
     ) -> &mut Self {
-        self.array(items.clone().count());
+        // Counted first, and a filter must not run twice for that.
+        let items: Vec<T> = items.collect();
+        self.array(items.len());
         for item in items {
             write(self, item);
         }

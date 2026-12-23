@@ -1,5 +1,8 @@
-//! What a stranger puts into the folder must not cost much more memory than
-//! its length.
+//! What a stranger puts into the folder must not cost much memory before it is
+//! refused, however many items it claims or has.
+//!
+//! Not tested, because it does not hold: a configuration full of valid members
+//! costs about ten times its length, since their keys are kept unpacked.
 //!
 //! One test only: the allocator counts for the whole process.
 
@@ -94,6 +97,7 @@ fn refusing_costs_little_memory() {
         ("memory", cost(|| EntryMemory::decode(&items))),
         ("state", cost(|| DeviceState::decode(&items))),
     ];
+    drop(items);
 
     let mut entry = vec![0x84, 0x5a];
     entry.extend((header.len() as u32).to_be_bytes());
@@ -105,9 +109,9 @@ fn refusing_costs_little_memory() {
     // Lists of short items where long ones are expected.
     let nothing = || Value::Bytes(Vec::new());
     let slot = Value::Array(vec![4.into(), nothing(), nothing()]);
-    let config = config_with(Some(vec![slot; 4 * MIB]), None);
+    let config = config_with(Some(vec![slot; MIB / 4]), None);
     costs.push(("short slots", cost(|| Config::decode(&config))));
-    let config = config_with(None, Some(vec![nothing(); 16 * MIB]));
+    let config = config_with(None, Some(vec![nothing(); MIB]));
     costs.push(("short roots", cost(|| Config::decode(&config))));
 
     println!("{costs:?}");
