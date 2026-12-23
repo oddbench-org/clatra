@@ -205,6 +205,37 @@ mod tests {
         known.collect()
     }
 
+    /// What came before the version that cannot be used is taken, with its
+    /// keys, and who was removed earlier is still known.
+    #[test]
+    fn revoked_member_still_gets_the_epochs_before() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        let mut c = carol.join(&world, &mut a);
+        write(&mut c, &root, "by carol", b"!");
+        a.revoke(&[carol.id()]).unwrap();
+        b.refresh().unwrap();
+        for _ in 0..2 {
+            a.revoke(&[]).unwrap();
+        }
+        write(&mut a, &root, "f", b"text");
+        a.revoke(&[bob.id()]).unwrap();
+        assert!(matches!(b.refresh(), Err(Error::Revoked)));
+        assert_eq!(b.config().epoch, 3);
+        assert_eq!(read(&mut b, &root, "f").unwrap(), b"text");
+        let problems = b.list(&root).unwrap().problems;
+        let is_former = matches!(
+            problems[..],
+            [Problem {
+                why: Why::FormerMember { .. },
+                ..
+            }]
+        );
+        assert!(is_former, "{problems:?}");
+    }
+
     #[test]
     fn member_reads_and_writes_until_revoked() {
         let (world, bob) = (World::new(), Person::new());

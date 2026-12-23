@@ -526,42 +526,69 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(())
     }
 
+    /// Goes over to the last version that can be used, also if an error
+    /// follows after it.
     fn follow(&mut self, available: &[Config]) -> Result<Option<Behind>, Error> {
         let update = find_update(&self.config, available);
-        for next in update.versions {
-            let device = advance(self.state.device(), &self.config, &next)?;
-            let seq = next.seq;
-            if !self.move_to(next, device)? {
-                return Ok(Some(Behind::BadConfig { seq }));
-            }
-        }
-        Ok(match update.end {
+        let mut end = Ok(match update.end {
             End::UpToDate => None,
             End::MissingHistory => Some(Behind::MissingHistory),
             End::Split(_) => Some(Behind::Split),
-        })
+        });
+        let mut reached: Option<(Config, SlotPayload, DeviceState)> = None;
+        for next in update.versions {
+            let (current, device) = match &reached {
+                Some((config, _, device)) => (config, device),
+                None => (&self.config, self.state.device()),
+            };
+            match self.open_next(current, device, &next) {
+                Ok(Some((me, device))) => {
+                    if !self.state.has_published(&next.hash()) {
+                        self.notices.extend(members_notice(current, &next));
+                    }
+                    reached = Some((next, me, device));
+                }
+                Ok(None) => {
+                    end = Ok(Some(Behind::BadConfig { seq: next.seq }));
+                    break;
+                }
+                Err(e) => {
+                    end = Err(e);
+                    break;
+                }
+            }
+        }
+        if let Some((config, me, device)) = reached {
+            // Only for the last one: it derives the keys of all epochs.
+            let mut access = EpochAccess::new(&config, &me.root)?;
+            // Until `refresh` has looked who else is one by now.
+            access.set_former(keys(&self.former));
+            self.state.set_device(device);
+            (self.config, self.me, self.access) = (config, me, access);
+        }
+        end
     }
 
-    /// Returns `false` if the configuration cannot be used.
-    fn move_to(&mut self, config: Config, device: DeviceState) -> Result<bool, Error> {
+    /// `None` if the configuration cannot be used.
+    fn open_next(
+        &self,
+        current: &Config,
+        device: &DeviceState,
+        next: &Config,
+    ) -> Result<Option<(SlotPayload, DeviceState)>, Error> {
+        let device = advance(device, current, next)?;
         let identity = Identity::from_seed(&self.me.identity.seed());
-        let opened = payload(&config, identity).and_then(|me| {
-            config.open(&me)?;
-            Ok((EpochAccess::new(&config, &me.root)?, me))
+        let opened = payload(next, identity).and_then(|me| {
+            // All that `EpochAccess::new` asks for.
+            next.open(&me)?;
+            next.name_key(&me.root)?;
+            Ok(me)
         });
-        let (mut access, me) = match opened {
-            Err(FormatError::NotAMember) => return Err(Error::Revoked),
-            Err(_) => return Ok(false),
-            Ok(opened) => opened,
-        };
-        if !self.state.has_published(&config.hash()) {
-            self.notices.extend(members_notice(&self.config, &config));
+        match opened {
+            Err(FormatError::NotAMember) => Err(Error::Revoked),
+            Err(_) => Ok(None),
+            Ok(me) => Ok(Some((me, device))),
         }
-        self.state.set_device(device);
-        // Until `refresh` has looked who else is one by now.
-        access.set_former(keys(&self.former));
-        (self.config, self.me, self.access) = (config, me, access);
-        Ok(true)
     }
 }
 

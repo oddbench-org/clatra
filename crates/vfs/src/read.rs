@@ -646,10 +646,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
 #[cfg(test)]
 mod tests {
-    use clatra_core::config::rotate;
+    use clatra_core::{
+        config::{replace_slots, rotate},
+        header::sign_header,
+        slots::{Identity, SlotPayload},
+    };
 
     use super::*;
-    use crate::testing::{World, put_dir, put_dir_at, put_dir_entry, put_dir_with_id, put_file};
+    use crate::testing::{
+        Person, World, put_dir, put_dir_at, put_dir_entry, put_dir_with_id, put_file,
+    };
 
     fn names(listing: &Listing) -> Vec<&str> {
         listing.items.iter().map(|i| &i.name[..]).collect()
@@ -880,7 +886,14 @@ mod tests {
         put_file(&s, &root, "old", b"", 0);
         let (mut next, root_key) = rotate(&s.config, &s.me, &[]).unwrap();
         next.wrapped_prev_roots[0][0] ^= 1;
-        s.use_config(next, root_key);
+        // Signed again: somebody who does this has the keys for it.
+        let me = SlotPayload {
+            root: root_key,
+            identity: Identity::from_seed(&s.me.identity.seed()),
+        };
+        let slots = next.members[0].slots.clone();
+        let next = replace_slots(&next, &me, slots).unwrap();
+        s.use_config(next, me.root);
         put_file(&s, &root, "new", b"", 0);
         let listing = s.list(&root).unwrap();
         assert_eq!(names(&listing), ["new"]);
@@ -922,6 +935,56 @@ mod tests {
         let store = s.changes.store();
         store.put_entry(root.id(), name, &forged.encode()).unwrap();
         assert_eq!(invalid(&mut s), FormatError::NotAMember);
+    }
+
+    /// The epoch comes before the name: nobody knows yet what else is new
+    /// there.
+    #[test]
+    fn unreadable_name_in_an_epoch_to_come_is_not_called_damaged() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let (next, root_key) = rotate(&s.config, &s.me, &[]).unwrap();
+        let before = s.use_config(next, root_key);
+        let mut entry = put_file(&s, &root, "a", b"", 0);
+        s.use_config(before.0, before.1);
+        // Encrypted for another directory, so it does not decrypt in this one.
+        let name = encrypt_name(s.access.name_key(), &[9; 16], "a").unwrap();
+        let mut put = |epoch| {
+            let h = &mut entry.header;
+            h.epoch = epoch;
+            h.enc_name_hash = Sha256::digest(&name).into();
+            entry.signature = sign_header(h, s.access.storage_id(), &s.me.identity.signing);
+            let store = s.changes.store();
+            store.put_entry(root.id(), &name, &entry.encode()).unwrap();
+            s.find(&root, &name).err()
+        };
+        assert!(matches!(put(1), Some(Error::NewerConfig)));
+        let known = put(0);
+        assert!(
+            matches!(known, Some(Error::Format(FormatError::AuthFailed))),
+            "{known:?}"
+        );
+    }
+
+    /// Who signed comes before whether the signature is right: nothing by a
+    /// former member is waited for.
+    #[test]
+    fn former_member_in_an_epoch_to_come_is_no_member_whatever_the_signature() {
+        let (world, carol) = (World::new(), Person::new());
+        let mut s = world.create();
+        let root = s.root();
+        let c = carol.join(&world, &mut s);
+        let mut entry = put_file(&c, &root, "a", b"", 0);
+        s.revoke(&[carol.id()]).unwrap();
+        // Not signed again, so the signature is not that of this header.
+        entry.header.epoch = s.config.epoch + 1;
+        let (_, name) = s.disk_name(&root, "a").unwrap();
+        let store = s.changes.store();
+        store.put_entry(root.id(), &name, &entry.encode()).unwrap();
+        let result = s.find(&root, &name).err();
+        let expected = matches!(result, Some(Error::Format(FormatError::NotAMember)));
+        assert!(expected, "{result:?}");
     }
 
     #[test]

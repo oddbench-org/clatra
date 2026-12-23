@@ -291,6 +291,41 @@ mod tests {
         assert_eq!(result.unwrap_err(), FormatError::Malformed);
     }
 
+    /// Also where nothing is wrapped under the root, so that no other step
+    /// would notice.
+    #[test]
+    fn nothing_is_signed_for_a_root_that_is_not_known() {
+        let (cfg, access, me) = vault();
+        let name = enc_name(&access, &[1; 16], "name");
+        let here = target(&access, &me, [1; 16], &name, 0);
+        let (dir, _) = create_directory(&here).unwrap();
+        let h = &dir.header;
+        let key = unwrap_file_key(&here.root.keys, &h.file_id, &h.wrapped_file_key).unwrap();
+        let meta = EntryMeta::File {
+            size: 0,
+            mtime_ms: 7,
+        };
+        let header = FileHeader {
+            kind: meta.kind(),
+            meta_enc: seal_meta(&key, &h.file_id, &meta).unwrap(),
+            ..h.clone()
+        };
+        let file = sign(&here, header, Vec::new());
+        let signer = me.identity.signing.verifying_key();
+        assert!(relocate(&here, &file).is_ok());
+        assert!(sign_again(&here, &file, &signer).is_ok());
+
+        let unknown = RootKeys::of_epoch(&Secret::random(), &cfg.vault_id, 0);
+        let here = Target {
+            root: &unknown,
+            ..here
+        };
+        let result = relocate(&here, &file);
+        assert_eq!(result.unwrap_err(), FormatError::AuthFailed);
+        let result = sign_again(&here, &file, &signer);
+        assert_eq!(result.unwrap_err(), FormatError::AuthFailed);
+    }
+
     #[test]
     fn resealed_entry_keeps_its_id_and_meta_under_a_new_key() {
         let (cfg, access, me) = vault();

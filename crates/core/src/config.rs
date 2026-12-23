@@ -530,8 +530,13 @@ pub struct EpochAccess {
 impl EpochAccess {
     /// `root` is that of the current epoch; another one is `AuthFailed`.
     pub fn new(cfg: &Config, root: &Secret<32>) -> Result<EpochAccess, FormatError> {
+        // Also tells a configuration that was changed after it was made.
+        cfg.check_root(root)?;
         let name_key = cfg.name_key(root)?;
-        let mut roots = vec![RootKeys::of_epoch(root, &cfg.vault_id, cfg.epoch)];
+        // With room for all: a list that grows leaves the keys behind in the
+        // memory that it gives back.
+        let mut roots = Vec::with_capacity(cfg.epoch as usize + 1);
+        roots.push(RootKeys::of_epoch(root, &cfg.vault_id, cfg.epoch));
         let mut next = Secret::from_bytes(*root.expose());
         for epoch in (0..cfg.epoch).rev() {
             // Whoever started an epoch may have wrapped something else than
@@ -834,6 +839,15 @@ mod tests {
         let mut large = change_of_epoch(1);
         large[0] = 1;
         assert!(access.root(&large).is_none());
+    }
+
+    #[test]
+    fn configuration_changed_after_it_was_made_gives_no_access() {
+        let (owner, other, mut cfg) = shared();
+        assert!(EpochAccess::new(&cfg, &owner.root).is_ok());
+        cfg.members.retain(|m| m.id() != id(&other));
+        let result = EpochAccess::new(&cfg, &owner.root);
+        assert_eq!(result.err(), Some(FormatError::AuthFailed));
     }
 
     #[test]

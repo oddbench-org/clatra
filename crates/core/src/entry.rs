@@ -606,6 +606,19 @@ mod tests {
     }
 
     #[test]
+    fn nothing_opens_with_a_wrong_signature_whoever_made_it() {
+        let (access, enc, mut e) = stored(&metas()[1], 0);
+        let dir_id = access.storage_id();
+        let opened = open_entry_of_former_member(&access, dir_id, &enc, &e.encode());
+        assert!(opened.is_ok());
+        e.signature[0] ^= 1;
+        for open in [open_entry, open_entry_of_former_member] {
+            let result = open(&access, dir_id, &enc, &e.encode());
+            assert_eq!(result, Err(FormatError::BadSignature));
+        }
+    }
+
+    #[test]
     fn stored_entry_with_wrong_size_is_rejected() {
         let (access, enc, e) = stored(&metas()[0], 11);
         assert_eq!(

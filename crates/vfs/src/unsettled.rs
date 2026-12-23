@@ -6,13 +6,14 @@ use std::{collections::BTreeSet, fs, path::Path};
 
 use clatra_core::{
     config::{Config, add_member, replace_slots, rotate},
+    memory::Acceptance,
     slots::{Identity, Slot, SlotPayload, seal_recipient_slot},
     types::Secret,
 };
 use clatra_storage::{disk::Disk, layout, testing::TestDisk};
 
 use crate::{
-    Dir, Error, Group, Item, Key, Kind, Storage, Why,
+    Dir, Error, Group, Item, Key, Kind, Problem, Storage, Why,
     testing::{Person, Test, World, put_config},
 };
 
@@ -62,72 +63,46 @@ fn the_message_says_what_happened() {
     assert_eq!(Error::Unsettled.to_string(), MESSAGE);
 }
 
-/// Public methods of [`Storage`] that change nothing in the storage: at most
-/// what this device remembers. The first five make or open one, and `repair`
-/// decides for itself whether it goes on.
-const NOT_WRITING: &[&str] = &[
-    "create",
-    "open",
-    "open_to_look",
-    "offers",
-    "accept_offer",
-    "accept",
-    "can_group",
-    "check",
-    "competing",
-    "config",
-    "edit_file",
-    "enter",
-    "find_dir",
-    "get",
-    "hold_saves",
-    "ignore",
-    "is_behind",
-    "is_split",
-    "kept",
-    "list",
-    "old_entries",
-    "open_file",
-    "own_id",
-    "own_identity",
-    "own_slots",
-    "read",
-    "refresh",
-    "refused",
-    "resize",
-    "root",
-    "save",
-    "stop_ignoring",
-    "take_notices",
-    "write",
-];
-
-/// The names of all public methods of [`Storage`], from the source.
+/// The names of all public methods of [`Storage`], from the source. No other
+/// public function may take a `&mut Storage<`: it would be missing here.
+///
+/// Not seen are methods of traits, functions that are `async` or `const`,
+/// those that get at a storage in another way, and files in folders below
+/// `src`.
 fn public_methods() -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     for file in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap() {
         let path = file.unwrap().path();
         // It has methods for tests only.
-        if path.ends_with("testing.rs") {
+        if path.is_dir() || path.ends_with("testing.rs") {
             continue;
         }
         let text = fs::read_to_string(path).unwrap();
-        let mut is_inside = false;
-        for line in text.lines() {
-            if line.starts_with("impl") {
-                is_inside = line.ends_with(" Storage<D, L> {");
+        for block in text.split("\nimpl").skip(1) {
+            let (header, rest) = block.split_once('{').unwrap();
+            if !header.contains("Storage<") {
+                continue;
             }
-            if let (true, Some(rest)) = (is_inside, line.strip_prefix("    pub fn ")) {
-                let end = rest.find(['(', '<']).unwrap();
-                found.insert(rest[..end].to_string());
+            let body = rest.split("\n}").next().unwrap();
+            for method in body.split("\n    pub fn ").skip(1) {
+                let end = method.find(['(', '<']).unwrap();
+                found.insert(method[..end].to_string());
             }
+        }
+        for function in text.split("pub fn ").skip(1) {
+            let signature = function.split('{').next().unwrap();
+            assert!(!signature.contains("&mut Storage<"), "{signature}");
         }
     }
     found
 }
 
-/// The one test for all that writes. A new public method has to be tried here
-/// or named in [`NOT_WRITING`].
+/// The one test for all that writes. Every public method is called here, also
+/// those that only read or change what this device remembers: a new one has to
+/// be added. Only `create` is not, which makes a storage where there is none.
+///
+/// Each is called in one state, or in a few: a write that needs another one
+/// is not noticed.
 #[test]
 fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
     for new_epochs in [false, true] {
@@ -147,6 +122,12 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
         // Of the new epoch: nothing is left to encrypt again for these.
         write(&mut a, &root, "new", b"new");
         a.create_dir(&root, "empty", 1).unwrap();
+        // An entry from before is put back, for a human to decide about.
+        let store = clatra_storage::Store::new(&world.disk);
+        let old = write(&mut a, &root, "back", b"old");
+        let bytes = store.read_entry(root.id(), old.disk_name()).unwrap();
+        write(&mut a, &root, "back", b"later");
+        store.put_entry(root.id(), old.disk_name(), &bytes).unwrap();
 
         // Everything that is prepared before the other change arrives.
         let header = layout::entry_path(root.id(), a.get(&root, "misnamed").unwrap().disk_name());
@@ -176,20 +157,94 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
         }
         a.refresh().unwrap();
         let before = world.disk.files();
-        let folders = || {
-            let store = clatra_storage::Store::new(&world.disk);
-            store.directories().unwrap().items.len()
-        };
+        let folders = || store.directories().unwrap().items.len();
         let folders_before = folders();
-        let mut tried: BTreeSet<_> = NOT_WRITING.iter().map(|name| name.to_string()).collect();
-        let mut refused = |name: &str, error: Option<Error>| {
-            let is_refused = matches!(error, Some(Error::Unsettled));
-            assert!(is_refused, "{name}, epochs: {new_epochs}: {error:?}");
+        let mut tried = BTreeSet::from(["create".to_string()]);
+        let mut unchanged = |name: &str| {
             let is_same = world.disk.files() == before && folders() == folders_before;
             assert!(is_same, "{name}, epochs: {new_epochs}");
             tried.insert(name.into());
         };
 
+        a.refresh().unwrap();
+        unchanged("refresh");
+        assert!(a.is_split() && !a.is_behind());
+        unchanged("is_split");
+        unchanged("is_behind");
+        assert_eq!(a.competing().unwrap().len(), 2);
+        unchanged("competing");
+        a.config();
+        unchanged("config");
+        a.take_notices();
+        unchanged("take_notices");
+        a.own_slots();
+        unchanged("own_slots");
+        a.own_identity();
+        unchanged("own_identity");
+        a.own_id();
+        unchanged("own_id");
+        a.root();
+        unchanged("root");
+        let listing = a.list(&root).unwrap();
+        unchanged("list");
+        a.get(&root, "f").unwrap();
+        unchanged("get");
+        a.enter(&root, &d).unwrap();
+        unchanged("enter");
+        a.find_dir("d").unwrap();
+        unchanged("find_dir");
+        let content = a.open_file(&f).unwrap();
+        unchanged("open_file");
+        a.read(&content, 0, 100).unwrap();
+        unchanged("read");
+        let is_alarm = |p: &&Problem| matches!(p.why, Why::Alarm(_));
+        let back = listing.problems.iter().find(is_alarm).expect("put back");
+        a.refused(&root, back).unwrap();
+        unchanged("refused");
+        a.accept(&root, back, Acceptance::PossibleRollback).unwrap();
+        unchanged("accept");
+        a.old_entries().unwrap();
+        unchanged("old_entries");
+        a.can_group().unwrap();
+        unchanged("can_group");
+        a.kept().unwrap();
+        unchanged("kept");
+        a.hold_saves();
+        unchanged("hold_saves");
+        a.save().unwrap();
+        unchanged("save");
+        let mut other_edit = a.edit_file(&root, &new).unwrap();
+        unchanged("edit_file");
+        a.write(&mut other_edit, 0, &[1; 100_000]).unwrap();
+        unchanged("write");
+        a.resize(&mut other_edit, 70_000).unwrap();
+        unchanged("resize");
+        let report = a.check(true).unwrap();
+        unchanged("check");
+        let ignored = report.findings.iter().find(|f| a.ignore(f).is_ok());
+        assert!(ignored.is_some(), "{report:#?}");
+        unchanged("ignore");
+        let report = a.check(false).unwrap();
+        let ignored = report.findings.iter().find(|f| f.kind == Kind::Ignored);
+        a.stop_ignoring(ignored.unwrap()).unwrap();
+        unchanged("stop_ignoring");
+        // On another device of the same person.
+        let (local, key) = (TestDisk::new(), world.identity());
+        let (key, id) = (Key::Identity(&key), world.id());
+        let mut offers = Storage::<_, &TestDisk>::offers(&world.disk, &key, None).unwrap();
+        unchanged("offers");
+        drop(Storage::accept_offer(&world.disk, &local, offers.remove(0)).unwrap());
+        unchanged("accept_offer");
+        drop(Storage::open(&world.disk, &local, &id, &key).unwrap());
+        unchanged("open");
+        drop(Storage::open_to_look(&world.disk, &local, &id, &key).unwrap());
+        unchanged("open_to_look");
+
+        let mut refused = |name: &str, error: Option<Error>| {
+            let is_refused = matches!(error, Some(Error::Unsettled));
+            assert!(is_refused, "{name}, epochs: {new_epochs}: {error:?}");
+            unchanged(name);
+        };
         refused("create_file", a.create_file(&root, "x").err());
         refused("commit", a.commit(&mut edit, 9, u64::MAX).err());
         refused("create_dir", a.create_dir(&root, "x", 9).err());
