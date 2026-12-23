@@ -1,7 +1,7 @@
 //! Who has which role, worked out from a set of changes.
 //!
 //! Written from the specification, sentence by sentence, to check the core
-//! against: "What counts", "Who has the root of a change", and R1, R2 and R4.
+//! against: "What counts", "Who has the root of a change", and R1 to R4.
 //! Everything is a plain set that is searched from one end to the other. That
 //! is slow and stays close to the text.
 //!
@@ -105,6 +105,71 @@ pub struct Arrived {
     pub owner: Id,
     pub changes: Vec<Said>,
     pub files: Vec<FileSaid>,
+}
+
+/// What the maker of a change wants.
+#[derive(Clone, Debug)]
+pub struct Wanted {
+    pub hash: Id,
+    pub signer: Id,
+    /// The new role and the mark of each person. Nobody for a new root for all.
+    pub people: BTreeMap<Id, (u8, u8)>,
+    /// What the Owner takes back while lowering an Admin.
+    pub taken_back: BTreeSet<Id>,
+}
+
+/// The change that a program makes which keeps to the rules (R3).
+pub fn make(arrived: &Arrived, wanted: &Wanted) -> Said {
+    let view = View::of(arrived);
+    let people = wanted.people.iter().map(|(who, (role, mark))| {
+        let files = (*role <= VIEWER).then(|| files_to_list(arrived, who));
+        let about = About {
+            role: *role,
+            files,
+            mark: *mark,
+        };
+        (*who, about)
+    });
+    // "All kept changes that are here. In `older` are those whose roots its
+    // maker has."
+    let knows: BTreeSet<_> = &view.kept - &wanted.taken_back;
+    let nothing = BTreeSet::new();
+    let mine = view.opens.get(&wanted.signer).unwrap_or(&nothing);
+    let mut change = Said {
+        hash: wanted.hash,
+        signer: wanted.signer,
+        people: people.collect(),
+        known: &knows - mine,
+        older: &knows & mine,
+        to: BTreeSet::new(),
+        broken_for: BTreeSet::new(),
+        sealed_opens: true,
+    };
+    // "Its own root goes to everybody who is a member with this change."
+    let mut with_it = arrived.clone();
+    with_it.changes.push(change.clone());
+    let roles = View::of(&with_it).roles;
+    change.to = (roles.into_iter())
+        .filter(|(_, role)| *role >= VIEWER)
+        .map(|(who, _)| who)
+        .collect();
+    change
+}
+
+/// "What goes into `files`": every header by this person that is here, counts
+/// at this moment and names a change that is here, and every hash that all
+/// changes in force with a list for this person have in common.
+fn files_to_list(arrived: &Arrived, who: &Id) -> BTreeSet<Id> {
+    let probe = Probe::default();
+    let rules = Rules::new(arrived, &probe);
+    let counts = |f: &&FileSaid| f.signer == *who && rules.is_here(&f.root) && rules.file_counts(f);
+    let headers = arrived.files.iter().filter(counts).map(|file| file.hash);
+    let words = rules.in_force(&rules.counting, who);
+    let lists = words
+        .iter()
+        .filter_map(|word| word.people[who].files.clone());
+    let in_common = lists.reduce(|a, b| &a & &b).unwrap_or_default();
+    headers.chain(in_common).collect()
 }
 
 /// Every question that the rules ask and that has two answers.
@@ -960,6 +1025,38 @@ mod tests {
         assert_eq!(view.kept, ids(&[10, 11, 12, 14, 15]));
         assert_eq!(view.opens[&id(E)], ids(&[10, 11, 12, 13, 14, 15]));
         assert_eq!(view.opens[&id(A)], ids(&[10, 11]));
+    }
+
+    #[test]
+    fn a_change_by_the_rules() {
+        let wanted = |hash, signer, people: &[(u8, u8)], taken_back: &[u8]| Wanted {
+            hash: id(hash),
+            signer: id(signer),
+            people: (people.iter())
+                .map(|(who, role)| (id(*who), (*role, 0)))
+                .collect(),
+            taken_back: ids(taken_back),
+        };
+        let one = with_files(change(11, A, &[(E, 1)], &[10], &[O, A, B, V]), E, &[50, 51]);
+        // 51 has not arrived here, 52 is not in the list, 53 names what is not
+        // here.
+        let files = [file(50, E, 10), file(52, E, 10), file(53, B, 99)];
+        let arrived = Arrived {
+            owner: id(O),
+            changes: vec![first(), one],
+            files: files.to_vec(),
+        };
+        let made = make(&arrived, &wanted(12, E, &[(E, 0)], &[]));
+        assert_eq!(made.people[&id(E)].files, Some(ids(&[50, 51])));
+        assert_eq!((made.known, made.older), (ids(&[11]), ids(&[10])));
+        let made = make(&arrived, &wanted(12, O, &[(B, 0), (6, 2)], &[]));
+        assert_eq!(made.people[&id(B)].files, Some(ids(&[])));
+        assert_eq!(made.older, ids(&[10, 11]));
+        assert_eq!(made.to, ids(&[O, A, E, V, 6]));
+        // E is an Editor again, because the lowering does not know the change.
+        let made = make(&arrived, &wanted(12, O, &[(A, 2)], &[11]));
+        assert_eq!(made.older, ids(&[10]));
+        assert_eq!(made.to, ids(&[O, A, B, E, V]));
     }
 
     /// Of two that know as many, that with the smaller hash. One that does not
