@@ -27,8 +27,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// Replaces all ways in which this person opens the storage, for example
     /// to change the password.
     ///
-    /// The old password still opens the earlier versions of the configuration,
-    /// and with them the content.
+    /// The old password is not shut out: the earlier versions of the
+    /// configuration stay, and their slots still give the identity, which
+    /// opens the current version on a device without a state.
     pub fn replace_slots(
         &mut self,
         slots: impl FnOnce(&SlotPayload) -> Result<Vec<Slot>, FormatError>,
@@ -234,6 +235,18 @@ mod tests {
             a.revoke(&[me]),
             Err(Error::Format(FormatError::InvalidSuccessor))
         ));
+    }
+
+    #[test]
+    fn nobody_is_revoked_while_the_members_have_changed() {
+        let (world, bob, mallory) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let mut b = bob.join(&world, &mut a);
+        mallory.add(&mut b).unwrap();
+        assert!(matches!(a.revoke(&[bob.id()]), Err(Error::MembersChanged)));
+        assert_eq!(a.config().members.len(), 3);
+        a.revoke(&[bob.id(), mallory.id()]).unwrap();
+        assert_eq!(a.config().members.len(), 1);
     }
 
     #[test]

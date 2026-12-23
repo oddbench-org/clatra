@@ -47,11 +47,11 @@ Desktop and mobile clients are planned.
 
 `clatra` works on a storage in a folder given with `--storage DIR`. What the device knows about it is kept in a state directory, `--state-dir` or `CLATRA_STATE_DIR`.
 
-The password is asked every time, at the terminal, or read with `--password-file` or `--password-fd`; it is never an argument. Nothing is kept on the device unless you run `remember`, and even then the password is asked for to change it, and to accept or ignore what was refused. Every command is in this program, with no licence check.
+The password is asked every time, at the terminal, or read with `--password-file` or `--password-fd`; it is never an argument. Nothing is kept on the device unless you run `remember`, and even then the password is asked for to change it, to accept or ignore what was refused, and to `reencrypt`. Every command is in this program, with no licence check.
 
 | Command | What it does |
 | --- | --- |
-| `create` | Makes a new storage with a password and, unless you decline, a recovery key |
+| `create` | Makes a new storage with a password and, unless you decline, a recovery key. This version cannot make, replace or remove a recovery key later |
 | `status [--full]` | Shows the id of the storage, its version, its members, and whether access was changed on two devices at once, with the versions then. With `--full` it reads every directory and counts what is under old keys |
 | `ls`, `cat`, `put`, `mkdir`, `rm`, `mv` | Work on single files and directories |
 | `import`, `export` | Copy a directory tree in or out. After an interrupted `import`, run it again: it replaces what is there already |
@@ -62,7 +62,7 @@ The password is asked every time, at the terminal, or read with `--password-file
 | `state reset` | Puts aside what this device knows about a storage, when that is damaged or lost. An older state of the storage is not noticed afterwards, so it asks first |
 | `members list` | Lists who can open the storage, by fingerprint: as groups, as a link, and as words with `--words` |
 | `members fingerprint` | Shows your own fingerprint; `--qr` also as a QR code |
-| `password` | Changes your password and keeps your recovery key |
+| `password` | Changes your password and keeps your recovery key. The old password is not shut out, see below |
 | `remember`, `forget` | Keeps your keys in the key store of the device, so that the storage opens there without the password, or removes them. Guarded by the login session only |
 | `reencrypt [PATH]` | Encrypts again what is still under keys that a former member knows. It can be interrupted and repeated |
 | `licenses` | Shows the notices of third-party parts |
@@ -98,7 +98,7 @@ A device that opens a storage for the first time, where somebody else has signed
 - `put`, `import` and `rm` replace or remove what you name without asking, as usual on a command line. These ask first: `mv` onto an existing file, `ignore`, and the choices about an alarm and the local state. When the password comes from a file nobody is asked at the terminal, and the command needs `--yes`.
 - Names that begin with `.clatra-part-` are kept for uploads in parts and refused for files and directories.
 
-- A changed password does not close old versions: whoever has the old one and an old copy of the folder still reads that copy. If somebody else may know a secret, export your files and import them into a new storage.
+- A changed password does not shut out the old one: it still opens the storage on a device that has not opened it before. Whoever knows it and can get at the folder reads everything, also what is written from then on, and can change files as you if they can write to the folder. If somebody may know it, export your files, import them into a new storage, and stop using this one.
 - On Unix a password file must not be readable or writable by other users (`chmod 600`). On Windows this is not checked.
 
 ## Building

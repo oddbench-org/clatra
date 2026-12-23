@@ -185,10 +185,7 @@ fn password_is_changed_and_the_recovery_key_still_works() {
     let out = place.run(&["password", "--new-password-file", new.to_str().unwrap()]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     let said = text(&out.stderr);
-    assert!(
-        said.contains("old password still opens the versions"),
-        "{said}"
-    );
+    assert!(said.contains("old password is not shut out"), "{said}");
 
     assert_eq!(refused(place.run(&["cat", "x"])).0, 3);
     assert_eq!(ok(place.run_as("state", "new", &["cat", "x"])), "kept");
@@ -215,6 +212,21 @@ fn password_is_changed_and_the_recovery_key_still_works() {
     ok(place.run_as("state", "key", &args));
     assert_eq!(refused(place.run_as("state", "new", &["ls"])).0, 3);
     assert_eq!(ok(place.run_as("state", "third", &["cat", "x"])), "kept");
+}
+
+/// A flaw, held here so that what the program and the README say of an old
+/// password stays true: the earlier versions of the configuration stay in the
+/// folder, and the old password gives the identity from them.
+#[test]
+fn flaw_old_password_still_opens_the_storage_on_a_new_device() {
+    let place = Place::new();
+    place.create();
+    place.secret("new", "battery staple");
+    let new = place.path("new");
+    ok(place.run(&["password", "--new-password-file", new.to_str().unwrap()]));
+    place.put("state", "new", "after", "written after the change");
+    let out = place.run_as("never opened it", "password", &["cat", "after"]);
+    assert_eq!(ok(out), "written after the change");
 }
 
 #[cfg(unix)]
@@ -281,6 +293,11 @@ fn members_are_listed_with_their_fingerprints() {
     let listed = ok(place.run(&["members", "list", "--words"]));
     assert!(listed.contains(&fingerprint_words(&alice)), "{listed}");
     assert!(listed.contains(&fingerprint_words(&bob)), "{listed}");
+
+    // Bob is shown his own fingerprint.
+    let his_own = ok(place.run_as("bob", "bob password", &["members", "fingerprint"]));
+    assert!(his_own.contains(&fingerprint_link(&bob)), "{his_own}");
+    assert!(!his_own.contains(&fingerprint_link(&alice)), "{his_own}");
 
     // Bob sees himself as "you".
     let listed = ok(place.run_as("bob", "bob password", &["members", "list", "--json"]));

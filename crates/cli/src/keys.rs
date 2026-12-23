@@ -56,7 +56,7 @@ fn marked(state: &Path, storage_id: &[u8; 16]) -> Option<[u8; 32]> {
     HEXLOWER.decode(text.trim_ascii()).ok()?.try_into().ok()
 }
 
-pub fn is_remembered(state: &Path, storage_id: &[u8; 16]) -> bool {
+fn is_remembered(state: &Path, storage_id: &[u8; 16]) -> bool {
     mark(state, storage_id).exists()
 }
 

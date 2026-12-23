@@ -308,9 +308,10 @@ pub fn add_member(cur: &Config, signer: &SlotPayload, new: Member) -> Result<Con
 /// Replaces all ways in which the signer can open the storage, for example to
 /// change a password. The other members are not affected.
 ///
-/// Old versions of the configuration still open with the old password. If it
-/// may be known to somebody, the member needs a new identity and the old one
-/// has to be removed with [`rotate`].
+/// The old password is not shut out by this: old versions of the configuration
+/// still open with it and give the identity, which opens later versions too.
+/// If it may be known to somebody, the member needs a new identity and the old
+/// one has to be removed with [`rotate`].
 pub fn replace_slots(
     cur: &Config,
     signer: &SlotPayload,

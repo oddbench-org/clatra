@@ -201,7 +201,9 @@ enum Command {
         #[command(subcommand)]
         command: access::Members,
     },
-    /// Changes your password. A recovery key stays as it is.
+    /// Changes your password. A recovery key stays as it is. The old
+    /// password is not shut out: it still opens the storage on a device that
+    /// has not opened it before.
     Password(access::Password),
     /// Encrypts again what is still under the keys of an earlier epoch,
     /// which a former member knows: everything, or only a path and what is

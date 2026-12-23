@@ -1405,7 +1405,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 ),
                 Why::FormerMember { is_known: true } => (
                     Kind::FormerMember,
-                    "signed by a former member before the revocation; it is not used".into(),
+                    "signed by a former member before the revocation; it is not used, and this \
+                     version of the program cannot take it over"
+                        .into(),
                 ),
                 Why::FormerMember { is_known: false } => (
                     Kind::FormerMember,

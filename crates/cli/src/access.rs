@@ -62,7 +62,7 @@ pub struct Password {
 
 /// What a try of the new password costs. As it is now, if left out.
 #[derive(Args)]
-pub struct Cost {
+struct Cost {
     /// Memory for each try of the new password, in MiB.
     #[arg(long, value_name = "MIB")]
     argon_memory: Option<u32>,
@@ -73,7 +73,7 @@ pub struct Cost {
 
 impl Cost {
     /// With a salt of its own: the same password must not give the same key.
-    pub fn params(&self, slots: &[Slot]) -> Result<Argon2Params, Failure> {
+    fn params(&self, slots: &[Slot]) -> Result<Argon2Params, Failure> {
         let now = slots.iter().find_map(|slot| match slot {
             Slot::Password { params, .. } => Some((params.m_kib, params.t)),
             _ => None,
@@ -208,7 +208,8 @@ pub fn remember(storage: &Open, state: &Path, keys: &dyn KeyStore) -> Result<(),
          - On Linux and Windows every program that runs as you can read them without \
          asking. On macOS the keychain usually asks before another program reads them.\n\
          - Whoever gets them can open the storage, also after you change your password. \
-         This version of the program cannot shut them out.\n\
+         To shut them out, export your files, import them into a new storage, and stop using \
+         this one.\n\
          - They are not copied to your other devices.\n\
          - Changing your password still asks for the present one or the recovery key.\n\
          - Deleting the state directory does not remove them: run `forget` first.\n\
@@ -277,10 +278,6 @@ pub fn forget(state: &Path, args: &Forget, keys: &dyn KeyStore) -> Result<(), Fa
     Ok(())
 }
 
-const OLD_VERSIONS: &str = "still opens the versions of the storage from before. Whoever has it \
-     and a copy of the folder from then, or can put old files back, reads what was there then. \
-     If somebody may know it, export your files and import them into a new storage.";
-
 pub fn password(storage: &mut Open, args: &Password) -> Result<(), Failure> {
     let params = args.cost.params(storage.own_slots())?;
     let new = args.new.password(&args.open.source)?;
@@ -297,6 +294,12 @@ pub fn password(storage: &mut Open, args: &Password) -> Result<(), Failure> {
          password: what they keep does not depend on it. `forget`, run on such a device, \
          ends that."
     );
-    eprintln!("The old password {OLD_VERSIONS}");
+    eprintln!(
+        "The old password is not shut out: it still opens the storage on a device that has \
+         not opened it before. Whoever knows it and can get at the folder reads everything, \
+         also what is written from now on, and can change files as you if they can write to \
+         the folder. If somebody may know it, export your files, import them into a new \
+         storage, and stop using this one."
+    );
     Ok(())
 }

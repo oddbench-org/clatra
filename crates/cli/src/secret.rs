@@ -21,7 +21,7 @@ const RECOVERY_CHECK: &str = "clatra/v1/recovery-check";
 const MAX_LEN: u64 = 4096;
 
 /// Where a password comes from if not from the terminal.
-#[derive(Args, Clone, Default)]
+#[derive(Args, Clone)]
 pub struct Source {
     /// Read the password from the first line of this file. On Unix it must
     /// not be readable or writable by the group or by others (chmod 600); on
