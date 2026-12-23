@@ -395,8 +395,75 @@ fn extra() -> Vec<(String, Tale)> {
         ),
         ("root-in-use-is-handed-to-somebody-removed", handed_over),
     ];
+    let cases = cases.into_iter().chain(what_only_seems_known());
     let named = cases.map(|(name, tale)| (format!("extra-{name}"), tale));
-    named.into()
+    named.collect()
+}
+
+/// Each is told apart from a reading of the rules that is nearly right: that it
+/// is enough to know something by way of any change at all, or that a mark ends
+/// with the membership.
+fn what_only_seems_known() -> [(&'static str, Tale); 4] {
+    // `older` is all that a change knows, `to` who gets a wrapping.
+    let change = |signer: u64, people: &[(u64, u8)], older: &[u64], to: &[u64]| {
+        (signer, people.to_vec(), older.to_vec(), to.to_vec())
+    };
+    let tale = |others: &[(u64, u8)], changes: &[(u64, Vec<(u64, u8)>, Vec<u64>, Vec<u64>)]| {
+        let later = (2..)
+            .zip(changes)
+            .map(|(hash, (signer, people, older, to))| Said {
+                older: ids(older.iter().copied()),
+                to: ids(to.iter().copied()),
+                ..by_hand(hash, *signer, people.iter().copied(), [])
+            });
+        Tale::begin(others).with(later)
+    };
+    let (one_admin, two_admins) = (
+        [(D, EDITOR), (B, ADMIN)],
+        [(D, EDITOR), (B, ADMIN), (C, ADMIN)],
+    );
+    [
+        (
+            "way-to-the-lowering-goes-over-an-admin",
+            tale(
+                &two_admins,
+                &[
+                    change(O, &[(C, EDITOR)], &[1], &[O, D, B, C]),
+                    change(B, &[(C, VIEWER)], &[1, 2], &[O, D, B, C]),
+                    change(O, &[(C, ADMIN)], &[1, 3], &[O, D, B, C]),
+                    change(C, &[(X, EDITOR)], &[1, 4], &[O, D, B, C, X]),
+                ],
+            ),
+        ),
+        (
+            "new-office-is-known-only-by-way-of-another-change",
+            tale(
+                &one_admin,
+                &[
+                    change(O, &[(B, EDITOR)], &[1], &[O, D, B]),
+                    change(O, &[(B, ADMIN)], &[1, 2], &[O, D, B]),
+                    change(O, &[], &[1, 2, 3], &[O, D, B]),
+                    change(B, &[(X, EDITOR)], &[1, 4], &[O, D, B, X]),
+                ],
+            ),
+        ),
+        (
+            "lowering-is-known-only-by-way-of-another-change",
+            tale(
+                &two_admins,
+                &[
+                    change(O, &[(C, EDITOR)], &[1], &[O, D, B, C]),
+                    change(B, &[], &[1, 2], &[O, D, B, C]),
+                    change(B, &[], &[1], &[O, D, B, C]),
+                    change(B, &[], &[1, 3, 4], &[O, D, B, C]),
+                ],
+            ),
+        ),
+        (
+            "mark-1-stays-with-somebody-removed",
+            tale(&one_admin, &[change(B, &[(D, NOBODY)], &[1], &[O, B])]),
+        ),
+    ]
 }
 
 fn random() -> Vec<(String, Tale)> {

@@ -301,6 +301,28 @@ fn named_sets_by_hand() {
     assert_eq!((c.role(M), c.root()), (0, Some(4)));
     assert!(!c.0.counts.contains(&number(5)) && c.0.kept.contains(&number(5)));
     assert!(c.opens(M).contains(&number(4)));
+
+    // The office of C names a change by B that knows the lowering, not a change
+    // by the Owner.
+    let c = case("extra-way-to-the-lowering-goes-over-an-admin");
+    assert_eq!(c.roles(&[O, D, B, C, X]), [4, 2, 3, 2, 0]);
+    assert_eq!((c.0.here.clone(), c.0.counts.clone()), (all(5), all(4)));
+    assert_eq!((c.0.kept.clone(), c.root()), (all(4), Some(3)));
+    // B knows a change that knows the new office, but not the office.
+    let c = case("extra-new-office-is-known-only-by-way-of-another-change");
+    assert_eq!(c.roles(&[O, D, B, X]), [4, 2, 3, 0]);
+    assert_eq!((c.0.here.clone(), c.0.counts.clone()), (all(5), all(4)));
+    assert_eq!((c.0.kept.clone(), c.root()), (all(4), Some(4)));
+    // The last change knows most, but not the lowering.
+    let c = case("extra-lowering-is-known-only-by-way-of-another-change");
+    assert_eq!(c.roles(&[O, D, B, C]), [4, 2, 3, 2]);
+    assert_eq!((c.0.counts.clone(), c.root()), (all(5), Some(3)));
+    assert!(c.0.makes_a_root.is_empty());
+    // Only the Owner's changes decide about the mark, and there is one.
+    let c = case("extra-mark-1-stays-with-somebody-removed");
+    assert_eq!(c.roles(&[O, D, B]), [4, 0, 3]);
+    assert_eq!((c.0.marked.clone(), c.root()), (numbers([D]), Some(2)));
+    assert_eq!(c.opens(D), numbers([1]));
 }
 
 /// Every branch of the rules is taken in at least five sets, and in each of
