@@ -300,8 +300,10 @@ class Check:
         if previous is None:
             for_root, vault_id, name_key, name_nonce = split(unhex(randomness), 88, 16, 64, 24)
             epoch, seq, hash_before, roots = 0, 0, None, []
-            # Settings, which are not in the inputs
             threshold, padding = given.threshold, given.padding
+            self.not_calculated.append(
+                f"v1/config: {name}: the threshold for names and the padding, in no input, so taken from the result"
+            )
         else:
             before = forms.Config(unhex(previous))
             need(before.signature_good(signer.signing_key) and before.mac_good(root), "previous is not right")

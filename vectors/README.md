@@ -125,4 +125,4 @@ python3 -m venv /tmp/check-vectors
 
 It names the case in which anything differs, and fails as well for a file, a case or a field that it does not know. After new or changed cases, `check.py --known` writes `known.json` again: the names of all cases, and a digest of the inputs of each. The digest is for bytes that have no effect on the result, for example those behind the fault of a file that must be refused.
 
-What it does not calculate: `highest-cost`, which it only reads and names in its output, and ML-DSA signatures, which it checks but cannot make again.
+What it does not calculate, and names in its output: `highest-cost`, which it only reads, and in `v1/config` the threshold for names and the padding of a configuration that is created. No input gives these two, so they are taken from `expected`. ML-DSA signatures it checks but cannot make again.

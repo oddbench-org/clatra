@@ -96,6 +96,7 @@ class Tests(unittest.TestCase):
         out, failed = self.output(lambda _: None)
         self.assertFalse(failed, out)
         self.assertIn("not calculated: next/ways: highest-cost", out)
+        self.assertIn("not calculated: v1/config: create-suite2: the threshold", out)
 
     def test_one_wrong_byte_in_each_of_ten_vectors(self):
         checker, files, names = check.Check(VECTORS), copy.deepcopy(self.files), []
