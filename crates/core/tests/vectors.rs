@@ -1,7 +1,8 @@
 //! The core must read everything in `vectors` and reject what is invalid. The
 //! cases of `next/ed25519` and `next/xwing` are read in `header` and `identity`,
-//! which have the functions for them. Changes are read here and made in
-//! `people`: only inside the crate can random bytes be given.
+//! which have the functions for them. Changes and files with ways to sign in
+//! are read here and made in `people`: only inside the crate can random bytes
+//! be given.
 
 use std::{fs, path::Path, sync::Arc};
 
@@ -16,7 +17,10 @@ use clatra_core::{
     keys::{check_of, derive_epoch_keys, name_key_of},
     names::{decrypt_name, encrypt_existing_name, encrypt_name, shorten},
     open,
-    people::{self, Change, ChangeFile, KeyRing, OlderRoot, PublicKeys},
+    people::{
+        self, Change, ChangeFile, KeyRing, OlderRoot, PublicKeys, WayKey, WayKind, WaysFile,
+        ways_in_use,
+    },
     request::{Request, open_request},
     slots::{
         Identity, Slot, SlotPayload, fingerprint, open_keyfile_slot, open_password_slot,
@@ -61,8 +65,8 @@ fn every_file_is_tested() {
     let v1 = [
         "blocks", "config", "header", "invalid", "keys", "names", "request", "slots",
     ];
-    // Of these only the reference reads `invalid`, `request`, `sets`, `signed-
-    // sets` and `ways` so far.
+    // Of these only the reference reads `invalid`, `request`, `sets` and
+    // `signed-sets` so far.
     let next = [
         "config",
         "ed25519",
@@ -495,4 +499,107 @@ fn changes() {
             assert_eq!(opened.expose(), expected.expose(), "{name}");
         }
     }
+}
+
+/// What opens a way, from the inputs that made it.
+fn with_key<T>(way: &Value, open: impl FnOnce(&WayKey) -> T) -> T {
+    let key_file = way.get("key_file").map(hex);
+    if let Some(password) = way.get("password_utf8") {
+        let text = &text(password);
+        let key_file = key_file.as_deref();
+        return open(&WayKey::Password { text, key_file });
+    }
+    if let Some(key) = way.get("recovery_key") {
+        return open(&WayKey::Recovery(&secret(key)));
+    }
+    open(&WayKey::KeyFile(&key_file.unwrap_or_default()))
+}
+
+#[test]
+fn ways() {
+    let (mut opened, mut not_tried) = (0, 0);
+    for v in of_set("next", "ways") {
+        let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
+        if i.get("files").is_some() {
+            continue;
+        }
+        let ring = ring_of([&i["identity"]]);
+        let hash = hash_in_name(&e["file_name"], ".clw").unwrap();
+        let bytes = hex(&e["ways_file"]);
+        let file = WaysFile::read(&bytes, &hash, &array(&i["vault_id"]), &ring).unwrap();
+        assert_eq!(file.hash, array(&e["hash"]), "{name}");
+        assert_eq!(file.member, array(&e["member_id"]), "{name}");
+        if let Some(count) = e.get("replaces_count") {
+            assert_eq!(file.replaces.len() as u64, count.as_u64().unwrap());
+        } else {
+            let replaces = sorted(list(&i["replaces"]).iter().map(array));
+            assert_eq!(file.replaces[..], replaces, "{name}");
+        }
+
+        let expected = list(&e["ways"]);
+        assert_eq!(file.ways().len(), expected.len(), "{name}");
+        for (at, (way, e)) in file.ways().zip(expected).enumerate() {
+            let is_tried = !matches!(way.kind(), WayKind::Unknown | WayKind::NotForTheOwner);
+            assert_eq!(e["tried"], is_tried, "{name}: {at}");
+            // The cases that are only read have one key for all their ways.
+            let (key, opens) = match (i.get("ways"), e.get("opens")) {
+                (Some(ways), None) => (&ways[at], is_tried),
+                (None, Some(opens)) => (i, opens.as_bool().unwrap()),
+                _ => {
+                    // It would take 4 GiB, which nobody has to allow.
+                    let password = WayKey::Password {
+                        text: "",
+                        key_file: None,
+                    };
+                    let result = way.open(&password, 1 << 21).err().unwrap();
+                    let too_much = is_tried.then_some(FormatError::ExcessiveKdfParams);
+                    assert_eq!(result, too_much.unwrap_or(FormatError::AuthFailed));
+                    continue;
+                }
+            };
+            let result = with_key(key, |key| way.open(key, 65_536));
+            match result {
+                Ok(result) => {
+                    assert!(opens, "{name}: {at}");
+                    assert_eq!(result.seed().expose(), &array(&i["identity"]), "{name}");
+                    opened += 1;
+                }
+                Err(error) => {
+                    assert!(!opens, "{name}: {at}");
+                    assert_eq!(error, FormatError::AuthFailed, "{name}: {at}");
+                    not_tried += 1;
+                }
+            }
+        }
+    }
+    assert!(opened > 20 && not_tried > 20, "{opened} {not_tried}");
+}
+
+#[test]
+fn ways_of_several_files() {
+    let mut cases = 0;
+    for v in of_set("next", "ways") {
+        let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
+        let Some(files) = i.get("files") else {
+            continue;
+        };
+        cases += 1;
+        let ring = ring_of(list(&i["identities"]));
+        // What cannot be read is as good as not there.
+        let mut files: Vec<WaysFile> = (list(files).iter())
+            .filter_map(|file| {
+                let hash = hash_in_name(&file["file_name"], ".clw").unwrap();
+                let bytes = hex(&file["ways_file"]);
+                WaysFile::read(&bytes, &hash, &array(&i["vault_id"]), &ring).ok()
+            })
+            .collect();
+        let expected: Vec<[u8; 32]> = list(&e["in_use"]).iter().map(array).collect();
+        for _ in 0..2 {
+            let in_use = ways_in_use(&files, &array(&i["member_id"]));
+            let in_use = sorted(in_use.iter().map(|file| file.hash));
+            assert_eq!(in_use, expected, "{name}");
+            files.reverse();
+        }
+    }
+    assert_eq!(cases, 6);
 }

@@ -20,8 +20,13 @@ use crate::{
 };
 
 mod form;
+pub(crate) mod ways;
 
 pub use form::{About, Change, ChangeFile, MAX_CHANGE_LEN, NewChange, NewEntry, OlderRoot, Start};
+pub use ways::{
+    MAX_WAYS, MAX_WAYS_LEN, NewFile, NewWay, WayKey, WayKind, WayOf, WaysFile, replace_ways,
+    ways_in_use,
+};
 
 /// Of a member, see [`crate::identity::member_id`], or the SHA-256 of a file.
 pub type Id = [u8; 32];
@@ -175,6 +180,24 @@ impl KeyRing {
     }
 }
 
+/// The start of an array of `fields`, and its version. A higher one is told
+/// before anything else that is wrong, for the rest can have any form then.
+fn read_version(r: &mut Reader, known: u16, fields: usize) -> Result<(), FormatError> {
+    let count = r.array()?;
+    let version = r.uint()?;
+    // Without fields it has no version, and what was read is behind its end.
+    if count == 0 || version == 0 {
+        return Err(FormatError::Malformed);
+    }
+    if version > known {
+        return Err(FormatError::UnknownVersion(version));
+    }
+    if count != fields {
+        return Err(FormatError::Malformed);
+    }
+    Ok(())
+}
+
 /// A list as [`HashList`] has it: one string.
 fn read_hashes<'a>(r: &mut Reader<'a>) -> Result<&'a [Id], FormatError> {
     let (hashes, rest) = r.bytes()?.as_chunks();
@@ -209,6 +232,19 @@ fn sign_array(by: &Identity, label: &str, mut buffer: Vec<u8>) -> Vec<u8> {
     buffer[label.len()] += 1;
     buffer.extend(Writer::default().bytes(&signature).finish());
     buffer
+}
+
+/// Checks what [`sign_array`] has made. `signed` is the file up to its last
+/// field, which is the signature.
+fn verify_array(
+    keys: &PublicKeys,
+    label: &str,
+    signed: &[u8],
+    signature: &[u8],
+) -> Result<(), FormatError> {
+    let mut message = [label.as_bytes(), signed].concat();
+    message[label.len()] -= 1;
+    keys.signing().verify_labelled(&message, signature)
 }
 
 #[cfg(test)]
@@ -280,6 +316,28 @@ mod tests {
         );
         assert!(roles.is_sorted());
         assert_eq!(Role::try_from(5), Err(MALFORMED));
+    }
+
+    /// The number of fields has to be right even if everything else is: with
+    /// the right signature a file would have two forms.
+    #[test]
+    fn newer_version_is_told_before_what_is_wrong() {
+        let start = |bytes: &[u8]| {
+            let bytes = [bytes, &[0; 9]].concat();
+            read_version(&mut Reader::new(&bytes), 1, 6)
+        };
+        assert_eq!(start(&[0x86, 1]), Ok(()));
+        for wrong in [&[0x85, 1][..], &[0x87, 1], &[0x86, 0], &[0x86, 0xf6]] {
+            assert_eq!(start(wrong), Err(MALFORMED));
+        }
+        for fields in [0x81, 0x86, 0x87] {
+            assert_eq!(start(&[fields, 2]), Err(FormatError::UnknownVersion(2)));
+        }
+        let highest = start(&[0x86, 0x19, 0xff, 0xff]);
+        assert_eq!(highest, Err(FormatError::UnknownVersion(u16::MAX)));
+        // The number behind an array without fields is not its version.
+        assert_eq!(start(&[0x80, 2]), Err(MALFORMED));
+        assert_eq!(start(&[0x80, 1]), Err(MALFORMED));
     }
 
     #[test]

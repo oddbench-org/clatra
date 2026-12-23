@@ -108,6 +108,12 @@ pub enum FormatError {
     UnknownRoot,
     /// Signed by somebody whose entries are not used.
     DoesNotCount,
+    /// A new password with a character that this program does not know:
+    /// another one could normalize it differently, and it would not open the
+    /// storage there. To open with such a password is only tried.
+    InvalidPassword,
+    /// The Owner's identity is kept under nothing else.
+    OnlyRecoveryKey,
 }
 
 impl FormatError {
@@ -146,6 +152,12 @@ impl fmt::Display for FormatError {
             FormatError::UnknownSigner => f.write_str("signer is not known here"),
             FormatError::UnknownRoot => f.write_str("the key of the storage it needs is not here"),
             FormatError::DoesNotCount => f.write_str("signed by somebody whose files do not count"),
+            FormatError::InvalidPassword => {
+                f.write_str("the password has a character that is not known here")
+            }
+            FormatError::OnlyRecoveryKey => {
+                f.write_str("only a recovery key can open the keys of the Owner")
+            }
         }
     }
 }

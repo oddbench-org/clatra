@@ -6,15 +6,13 @@
 //! identity's X-Wing public key, so any member can rotate the epoch without
 //! knowing the passwords of the others.
 
-use argon2::{Algorithm, Argon2, Params, Version};
-use sha2::{Digest, Sha256};
-use unicode_normalization::UnicodeNormalization;
-use zeroize::Zeroizing;
-
 use crate::{
-    aead::{seal, sealed_len},
+    aead::sealed_len,
     identity::{KEM_CT_LEN, open_root, seal_root},
-    keys::{hkdf_sha512, unwrap_secret},
+    people::ways::{
+        LABEL_KEY_FILE, LABEL_PASSWORD, LABEL_RECOVERY, key_file_kek, open_identity, password_kek,
+        recovery_kek, seal_identity,
+    },
     types::{FormatError, Secret},
 };
 
@@ -22,10 +20,6 @@ pub use crate::identity::{
     Argon2Params, Identity, KemPublicKey, KemSecretKey, SealedRoot, fingerprint, kem_generate,
     member_id,
 };
-
-const LABEL_PASSWORD: &str = "clatra/v1/slot-password";
-const LABEL_RECOVERY: &str = "clatra/v1/slot-recovery";
-const LABEL_KEYFILE: &str = "clatra/v1/slot-keyfile";
 
 /// What opening a slot yields.
 pub struct SlotPayload {
@@ -86,7 +80,7 @@ pub fn seal_password_slot(
     let kek = password_kek(password, keyfile, &params)?;
     Ok(Slot::Password {
         params,
-        wrapped: seal_identity(&kek, LABEL_PASSWORD, payload),
+        wrapped: seal_identity(&kek, LABEL_PASSWORD, &payload.identity),
         root: seal_root(&payload.identity.kem.public_key(), &payload.root),
     })
 }
@@ -118,9 +112,9 @@ pub fn password_slot_identity(
 
 /// `key` is a random 256-bit recovery key shown to the user once.
 pub fn seal_recovery_slot(key: &Secret<32>, payload: &SlotPayload) -> Slot {
-    let kek = hkdf_sha512(&[], key.expose(), LABEL_RECOVERY, &[]);
+    let kek = recovery_kek(key);
     Slot::Recovery {
-        wrapped: seal_identity(&kek, LABEL_RECOVERY, payload),
+        wrapped: seal_identity(&kek, LABEL_RECOVERY, &payload.identity),
         root: seal_root(&payload.identity.kem.public_key(), &payload.root),
     }
 }
@@ -134,16 +128,16 @@ pub fn recovery_slot_identity(key: &Secret<32>, slot: &Slot) -> Result<Identity,
     let Slot::Recovery { wrapped, .. } = slot else {
         return Err(FormatError::Malformed);
     };
-    let kek = hkdf_sha512(&[], key.expose(), LABEL_RECOVERY, &[]);
+    let kek = recovery_kek(key);
     open_identity(&kek, LABEL_RECOVERY, wrapped)
 }
 
 /// The key file alone opens the slot and is not stretched, so it must contain
 /// at least 256 random bits. A guessable file belongs in a password slot.
 pub fn seal_keyfile_slot(keyfile: &[u8], payload: &SlotPayload) -> Slot {
-    let kek = hkdf_sha512(&[], &keyfile_hash(keyfile)[..], LABEL_KEYFILE, &[]);
+    let kek = key_file_kek(keyfile);
     Slot::Keyfile {
-        wrapped: seal_identity(&kek, LABEL_KEYFILE, payload),
+        wrapped: seal_identity(&kek, LABEL_KEY_FILE, &payload.identity),
         root: seal_root(&payload.identity.kem.public_key(), &payload.root),
     }
 }
@@ -157,8 +151,8 @@ pub fn keyfile_slot_identity(keyfile: &[u8], slot: &Slot) -> Result<Identity, Fo
     let Slot::Keyfile { wrapped, .. } = slot else {
         return Err(FormatError::Malformed);
     };
-    let kek = hkdf_sha512(&[], &keyfile_hash(keyfile)[..], LABEL_KEYFILE, &[]);
-    open_identity(&kek, LABEL_KEYFILE, wrapped)
+    let kek = key_file_kek(keyfile);
+    open_identity(&kek, LABEL_KEY_FILE, wrapped)
 }
 
 /// Needs only the recipient's public key: nobody else learns their secrets.
@@ -185,40 +179,6 @@ pub fn with_root(identity: Identity, slot: &Slot) -> Result<SlotPayload, FormatE
         root: open_root(&identity.kem, &root.kem_ct, &root.wrapped)?,
         identity,
     })
-}
-
-fn seal_identity(kek: &Secret<32>, label: &str, payload: &SlotPayload) -> Vec<u8> {
-    seal(kek, label.as_bytes(), payload.identity.seed().expose())
-}
-
-fn open_identity(kek: &Secret<32>, label: &str, wrapped: &[u8]) -> Result<Identity, FormatError> {
-    let seed = unwrap_secret(kek, label.as_bytes(), wrapped)?;
-    Ok(Identity::from_seed(&seed))
-}
-
-fn keyfile_hash(keyfile: &[u8]) -> Zeroizing<[u8; 32]> {
-    Zeroizing::new(Sha256::digest(keyfile).into())
-}
-
-/// HKDF input: Argon2id output, then the key file hash if there is one.
-fn password_kek(
-    password: &str,
-    keyfile: Option<&[u8]>,
-    params: &Argon2Params,
-) -> Result<Secret<32>, FormatError> {
-    params.validate()?;
-    let password = Zeroizing::new(password.nfc().collect::<String>());
-    let mut ikm = Zeroizing::new([0; 64]);
-    let argon = Params::new(params.m_kib, params.t, params.p, Some(32)).expect("validated");
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, argon)
-        .hash_password_into(password.as_bytes(), &params.salt, &mut ikm[..32])
-        .map_err(|_| FormatError::ExcessiveKdfParams)?;
-    let mut len = 32;
-    if let Some(keyfile) = keyfile {
-        ikm[32..].copy_from_slice(&keyfile_hash(keyfile)[..]);
-        len = 64;
-    }
-    Ok(hkdf_sha512(&[], &ikm[..len], LABEL_PASSWORD, &[]))
 }
 
 #[cfg(test)]
