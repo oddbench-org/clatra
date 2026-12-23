@@ -4,7 +4,6 @@ use std::{fmt, io};
 
 use clatra_core::types::FormatError;
 use clatra_vfs::Error;
-use data_encoding::HEXLOWER;
 
 /// Exit codes.
 pub const GENERAL: u8 = 1;
@@ -44,20 +43,6 @@ impl Failure {
         self.code = code;
     }
 
-    /// The same failure, with something to know after it.
-    pub fn with(mut self, more: &str) -> Failure {
-        self.message = format!("{}. {more}", self.message);
-        self
-    }
-
-    /// As [`Failure::with`], if `is_so`.
-    pub fn with_if(self, is_so: bool, more: &str) -> Failure {
-        match is_so {
-            true => self.with(more),
-            false => self,
-        }
-    }
-
     /// The same failure, with what it is about in front.
     pub fn about(mut self, what: &str) -> Failure {
         self.message = format!("{}: {}", crate::names::escape(what), self.message);
@@ -83,18 +68,6 @@ impl From<Error> for Failure {
             Error::TooMuchMemory { needed_kib } => format!(
                 "{error}: a password slot needs {} MiB; allow it with --max-memory if you expect that",
                 needed_kib.div_ceil(1024)
-            ),
-            Error::MixedStorages(ids) => {
-                let ids: Vec<_> = ids.iter().map(|id| HEXLOWER.encode(id)).collect();
-                format!(
-                    "{error}: {}. Somebody who can write to the folder may have put one there. \
-                     Say which one is meant with --storage-id; whoever shares it with you knows",
-                    ids.join(", ")
-                )
-            }
-            Error::MembersChanged => format!(
-                "{error}; nothing was done. Look at `members list` and repeat if it is as you \
-                 expect"
             ),
             Error::State(clatra_vfs::state::Error::Damaged) => format!(
                 "{error}, so this device cannot tell what it has seen of the storage. If a \

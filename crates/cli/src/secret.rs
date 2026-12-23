@@ -72,16 +72,6 @@ pub struct NewSource {
 }
 
 impl NewSource {
-    /// Whether the human is asked at the terminal.
-    pub fn is_interactive(&self) -> bool {
-        self.new_password_file.is_none() && self.new_password_fd.is_none()
-    }
-
-    /// The new password where there is no present one.
-    pub fn password_alone(&self) -> Result<Zeroizing<String>, Failure> {
-        self.password(&Source::default())
-    }
-
     /// The new password, asked twice at the terminal. `old` is where the
     /// present one came from.
     pub fn password(&self, old: &Source) -> Result<Zeroizing<String>, Failure> {

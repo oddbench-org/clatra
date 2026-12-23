@@ -90,9 +90,10 @@ impl Opening {
         self.open(state, Some(keys))
     }
 
-    /// For what changes who has access: always with the password or the
-    /// recovery key. Otherwise whoever sits down at a device that remembers
-    /// could set a password of their own, or put out the other members.
+    /// For what changes how the storage opens or what this device takes for
+    /// true: always with the password or the recovery key. Otherwise whoever
+    /// sits down at a device that remembers could set a password of their
+    /// own.
     pub fn storage_by_secret(&self, state: &Path) -> Result<Open, Failure> {
         self.open(state, None)
     }
@@ -242,10 +243,9 @@ impl Opening {
             Ok(storage) => Ok(Some(storage)),
             Err(clatra_vfs::Error::WrongKey | clatra_vfs::Error::Revoked) => {
                 eprintln!(
-                    "The keys this device remembered do not open the storage any more, for \
-                     example after `identity replace` on another device. Opening with the \
-                     password instead. Afterwards `clatra forget` removes the old keys, and \
-                     `clatra remember` keeps the new ones."
+                    "The keys this device remembered do not open the storage any more. \
+                     Opening with the password instead. Afterwards `clatra forget` removes \
+                     the old keys, and `clatra remember` keeps the new ones."
                 );
                 Ok(None)
             }

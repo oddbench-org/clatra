@@ -111,7 +111,7 @@ pub fn create(state: &Path, args: &Create) -> Result<(), Failure> {
         print_recovery(
             key,
             "the storage is made, but its recovery key could not be written. \
-             Delete the folder and make it again, or make another key with `recovery-key new`",
+             Delete the folder and make the storage again",
         )?;
     }
     Ok(())
@@ -289,11 +289,11 @@ pub fn why_text(why: &Why) -> String {
                 .into()
         }
         Why::FormerMember { is_known: true } => {
-            "signed by a former member before the revocation; sign it again".into()
+            "signed by a former member before the revocation; it is not used".into()
         }
         Why::FormerMember { is_known: false } => {
-            "signed by a former member, and not seen here before the revocation; look at it, then \
-             `sign-again --confirm` or `ignore`"
+            "signed by a former member, and not seen here before the revocation; it is not used, \
+             and `ignore` leaves it alone"
                 .into()
         }
         Why::Io(e) => format!("cannot be read: {e}"),

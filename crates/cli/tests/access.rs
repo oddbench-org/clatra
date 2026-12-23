@@ -14,7 +14,7 @@ use clatra_core::{
     slots::{Argon2Params, Identity, seal_password_slot},
 };
 use clatra_storage::disk::RealDisk;
-use clatra_vfs::{Key, Storage, USUAL_ATTEMPTS, leave_request};
+use clatra_vfs::{Key, Storage, USUAL_ATTEMPTS};
 
 const PASSWORD: &str = "correct horse";
 
@@ -55,7 +55,7 @@ impl Place {
         let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
         // A subcommand of two words comes before the flags.
         let words = match args[0] {
-            "members" | "recovery-key" | "identity" => 2,
+            "members" => 2,
             _ => 1,
         };
         let (name, rest) = args.split_at(words);
@@ -111,9 +111,10 @@ impl Place {
         let bob = Identity::generate();
         let print = fingerprint_bytes(&bob.kem.public_key(), &bob.signing.verifying_key());
         let disk = || RealDisk::new(self.path("storage"));
-        leave_request(disk(), &bob, Some("Bob"), 1, None).unwrap();
         let mut alice = self.open("state", PASSWORD);
-        alice.approve(&bob.id(), &print).unwrap();
+        alice
+            .add_member(bob.signing.verifying_key(), bob.kem.public_key())
+            .unwrap();
         let me = alice.own_id();
         let me = alice
             .config()
@@ -121,7 +122,7 @@ impl Place {
             .iter()
             .find(|m| m.id() == me)
             .unwrap();
-        let inviter = fingerprint_bytes(&me.kem_public, &me.verifying_key);
+        let first = fingerprint_bytes(&me.kem_public, &me.verifying_key);
         drop(alice);
 
         fs::create_dir_all(self.path("bob")).unwrap();
@@ -136,9 +137,9 @@ impl Place {
             salt: [7; 16],
         };
         let slots = |me: &_| Ok(vec![seal_password_slot("bob's own", None, params, me)?]);
-        assert!(joined.finish_joining(&inviter, slots).unwrap());
+        joined.replace_slots(slots).unwrap();
         self.secret("bob password", "bob's own");
-        (inviter, print)
+        (first, print)
     }
 }
 
@@ -245,47 +246,6 @@ fn password_file_open_to_others_is_refused() {
 }
 
 #[test]
-fn recovery_key_is_made_anew_and_removed() {
-    let place = Place::new();
-    let first = place.create();
-    place.put("state", "password", "x", "kept");
-    let second = ok(place.run(&["recovery-key", "new"]));
-    assert_eq!(second.trim().split(' ').count(), 14);
-    assert_ne!(first, second);
-    place.secret("first", &first);
-    place.secret("second", &second);
-    assert_eq!(
-        refused(place.run_as("state", "first", &["ls", "--recovery"])).0,
-        3
-    );
-    assert_eq!(
-        ok(place.run_as("state", "second", &["cat", "x", "--recovery"])),
-        "kept"
-    );
-    // The password is as it was.
-    assert_eq!(ok(place.run(&["cat", "x"])), "kept");
-
-    let out = place.run(&["recovery-key", "remove", "--yes"]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    assert!(text(&out.stderr).contains("loses everything"));
-    assert_eq!(
-        refused(place.run_as("state", "second", &["ls", "--recovery"])).0,
-        3
-    );
-    let (_, said) = refused(place.run(&["recovery-key", "remove", "--yes"]));
-    assert!(said.contains("no recovery key"), "{said}");
-    let listed = ok(place.run(&["members", "list"]));
-    assert!(listed.contains("opens with  password\n"), "{listed}");
-    // And one can be made again.
-    let third = ok(place.run(&["recovery-key", "new"]));
-    place.secret("third", &third);
-    assert_eq!(
-        ok(place.run_as("state", "third", &["cat", "x", "--recovery"])),
-        "kept"
-    );
-}
-
-#[test]
 fn members_are_listed_with_their_fingerprints() {
     let place = Place::new();
     place.create();
@@ -302,6 +262,20 @@ fn members_are_listed_with_their_fingerprints() {
     assert!(
         listed.contains("opens with  password, recovery key"),
         "{listed}"
+    );
+
+    let own = ok(place.run(&["members", "fingerprint"]));
+    for form in [
+        fingerprint_link(&alice),
+        fingerprint_words(&alice),
+        fingerprint_groups(&alice),
+    ] {
+        assert!(own.contains(&form), "{own}");
+    }
+    let with_code = ok(place.run(&["members", "fingerprint", "--qr"]));
+    assert!(
+        with_code.starts_with(&own) && with_code.len() > own.len(),
+        "{with_code}"
     );
 
     let listed = ok(place.run(&["members", "list", "--words"]));
@@ -328,39 +302,16 @@ fn members_are_listed_with_their_fingerprints() {
 }
 
 #[test]
-fn revoked_member_does_not_open_and_their_files_are_signed_again() {
+fn revoked_member_is_refused() {
     let place = Place::new();
     place.create();
     let (alice, bob) = place.add_bob();
-    place.put("bob", "bob password", "seen.txt", "from Bob");
-    ok(place.run(&["mkdir", "docs"]));
-    assert!(ok(place.run(&["ls"])).contains("seen.txt"));
-    // This one the first device does not see before the revocation.
-    place.put("bob", "bob password", "docs/unseen.txt", "also from Bob");
-
-    // Not oneself, not a stranger, not nonsense.
-    let own = fingerprint_groups(&alice);
-    let (_, said) = refused(place.run(&["members", "revoke", &own, "--yes"]));
-    assert!(said.contains("identity replace"), "{said}");
-    let stranger = fingerprint_link(&[5; 20]);
-    assert_eq!(
-        refused(place.run(&["members", "revoke", &stranger, "--yes"])).0,
-        5
-    );
-    let (_, said) = refused(place.run(&["members", "revoke", "somebody", "--yes"]));
-    assert!(said.contains("not a fingerprint"), "{said}");
-    assert!(ok(place.run(&["members", "list"])).contains(&fingerprint_groups(&bob)));
-
-    // By his words, as they are read aloud.
-    let out = place.run(&["members", "revoke", &fingerprint_words(&bob), "--yes"]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let said = text(&out.stderr);
-    assert!(said.contains("may have kept"), "{said}");
-    assert!(
-        said.contains("Revoked 1 member.") && said.contains("Signed 1 entry again."),
-        "{said}"
-    );
-    assert_eq!(text(&out.stdout), "docs/unseen.txt\n", "{said}");
+    let mut storage = place.open("state", PASSWORD);
+    let me = storage.own_id();
+    let other = storage.config().members.iter().find(|m| m.id() != me);
+    let other = other.unwrap().id();
+    storage.revoke(&[other]).unwrap();
+    drop(storage);
     assert!(!ok(place.run(&["members", "list"])).contains(&fingerprint_groups(&bob)));
 
     let (code, said) = refused(place.run_as("bob", "bob password", &["ls"]));
@@ -370,22 +321,6 @@ fn revoked_member_does_not_open_and_their_files_are_signed_again() {
     let args = ["ls", "--signer", &signer];
     let (_, said) = refused(place.run_as("bob anew", "bob password", &args));
     assert!(said.contains("revoked"), "{said}");
-
-    assert_eq!(ok(place.run(&["cat", "seen.txt"])), "from Bob");
-    assert!(!place.run(&["cat", "docs/unseen.txt"]).status.success());
-    // Nothing is known for the second time, and the list is the same.
-    let out = place.run(&["sign-again"]);
-    assert_eq!(ok(out), "docs/unseen.txt\n");
-    let (code, _) = refused(place.run(&["sign-again", "--confirm", "docs/nothing"]));
-    assert_eq!(code, 5);
-    let (code, said) = refused(place.run(&["sign-again", "--confirm", "seen.txt"]));
-    assert!(code == 5 && said.contains("opens as it is"), "{said}");
-    assert_eq!(
-        ok(place.run(&["sign-again", "--confirm", "docs/unseen.txt"])),
-        ""
-    );
-    assert_eq!(ok(place.run(&["cat", "docs/unseen.txt"])), "also from Bob");
-    assert_eq!(ok(place.run(&["sign-again"])), "");
 }
 
 #[test]
@@ -394,7 +329,8 @@ fn signer_is_taken_as_link_words_or_groups() {
     place.create();
     let (alice, bob) = place.add_bob();
     // A change by the first member, so that the newest version is hers.
-    ok(place.run(&["recovery-key", "new"]));
+    let new = place.path("password");
+    ok(place.run(&["password", "--new-password-file", new.to_str().unwrap()]));
     let forms = [
         fingerprint_link(&alice),
         fingerprint_words(&alice).to_uppercase(),
@@ -422,55 +358,6 @@ fn signer_is_taken_as_link_words_or_groups() {
         assert!(said.contains(why), "{wrong}: {said}");
     }
     assert!(!place.path("bob wrong").join("folders").exists());
-}
-
-#[test]
-fn identity_is_replaced_with_a_new_password_and_key() {
-    let place = Place::new();
-    let key = place.create();
-    place.put("state", "password", "x", "kept");
-    let before = ok(place.run(&["members", "list"]));
-    place.secret("new", "battery staple");
-    let new = place.path("new");
-    let out = place.run(&[
-        "identity",
-        "replace",
-        "--new-password-file",
-        new.to_str().unwrap(),
-        "--yes",
-    ]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let said = text(&out.stderr);
-    assert!(said.contains("Your fingerprint is now") && said.contains("Signed 1 entry again."));
-    // There was a recovery key, so there is a new one.
-    let new_key = text(&out.stdout);
-    assert_eq!(new_key.trim().split(' ').count(), 14, "{new_key}");
-    place.secret("old key", &key);
-    place.secret("new key", &new_key);
-
-    assert_eq!(refused(place.run(&["ls"])).0, 3);
-    assert_eq!(
-        refused(place.run_as("state", "old key", &["ls", "--recovery"])).0,
-        3
-    );
-    assert_eq!(ok(place.run_as("state", "new", &["cat", "x"])), "kept");
-    assert_eq!(
-        ok(place.run_as("state", "new key", &["cat", "x", "--recovery"])),
-        "kept"
-    );
-    let after = ok(place.run_as("state", "new", &["members", "list"]));
-    assert_eq!(after.matches("(you)").count(), 1, "{after}");
-    assert_eq!(after.lines().count(), 3, "{after}");
-    assert_ne!(before.lines().next(), after.lines().next());
-    // A device that is new opens with the new password only. The version
-    // it begins with was signed with the old keys, as the program has said.
-    let old_print = before.lines().next().unwrap().trim_end_matches("  (you)");
-    assert!(said.contains(old_print), "{said}");
-    let args = ["cat", "x", "--signer", old_print];
-    assert_eq!(ok(place.run_as("other", "new", &args)), "kept");
-    // The old one opens old keys, which are revoked.
-    let (_, said) = refused(place.run_as("third", "password", &["ls"]));
-    assert!(said.contains("revoked"), "{said}");
 }
 
 #[test]
@@ -510,30 +397,6 @@ fn storage_that_is_meant_can_be_named() {
         &["ls", "--storage-id", &strange],
     );
     assert_eq!(refused(out).0, 3);
-}
-
-#[test]
-fn member_named_twice_is_revoked_once() {
-    let place = Place::new();
-    place.create();
-    let (_, bob) = place.add_bob();
-    let (groups, link) = (fingerprint_groups(&bob), fingerprint_link(&bob));
-    let out = place.run(&["members", "revoke", &groups, &link, "--yes"]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    assert!(text(&out.stderr).contains("Revoked 1 member."));
-}
-
-#[test]
-fn revoked_member_revokes_nobody() {
-    let place = Place::new();
-    place.create();
-    let (alice, bob) = place.add_bob();
-    ok(place.run(&["members", "revoke", &fingerprint_link(&bob), "--yes"]));
-    let args = ["members", "revoke", &fingerprint_link(&alice), "--yes"];
-    refused(place.run_as("bob", "bob password", &args));
-    let list = ok(place.run(&["members", "list"]));
-    assert!(list.contains("(you)"), "{list}");
-    ok(place.run(&["ls"]));
 }
 
 #[cfg(unix)]

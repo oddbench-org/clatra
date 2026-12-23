@@ -84,22 +84,6 @@ pub fn past_text(old: &OldEntries) -> Option<String> {
     })
 }
 
-/// After somebody was removed: what they can still read if they get at the
-/// folder.
-pub fn tell_past(storage: &mut Open) -> Result<(), Failure> {
-    let old = storage.old_entries()?;
-    if let Some(past) = past_text(&old) {
-        eprintln!(
-            "{past}. Whoever was removed could read these as a member and may have kept them; \
-             re-encrypting helps if they did not and can still get at the folder."
-        );
-    }
-    if let Some(unread) = unread_text(old.unread) {
-        eprintln!("{unread}");
-    }
-    Ok(())
-}
-
 pub fn reencrypt(storage: &mut Open, path: Option<&str>) -> Result<(), Failure> {
     // Said once, not of every entry.
     if storage.is_split() {

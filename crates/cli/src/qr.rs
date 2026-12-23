@@ -73,9 +73,9 @@ pub fn print(print: &[u8; FINGERPRINT_LEN], qr: Qr) -> Result<(), Failure> {
         Qr::Invert => "If a phone does not read it, your terminal may be dark: try --qr alone.",
     };
     eprintln!(
-        "The code holds the link and nothing else; a member types or pastes what their phone \
-         reads. Show it to them yourself: a picture of it that comes through the folder \
-         proves nothing. {other}"
+        "The code holds the link and nothing else; whoever compares it types or pastes what \
+         their phone reads. Show it to them yourself: a picture of it that comes through the \
+         folder proves nothing. {other}"
     );
     Ok(())
 }

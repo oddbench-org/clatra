@@ -88,13 +88,6 @@ fn binding(state: &Path, storage: &Path) -> Result<PathBuf, Failure> {
     Ok(state.join("folders").join(HEXLOWER.encode(&hash[..16])))
 }
 
-/// A name for a folder, for what this device keeps about it.
-pub fn folder_key(storage: &Path) -> Result<String, Failure> {
-    let real = resolve(storage)?;
-    let hash = Sha256::digest(real.as_os_str().as_encoded_bytes());
-    Ok(HEXLOWER.encode(&hash[..16]))
-}
-
 /// The storage id remembered for this folder, and the file it is in.
 pub fn bound(state: &Path, storage: &Path) -> Result<(Option<[u8; 16]>, PathBuf), Failure> {
     let path = binding(state, storage)?;

@@ -26,8 +26,9 @@ use data_encoding::BASE64URL_NOPAD;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Asks, Dir, Error, Item, Problem, Storage, Why,
+    Dir, Error, Item, Problem, Storage, Why,
     copies::{Beside, Signer, Version, files_in_name},
+    requests::Asks,
     state::{Ignorable, State},
     write::{sealed_len, stored_len},
 };
@@ -158,8 +159,7 @@ pub enum Kind {
     UploadPart,
     /// Data of a change that could not be made, see [`Storage::kept`].
     Kept,
-    /// Somebody asks to be invited, see [`Storage::requests`]. It waits for
-    /// a member, and nothing is wrong with it.
+    /// Somebody asks to be invited. Nothing is wrong with that.
     PendingRequest,
     /// A request whose keys belong to a member by now. It is not needed any
     /// more.
@@ -1405,12 +1405,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 ),
                 Why::FormerMember { is_known: true } => (
                     Kind::FormerMember,
-                    "signed by a former member before the revocation; sign it again".into(),
+                    "signed by a former member before the revocation; it is not used".into(),
                 ),
                 Why::FormerMember { is_known: false } => (
                     Kind::FormerMember,
-                    "signed by a former member, and not seen here before the revocation; a human \
-                     has to look at it, then sign it again or ignore it"
+                    "signed by a former member, and not seen here before the revocation; it is \
+                     not used"
                         .into(),
                 ),
                 Why::Io(e) => (Kind::Unreadable, e.to_string()),

@@ -99,7 +99,7 @@ pub struct SignedAgain {
 
 impl<D: Disk, L: Disk> Storage<D, L> {
     /// Signs what this device knew before a revocation again, in all
-    /// directories, as the program does afterwards.
+    /// directories.
     pub fn sign_known_again(&mut self) -> Result<SignedAgain, Error> {
         self.finish_changes()?;
         let mut result = SignedAgain::default();

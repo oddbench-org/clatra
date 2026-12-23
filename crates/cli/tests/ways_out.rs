@@ -11,11 +11,12 @@ use std::{
 };
 
 use clatra_core::{
-    fingerprint::{fingerprint_bytes, fingerprint_groups, fingerprint_link},
+    config::Member,
+    fingerprint::{fingerprint_bytes, fingerprint_groups},
     slots::{Argon2Params, Identity, seal_password_slot},
 };
 use clatra_storage::disk::RealDisk;
-use clatra_vfs::{Error, Key, Storage, USUAL_ATTEMPTS, leave_request};
+use clatra_vfs::{Error, Key, Storage, USUAL_ATTEMPTS};
 
 const PASSWORD: &str = "correct horse";
 
@@ -64,7 +65,7 @@ impl Place {
         let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
         // A subcommand of two words comes before the flags.
         let words = match args[0] {
-            "members" | "recovery-key" | "alarm" | "state" | "identity" => 2,
+            "members" | "alarm" | "state" => 2,
             _ => 1,
         };
         let (name, rest) = args.split_at(words);
@@ -91,14 +92,9 @@ impl Place {
         out.stdout
     }
 
-    /// Alice lets somebody in, who then has a state and a password of their
-    /// own. Returns their fingerprint.
-    fn add(&self, who: &str) -> [u8; 20] {
-        let inviter = self.alice();
-        let new = Identity::generate();
-        let print = fingerprint_bytes(&new.kem.public_key(), &new.signing.verifying_key());
-        let disk = || RealDisk::new(self.path("storage"));
-        leave_request(disk(), &new, Some(who), 1, None).unwrap();
+    /// The storage as the program itself opens it for Alice, for what the
+    /// command line cannot do.
+    fn open_alice(&self) -> Storage<RealDisk, RealDisk> {
         let id = fs::read_dir(self.path("alice")).unwrap();
         let id = id.map(|e| e.unwrap().file_name().into_string().unwrap());
         let id: Vec<String> = id.filter(|name| name.len() == 32).collect();
@@ -109,10 +105,20 @@ impl Place {
             max_memory_kib: 1 << 20,
             max_attempts: USUAL_ATTEMPTS,
         };
+        let disk = RealDisk::new(self.path("storage"));
         let local = RealDisk::new(self.path("alice"));
-        let mut alice = Storage::open(disk(), local, &id.try_into().unwrap(), &key).unwrap();
-        alice.approve(&new.id(), &print).unwrap();
-        drop(alice);
+        Storage::open(disk, local, &id.try_into().unwrap(), &key).unwrap()
+    }
+
+    /// Alice lets somebody in, who then has a state and a password of their
+    /// own. Returns their fingerprint.
+    fn add(&self, who: &str) -> [u8; 20] {
+        let new = Identity::generate();
+        let print = fingerprint_bytes(&new.kem.public_key(), &new.signing.verifying_key());
+        let disk = || RealDisk::new(self.path("storage"));
+        self.open_alice()
+            .add_member(new.signing.verifying_key(), new.kem.public_key())
+            .unwrap();
 
         fs::create_dir_all(self.path(who)).unwrap();
         let mut offers =
@@ -127,9 +133,17 @@ impl Place {
         };
         let password = format!("the own one of {who}");
         let slots = |me: &_| Ok(vec![seal_password_slot(&password, None, params, me)?]);
-        assert!(joined.finish_joining(&inviter, slots).unwrap());
+        joined.replace_slots(slots).unwrap();
         self.secret(&format!("{who} password"), &password);
         print
+    }
+
+    /// Alice takes away the access of who has this fingerprint.
+    fn revoke(&self, print: &[u8; 20]) {
+        let mut alice = self.open_alice();
+        let is_it = |m: &&Member| fingerprint_bytes(&m.kem_public, &m.verifying_key) == *print;
+        let id = alice.config().members.iter().find(is_it).unwrap().id();
+        alice.revoke(&[id]).unwrap();
     }
 
     /// The fingerprint of Alice.
@@ -525,17 +539,15 @@ fn moved_file_back_at_its_old_place_is_a_possible_rollback() {
 }
 
 /// What a former member wrote and this device has not seen before the
-/// revocation is either vouched for or left alone. It stays refused then, and
-/// is no finding for ever.
+/// revocation can be left alone. It stays refused then, and is no finding for
+/// ever.
 #[test]
 fn unseen_entry_of_a_former_member_can_be_ignored() {
     let place = Place::new();
-    let bob = fingerprint_link(&place.add("bob"));
+    let bob = place.add("bob");
     place.put("alice", "seen.txt", b"written by alice");
     place.put("bob", "unseen.txt", b"written by bob");
-    let revoked = said(place.run("alice", &["members", "revoke", &bob, "--yes"]));
-    assert!(!revoked.contains("with `rm`"), "{revoked}");
-    assert!(revoked.contains("clatra ignore"), "{revoked}");
+    place.revoke(&bob);
     let (rc, why) = refused(place.run("alice", &["rm", "unseen.txt"]));
     assert_eq!(rc, 1, "{why}");
 
@@ -544,20 +556,14 @@ fn unseen_entry_of_a_former_member_can_be_ignored() {
     let left = text(&out.stdout);
     assert!(left.starts_with("left      former-member"), "{left}");
     let on = text(&out.stderr);
-    assert!(on.contains("sign-again --confirm"), "{on}");
+    assert!(on.contains("clatra ignore"), "{on}");
 
     let id = left.split("; id ").nth(1).unwrap().trim();
     said(place.run("alice", &["ignore", id, "--yes"]));
     let told = ok(place.run("alice", &["check"]));
     assert!(told.starts_with("ignored         unseen.txt: "), "{told}");
-    let again = said(place.run("alice", &["sign-again"]));
-    assert!(!again.contains("unseen.txt"), "{again}");
     assert_eq!(ok(place.run("alice", &["ls"])).trim(), "16  seen.txt");
     refused(place.run("alice", &["cat", "unseen.txt"]));
-    // The human can still change their mind.
-    said(place.run("alice", &["sign-again", "--confirm", "unseen.txt"]));
-    assert_eq!(place.cat("alice", "unseen.txt"), b"written by bob");
-    assert_eq!(ok(place.run("alice", &["check"])), "");
 }
 
 /// The memory of this device about the storage is damaged: nothing opens,
@@ -674,9 +680,6 @@ fn nothing_that_cannot_be_undone_is_done_without_consent() {
     let place = Place::new();
     place.put("alice", "a.txt", b"one");
     place.put("alice", "b.txt", b"two");
-    let key = ok(place.run("alice", &["recovery-key", "new"]));
-    place.secret("key password", key.trim());
-
     let (_, why) = refused(place.run("alice", &["mv", "a.txt", "b.txt"]));
     assert!(why.contains("would be replaced"), "{why}");
     assert!(why.contains("nothing was moved"), "{why}");
@@ -685,22 +688,6 @@ fn nothing_that_cannot_be_undone_is_done_without_consent() {
     assert_eq!(place.cat("alice", "b.txt"), b"one");
     // Nothing is in the way here.
     ok(place.run("alice", &["mv", "b.txt", "c.txt"]));
-
-    let (_, why) = refused(place.run("alice", &["recovery-key", "remove"]));
-    assert!(why.contains("nothing was removed"), "{why}");
-    ok(place.run_in("storage", "alice", "key", &["ls", "--recovery"]));
-
-    place.secret("new password", "another one altogether");
-    let new = place.path("new password");
-    let replace = [
-        "identity",
-        "replace",
-        "--new-password-file",
-        new.to_str().unwrap(),
-    ];
-    let (_, why) = refused(place.run("alice", &replace));
-    assert!(why.contains("nothing was replaced"), "{why}");
-    ok(place.run("alice", &["ls"]));
 }
 
 /// Names that begin like the hidden ones of uploads in parts are not given
@@ -734,25 +721,20 @@ fn names_kept_for_uploads_are_refused() {
 }
 
 /// A name with a character that is printed as an escape can be given as it
-/// was printed.
+/// was printed, also that of an entry that is not used.
 #[test]
 fn path_can_be_given_as_it_was_printed() {
     let place = Place::new();
-    let bob = fingerprint_link(&place.add("bob"));
+    let bob = place.add("bob");
     let name = "evil\u{202e}txt.exe";
     place.put("bob", name, b"by bob");
-    let revoked = said(place.run("alice", &["members", "revoke", &bob, "--yes"]));
     let shown = "evil\\u{202e}txt.exe";
-    assert!(revoked.contains(shown), "{revoked}");
-    // Vouching for it is not done on the word of a device that remembers:
-    // a wrong password is refused.
-    place.secret("wrong password", "not this one");
-    let confirm = ["sign-again", "--confirm", shown];
-    let out = place.run_in("storage", "alice", "wrong", &confirm);
-    assert_eq!(code(&out), 3, "{}", text(&out.stderr));
-    said(place.run("alice", &confirm));
     assert_eq!(ok(place.run("alice", &["cat", shown])), "by bob");
     assert_eq!(ok(place.run("alice", &["cat", name])), "by bob");
+    place.put("bob", "new\u{202e}", b"by bob too");
+    place.revoke(&bob);
+    let (_, why) = refused(place.run("alice", &["cat", "new\\u{202e}"]));
+    assert!(why.contains("former member"), "{why}");
 }
 
 /// A member can give one entry the very name another one is printed as.
@@ -775,13 +757,11 @@ fn path_as_printed_is_refused_when_two_entries_are_printed_so() {
 #[test]
 fn access_changed_on_two_devices_at_once_leaves_the_storage_readable() {
     let place = Place::new();
-    let bob = fingerprint_link(&place.add("bob"));
-    let carol = fingerprint_link(&place.add("carol"));
+    place.add("bob");
+    let carol = place.add("carol");
     place.put("alice", "plan", b"the plan");
     ok(place.run("bob", &["ls"]));
-    let removal = place.unsynced(|| {
-        ok(place.run("alice", &["members", "revoke", &carol, "--yes"]));
-    });
+    let removal = place.unsynced(|| place.revoke(&carol));
     place.secret("bob new password", "another one of bob");
     let new = place.path("bob new password");
     let new = new.to_str().unwrap();
@@ -803,17 +783,16 @@ fn access_changed_on_two_devices_at_once_leaves_the_storage_readable() {
     let told = Error::Unsettled.to_string();
     let from = place.path("content");
     let from = from.to_str().unwrap();
-    for (who, other) in [("alice", &bob), ("bob", &carol)] {
+    for who in ["alice", "bob"] {
         let out = place.run(who, &["cat", "plan"]);
         assert!(text(&out.stderr).contains(&told), "{}", text(&out.stderr));
         assert_eq!(ok(out), "the plan");
         assert!(said(place.run(who, &["status"])).contains(&told));
-        let refusals: [&[&str]; 7] = [
+        let refusals: [&[&str]; 6] = [
             &["put", "new", from],
             &["rm", "plan"],
             &["mv", "plan", "other"],
             &["mkdir", "dir"],
-            &["members", "revoke", other, "--yes"],
             &["password", "--new-password-file", new],
             &["reencrypt"],
         ];
@@ -854,10 +833,7 @@ fn version_planted_by_a_removed_member_is_told_and_can_be_taken_away() {
     ok(place.run("carol", &["ls"]));
     copy_dir(&place.path("storage"), &place.path("kept by carol"));
     let known = place.versions("storage");
-    ok(place.run(
-        "alice",
-        &["members", "revoke", &fingerprint_link(&carol), "--yes"],
-    ));
+    place.revoke(&carol);
     let removal = place.versions("storage");
     let removal: Vec<_> = removal.difference(&known).collect();
     let [removal] = removal[..] else {
@@ -946,7 +922,7 @@ fn version_planted_by_a_removed_member_is_told_and_can_be_taken_away() {
 #[test]
 fn damaged_version_is_not_said_to_be_missing() {
     let place = Place::new();
-    let bob = fingerprint_link(&place.add("bob"));
+    place.add("bob");
     ok(place.run("bob", &["ls"]));
     place.secret("bob new password", "another one of bob");
     let new = place.path("bob new password");
@@ -957,7 +933,10 @@ fn damaged_version_is_not_said_to_be_missing() {
     // The last bytes of the file are not a part of its name.
     *versions[0].1.last_mut().unwrap() ^= 1;
     place.sync(versions);
-    let (_, why) = refused(place.run("alice", &["members", "revoke", &bob, "--yes"]));
+    place.secret("alice new password", "another one of alice");
+    let new = place.path("alice new password");
+    let change = ["password", "--new-password-file", new.to_str().unwrap()];
+    let (_, why) = refused(place.run("alice", &change));
     assert!(why.contains("damaged or forged"), "{why}");
     assert_not_late(&why);
 }
