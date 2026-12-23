@@ -47,11 +47,22 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+  # Calculates the test vectors again without any code of this repository.
+  vectors:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m venv "$RUNNER_TEMP/venv"
+      - run: >
+          "$RUNNER_TEMP/venv/bin/pip" install --require-hashes --only-binary :all:
+          -r tools/check-vectors/requirements.txt
+      - run: '"$RUNNER_TEMP/venv/bin/python" tools/check-vectors/check.py'
+      - run: '"$RUNNER_TEMP/venv/bin/python" tools/check-vectors/test_check.py'
   # The one check that the rules of the main branch require.
   ci:
     name: CI
     if: always()
-    needs: [test, macos, msrv, deny]
+    needs: [test, macos, msrv, deny, vectors]
     runs-on: ubuntu-latest
     steps:
       - name: All checks passed

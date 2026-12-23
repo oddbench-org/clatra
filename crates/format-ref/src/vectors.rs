@@ -4,6 +4,7 @@
 
 mod access;
 mod refused;
+mod sets;
 
 use std::collections::BTreeMap;
 
@@ -99,15 +100,25 @@ pub fn generate() -> BTreeMap<&'static str, String> {
 /// The same for `vectors/next`: what the storage does not use yet.
 pub fn generate_next() -> BTreeMap<&'static str, String> {
     let story = access::Story::tell();
-    write([
+    let mut files = write([
         ("config.json", story.vectors()),
         ("ed25519.json", ed25519()),
         ("invalid.json", refused::all(&story)),
         ("keys.json", root_keys()),
         ("request.json", access::requests()),
+        ("signed-sets.json", sets::signed()),
         ("ways.json", access::ways()),
         ("xwing.json", xwings()),
-    ])
+    ]);
+    files.insert("sets.json", in_lines(&sets::all()));
+    files
+}
+
+/// One case in each line. A set is hundreds of small numbers, which would each
+/// get a line of their own otherwise.
+fn in_lines(vectors: &[Value]) -> String {
+    let lines: Vec<_> = vectors.iter().map(Value::to_string).collect();
+    format!("[\n{}\n]\n", lines.join(",\n"))
 }
 
 fn write<const N: usize>(files: [(&'static str, Vec<Value>); N]) -> BTreeMap<&'static str, String> {

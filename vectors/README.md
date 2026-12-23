@@ -2,7 +2,7 @@
 
 Fixed inputs and the bytes that must come out of them, for anybody who writes a program for format version 1 of Clatra. `v1` is what a storage uses now. `next` is for the new form of who has access, which will replace what `config`, `slots` and `request` in `v1` show; no storage has it yet.
 
-Every file is a JSON array of cases `{name, inputs, expected}`.
+Every file is a JSON array of cases `{name, inputs, expected}`. All together are about 9 MB, 1 MB of it `sets` and 0.6 MB `signed-sets`.
 
 ## What holds for all files
 
@@ -69,6 +69,38 @@ Nothing in it is random. `name_utf8` and `ways_file` are `null` if the request h
 - `zeros: n` stands in place of `change` for a file of `n` zero bytes.
 - `open_change` has changes that are in order for everybody who only reads them; what is wrong shows only when `identity` opens them. `older[].check` is the `check` of that older change, or `null` if the change is not here. There is no `error`. `expected.root` is the root or `AuthFailed`. `expected.older` is `null` if the root did not open, otherwise it has one result for each older change: its root, `AuthFailed` if it does not open or does not fit `check`, or `unchecked` if there is no `check` to compare with. One that does not fit does not spoil the others.
 
+### `sets`: what holds in a set of changes
+
+The rules without bytes and keys. A person, the hash of a change and the hash of a header are numbers, each counted for itself. A hash is its number as 32 bytes, the most significant first, so the smallest hash is the smallest number. No result depends on the order of persons. A program that needs identifiers for them can put the number into the first 16 bytes, so that only the Owner has those of `vault_id`.
+
+`inputs`:
+
+- `changes`, in the order in which they arrive: `hash`, `signer`, `known`, `older`, and `to`, those who get a wrapping. `people` are the entries: `who`, `role`, `files` with roles 0 and 1, and `mark` only if it is 1.
+- `broken_for` in a change: whose wrapping does not open. `sealed_opens: false`: the older roots in it open for nobody. Without these two everything opens.
+- `files`: `hash` of the header, `signer`, and `root`, the change that it names.
+- `other_order`: positions, counted from 0, in `changes` and in `files`. The same result has to come out if they arrive in this order.
+
+All changes are well-formed. A program calculates by itself which of them are here (step 4 of "Checks when reading"). A hash of a change or a header that is only named stands for one that has not arrived.
+
+`expected`:
+
+- `here`; `counts`, the changes that count; `files`, the files that count; `kept`; `marked`, who has mark 1.
+- `missing` in the sense of R2: the `change`, and which `changes` and `files` name it.
+- `holders`: who has the root of each change that is here, as far as others can tell.
+- `people`: everybody who signs a change that is here, or has an entry or a wrapping in one, or signs a file, also with role 0. `opens` are the changes whose roots a device of this person can open; R1 and R4 start from it. Members also have `root_to_write` by R1, or `null`, and `makes_a_root`: whether their device has to make a new root by R4. It is there also while something is missing, when no device writes anything.
+- `digest`: SHA-256 over the CBOR array `[name, owner, changes, files, order of changes, order of files]`, only to notice a slip in what has no effect on the rest. A change is `[hash, signer, people, known, older, to, broken_for, sealed_opens]`, an entry `[who, role, files or null, mark]`, a file `[hash, signer, root]`. A list of numbers is an array here.
+
+The cases:
+
+- A name that begins with a number belongs to one of twelve stories. In them 1 is the Owner and 2 the Owner's identity for every day; 3, 4 and 5 are Admins, 6, 7 and 8 Editors, 9 is a Viewer; 10 and 11 come later. A story can have several states. The twelfth is about marks: bodies that break the conditions for them are in `invalid`.
+- `extra-…` has what is rare or missing in the others.
+- `random-…` are 300 of 6000 sets that were made at random: some grew change by change, others make no sense at all. They were chosen so that every branch of the rules is taken in at least five sets. Their `inputs` are not made again: the program that writes this file takes them from it.
+
+### `signed-sets`: six of the stories as files
+
+- `changes` with `file_name`, and `files`, whole header files (`.clh`) without content. `identities` are all people. The order and `other_order` are as in `sets`.
+- `expected` is that of `sets` with identifiers and hashes, and without `digest`. `roots` has the root that each change brings, so `opens` can be compared with what really opens. There are fewer people and files than in the case of the same name in `sets`, and another change can have the smallest hash.
+
 ## Order of lists
 
 Lists in `inputs` are sorted already as the file needs them: `people` and `to` by identifier, `known`, `files`, `older` and `replaces` by hash. Only the two cases `inputs-not-in-order`, in `config` and `ways`, have them in another order, so that a program that forgets to sort is noticed. The order of `ways` is that of the file and is never changed.
@@ -80,3 +112,17 @@ cargo run -p clatra-format-ref --bin emit-vectors vectors/v1 vectors/next
 ```
 
 The tests of `clatra-format-ref` fail if a file differs from what this writes.
+
+## Checking them without this code
+
+`tools/check-vectors` is a second program, in Python, that calculates every case again from its inputs. It is written from the specification and shares no code with this repository. It needs Python 3.12 or later and three packages, which `requirements.txt` pins:
+
+```
+python3 -m venv /tmp/check-vectors
+/tmp/check-vectors/bin/pip install --require-hashes --only-binary :all: -r tools/check-vectors/requirements.txt
+/tmp/check-vectors/bin/python tools/check-vectors/check.py
+```
+
+It names the case in which anything differs, and fails as well for a file, a case or a field that it does not know. After new or changed cases, `check.py --known` writes `known.json` again: the names of all cases, and a digest of the inputs of each. The digest is for bytes that have no effect on the result, for example those behind the fault of a file that must be refused.
+
+What it does not calculate, and names in its output: `highest-cost`, which it only reads, and in `v1/config` the threshold for names and the padding of a configuration that is created. No input gives these two, so they are taken from `expected`. ML-DSA signatures it checks but cannot make again.

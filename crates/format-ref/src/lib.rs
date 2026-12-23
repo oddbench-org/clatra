@@ -15,6 +15,7 @@ pub mod invitation_request;
 pub mod keys;
 pub mod names;
 pub mod request;
+pub mod rules;
 pub mod slots;
 pub mod types;
 pub mod vectors;
