@@ -8,7 +8,10 @@ mod random;
 
 use std::collections::BTreeSet;
 
-use clatra_core::people::{About, Facts, FileRef, HashList, Id, Role, Unheard, View};
+use clatra_core::{
+    FormatError,
+    people::{About, Facts, FileRef, HashList, Id, Knowledge, Role, Unheard, View},
+};
 
 use Role::{Admin, Editor, Nobody, Owner, Viewer};
 use plain::{compare, missing};
@@ -402,11 +405,12 @@ fn change_to_be_made_shows_who_gets_its_root() {
             })
             .collect();
         let changes = set.0.iter().map(Given::facts);
-        let view = View::after(&STORAGE, changes, [], person(by), &people, &knowledge).unwrap();
+        let made = View::after(&STORAGE, changes, [], person(by), &people, &knowledge);
+        let (new, view) = made.unwrap();
         let members: Vec<u8> = view.members().map(|(who, _)| who[0]).collect();
+        assert!(!before.is_here(&new) && view.counts(&new));
+        assert_eq!(view.kept().next(), Some(&new));
         // The root is good for writing, and all have it.
-        let new = view.kept().next().copied().unwrap();
-        assert!(!before.is_here(&new));
         assert_eq!(view.root_to_write(|_| true), Some(new));
         assert!(!view.needs_new_root(|_| true));
         assert_eq!(
@@ -444,7 +448,8 @@ fn change_to_be_made_is_named_by_nobody() {
         root: hash(78),
     };
     let people = [];
-    let view = View::after(&STORAGE, changes(), &[file], person(C), &people, &knowledge).unwrap();
+    let (_, view) =
+        View::after(&STORAGE, changes(), &[file], person(C), &people, &knowledge).unwrap();
     assert_eq!(
         missing(&view),
         [(hash(77), hash(1)), (hash(78), header(1))].into()
@@ -473,7 +478,8 @@ fn change_to_be_made_ends_what_the_removed_person_names() {
         mark: false,
     }];
     let knowledge = before.knowledge(|_| true, &BTreeSet::new(), &BTreeSet::new());
-    let after = View::after(&STORAGE, changes(), &files, person(C), &people, &knowledge).unwrap();
+    let (_, after) =
+        View::after(&STORAGE, changes(), &files, person(C), &people, &knowledge).unwrap();
     assert_eq!(missing(&after), [(hash(71), header(71))].into());
 }
 
@@ -505,6 +511,48 @@ fn list_for_somebody_removed_has_what_all_lists_have() {
         ..file(5, 0)
     };
     assert_eq!(stay(&set, &[file_of_somebody_else]), [1, 4]);
+}
+
+/// Otherwise a program would show what follows from a change that is refused.
+#[test]
+fn change_that_nobody_may_make_is_told() {
+    let mut set = Made::storage();
+    set.add(OWNER, &[(B, Editor)], &[0]);
+    let before = set.view();
+    let none = BTreeSet::new();
+    let all = before.knowledge(|_| true, &none, &none);
+    let about = |role, mark| About {
+        who: person(X),
+        role,
+        files: None,
+        mark,
+    };
+    let after = |by: Id, about: About, knowledge: &Knowledge| {
+        let changes = set.0.iter().map(Given::facts);
+        let after = View::after(&STORAGE, changes, [], by, &[about], knowledge);
+        after.map(|(_, view)| view.role(&person(X)))
+    };
+    let editor = about(Editor, false);
+    let refused = Err(FormatError::NotAMember);
+    assert_eq!(after(person(C), editor.clone(), &all), Ok(Editor));
+    // An Editor, a former Admin, somebody unknown.
+    for who in [person(W), person(B), person(X), PHANTOM] {
+        assert_eq!(after(who, editor.clone(), &all), refused);
+    }
+    // An Admin makes no Admins and gives no marks.
+    for only_by_owner in [about(Admin, false), about(Editor, true)] {
+        assert_eq!(after(person(C), only_by_owner.clone(), &all), refused);
+        let by_owner = after(person(OWNER), only_by_owner.clone(), &all);
+        assert_eq!(by_owner, Ok(only_by_owner.role));
+    }
+    // Nothing shows that C is an Admin, or that there is a storage.
+    assert_eq!(
+        after(person(C), editor.clone(), &Knowledge::default()),
+        refused
+    );
+    let (owner, nothing) = (person(OWNER), Knowledge::default());
+    let alone = View::after(&STORAGE, [], [], owner, &[editor], &nothing);
+    assert_eq!(alone.err(), Some(FormatError::NotAMember));
 }
 
 /// The example shows why: B's word was answered by a change that counts, but
@@ -571,6 +619,27 @@ fn what_somebody_gave_to_themselves_is_not_unheard() {
     assert_eq!(set.unheard(), []);
     set.add(B, &[(B, Nobody)], &[0, 1, 2]);
     assert_eq!(set.unheard(), [(B, B, Nobody, Viewer)]);
+}
+
+#[test]
+fn file_tells_whether_it_makes_a_change_kept() {
+    let mut set = Made::storage();
+    set.add(B, &[], &[0]);
+    set.add(OWNER, &[(B, Editor)], &[0]);
+    let mut view = set.view();
+    let file = |signer, root| FileRef {
+        hash: header(1),
+        signer: person(signer),
+        root: hash(root),
+    };
+    // A Viewer's file does not count, and one change was kept already.
+    assert!(!view.add_file(&file(V, 1)) && !view.is_kept(&hash(1)));
+    assert!(!view.add_file(&file(W, 0)));
+    assert!(view.add_file(&file(W, 1)) && view.is_kept(&hash(1)));
+    assert!(!view.add_file(&file(W, 1)));
+    // One that is missing cannot be kept.
+    assert!(!view.add_file(&file(W, 77)));
+    assert_eq!(missing(&view), [(hash(77), header(1))].into());
 }
 
 /// None of this can come out of a real hash.

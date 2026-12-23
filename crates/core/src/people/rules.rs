@@ -9,13 +9,14 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
+    mem,
 };
 
 use super::{
     About, Change, HashList, Id, Role, is_owner,
     sets::{Bits, Named, places},
 };
-use crate::types::Secret;
+use crate::types::{FormatError, Secret};
 
 /// What the rules need to know of a change.
 #[derive(Clone, Copy, Debug)]
@@ -217,14 +218,23 @@ impl View {
             unheard,
             files_naming_missing: BTreeSet::new(),
         };
-        let missing = files.into_iter().filter_map(|file| view.take(file));
-        view.files_naming_missing = missing.collect();
+        for file in files {
+            let _ = view.add_file(file);
+        }
         Some(view)
     }
 
-    /// The view with a change that `by` is about to make. The change stands in
-    /// it under a hash by chance, for it has none yet. It gets a wrapping for
-    /// each of [`View::members`], as its file must have them too.
+    /// The hash under which a change that `by` is about to make stands in the
+    /// view, and the view with it. It has no hash yet, so this one is by
+    /// chance. The change has a wrapping for each of [`View::members`], as its
+    /// file must have one.
+    ///
+    /// Whoever makes a change has its root, so in what the view asks with
+    /// `can_open` the answer for this hash is yes.
+    ///
+    /// `NotAMember`: `by` may not make it. They are neither the Owner nor an
+    /// Admin, or not the Owner and `people` makes an Admin or gives a mark, or
+    /// `knowledge` lacks the change that made them an Admin.
     pub fn after<'a, 'f>(
         storage_id: &[u8; 16],
         changes: impl IntoIterator<Item = Facts<'a>>,
@@ -232,9 +242,13 @@ impl View {
         by: Id,
         people: &[About],
         knowledge: &Knowledge,
-    ) -> Option<View> {
+    ) -> Result<(Id, View), FormatError> {
+        let only_by_owner = |about: &About| about.role >= Role::Admin || about.mark;
+        if !is_owner(&by, storage_id) && people.iter().any(only_by_owner) {
+            return Err(FormatError::NotAMember);
+        }
         // One that anybody can foretell could be named already.
-        let hash = *Secret::<32>::random().expose();
+        let hash = *Secret::random().expose();
         let nobody = HashList::default();
         let mut changes: Vec<Facts> = changes.into_iter().collect();
         let mut new = Facts {
@@ -247,33 +261,31 @@ impl View {
         };
         changes.push(new);
         // Who is a member does not depend on who has which root.
-        let view = View::new(storage_id, changes.iter().copied(), files.clone())?;
+        let view = View::new(storage_id, changes.iter().copied(), files.clone());
+        let view = view.filter(|view| view.counts(&hash));
+        let view = view.ok_or(FormatError::NotAMember)?;
         let to = view.members().map(|(who, _)| who).collect();
         new.to = &to;
         changes.pop();
-        View::new(storage_id, changes.into_iter().chain([new]), files)
+        let view = View::new(storage_id, changes.into_iter().chain([new]), files);
+        Ok((hash, view.expect("it was here before")))
     }
 
     /// Takes in a file that was read later. What a file says never changes who
     /// has which role.
-    pub fn add_file(&mut self, file: &FileRef) {
-        let missing = self.take(file);
-        self.files_naming_missing.extend(missing);
-    }
-
-    /// If the file counts, it keeps the change that it names, or the change is
-    /// missing.
-    fn take(&mut self, file: &FileRef) -> Option<(Id, Id)> {
+    ///
+    /// Whether a change is kept from now on that was not: then a copy of it is
+    /// due, and it can bring roots.
+    #[must_use = "a copy of a change that is kept now is due"]
+    pub fn add_file(&mut self, file: &FileRef) -> bool {
         if !self.accepts(&file.signer, &file.hash) {
-            return None;
+            return false;
         }
-        match self.number(&file.root) {
-            Some(change) => {
-                self.changes[change].is_kept = true;
-                None
-            }
-            None => Some((file.root, file.hash)),
+        if let Some(change) = self.number(&file.root) {
+            return !mem::replace(&mut self.changes[change].is_kept, true);
         }
+        self.files_naming_missing.insert((file.root, file.hash));
+        false
     }
 
     fn number(&self, change: &Id) -> Option<usize> {
@@ -364,6 +376,9 @@ impl View {
     /// Who has the root of a change that is here, as far as others can tell:
     /// who made it, for whom it has a wrapping, and who has the root of a
     /// change that counts and hands this one on.
+    ///
+    /// Every call walks through all changes, so it is for what is shown to a
+    /// person, and not to be asked for each file.
     pub fn holders(&self, change: &Id) -> BTreeSet<Id> {
         let Some(change) = self.number(change) else {
             return BTreeSet::new();
@@ -404,6 +419,10 @@ impl View {
 
     /// Whether a new root for all is due (R4). Only an Admin and the Owner can
     /// make it, everybody else waits for them.
+    ///
+    /// It is made only if nothing is missing that the person has not decided
+    /// to go on without (R2). After every change that was made, this has to be
+    /// asked again of the view with it.
     pub fn needs_new_root(&self, can_open: impl Fn(&Id) -> bool) -> bool {
         let lacking = |one: &Judged| one.some_lack_it && one.is_kept && can_open(&one.hash);
         self.root_to_write(&can_open).is_none() || self.changes.iter().any(lacking)
@@ -417,6 +436,12 @@ impl View {
     /// themselves, for the missing one can have removed somebody. `take_back`
     /// are changes by an Admin whom this change lowers: they lose their effect
     /// because it does not know them.
+    ///
+    /// Neither is checked. Of `hand_on` a change whose root is not open or that
+    /// is not kept has no effect. But a change in `take_back` is left out
+    /// whoever made it, and it is for the caller to see that the new change is
+    /// by the Owner and lowers this Admin: otherwise what is left out keeps its
+    /// effect, and the new change only denies that its maker knew it.
     pub fn knowledge(
         &self,
         can_open: impl Fn(&Id) -> bool,
@@ -439,6 +464,9 @@ impl View {
     /// The list for somebody who may not write any more: of the `files` that
     /// were read those by them that count now and whose change is here, and
     /// what all lists in force have in common, also if the file is not here.
+    ///
+    /// Before that all headers have to be read: a file that is not among
+    /// `files` counts no more once the list is signed.
     pub fn files_that_stay<'a>(
         &self,
         who: &Id,

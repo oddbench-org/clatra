@@ -183,7 +183,8 @@ proptest! {
         let mut later = view(&changes, []);
         if let Some(view) = &mut later {
             for file in &files {
-                view.add_file(file);
+                let was_kept = view.is_kept(&file.root);
+                prop_assert_eq!(view.add_file(file), view.is_kept(&file.root) && !was_kept);
             }
         }
         prop_assert_eq!(&later, &all);
