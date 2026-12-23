@@ -19,6 +19,6 @@ pub use group::Group;
 pub use journal::Error;
 pub use log::{Log, Records};
 pub use store::{
-    BlockFile, Listing, MAX_CHANGE_LEN, MAX_CONFIG_LEN, MAX_ENTRY_LEN, MAX_INVITATION_REQUEST_LEN,
-    MAX_REQUEST_LEN, MAX_WAYS_LEN, Store,
+    BlockFile, Listing, MAX_CHANGE_LEN, MAX_CONFIG_LEN, MAX_ENTRY_LEN, MAX_REQUEST_LEN,
+    MAX_WAYS_LEN, Store,
 };

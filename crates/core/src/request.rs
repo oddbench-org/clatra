@@ -5,6 +5,8 @@
 //! trusted. The signature only shows that the one who left it has the private
 //! key, and binds the keys to this storage. Whose keys they are, a member
 //! learns by comparing the fingerprint over another channel.
+//!
+//! Until the switch: then [`crate::people::Request`] takes its place.
 
 use data_encoding::HEXLOWER;
 

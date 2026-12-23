@@ -1189,11 +1189,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// A file with the name of a request.
     fn check_request(&self, scan: &mut Scan, stem: String) -> Result<(), Error> {
         let path = layout::request_path(&stem);
+        let too_long = "has the name of a request, but is longer than one can be";
         let bytes = match self.changes.store().read_request(&stem) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             Err(e) if e.kind() == ErrorKind::FileTooLarge => {
-                let detail = "has the name of a request, but is longer than one can be";
-                scan.add(Kind::Foreign, None, path, detail.into());
+                scan.add(Kind::Foreign, None, path, too_long.into());
                 return Ok(());
             }
             bytes => bytes?,
@@ -1203,6 +1203,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             Err(clatra_core::FormatError::UnknownVersion(version)) => {
                 let detail = format!("a request of version {version}, which a newer program reads");
                 scan.add(Kind::NewerRequest, None, path, detail);
+                return Ok(());
+            }
+            // Until the switch: the present form is shorter than what is read.
+            Err(clatra_core::FormatError::TooLarge) => {
+                scan.add(Kind::Foreign, None, path, too_long.into());
                 return Ok(());
             }
             // It can be a request of which only a part has arrived.

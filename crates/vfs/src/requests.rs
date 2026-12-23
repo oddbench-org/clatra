@@ -148,6 +148,8 @@ mod tests {
         for path in [&strange, &long, &junk, note] {
             assert_eq!(found(path), (Kind::Foreign, Fix::None), "{path}");
         }
+        let finding = report.findings.iter().find(|f| f.disk_path == long);
+        assert!(finding.unwrap().detail.contains("longer than one can be"));
         let before = world.disk.list("request").unwrap();
         for finding in &report.findings {
             assert!(a.repair(finding).is_err());

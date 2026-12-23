@@ -65,8 +65,7 @@ fn every_file_is_tested() {
     let v1 = [
         "blocks", "config", "header", "invalid", "keys", "names", "request", "slots",
     ];
-    // Of these only the reference reads `invalid`, `request`, `sets` and
-    // `signed-sets` so far.
+    // Of these only the reference reads `sets` and `signed-sets` so far.
     let next = [
         "config",
         "ed25519",
@@ -602,4 +601,99 @@ fn ways_of_several_files() {
         }
     }
     assert_eq!(cases, 6);
+}
+
+#[test]
+fn invitation_requests() {
+    for v in of_set("next", "request") {
+        let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
+        let storage_id = array(&i["vault_id"]);
+        let bytes = hex(&e["request"]);
+        let stem = e["file_name"].as_str().unwrap();
+        let stem = stem.strip_suffix(".clq").unwrap();
+        let request = people::Request::read(&bytes, &storage_id, stem).unwrap();
+        assert_eq!(request.stem(), stem, "{name}");
+        assert_eq!(request.storage_id, storage_id, "{name}");
+        assert_eq!(request.keys.id(), &array(&e["member_id"]), "{name}");
+        let created_ms = i["created_ms"].as_u64().unwrap();
+        assert_eq!(request.created_ms, created_ms, "{name}");
+        let asked = i["name_utf8"].as_str().map(|_| text(&i["name_utf8"]));
+        assert_eq!(request.name, asked, "{name}");
+        let ways = i["ways_file"].as_str().map(|_| hex(&i["ways_file"]));
+        let carried = request.ways.as_ref().map(|file| &file.bytes);
+        assert_eq!(carried, ways.as_ref(), "{name}");
+        let print = request.fingerprint();
+        assert_eq!(e["words"], fingerprint_words(&print), "{name}");
+        assert_eq!(e["link"], fingerprint_link(&print), "{name}");
+
+        // The one who asks writes the same bytes.
+        let me = identity(&i["identity"]);
+        let (name, ways) = (asked.as_deref(), ways.as_deref());
+        let made = people::Request::make(&me, &storage_id, created_ms, name, ways);
+        assert!(made.unwrap() == (bytes, request));
+    }
+}
+
+#[test]
+fn invalid_files_of_access() {
+    let mut opened = 0;
+    for v in of_set("next", "invalid") {
+        let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
+        let ring = ring_of(i.get("signer_identity"));
+        let (file_name, storage) = (&i["file_name"], &i["vault_id"]);
+        let change = || match i.get("zeros") {
+            Some(zeros) => vec![0; zeros.as_u64().unwrap() as usize],
+            None => hex(&i["change"]),
+        };
+        let result = match i["operation"].as_str().unwrap() {
+            "decode_change" => read_change(&change(), file_name, storage, &ring).map(drop),
+            "decode_ways" => hash_in_name(file_name, ".clw").and_then(|name| {
+                let bytes = hex(&i["ways_file"]);
+                WaysFile::read(&bytes, &name, &array(storage), &ring).map(drop)
+            }),
+            "decode_request" => {
+                let stem = file_name.as_str().unwrap().strip_suffix(".clq").unwrap();
+                let bytes = hex(&i["request"]);
+                people::Request::read(&bytes, &array(storage), stem).map(drop)
+            }
+            "open_change" => {
+                let (file, change) = read_change(&change(), file_name, storage, &ring).unwrap();
+                let results = open_change(&file, &change, i);
+                assert_eq!(results.0, e["root"], "{name}");
+                assert_eq!(results.1, e["older"], "{name}");
+                opened += 1;
+                continue;
+            }
+            other => panic!("unknown operation {other}"),
+        };
+        let error = format!("{:?}", result.expect_err("must be rejected"));
+        assert_eq!(e["error"], error, "{name}");
+    }
+    assert_eq!(opened, 10);
+}
+
+/// The roots of a change in the words of the vectors.
+fn open_change(file: &ChangeFile, change: &Change, i: &Value) -> (String, Value) {
+    let words = |root: &Secret<32>| HEXLOWER.encode(root.expose());
+    let root = match change.open_root(file, &identity(&i["identity"])) {
+        Ok(root) => root.expect("there is a wrapping"),
+        Err(error) => return (format!("{error:?}"), Value::Null),
+    };
+    let check = |id: &[u8; 32]| {
+        let mut older = list(&i["older"]).iter();
+        let older = older.find(|o| array::<32>(&o["change"]) == *id).unwrap();
+        older["check"].as_str().map(|_| array(&older["check"]))
+    };
+    let older = match change.open_older_roots(file, &root, check) {
+        Ok(older) => older
+            .iter()
+            .map(|(_, older)| match older {
+                OlderRoot::Right(root) => words(root),
+                OlderRoot::Wrong => "AuthFailed".into(),
+                OlderRoot::NotHere => "unchecked".into(),
+            })
+            .collect(),
+        Err(error) => vec![format!("{error:?}"); change.older.len()],
+    };
+    (words(&root), older.into())
 }

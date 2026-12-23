@@ -20,9 +20,11 @@ use crate::{
 };
 
 mod form;
+mod request;
 pub(crate) mod ways;
 
 pub use form::{About, Change, ChangeFile, MAX_CHANGE_LEN, NewChange, NewEntry, OlderRoot, Start};
+pub use request::{MAX_REQUEST_LEN, MAX_REQUEST_NAME_LEN, Request};
 pub use ways::{
     MAX_WAYS, MAX_WAYS_LEN, NewFile, NewWay, WayKey, WayKind, WayOf, WaysFile, replace_ways,
     ways_in_use,
