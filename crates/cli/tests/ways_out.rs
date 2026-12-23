@@ -1,6 +1,6 @@
 //! Where a human was left without a way out, and now has one: an alarm on
-//! a file changed on two devices, an entry of a former member, a change of
-//! one's own access in a branch that is left, a damaged local state.
+//! a file changed on two devices, an entry of a former member, a damaged
+//! local state. And where there is none yet: access changed on two devices.
 
 use std::{
     collections::BTreeSet,
@@ -15,7 +15,7 @@ use clatra_core::{
     slots::{Argon2Params, Identity, seal_password_slot},
 };
 use clatra_storage::disk::RealDisk;
-use clatra_vfs::{Key, Storage, USUAL_ATTEMPTS, leave_request};
+use clatra_vfs::{Error, Key, Storage, USUAL_ATTEMPTS, leave_request};
 
 const PASSWORD: &str = "correct horse";
 
@@ -64,7 +64,7 @@ impl Place {
         let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
         // A subcommand of two words comes before the flags.
         let words = match args[0] {
-            "members" | "fork" | "recovery-key" | "alarm" | "state" | "identity" => 2,
+            "members" | "recovery-key" | "alarm" | "state" | "identity" => 2,
             _ => 1,
         };
         let (name, rest) = args.split_at(words);
@@ -524,96 +524,6 @@ fn moved_file_back_at_its_old_place_is_a_possible_rollback() {
     assert_eq!(place.cat("alice", "notes.txt"), b"old");
 }
 
-/// The other branch of the fork that `fork show` prints.
-fn other_branch(shown: &str) -> String {
-    let other = shown
-        .lines()
-        .find(|l| l.starts_with("branch ") && !l.contains("this device is on it"));
-    let id = other.unwrap().split("id ").nth(1).unwrap();
-    id.split_whitespace().next().unwrap().to_owned()
-}
-
-/// `recovery-key new` says the key is in place. If another member changes
-/// the access at the same time and that branch is taken, the key opens
-/// nothing: every step of the fork says so, and what to run again.
-#[test]
-fn recovery_key_of_a_branch_that_is_left_is_said_to_be_void() {
-    let place = Place::new();
-    let bob = fingerprint_link(&place.add("bob"));
-    place.add("carol");
-    ok(place.run("alice", &["ls"]));
-    ok(place.run("carol", &["ls"]));
-    let mut key = String::new();
-    let held = place.unsynced(|| {
-        let out = place.run("alice", &["recovery-key", "new"]);
-        assert!(text(&out.stderr).contains("The recovery key is in place"));
-        key = ok(out);
-    });
-    said(place.run("carol", &["members", "revoke", &bob, "--yes"]));
-    place.sync(held);
-    place.secret("key password", key.trim());
-
-    let shown = said(place.run("alice", &["fork", "show"]));
-    let own = "YOUR OWN ACCESS: you made a recovery key in this branch";
-    assert!(shown.contains(own), "{shown}");
-    let id = other_branch(&shown);
-    let chosen = said(place.run("alice", &["fork", "choose", &id, "--yes"]));
-    let changes = said(place.run("alice", &["fork", "changes"]));
-    for said in [&chosen, &changes] {
-        let left = "YOUR OWN ACCESS: you made a recovery key in a branch that was left";
-        assert!(said.contains(left), "{said}");
-        assert!(
-            said.contains("run `clatra recovery-key new` again"),
-            "{said}"
-        );
-    }
-    assert!(!changes.contains("Nothing is left"), "{changes}");
-    let json = ok(place.run("alice", &["fork", "changes", "--json"]));
-    assert!(
-        json.contains("\"own_access\":[\"recovery-key-new\"]"),
-        "{json}"
-    );
-    let out = place.run_in("storage", "alice", "key", &["ls", "--recovery"]);
-    assert_eq!(code(&out), 3, "{}", text(&out.stderr));
-    // Done again, it holds.
-    let key = ok(place.run("alice", &["recovery-key", "new"]));
-    place.secret("key password", key.trim());
-    ok(place.run_in("storage", "alice", "key", &["ls", "--recovery"]));
-}
-
-#[test]
-fn password_changed_in_a_branch_that_is_left_is_said_to_be_the_old_one() {
-    let place = Place::new();
-    let bob = fingerprint_link(&place.add("bob"));
-    place.add("carol");
-    ok(place.run("alice", &["ls"]));
-    ok(place.run("carol", &["ls"]));
-    place.secret("new password", "another one altogether");
-    let new = place.path("new password");
-    let held = place.unsynced(|| {
-        let change = ["password", "--new-password-file", new.to_str().unwrap()];
-        said(place.run("alice", &[&change[..], &["--argon-memory", "64"]].concat()));
-    });
-    said(place.run("carol", &["members", "revoke", &bob, "--yes"]));
-    place.sync(held);
-
-    let shown = said(place.run_in("storage", "alice", "new", &["fork", "show"]));
-    let own = "YOUR OWN ACCESS: your password was set or changed in this branch";
-    assert!(shown.contains(own), "{shown}");
-    let choose = ["fork", "choose", &other_branch(&shown), "--yes"];
-    let chosen = said(place.run_in("storage", "alice", "new", &choose));
-    assert!(
-        chosen.contains("the password from before is in effect"),
-        "{chosen}"
-    );
-    assert!(chosen.contains("run `clatra password` again"), "{chosen}");
-    assert_eq!(code(&place.run_in("storage", "alice", "new", &["ls"])), 3);
-    ok(place.run("alice", &["ls"]));
-    // Carol, who changed nothing of her own, is told nothing of the kind.
-    let carol = said(place.run("carol", &["fork", "show"]));
-    assert!(!carol.contains("YOUR OWN ACCESS"), "{carol}");
-}
-
 /// What a former member wrote and this device has not seen before the
 /// revocation is either vouched for or left alone. It stays refused then, and
 /// is no finding for ever.
@@ -636,10 +546,6 @@ fn unseen_entry_of_a_former_member_can_be_ignored() {
     let on = text(&out.stderr);
     assert!(on.contains("sign-again --confirm"), "{on}");
 
-    // What cannot be read holds up the tidying after a fork too.
-    let (_, why) = refused(place.run("alice", &["fork", "clean", "--yes"]));
-    assert!(why.contains("could not be looked into"), "{why}");
-
     let id = left.split("; id ").nth(1).unwrap().trim();
     said(place.run("alice", &["ignore", id, "--yes"]));
     let told = ok(place.run("alice", &["check"]));
@@ -652,7 +558,6 @@ fn unseen_entry_of_a_former_member_can_be_ignored() {
     said(place.run("alice", &["sign-again", "--confirm", "unseen.txt"]));
     assert_eq!(place.cat("alice", "unseen.txt"), b"written by bob");
     assert_eq!(ok(place.run("alice", &["check"])), "");
-    said(place.run("alice", &["fork", "clean", "--yes"]));
 }
 
 /// The memory of this device about the storage is damaged: nothing opens,
@@ -850,73 +755,6 @@ fn path_can_be_given_as_it_was_printed() {
     assert_eq!(ok(place.run("alice", &["cat", name])), "by bob");
 }
 
-/// Alice has a recovery key and removes it while Carol revokes Bob. In the
-/// branch where it was removed it opens nothing, though the other branch,
-/// which is left and still in the folder, has it.
-#[test]
-fn recovery_key_removed_in_the_branch_that_is_taken_stays_removed() {
-    let place = Place::new();
-    let bob = fingerprint_link(&place.add("bob"));
-    place.add("carol");
-    let key = ok(place.run("alice", &["recovery-key", "new"]));
-    place.secret("key password", key.trim());
-    ok(place.run("carol", &["ls"]));
-    let held = place.unsynced(|| {
-        said(place.run("alice", &["recovery-key", "remove", "--yes"]));
-    });
-    said(place.run("carol", &["members", "revoke", &bob, "--yes"]));
-    place.sync(held);
-
-    let shown = said(place.run("alice", &["fork", "show"]));
-    let own = shown
-        .lines()
-        .find(|l| l.starts_with("branch ") && l.contains("this device is on it"));
-    let own = own.unwrap().split("id ").nth(1).unwrap();
-    let own = own.split_whitespace().next().unwrap().to_owned();
-    said(place.run("alice", &["fork", "choose", &own, "--yes"]));
-    let with_key = |args: &[&str]| place.run_in("storage", "alice", "key", args);
-    assert_eq!(code(&with_key(&["ls", "--recovery"])), 3);
-    // Nor through the command that lets somebody in who has nothing else.
-    assert_eq!(
-        code(&with_key(&["fork", "choose", &own, "--yes", "--recovery"])),
-        3
-    );
-    ok(place.run("alice", &["ls"]));
-}
-
-/// The other way round: the branch where she removed it is left. The
-/// removal is void then, so the key opens the storage, and that is said
-/// with what to run again.
-#[test]
-fn recovery_key_removed_in_the_branch_that_is_left_is_said_to_be_back() {
-    let place = Place::new();
-    let bob = fingerprint_link(&place.add("bob"));
-    place.add("carol");
-    let key = ok(place.run("alice", &["recovery-key", "new"]));
-    place.secret("key password", key.trim());
-    ok(place.run("carol", &["ls"]));
-    let held = place.unsynced(|| {
-        said(place.run("alice", &["recovery-key", "remove", "--yes"]));
-    });
-    said(place.run("carol", &["members", "revoke", &bob, "--yes"]));
-    place.sync(held);
-
-    let shown = said(place.run("alice", &["fork", "show"]));
-    let chosen = said(place.run("alice", &["fork", "choose", &other_branch(&shown), "--yes"]));
-    assert!(
-        chosen.contains("you removed a recovery key in a branch that was left"),
-        "{chosen}"
-    );
-    assert!(
-        chosen.contains("run `clatra recovery-key remove` again"),
-        "{chosen}"
-    );
-    ok(place.run_in("storage", "alice", "key", &["ls", "--recovery"]));
-    said(place.run("alice", &["recovery-key", "remove", "--yes"]));
-    let out = place.run_in("storage", "alice", "key", &["ls", "--recovery"]);
-    assert_eq!(code(&out), 3);
-}
-
 /// A member can give one entry the very name another one is printed as.
 /// Then the printed path means neither.
 #[test]
@@ -931,151 +769,195 @@ fn path_as_printed_is_refused_when_two_entries_are_printed_so() {
     assert_eq!(ok(place.run("alice", &["cat", "x\u{202e}y"])), "one");
 }
 
-/// Bob finishes joining while Alice changes something: his password is only
-/// in his branch. Returns the id of Alice's branch as Bob sees it.
-fn joined_in_a_branch(place: &Place) -> (String, [u8; 20]) {
-    ok(place.run("alice", &["ls"]));
-    let bob = place.add("bob");
-    let config = place.path("storage").join("config");
-    let name = place
-        .versions("storage")
-        .into_iter()
-        .find(|n| n.starts_with("2-"))
-        .unwrap();
-    let held = fs::read(config.join(&name)).unwrap();
-    fs::remove_file(config.join(&name)).unwrap();
-    let out = place.run("alice", &["recovery-key", "new"]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    fs::write(config.join(&name), held).unwrap();
-    let shown = place.run("bob", &["fork", "show"]);
-    (text(&shown.stdout), bob)
-}
+/// Alice removes Carol while Bob changes his password, and neither device
+/// has what the other wrote. There is no way out of this one yet: both keep
+/// reading, and nothing is written.
+#[test]
+fn access_changed_on_two_devices_at_once_leaves_the_storage_readable() {
+    let place = Place::new();
+    let bob = fingerprint_link(&place.add("bob"));
+    let carol = fingerprint_link(&place.add("carol"));
+    place.put("alice", "plan", b"the plan");
+    ok(place.run("bob", &["ls"]));
+    let removal = place.unsynced(|| {
+        ok(place.run("alice", &["members", "revoke", &carol, "--yes"]));
+    });
+    place.secret("bob new password", "another one of bob");
+    let new = place.path("bob new password");
+    let new = new.to_str().unwrap();
+    ok(place.run("bob", &["password", "--new-password-file", new]));
+    place.secret("bob password", "another one of bob");
+    place.sync(removal);
 
-/// Half of the time Bob's branch wins by itself: try until it does not.
-fn bob_loses() -> (Place, String, String) {
-    loop {
-        let place = Place::new();
-        let (shown, bob) = joined_in_a_branch(&place);
-        if shown.contains("branch 2") {
-            return (place, other_branch(&shown), fingerprint_groups(&bob));
-        }
-    }
-}
-
-fn bob_takes_the_branch_and_stops(place: &Place) {
-    let ids = fs::read_dir(place.path("bob")).unwrap();
-    let ids = ids.map(|e| e.unwrap().file_name().into_string().unwrap());
-    let id: Vec<String> = ids.filter(|name| name.len() == 32).collect();
-    let id: [u8; 16] = data_encoding::HEXLOWER
-        .decode(id[0].as_bytes())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let key = Key::Password {
-        password: "the own one of bob",
-        keyfile: None,
-        max_memory_kib: 1 << 20,
-        max_attempts: USUAL_ATTEMPTS,
+    let stored = || {
+        let files = files_in(&place.path("storage"));
+        let read = files.into_iter().map(|f| (fs::read(&f).unwrap(), f));
+        read.collect::<Vec<_>>()
     };
-    let disk = RealDisk::new(place.path("storage"));
-    let mut bob = Storage::open(disk, RealDisk::new(place.path("bob")), &id, &key).unwrap();
-    let fork = bob.fork().cloned().unwrap();
-    let other = (0..fork.branches.len())
-        .find(|i| Some(*i) != fork.own)
-        .unwrap();
-    bob.choose_branch(other).unwrap();
-}
-
-const NEW: [&str; 3] = ["--no-recovery-key", "--argon-memory", "64"];
-
-/// The command with which Bob takes Alice's branch and sets a password.
-fn choose_with_new(place: &Place, id: &[&str]) -> Output {
-    place.secret("bobnew password", "a new one for bob");
-    let new = place.path("bobnew password");
-    let file = ["--new-password-file", new.to_str().unwrap()];
-    let args = [&["fork", "choose"], id, &["--yes"], &file[..], &NEW[..]].concat();
-    place.run("bob", &args)
-}
-
-/// Alice's device never showed a fork: her branch won by itself. Cleaning
-/// there must not delete the only password Bob has.
-#[test]
-fn clean_does_not_lock_out_who_has_not_set_a_new_password() {
-    let (place, id, bob) = bob_loses();
-    bob_takes_the_branch_and_stops(&place);
-    let (rc, told) = refused(place.run("alice", &["fork", "clean", "--yes"]));
-    assert_eq!(rc, 1, "{told}");
-    assert!(
-        told.contains(&bob) && told.contains("clatra fork choose"),
-        "{told}"
-    );
-    assert!(told.contains("--lock-out"), "{told}");
-    // He gets in, and then nothing holds the cleaning back.
-    said(choose_with_new(&place, &[&id]));
-    let cleaned = said(place.run("alice", &["fork", "clean", "--yes"]));
-    assert!(cleaned.contains("Deleted 1 version"), "{cleaned}");
-    ok(place.run_in("storage", "bob", "bobnew", &["ls"]));
-}
-
-/// Of somebody who will not return it is said so, by fingerprint.
-#[test]
-fn clean_locks_out_only_who_is_named() {
-    let (place, id, bob) = bob_loses();
-    bob_takes_the_branch_and_stops(&place);
-    // Somebody who is not in that state, or no member, is a mistake.
-    let alice = fingerprint_groups(&place.alice());
-    let stranger = fingerprint_groups(&[7; 20]);
-    for (who, why) in [(&alice, "is not locked out"), (&stranger, "is no member")] {
-        let clean = [
-            "fork",
-            "clean",
-            "--yes",
-            "--lock-out",
-            &bob,
-            "--lock-out",
-            who,
+    let tree = place.path("tree");
+    fs::create_dir_all(tree.join("inner")).unwrap();
+    fs::write(tree.join("one"), b"1").unwrap();
+    fs::write(tree.join("inner").join("two"), b"2").unwrap();
+    let tree = tree.to_str().unwrap();
+    let before = stored();
+    let told = Error::Unsettled.to_string();
+    let from = place.path("content");
+    let from = from.to_str().unwrap();
+    for (who, other) in [("alice", &bob), ("bob", &carol)] {
+        let out = place.run(who, &["cat", "plan"]);
+        assert!(text(&out.stderr).contains(&told), "{}", text(&out.stderr));
+        assert_eq!(ok(out), "the plan");
+        assert!(said(place.run(who, &["status"])).contains(&told));
+        let refusals: [&[&str]; 7] = [
+            &["put", "new", from],
+            &["rm", "plan"],
+            &["mv", "plan", "other"],
+            &["mkdir", "dir"],
+            &["members", "revoke", other, "--yes"],
+            &["password", "--new-password-file", new],
+            &["reencrypt"],
         ];
-        let (rc, told) = refused(place.run("alice", &clean));
-        assert_eq!(rc, 1, "{told}");
-        assert!(
-            told.contains(why) && told.contains("Nothing was deleted"),
-            "{told}"
-        );
+        for args in refusals {
+            let (code, why) = refused(place.run(who, args));
+            assert_eq!(code, 1, "{who} {args:?}: {why}");
+            assert!(why.contains(&told), "{who} {args:?}: {why}");
+        }
+        let (code, why) = refused(place.run(who, &["import", tree]));
+        assert_eq!(code, 1, "{who}: {why}");
+        assert!(!why.lines().any(|line| line.starts_with("! ")), "{why}");
+        assert_eq!(why.matches(&told).count(), 2, "{why}");
     }
-    let clean = ["fork", "clean", "--yes", "--lock-out", &bob];
-    let cleaned = said(place.run("alice", &clean));
-    assert!(
-        cleaned.contains("LOCKING OUT") && cleaned.contains("Deleted 1 version"),
-        "{cleaned}"
-    );
-    assert_eq!(code(&choose_with_new(&place, &[&id])), 3);
+    assert!(stored() == before);
 }
 
-/// Stopped between the choice and the new password: whatever is run next
-/// says how to go on, without saying that the password was right, and the
-/// command needs no branch any more.
-#[test]
-fn stopped_after_the_choice_every_command_says_how_to_go_on() {
-    let (place, ..) = bob_loses();
-    // Before, a wrong password is only that.
-    place.secret("wrong password", "not this one");
-    let (rc, told) = refused(place.run_in("storage", "bob", "wrong", &["ls"]));
-    assert_eq!(rc, 3);
-    assert!(!told.contains("fork choose"), "{told}");
-
-    bob_takes_the_branch_and_stops(&place);
-    for password in ["bob", "wrong"] {
-        let (rc, told) = refused(place.run_in("storage", "bob", password, &["ls"]));
-        assert_eq!(rc, 3);
-        assert!(told.contains("clatra fork choose"), "{told}");
-        assert!(
-            told.contains("If ") && told.contains("only the password"),
-            "{told}"
-        );
+/// What a device in front of two versions must not say: nothing it waits for
+/// will change them.
+fn assert_not_late(said: &str) {
+    for wrong in [
+        "not here yet",
+        "syncing is over",
+        "has not arrived",
+        "only be late",
+    ] {
+        assert!(!said.contains(wrong), "{wrong}: {said}");
     }
-    said(choose_with_new(&place, &[]));
-    ok(place.run_in("storage", "bob", "bobnew", &["ls"]));
-    let (rc, told) = refused(place.run("bob", &["ls"]));
-    assert_eq!(rc, 3);
-    assert!(!told.contains("fork choose"), "{told}");
+}
+
+/// Carol is removed and signs a version of her own from a copy of the folder
+/// she had before. A device that has the removal leaves it alone and names it;
+/// a new one cannot tell the two apart until that file is taken away.
+#[test]
+fn version_planted_by_a_removed_member_is_told_and_can_be_taken_away() {
+    let place = Place::new();
+    let carol = place.add("carol");
+    place.put("alice", "plan", b"the plan");
+    ok(place.run("carol", &["ls"]));
+    copy_dir(&place.path("storage"), &place.path("kept by carol"));
+    let known = place.versions("storage");
+    ok(place.run(
+        "alice",
+        &["members", "revoke", &fingerprint_link(&carol), "--yes"],
+    ));
+    let removal = place.versions("storage");
+    let removal: Vec<_> = removal.difference(&known).collect();
+    let [removal] = removal[..] else {
+        panic!("{removal:?}")
+    };
+    place.put("alice", "after", b"not for Carol");
+
+    place.secret("carol new password", "another one of carol");
+    let new = place.path("carol new password");
+    let change = ["password", "--new-password-file", new.to_str().unwrap()];
+    ok(place.run_in("kept by carol", "carol", "carol", &change));
+    let planted = place.versions("kept by carol");
+    let planted: Vec<_> = planted.difference(&known).collect();
+    let [planted] = planted[..] else {
+        panic!("{planted:?}")
+    };
+    let from = place.path("kept by carol").join("config").join(planted);
+    fs::copy(from, place.path("storage").join("config").join(planted)).unwrap();
+
+    // A new device of Alice.
+    let run = |args: &[&str]| place.run_in("storage", "alice new", "alice", args);
+    let stored = || {
+        let files = files_in(&place.path("storage"));
+        let read = files.into_iter().map(|f| (fs::read(&f).unwrap(), f));
+        read.collect::<Vec<_>>()
+    };
+    let before = stored();
+    let told = Error::Unsettled.to_string();
+    let status = run(&["status"]);
+    let warned = text(&status.stderr);
+    assert!(warned.contains("clatra status"), "{warned}");
+    assert!(warned.contains("somebody who was removed"), "{warned}");
+    let status = ok(status);
+    let line = |name: &str| {
+        let mut lines = status.lines();
+        let found = lines.find(|line| line.contains(&format!("config/{name}")));
+        found.unwrap_or_else(|| panic!("no line for {name}: {status}"))
+    };
+    let (alice, carol) = (
+        fingerprint_groups(&place.alice()),
+        fingerprint_groups(&carol),
+    );
+    let honest = line(removal);
+    assert!(honest.contains(&format!("signed by {alice}")), "{status}");
+    assert!(honest.contains(&format!("removes {carol}")), "{status}");
+    let hers = line(planted);
+    assert!(hers.contains(&format!("signed by {carol}")), "{status}");
+    assert!(hers.contains("adds nobody, removes nobody"), "{status}");
+
+    let cat = run(&["cat", "plan"]);
+    assert_eq!(ok(cat), "the plan");
+    let (code, why) = refused(run(&["cat", "after"]));
+    assert_eq!(code, 1, "{why}");
+    assert!(why.contains(&told), "{why}");
+    assert_not_late(&why);
+    let listed = run(&["ls"]);
+    assert_not_late(&text(&listed.stderr));
+    assert!(
+        text(&listed.stderr).contains("! "),
+        "{}",
+        text(&listed.stderr)
+    );
+    let checked = run(&["check"]);
+    let checked = format!("{}{}", text(&checked.stdout), text(&checked.stderr));
+    assert_not_late(&checked);
+    assert!(checked.contains("clatra status"), "{checked}");
+    let content = place.path("content");
+    let (_, why) = refused(run(&["put", "new", content.to_str().unwrap()]));
+    assert!(why.contains(&told), "{why}");
+    assert!(stored() == before);
+
+    // The device that has the removal is not stopped, and names the file.
+    let out = place.run("alice", &["check"]);
+    let noted = ok(out);
+    assert!(noted.contains(&format!("config/{planted}")), "{noted}");
+    assert!(!ok(place.run("alice", &["status"])).contains(&told));
+
+    fs::remove_file(place.path("storage").join("config").join(planted)).unwrap();
+    assert_eq!(ok(run(&["cat", "after"])), "not for Carol");
+    assert_eq!(ok(run(&["cat", "plan"])), "the plan");
+    assert!(!ok(run(&["status"])).contains(&told));
+    ok(run(&["put", "new", content.to_str().unwrap()]));
+    ok(run(&["check"]));
+}
+
+#[test]
+fn damaged_version_is_not_said_to_be_missing() {
+    let place = Place::new();
+    let bob = fingerprint_link(&place.add("bob"));
+    ok(place.run("bob", &["ls"]));
+    place.secret("bob new password", "another one of bob");
+    let new = place.path("bob new password");
+    let change = ["password", "--new-password-file", new.to_str().unwrap()];
+    let mut versions = place.unsynced(|| {
+        ok(place.run("bob", &change));
+    });
+    // The last bytes of the file are not a part of its name.
+    *versions[0].1.last_mut().unwrap() ^= 1;
+    place.sync(versions);
+    let (_, why) = refused(place.run("alice", &["members", "revoke", &bob, "--yes"]));
+    assert!(why.contains("damaged or forged"), "{why}");
+    assert_not_late(&why);
 }

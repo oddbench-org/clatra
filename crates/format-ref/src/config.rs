@@ -390,11 +390,6 @@ pub fn verify_successor(prev: &Config, next: &Config) -> Result<(), FormatError>
     }
 }
 
-/// Two different configurations made from the same predecessor.
-pub fn detect_fork(a: &Config, b: &Config) -> bool {
-    a.vault_id == b.vault_id && a.prev_hash == b.prev_hash && a.hash() != b.hash()
-}
-
 /// Last configuration this device accepted; stored outside the synced folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceState {
@@ -822,9 +817,6 @@ mod tests {
         let (owner, other, base) = shared();
         let (a, _) = rotate(&base, &owner, &[]).unwrap();
         let (b, _) = rotate(&base, &other, &[]).unwrap();
-        assert!(detect_fork(&a, &b));
-        assert!(!detect_fork(&a, &a));
-        assert!(!detect_fork(&base, &a));
         let state = accept(&DeviceState::of(&base), &a).unwrap();
         assert_eq!(accept(&state, &b), Err(FormatError::Fork));
     }

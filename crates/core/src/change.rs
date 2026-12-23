@@ -113,9 +113,8 @@ pub fn sign_again(
 
 /// The same directory or link at the same place, under a new key of the
 /// current epoch. For an entry of a past epoch, whose key a former member can
-/// know, or of a branch of the configuration that was left: open it with that
-/// configuration and pass what it gave. Files need new blocks: see
-/// [`crate::file::File::commit`].
+/// know: open it with that configuration and pass what it gave. Files need
+/// new blocks: see [`crate::file::File::commit`].
 pub fn reseal(
     target: &Target<'_>,
     entry: &EntryFile,

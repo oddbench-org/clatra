@@ -53,7 +53,7 @@ The password is asked every time, at the terminal, or read with `--password-file
 | Command | What it does |
 | --- | --- |
 | `create` | Makes a new storage with a password and, unless you decline, a recovery key |
-| `status [--full]` | Shows the id of the storage, its version, its members and a fork that waits. With `--full` it reads every directory and counts what is under old keys or left in a branch |
+| `status [--full]` | Shows the id of the storage, its version, its members, and whether access was changed on two devices at once, with the versions then. With `--full` it reads every directory and counts what is under old keys |
 | `ls`, `cat`, `put`, `mkdir`, `rm`, `mv` | Work on single files and directories |
 | `import`, `export` | Copy a directory tree in or out. After an interrupted `import`, run it again: it replaces what is there already |
 | `check` | Looks for what is damaged, missing or left behind |
@@ -70,7 +70,6 @@ The password is asked every time, at the terminal, or read with `--password-file
 | `sign-again [--confirm PATH…]` | Finishes a revocation: signs what a former member wrote again, after you have looked at it |
 | `join request`, `join show`, `join cancel`, `join finish` | Ask to be let into a storage of somebody else, and finish once a member has added you |
 | `members requests`, `members add`, `members reject`, `members fingerprint` | See who asks, let them in by their fingerprint, and show your own. `--qr` on `join request` and `members fingerprint` also shows the fingerprint as a QR code |
-| `fork show`, `fork changes`, `fork choose`, `fork merge`, `fork adopt`, `fork clean` | When two members changed the access at the same time: look at the branches, choose one, and take over what was done in the other |
 | `reencrypt [PATH]` | After a revocation: encrypts again what is still under keys the former member knows. It can be interrupted and repeated |
 | `licenses` | Shows the notices of third-party parts |
 
@@ -84,13 +83,9 @@ Inviting somebody goes through the folder itself, and takes two messages outside
 
 Somebody whose access was taken away, or who has lost both the password and the recovery key, asks the same way from their own device with `clatra join request --again`: they get new keys, and the device keeps what it knows about the storage. Revoke the old fingerprint if the keys were lost.
 
-If two members change who has access at the same moment, for example each removes somebody, the storage has two branches and nobody's program decides between them. `clatra status` says so.
+If who has access, or how one opens the storage, is changed on two devices before they have synced, for example two members each remove somebody, this version of the program cannot sort that out. Nothing in the storage can be changed then. A device still reads what was written under the version it has; what was written under the other one it cannot read, or shows as damaged, though other devices may still read it. `clatra status` lists the versions: the file of each, who signed it, and whom it adds or removes, each indented below the one it follows.
 
-1. `clatra fork show` lists the branches, who signed what in each, and an id for each that is the same on every device.
-2. Talk to the others outside the folder, then run `clatra fork choose ID` on every device, with the same id. Taking a branch that is not the one the device is on, or one that keeps somebody whom another branch removes, asks for confirmation; a script passes `--yes`.
-3. `clatra fork changes` shows what the other branch did: who was added or removed there, and the paths written there. `clatra fork merge` carries over the changes of access you name and starts a new key epoch.
-   If you set or changed your password, recovery key or keys in a branch that is left, `fork show`, `fork choose` and `fork changes` say so, and what to run again. Nothing of the left branch is carried over. If your only password was set there, as after a `join finish` at the wrong moment, `fork choose` has you set a new one before it takes the branch (`--new-password-file` and `--recovery-key` or `--no-recovery-key` for a script); the password and the recovery key of the left branch are void.
-4. `clatra fork adopt` takes over the files, and `clatra fork clean` deletes the left versions once nothing is left to take over and every device has chosen. It refuses while they hold the only password of a member who has not set a new one yet, and names that member; `--lock-out FINGERPRINT` is for somebody who will not return. If a `fork choose` was stopped before the new password was stored, running `clatra fork choose` again, with the old password and no branch, goes on from there.
+Somebody who was removed and still has access to the folder can bring this about too, by signing a new version after an old one. To get out of it, back up the folder first. Then take away the version that the removed person has signed beside their removal, with what is indented below it. Never take away the version that removes them, or one that it is indented below. A device that had accepted a version you took away does not open the storage any more.
 
 When one file is changed on two devices before they have synced, both versions carry the same number and only one is in the folder under the right name. Many sync clients put the other one beside it under a name of their own, its header and its content each for itself: `check` calls these `conflict-copy` and says what each of them is. Every device that saw the other one refuses that file, and only that file: `ls`, `check` and `export` go on and name it. `clatra alarm show PATH` says who signed what is there and what this device saw; `clatra alarm accept PATH --id ID` takes it, always with the password, and only the version whose id `alarm show` printed. Anything but that plain conflict is a possible rollback, for example a version older than the one this device saw, which can also be the lost update of a device that saved twice: at a terminal you confirm it by typing, a script adds `--rollback` to `--yes`. The same refusal is how an old version that somebody put back shows up, and `alarm show` tells these cases apart: read it before accepting. If you do not want that version, `clatra ignore ID` has this device leave it alone, and `check` calls it `ignored`. It is still not used, and nothing is deleted. That the version this device knows is not there is told by itself from then on (`header-missing`), and can be ignored in the same way. Any other version there is an alarm as before, and so is this one once the version this device knows, or a newer one, has been back in its place. Until then the name stays taken: to use it for something else, accept what is there and then remove it. `clatra ignore --undo ID` takes your decision back.
 
@@ -104,7 +99,7 @@ No program can tell for certain what is only left over from what a sync client i
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | Nothing to do. There can be notes: a file this device knew that is gone (`missing`), usually because another device has deleted it, though one that somebody keeps from you looks the same; what is left over or still arriving, a request that waits, what you have chosen to ignore |
+| 0 | Nothing to do. There can be notes: a file this device knew that is gone (`missing`), usually because another device has deleted it, though one that somebody keeps from you looks the same; what is left over or still arriving, a request that waits, what you have chosen to ignore, a version of the access signed by somebody who was removed since (`former-config`) |
 | 1 | Something to look at, such as a file without its content or a conflict copy, or not everything could be read. Also any other error |
 | 4 | Alarm: something contradicts what this device has seen |
 
@@ -116,7 +111,7 @@ An invited member who opens the storage on a second device is told the fingerpri
 
 `clatra help COMMAND` explains each of them. Some things to know:
 
-- `put`, `import` and `rm` replace or remove what you name without asking, as usual on a command line. These ask first: `mv` onto an existing file, `recovery-key remove`, `identity replace`, `members revoke`, and the choices about a fork, an alarm and the local state. When the password comes from a file nobody is asked at the terminal, and the command needs `--yes`.
+- `put`, `import` and `rm` replace or remove what you name without asking, as usual on a command line. These ask first: `mv` onto an existing file, `recovery-key remove`, `identity replace`, `members revoke`, and the choices about an alarm and the local state. When the password comes from a file nobody is asked at the terminal, and the command needs `--yes`.
 - Names that begin with `.clatra-part-` are kept for uploads in parts and refused for files and directories.
 
 - A changed password or recovery key does not close old versions: whoever has the old one and an old copy of the folder still reads that copy. `identity replace` and `members revoke` are for the case that somebody else may know a secret.

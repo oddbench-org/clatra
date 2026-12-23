@@ -807,9 +807,9 @@ fn nothing_is_missing_after_a_revocation() {
     }
 }
 
-/// What was written in the other branch is told as that.
+/// What was written on the other side is told as what it is, not as gone.
 #[test]
-fn nothing_is_missing_in_a_fork() {
+fn nothing_is_missing_after_two_changes_at_once() {
     let (world, bob, carol) = (World::new(), Person::new(), Person::new());
     let mut a = world.create();
     let root = a.root();
@@ -824,8 +824,6 @@ fn nothing_is_missing_in_a_fork() {
         configs.collect::<BTreeMap<_, _>>()
     };
     let base = configs();
-    // If both only added somebody, the hashes would decide which one wins.
-    // Nobody but a human decides about a removal.
     a.revoke(&[carol.id()]).unwrap();
     let mut of_a = configs();
     of_a.retain(|path, _| !base.contains_key(path));
@@ -840,8 +838,7 @@ fn nothing_is_missing_in_a_fork() {
     save(&mut a, &root, "by the owner", b"2");
     let _ = a.refresh();
     let _ = b.refresh();
-    let fork = b.fork().unwrap();
-    let other = (0..fork.branches.len()).find(|i| Some(*i) != fork.own);
+    assert!(a.is_split() && b.is_split());
     let check = |s: &mut Test<'_>| {
         let report = look(&world, s);
         let is_missing = |f: &&Finding| [Kind::Missing, Kind::HeaderMissing].contains(&f.kind);
@@ -851,8 +848,6 @@ fn nothing_is_missing_in_a_fork() {
         );
     };
     check(&mut a);
-    check(&mut b);
-    b.choose_branch(other.unwrap()).unwrap();
     check(&mut b);
 }
 

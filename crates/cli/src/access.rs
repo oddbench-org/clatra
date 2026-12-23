@@ -16,11 +16,11 @@ use data_encoding::HEXLOWER;
 use crate::{
     commands::{parent, print_recovery, show_recovery, why_text},
     failure::{Failure, NOT_FOUND},
-    fork,
     keys::{self, KeyStore},
     names::escape,
     place,
     qr::Qr,
+    reencrypt,
     secret::{Consent, NewSource},
     session::{Open, Opening, parse_id, parse_signer},
 };
@@ -281,7 +281,7 @@ pub fn revoke(
     storage.revoke(&ids)?;
     eprintln!("Revoked {}.", count(ids.len(), "member"));
     sign_known(storage)?;
-    fork::tell_past(storage)
+    reencrypt::tell_past(storage)
 }
 
 fn count(n: usize, what: &str) -> String {
@@ -700,5 +700,5 @@ pub fn replace(
          and revoke whom you do not know. What they could read before they may have kept."
     );
     sign_known(storage)?;
-    fork::tell_past(storage)
+    reencrypt::tell_past(storage)
 }

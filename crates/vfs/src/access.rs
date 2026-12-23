@@ -1,18 +1,22 @@
 //! Creating and opening a storage, and following its configuration.
 
-use std::{collections::BTreeMap, io::ErrorKind};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::ErrorKind,
+    iter,
+};
 
 use clatra_core::{
     config::{Config, DeviceState, Member, Trust, advance, create_vault},
     entry::open_entry,
     fingerprint::{FINGERPRINT_LEN, fingerprint_bytes},
     header::VerifyingKey,
-    history::{Fork, Update, choose_branch, find_update},
     slots::{
         Argon2Params, Identity, Slot, SlotPayload, keyfile_slot_identity, password_slot_identity,
         recovery_slot_identity, with_root,
     },
     types::{FormatError, Secret},
+    update::{End, find_update},
 };
 use clatra_storage::{Changes, Outcome, Store, disk::Disk, layout::ConfigName};
 
@@ -87,7 +91,27 @@ pub(crate) struct Former {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Behind {
     MissingHistory,
-    BadConfig { seq: u64 },
+    BadConfig {
+        seq: u64,
+    },
+    /// See [`Storage::is_split`].
+    Split,
+}
+
+/// One of the versions of the configuration where access was changed on two
+/// devices, see [`Storage::competing`].
+pub struct Competing {
+    /// Its file, as a path in the folder of the storage.
+    pub path: String,
+    /// How many of the others it follows.
+    pub depth: usize,
+    /// The fingerprint of the member who signed it.
+    pub signer: [u8; FINGERPRINT_LEN],
+    /// The fingerprints of the members it adds and removes.
+    pub added: Vec<[u8; FINGERPRINT_LEN]>,
+    pub removed: Vec<[u8; FINGERPRINT_LEN]>,
+    /// This device has accepted it.
+    pub is_in_use: bool,
 }
 
 /// A storage that this device does not know yet.
@@ -115,16 +139,12 @@ pub struct Storage<D, L> {
     pub(crate) config: Config,
     pub(crate) me: SlotPayload,
     pub(crate) name_key: Secret<64>,
-    pub(crate) fork: Option<Box<Fork>>,
     behind: Option<Behind>,
     /// Everybody who was a member before, some still are.
     pub(crate) former: BTreeMap<[u8; 32], Former>,
     /// Whether every version of the configuration back to the first is here.
     /// If not, the folder does not say who else was a member.
     pub(crate) is_history_whole: bool,
-    /// Versions of the branches this device has left that it can open, see
-    /// [`crate::Why::OtherBranch`].
-    pub(crate) branches: Vec<(Config, SlotPayload)>,
     pub(crate) notices: Vec<Notice>,
     /// What the checks have found out about names in another case, so that
     /// the next one does not look for them again.
@@ -190,73 +210,6 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         Storage::open_with(disk, local, id, key, false)
     }
 
-    /// For a member whom nothing but their keys opens the storage for, and
-    /// whose keys are held nowhere: opens it with the password of a branch
-    /// this device has left, for nothing but setting new ways in, see
-    /// [`AfterLeft`]. That is where [`Storage::choose_branch`] leaves
-    /// somebody who set their only password in the branch that was left, if
-    /// the run stops before a new one is stored: the versions of that branch
-    /// are still in the folder, and the password leads to the keys there.
-    ///
-    /// Only for a password, never for a recovery key, and only if this
-    /// member has no other way in. That is asked of the configuration in
-    /// effect once everything in the folder is followed, not of the one this
-    /// device remembers: a new password may have been set on another device.
-    /// `WrongKey` then, and `Unsettled` if what is newer cannot be followed,
-    /// behind a fork or a gap. Nothing is saved in either case.
-    pub fn open_after_left(
-        disk: D,
-        local: L,
-        id: &[u8; 16],
-        key: &Key,
-    ) -> Result<AfterLeft<D, L>, Error> {
-        if !matches!(key, Key::Password { .. }) {
-            return Err(Error::WrongKey);
-        }
-        let store = Store::new(disk);
-        let state = State::open(local.clone(), id)?;
-        let mut available = configs(&store)?;
-        available.retain(|config| config.vault_id == *id);
-        let is_current = |c: &Config| c.hash() == state.device().config_hash;
-        let config = available.iter().find(|c| is_current(c)).cloned();
-        let config = config.ok_or(Error::ConfigMissing)?;
-        // Every version up to the one in effect, each verified against the
-        // one before, as following them would do.
-        let newer = match find_update(state.device(), &config, &available) {
-            Ok(Update::UpToDate) => Vec::new(),
-            Ok(Update::Advance(versions)) => versions,
-            Ok(Update::Fork(_)) | Err(_) => return Err(Error::Unsettled),
-        };
-        let rejected = &state.device().rejected;
-        let left = crate::branches::left_versions(rejected, &available);
-        let identity = unlock(left, key)?;
-        let me = identity.id();
-        let only_keys = |config: &Config| {
-            let mine = config.members.iter().find(|m| m.id() == me);
-            mine.is_some_and(|mine| mine.slots.iter().all(is_recipient))
-        };
-        if !std::iter::once(&config).chain(&newer).all(only_keys) {
-            return Err(Error::WrongKey);
-        }
-        let payload = payload(&config, identity).map_err(|e| match e {
-            FormatError::NotAMember => Error::WrongKey,
-            _ => Error::ConfigDamaged,
-        })?;
-        config.open(&payload).map_err(|_| Error::ConfigDamaged)?;
-        let storage = Storage::start(store, local, state, config, payload, true)?;
-        // Something may have arrived in between.
-        if storage.fork.is_some() || storage.behind.is_some() {
-            return Err(Error::Unsettled);
-        }
-        if !storage.own_slots().iter().all(is_recipient) {
-            return Err(Error::WrongKey);
-        }
-        Ok(AfterLeft {
-            storage,
-            is_set: false,
-        })
-    }
-
     fn open_with(
         disk: D,
         local: L,
@@ -275,7 +228,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         let identity = match unlock([&config], key) {
             // The password may have been changed on another device.
             Err(error @ (Error::WrongKey | Error::TooMuchMemory { .. })) => {
-                let newer = successors(state.device(), &config, &available);
+                let newer = successors(&config, &available);
                 unlock(&newer, key).map_err(|e| match e {
                     Error::TooManySlots => e,
                     _ => error,
@@ -369,11 +322,9 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             name_key: config.name_key(&me.root)?,
             config,
             me,
-            fork: None,
             behind: None,
             former: BTreeMap::new(),
             is_history_whole: false,
-            branches: Vec::new(),
             notices: Vec::new(),
             searched: Default::default(),
             is_unfinished: true,
@@ -388,49 +339,6 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
     }
 }
 
-fn is_recipient(slot: &Slot) -> bool {
-    matches!(slot, Slot::Recipient { .. })
-}
-
-/// A storage opened by [`Storage::open_after_left`], with a password that is
-/// void in the branch this device follows. It is good for one thing: setting
-/// the ways in of its owner. Only after that it gives the storage itself.
-pub struct AfterLeft<D, L> {
-    storage: Storage<D, L>,
-    is_set: bool,
-}
-
-impl<D: Disk, L: Disk> AfterLeft<D, L> {
-    /// To describe the notices.
-    pub fn config(&self) -> &Config {
-        &self.storage.config
-    }
-
-    /// As [`Storage::take_notices`].
-    pub fn take_notices(&mut self) -> Vec<Notice> {
-        self.storage.take_notices()
-    }
-
-    /// As [`Storage::set_first_ways`]: `WrongKey` if the owner has got
-    /// another way in since this was opened.
-    pub fn set_ways(
-        &mut self,
-        slots: impl FnOnce(&SlotPayload) -> Result<Vec<Slot>, FormatError>,
-    ) -> Result<(), Error> {
-        self.storage.set_first_ways(slots)?;
-        self.is_set = true;
-        Ok(())
-    }
-
-    /// `WrongKey` unless the ways in were set.
-    pub fn into_storage(self) -> Result<Storage<D, L>, Error> {
-        match self.is_set {
-            true => Ok(self.storage),
-            false => Err(Error::WrongKey),
-        }
-    }
-}
-
 impl<D: Disk, L: Disk> Storage<D, L> {
     /// The notices since the last call.
     pub fn take_notices(&mut self) -> Vec<Notice> {
@@ -441,24 +349,88 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         &self.config
     }
 
-    /// The configuration was changed in two ways at once and somebody's access
-    /// depends on the choice. Until a human has decided, the storage is used
-    /// as it was before, or in the branch accepted earlier.
-    pub fn fork(&self) -> Option<&Fork> {
-        self.fork.as_deref()
-    }
-
     /// A newer configuration exists that cannot be used yet, see
     /// [`Notice::MissingHistory`] and [`Notice::BadConfig`].
     pub fn is_behind(&self) -> bool {
-        self.behind.is_some()
+        matches!(
+            self.behind,
+            Some(Behind::MissingHistory | Behind::BadConfig { .. })
+        )
+    }
+
+    /// The number of the newer version that cannot be used, if that is why
+    /// this device [is behind](Storage::is_behind).
+    pub(crate) fn bad_version(&self) -> Option<u64> {
+        match self.behind {
+            Some(Behind::BadConfig { seq }) => Some(seq),
+            _ => None,
+        }
+    }
+
+    /// Access was changed on two devices at the same time: two versions of
+    /// the configuration follow the same one. The storage is read as before,
+    /// and nothing that writes to it goes through, see [`Error::Unsettled`].
+    pub fn is_split(&self) -> bool {
+        self.behind == Some(Behind::Split)
+    }
+
+    /// While [`Storage::is_split`], the versions after the one where the two
+    /// part: each is followed by those made from it. Empty otherwise.
+    pub fn competing(&self) -> Result<Vec<Competing>, Error> {
+        let available = configs(self.changes.store())?;
+        let End::Split(after) = find_update(&self.config, &available).end else {
+            return Ok(Vec::new());
+        };
+        let all = available.iter().chain([&self.config]);
+        let by_hash: BTreeMap<_, _> = all.map(|c| (c.hash(), c)).collect();
+        let before = |c: &Config| c.prev_hash.and_then(|h| by_hash.get(&h).copied());
+        let in_use = iter::successors(Some(&self.config), |c| before(c));
+        let in_use: BTreeSet<_> = in_use.map(Config::hash).collect();
+        let listed: BTreeSet<_> = after.iter().map(Config::hash).collect();
+        // By the listed version they follow, the one in use last.
+        let mut next: BTreeMap<Option<[u8; 32]>, Vec<&Config>> = BTreeMap::new();
+        for version in &after {
+            let parent = version.prev_hash.filter(|h| listed.contains(h));
+            next.entry(parent).or_default().push(version);
+        }
+        for versions in next.values_mut() {
+            versions.sort_by_cached_key(|c| (in_use.contains(&c.hash()), c.hash()));
+        }
+
+        let print = |m: &Member| fingerprint_bytes(&m.kem_public, &m.verifying_key);
+        let only_in = |a: &Config, b: &Config| -> Vec<_> {
+            let is_new = |m: &&Member| b.members.iter().all(|o| o.id() != m.id());
+            a.members.iter().filter(is_new).map(print).collect()
+        };
+        let first = next.remove(&None).unwrap_or_default();
+        let mut todo: Vec<_> = first.into_iter().map(|c| (c, 0)).collect();
+        let mut found = Vec::new();
+        while let Some((version, depth)) = todo.pop() {
+            let hash = version.hash();
+            let follow = next.remove(&Some(hash)).unwrap_or_default();
+            todo.extend(follow.into_iter().map(|c| (c, depth + 1)));
+            let previous = before(version).ok_or(Error::ConfigMissing)?;
+            let signer = previous.members.iter().find(|m| m.id() == version.signer);
+            found.push(Competing {
+                path: ConfigName::new(version.seq, &hash).path(),
+                depth,
+                signer: print(signer.ok_or(FormatError::NotAMember)?),
+                added: only_in(version, previous),
+                removed: only_in(previous, version),
+                is_in_use: in_use.contains(&hash),
+            });
+        }
+        Ok(found)
     }
 
     fn recover(&mut self, finishing: bool) -> Result<(), Error> {
         // Earlier ones first: what is set aside now is in both lists.
         let kept = self.changes.kept()?;
         self.notices.extend(kept.into_iter().map(Notice::Kept));
-        if !finishing {
+        // Looked at before `refresh` has: nothing may be written first.
+        let available = configs(self.changes.store())?;
+        let end = find_update(&self.config, &available).end;
+        if !finishing || matches!(end, End::Split(_)) {
             self.is_unfinished = self.changes.is_unfinished()?;
         } else if let Err(e) = self.finish_changes() {
             // Reading is still possible.
@@ -480,8 +452,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
     }
 
-    /// Finishes interrupted changes, if there can be any.
+    /// Finishes interrupted changes, if there can be any. Every method that
+    /// writes to the storage comes here first, so this is also where they are
+    /// all refused while [`Storage::is_split`].
     pub(crate) fn finish_changes(&mut self) -> Result<(), Error> {
+        if self.is_split() {
+            return Err(Error::Unsettled);
+        }
         if self.is_unfinished {
             let outcomes = self.changes.recover()?;
             for (_, outcome) in &outcomes {
@@ -516,9 +493,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let behind = behind?;
         saved?;
         if behind != self.behind {
-            self.notices.extend(behind.map(|behind| match behind {
-                Behind::MissingHistory => Notice::MissingHistory,
-                Behind::BadConfig { seq } => Notice::BadConfig { seq },
+            self.notices.extend(behind.and_then(|behind| match behind {
+                Behind::MissingHistory => Some(Notice::MissingHistory),
+                Behind::BadConfig { seq } => Some(Notice::BadConfig { seq }),
+                // Said for as long as it lasts, not only once.
+                Behind::Split => None,
             }));
         }
         self.behind = behind;
@@ -530,46 +509,27 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             self.state.add_member(&id);
         }
         self.state.save()?;
-        self.branches = self.open_branches(&available);
         Ok(())
     }
 
     fn follow(&mut self, available: &[Config]) -> Result<Option<Behind>, Error> {
-        self.fork = None;
-        loop {
-            let update = find_update(self.state.device(), &self.config, available);
-            let versions = match update {
-                Err(FormatError::MissingHistory) => return Ok(Some(Behind::MissingHistory)),
-                update => match update? {
-                    Update::UpToDate => return Ok(None),
-                    Update::Advance(versions) => versions,
-                    Update::Fork(fork) => {
-                        let Some(chosen) = fork.automatic else {
-                            self.fork = Some(fork);
-                            return Ok(None);
-                        };
-                        let device = self.state.device();
-                        let (device, config) = choose_branch(device, &self.config, &fork, chosen)?;
-                        let seq = config.seq;
-                        if !self.move_to(config, device)? {
-                            return Ok(Some(Behind::BadConfig { seq }));
-                        }
-                        continue;
-                    }
-                },
-            };
-            for next in versions {
-                let device = advance(self.state.device(), &self.config, &next)?;
-                let seq = next.seq;
-                if !self.move_to(next, device)? {
-                    return Ok(Some(Behind::BadConfig { seq }));
-                }
+        let update = find_update(&self.config, available);
+        for next in update.versions {
+            let device = advance(self.state.device(), &self.config, &next)?;
+            let seq = next.seq;
+            if !self.move_to(next, device)? {
+                return Ok(Some(Behind::BadConfig { seq }));
             }
         }
+        Ok(match update.end {
+            End::UpToDate => None,
+            End::MissingHistory => Some(Behind::MissingHistory),
+            End::Split(_) => Some(Behind::Split),
+        })
     }
 
     /// Returns `false` if the configuration cannot be used.
-    pub(crate) fn move_to(&mut self, config: Config, device: DeviceState) -> Result<bool, Error> {
+    fn move_to(&mut self, config: Config, device: DeviceState) -> Result<bool, Error> {
         let identity = Identity::from_seed(&self.me.identity.seed());
         let opened = payload(&config, identity).and_then(|me| {
             config.open(&me)?;
@@ -676,11 +636,8 @@ fn catch_up<L: Disk>(
     if has_me(&config) {
         return Ok((config, notices));
     }
-    let Ok(Update::Advance(versions)) = find_update(state.device(), &config, available) else {
-        return Err(Error::WrongKey);
-    };
     let mut device = state.device().clone();
-    for next in versions {
+    for next in find_update(&config, available).versions {
         device = advance(&device, &config, &next)?;
         notices.extend(members_notice(&config, &next));
         config = next;
@@ -692,16 +649,14 @@ fn catch_up<L: Disk>(
     Err(Error::WrongKey)
 }
 
-/// Verified versions after `current`, in all branches.
-fn successors(device: &DeviceState, current: &Config, available: &[Config]) -> Vec<Config> {
-    match find_update(device, current, available) {
-        Ok(Update::Advance(versions)) => versions,
-        Ok(Update::Fork(fork)) => {
-            let branches = fork.branches.into_iter();
-            branches.flat_map(|branch| branch.configs).collect()
-        }
-        Ok(Update::UpToDate) | Err(_) => Vec::new(),
+/// Verified versions after `current`, also those of which none is taken.
+fn successors(current: &Config, available: &[Config]) -> Vec<Config> {
+    let update = find_update(current, available);
+    let mut versions = update.versions;
+    if let End::Split(competing) = update.end {
+        versions.extend(competing);
     }
+    versions
 }
 
 /// Everything that decides whether a key opens the identity in a slot. The root
@@ -1082,47 +1037,9 @@ mod tests {
         publish(&world.disk, &next);
         s.refresh().unwrap();
         drop(s);
-        let store = Store::new(&world.disk);
-        store
-            .remove_config(&ConfigName::new(1, &next.hash()))
-            .unwrap();
+        let name = ConfigName::new(1, &next.hash());
+        world.disk.remove_file(&name.path()).unwrap();
         assert!(matches!(world.try_open().err(), Some(Error::ConfigMissing)));
-    }
-
-    #[test]
-    fn fork_is_settled_alone_only_if_no_access_is_lost() {
-        let world = World::new();
-        let mut s = world.create();
-        let (bob, carol) = (Identity::generate(), Identity::generate());
-        let base = s.config.clone();
-        let with = |who| add_member(&base, &s.me, member(who, &s.me.root)).unwrap();
-        let (a, b) = (with(&bob), with(&carol));
-        publish(&world.disk, &a);
-        publish(&world.disk, &b);
-        s.refresh().unwrap();
-        assert!(s.fork().is_none());
-        let first = a.hash().min(b.hash());
-        assert_eq!(s.config.hash(), first);
-
-        // Two new epochs at once.
-        let current = s.config.clone();
-        for _ in 0..2 {
-            publish(&world.disk, &rotate(&current, &s.me, &[]).unwrap().0);
-        }
-        s.refresh().unwrap();
-        assert_eq!(s.fork().unwrap().branches.len(), 2);
-        assert_eq!(s.config.hash(), first);
-        drop(s);
-        let mut s = world.open();
-        assert!(s.fork().is_some());
-        // One of them goes away.
-        let store = Store::new(&world.disk);
-        let newest = store.configs().unwrap().items.pop().unwrap();
-        store.remove_config(&newest).unwrap();
-        s.refresh().unwrap();
-        assert!(s.fork().is_none() && s.config.epoch == 1);
-        let root = s.root();
-        assert!(s.list(&root).unwrap().items.is_empty());
     }
 
     #[test]

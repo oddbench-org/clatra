@@ -13,17 +13,7 @@ use clatra_core::{
 };
 use clatra_storage::{MAX_CONFIG_LEN, Place, disk::Disk, layout::ConfigName};
 
-use crate::{Dir, Error, Notice, Problem, Storage, Why, read::Found};
-
-/// What [`Storage::sign_known_again`] has done.
-#[derive(Debug, Default)]
-pub struct SignedAgain {
-    pub count: u64,
-    /// Entries of former members that this device has not seen before the
-    /// revocation, for [`Storage::sign_again`]. What is inside such a directory
-    /// is not listed.
-    pub left: Vec<(Dir, Problem)>,
-}
+use crate::{Dir, Error, Notice, Problem, Storage, read::Found};
 
 impl<D: Disk, L: Disk> Storage<D, L> {
     /// Gives somebody access to everything, also to the past. Before that
@@ -60,30 +50,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.publish(&replace_slots(&self.config, &self.me, slots)?)
     }
 
-    /// Sets the ways in of somebody who has none but their keys, as after
-    /// [`Storage::choose_branch`] left the branch their password was set in.
-    /// `WrongKey` if this person has another way in by now, read after the
-    /// storage was brought up to date: a password set on another device
-    /// meanwhile is the one to use, and is not replaced. Nothing is stored
-    /// then.
-    pub fn set_first_ways(
-        &mut self,
-        slots: impl FnOnce(&SlotPayload) -> Result<Vec<Slot>, FormatError>,
-    ) -> Result<(), Error> {
-        self.settle()?;
-        let is_recipient = |slot: &Slot| matches!(slot, Slot::Recipient { .. });
-        if !self.own_slots().iter().all(is_recipient) {
-            return Err(Error::WrongKey);
-        }
-        let slots = slots(&self.me)?;
-        self.publish(&replace_slots(&self.config, &self.me, slots)?)
-    }
-
     /// Takes access away. What these members could read before they may have
     /// kept; what is written from now on they cannot read, except for names.
     ///
-    /// Afterwards their entries do not open until they are signed again: call
-    /// [`Storage::sign_known_again`].
+    /// Afterwards their entries do not open until they are signed again, see
+    /// [`Storage::sign_again`].
     ///
     /// `MembersChanged` if the list of members is no longer the one of
     /// [`Storage::config`]: whoever is to be revoked may have added somebody
@@ -130,40 +101,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.revoke(&[old])
     }
 
-    /// Signs the entries of former members again that this device knew before
-    /// the revocation, in all directories. Let one person do this: entries
-    /// signed by two of them at the same time are a conflict.
-    ///
-    /// It can be repeated if it was interrupted.
-    pub fn sign_known_again(&mut self) -> Result<SignedAgain, Error> {
-        let mut result = SignedAgain::default();
-        let mut open = vec![self.root()];
-        while let Some(dir) = open.pop() {
-            let mut listing = self.list(&dir)?;
-            let known = |p: &Problem| matches!(p.why, Why::FormerMember { is_known: true });
-            let (signed, others): (Vec<_>, Vec<_>) = listing.problems.into_iter().partition(known);
-            for problem in &signed {
-                self.sign_again(&dir, problem)?;
-                result.count += 1;
-            }
-            if !signed.is_empty() {
-                listing = self.list(&dir)?;
-                listing.problems.clear();
-            }
-            let is_former = |p: &Problem| matches!(p.why, Why::FormerMember { .. });
-            let left = others.into_iter().filter(is_former);
-            result.left.extend(left.map(|p| (dir.clone(), p)));
-            for item in &listing.items {
-                match self.enter(&dir, item) {
-                    Ok(inner) => open.push(inner),
-                    Err(Error::NotADirectory) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        Ok(result)
-    }
-
     /// Signs an entry of a former member again, see [`Why::FormerMember`]. If
     /// it was not known, only after a human has looked at it: a former member
     /// can still make entries that look as if they were from before.
@@ -198,13 +135,19 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.remember(&entry, &meta)
     }
 
-    /// Makes sure that the configuration here is the latest one and that there
-    /// is nothing to decide about it.
+    /// Makes sure that the configuration here is the latest one and that it
+    /// can be built on.
     pub(crate) fn settle(&mut self) -> Result<(), Error> {
         self.finish_changes()?;
         self.refresh()?;
-        if self.fork().is_some() || self.is_behind() {
+        if self.is_split() {
             return Err(Error::Unsettled);
+        }
+        if let Some(seq) = self.bad_version() {
+            return Err(Error::BadConfig { seq });
+        }
+        if self.is_behind() {
+            return Err(Error::NewerConfig);
         }
         Ok(())
     }
@@ -271,7 +214,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        Key, Notice,
+        Key, Notice, Why,
         testing::{Person, Test, World, put_file},
     };
 
@@ -522,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn access_is_not_changed_while_a_fork_waits() {
+    fn access_is_not_changed_after_two_changes_at_once() {
         let (world, bob, carol) = (World::new(), Person::new(), Person::new());
         let mut a = world.create();
         let mut b = bob.join(&world, &mut a);
@@ -532,7 +475,7 @@ mod tests {
         let name = ConfigName::new(next.seq, &next.hash());
         b.changes.store().put_config(&name, &next.encode()).unwrap();
         assert!(matches!(b.refresh(), Ok(())));
-        assert!(b.fork().is_some());
+        assert!(b.is_split());
         let stored = || a.changes.store().configs().unwrap().items.len();
         let before = stored();
         assert!(matches!(carol.add(&mut b), Err(Error::Unsettled)));
@@ -552,7 +495,7 @@ mod tests {
             .unwrap();
         let (next, _) = rotate(&a.config, &a.me, &[bob.id()]).unwrap();
         assert!(matches!(a.publish(&next), Err(Error::Unsettled)));
-        assert!(a.fork().is_some());
+        assert!(a.is_split());
     }
 
     #[test]
@@ -810,12 +753,12 @@ mod tests {
             .unwrap();
         let (next, _) = rotate(&a.config, &a.me, &[bob.id()]).unwrap();
         assert!(matches!(a.publish(&next), Err(Error::Unsettled)));
-        assert!(a.fork().is_some());
+        assert!(a.is_split());
         // He sees his revocation in the folder and makes this.
         put_file(&b, &root, "forged", b"!", 0);
         assert_eq!(a.list(&root).unwrap().items.len(), 1);
         // His version is taken away again.
-        a.changes.store().remove_config(&name).unwrap();
+        world.disk.remove_file(&name.path()).unwrap();
         a.refresh().unwrap();
         assert_eq!((a.config().epoch, a.config().members.len()), (1, 1));
         assert_eq!(is_known(&mut a, &root), [false]);

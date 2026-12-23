@@ -514,7 +514,6 @@ mod tests {
             epoch: 0,
             seq,
             config_hash: [seq as u8; 32],
-            rejected: Default::default(),
         }
     }
 

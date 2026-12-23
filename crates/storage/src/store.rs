@@ -92,10 +92,6 @@ impl<D: Disk> Store<D> {
         self.replace(CONFIGS, &name.path(), bytes)
     }
 
-    pub fn remove_config(&self, name: &ConfigName) -> io::Result<()> {
-        self.remove(&name.path())
-    }
-
     // Requests to be invited.
 
     /// The stems of the names of requests, see [`layout::request_path`].
@@ -603,15 +599,12 @@ mod tests {
 
     #[test]
     fn removed_things_do_not_come_back() {
-        let config = ConfigName::new(3, &[3; 32]);
         let prepare = |s: &Store<TestDisk>| {
-            s.put_config(&config, b"config").unwrap();
             s.create_directory(&DIR).unwrap();
             s.put_entry(&DIR, &name(), b"header").unwrap();
             s.create_blocks(&FILE).unwrap();
         };
         let act = |s: &Store<TestDisk>| {
-            s.remove_config(&config)?;
             s.remove_entry(&DIR, &name())?;
             s.remove_directory(&DIR)?;
             s.remove_blocks(&FILE)
@@ -621,7 +614,6 @@ mod tests {
                 act(s).unwrap();
                 s.disk.restart(1);
             }
-            assert_eq!(s.configs().unwrap().items, []);
             assert_eq!(s.directories().unwrap().items, [[0; 16]; 0]);
             assert_eq!(s.block_files().unwrap().items, [[0; 16]; 0]);
         });

@@ -1,5 +1,5 @@
-//! Two devices change the access at the same time, and what is left to do
-//! after a choice or a revocation, as a human or a script runs it.
+//! What is left to do after a member was revoked: encrypting again what is
+//! under keys they know, as a human or a script runs it.
 
 use std::{
     collections::BTreeSet,
@@ -10,7 +10,7 @@ use std::{
 };
 
 use clatra_core::{
-    fingerprint::{fingerprint_bytes, fingerprint_groups, fingerprint_link},
+    fingerprint::{fingerprint_bytes, fingerprint_link},
     slots::{Argon2Params, Identity, seal_password_slot},
 };
 use clatra_storage::disk::RealDisk;
@@ -28,7 +28,8 @@ impl Place {
     fn new() -> Place {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let n = COUNT.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("clatra-forks-{}-{n}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("clatra-reencrypt-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let place = Place { root };
@@ -63,7 +64,7 @@ impl Place {
         let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
         // A subcommand of two words comes before the flags.
         let words = match args[0] {
-            "members" | "fork" => 2,
+            "members" => 2,
             _ => 1,
         };
         let (name, rest) = args.split_at(words);
@@ -147,29 +148,6 @@ impl Place {
             .collect()
     }
 
-    /// Runs `change` as if what it does to the configuration did not reach
-    /// the others yet: its new versions are taken out of the folder and
-    /// returned.
-    fn unsynced(&self, change: impl FnOnce()) -> Vec<(String, Vec<u8>)> {
-        let before = self.versions("storage");
-        change();
-        let new = self.versions("storage");
-        let new = new.difference(&before);
-        let config = self.path("storage").join("config");
-        let taken = new.map(|name| {
-            let bytes = fs::read(config.join(name)).unwrap();
-            fs::remove_file(config.join(name)).unwrap();
-            (name.clone(), bytes)
-        });
-        taken.collect()
-    }
-
-    fn sync(&self, versions: Vec<(String, Vec<u8>)>) {
-        for (name, bytes) in versions {
-            fs::write(self.path("storage").join("config").join(name), bytes).unwrap();
-        }
-    }
-
     /// A copy of the folder as somebody has it who never received the
     /// versions of the configuration after `known`.
     fn stale_copy(&self, to: &str, known: &BTreeSet<String>) {
@@ -231,167 +209,6 @@ fn ok(out: Output) -> String {
 fn refused(out: Output) -> (i32, String) {
     assert!(!out.status.success(), "{}", text(&out.stdout));
     (out.status.code().unwrap(), text(&out.stderr))
-}
-
-/// The id of the branch `fork show` marks with these words.
-fn branch_with(shown: &str, mark: &str) -> String {
-    let line = shown
-        .lines()
-        .find(|l| l.starts_with("branch ") && l.contains(mark));
-    let line = line.unwrap_or_else(|| panic!("no branch with '{mark}' in:\n{shown}"));
-    let id = line.split("id ").nth(1).unwrap();
-    id.split_whitespace().next().unwrap().to_owned()
-}
-
-#[test]
-fn fork_is_shown_chosen_merged_taken_over_and_cleaned() {
-    let place = Place::new();
-    let bob = place.add("bob");
-    let carol = fingerprint_link(&place.add("carol"));
-    let dave = place.add("dave");
-    place.put("alice", "shared", b"from before");
-    ok(place.run("bob", &["ls"]));
-
-    // At the same moment Alice removes Carol and Bob removes Dave, and Bob
-    // goes on writing.
-    let by_alice = place.unsynced(|| {
-        ok(place.run("alice", &["members", "revoke", &carol, "--yes"]));
-    });
-    assert_eq!(by_alice.len(), 1);
-    let dave_link = fingerprint_link(&dave);
-    ok(place.run("bob", &["members", "revoke", &dave_link, "--yes"]));
-    place.put("bob", "by bob", b"written in the other branch");
-    ok(place.run("bob", &["mkdir", "dir"]));
-    place.put("bob", "dir/inner", b"deeper");
-    place.sync(by_alice);
-
-    // Both see it, each from their own side.
-    let out = place.run("alice", &["ls"]);
-    assert!(
-        text(&out.stderr).contains("clatra fork show"),
-        "{}",
-        text(&out.stderr)
-    );
-    assert!(ok(place.run("alice", &["status"])).contains("2 branches wait for a choice"));
-    let shown = ok(place.run("alice", &["fork", "show"]));
-    assert_eq!(shown.matches("\nbranch ").count(), 2, "{shown}");
-    let hers = branch_with(&shown, "this device is on it; you signed in it");
-    let alice = fingerprint_groups(&place.alice());
-    assert!(
-        shown.contains(&format!("signed by {alice}: removes")),
-        "{shown}"
-    );
-    assert!(
-        shown.contains(&format!("signed by {}", fingerprint_groups(&bob))),
-        "{shown}"
-    );
-    let json = ok(place.run("alice", &["fork", "show", "--json"]));
-    assert!(json.contains(&format!(
-        "\"id\":\"{hers}\",\"device_is_on_it\":true,\"signed_by_you\":true"
-    )));
-    assert!(
-        json.contains("\"device_is_on_it\":false,\"signed_by_you\":false"),
-        "{json}"
-    );
-    assert!(
-        !json.contains("\"signer_removed_elsewhere\":true"),
-        "{json}"
-    );
-    let shown = ok(place.run("bob", &["fork", "show"]));
-    let his = branch_with(&shown, "this device is on it; you signed in it");
-    assert_ne!(his, hers);
-    // What one branch does, by the id that is the same for both.
-    let other = ok(place.run("alice", &["fork", "changes", &his]));
-    let removes_dave = format!("removes {}", fingerprint_groups(&dave));
-    assert!(
-        other.contains(&removes_dave) && !other.contains(&alice),
-        "{other}"
-    );
-    let (code, _) = refused(place.run("alice", &["fork", "choose", "nonsense"]));
-    assert_eq!(code, 5);
-    let (_, why) = refused(place.run("alice", &["fork", "clean", "--yes"]));
-    assert!(why.contains("fork choose"), "{why}");
-
-    // Alice stays where she is. That keeps Dave, whom Bob has removed, so
-    // it is asked even so. Bob follows.
-    let (_, why) = refused(place.run("alice", &["fork", "choose", &hers]));
-    assert!(
-        why.contains("REMOVED IN ANOTHER BRANCH") && why.contains("--yes"),
-        "{why}"
-    );
-    let chosen = said(place.run("alice", &["fork", "choose", &hers, "--yes"]));
-    assert!(chosen.contains("leaves the other one"), "{chosen}");
-    let moved = said(place.run("bob", &["fork", "choose", &hers, "--yes"]));
-    assert!(
-        moved.contains("This device is on another branch"),
-        "{moved}"
-    );
-    assert!(!text(&place.run("alice", &["ls"]).stderr).contains("fork show"));
-    let (code, _) = refused(place.run("alice", &["fork", "choose", &hers]));
-    assert_eq!(code, 5);
-
-    // What Bob did is not lost, and not in force either.
-    let left = ok(place.run("alice", &["fork", "changes"]));
-    let removed = format!(
-        "removed  {}  by {}",
-        fingerprint_groups(&dave),
-        fingerprint_groups(&bob)
-    );
-    assert!(left.contains(&removed), "{left}");
-    assert!(
-        left.contains("\n  by bob\n") && left.contains("\n  dir\n"),
-        "{left}"
-    );
-    assert!(
-        ok(place.run("alice", &["status", "--full"]))
-            .contains("2 written in a branch that was left")
-    );
-    let (_, why) = refused(place.run("alice", &["cat", "by bob"]));
-    assert!(why.contains("branch"), "{why}");
-    let (_, why) = refused(place.run("alice", &["fork", "clean", "--yes"]));
-    assert!(
-        why.contains("2 entries written there not taken over"),
-        "{why}"
-    );
-    // Dave was put out before it was written.
-    let (_, why) = refused(place.run("alice", &["fork", "adopt"]));
-    assert!(why.contains("fork merge --remove"), "{why}");
-    let (code, _) = refused(place.run("alice", &["fork", "merge", "--remove", &carol, "--yes"]));
-    assert_eq!(code, 5);
-    let merged = said(place.run("alice", &["fork", "merge", "--remove", &dave_link, "--yes"]));
-    assert!(merged.contains("key epoch 2"), "{merged}");
-    assert_eq!(
-        ok(place.run("alice", &["members", "list"]))
-            .matches("link")
-            .count(),
-        2
-    );
-
-    let (code, _) = refused(place.run("alice", &["fork", "adopt", "nowhere"]));
-    assert_eq!(code, 5);
-    let taken = said(place.run("alice", &["fork", "adopt", "dir"]));
-    assert!(taken.contains("Took over 2 entries"), "{taken}");
-    let taken = said(place.run("alice", &["fork", "adopt"]));
-    assert!(taken.contains("Took over 1 entry"), "{taken}");
-    assert_eq!(place.cat("alice", "by bob"), b"written in the other branch");
-    assert_eq!(place.cat("bob", "dir/inner"), b"deeper");
-    assert!(ok(place.run("alice", &["fork", "changes"])).contains("Nothing is left"));
-
-    let cleaned = said(place.run("alice", &["fork", "clean", "--yes"]));
-    assert!(cleaned.contains("Deleted 1 version"), "{cleaned}");
-    let cleaned = said(place.run("alice", &["fork", "clean", "--yes"]));
-    assert!(cleaned.contains("nothing to delete"), "{cleaned}");
-    assert_eq!(place.cat("bob", "shared"), b"from before");
-
-    // What was there before the fork is still under the first keys.
-    let status = ok(place.run("alice", &["status", "--full"]));
-    assert!(
-        status.contains("1 entry is") && status.contains("clatra reencrypt"),
-        "{status}"
-    );
-    said(place.run("alice", &["reencrypt"]));
-    assert!(!ok(place.run("alice", &["status", "--full"])).contains("reencrypt"));
-    assert_eq!(place.cat("bob", "shared"), b"from before");
 }
 
 #[test]
@@ -487,95 +304,6 @@ fn encrypting_again_goes_on_after_an_interruption() {
             format!("content of {name}").as_bytes()
         );
     }
-}
-
-#[test]
-fn staying_on_a_branch_that_drops_a_removal_is_asked() {
-    let place = Place::new();
-    place.add("bob");
-    let carol = fingerprint_link(&place.add("carol"));
-    let dave = fingerprint_link(&place.add("dave"));
-    ok(place.run("bob", &["ls"]));
-    // Alice removes Carol; Bob, who has not got that yet, removes Dave.
-    let by_alice = place.unsynced(|| {
-        ok(place.run("alice", &["members", "revoke", &carol, "--yes"]));
-    });
-    ok(place.run("bob", &["members", "revoke", &dave, "--yes"]));
-    place.sync(by_alice);
-    let shown = ok(place.run("bob", &["fork", "show"]));
-    let own = branch_with(&shown, "this device is on it; you signed in it");
-    // His own branch, but it keeps Carol, whom Alice has removed: not
-    // without being asked.
-    let (_, why) = refused(place.run("bob", &["fork", "choose", &own]));
-    assert!(why.contains("nothing was chosen"), "{why}");
-    assert!(ok(place.run("bob", &["status"])).contains("2 branches wait"));
-    let chosen = said(place.run("bob", &["fork", "choose", &own, "--yes"]));
-    assert!(
-        chosen.contains("removes") && chosen.contains("REMOVED IN ANOTHER BRANCH"),
-        "{chosen}"
-    );
-}
-
-const OWN: &str = "this device is on it; you signed in it";
-
-#[test]
-fn a_later_fork_does_not_open_the_way_past_the_removed_member() {
-    let place = Place::new();
-    place.add("bob");
-    let carol = fingerprint_link(&place.add("carol"));
-    let dave = fingerprint_link(&place.add("dave"));
-    let erin = fingerprint_link(&place.add("erin"));
-    ok(place.run("bob", &["ls"]));
-    let by_alice = place.unsynced(|| {
-        ok(place.run("alice", &["members", "revoke", &dave, "--yes"]));
-    });
-    ok(place.run("bob", &["members", "revoke", &carol, "--yes"]));
-    place.put("bob", "not for carol", b"written after she was removed");
-    place.sync(by_alice);
-    let hers = branch_with(&ok(place.run("alice", &["fork", "show"])), OWN);
-    said(place.run("alice", &["fork", "choose", &hers, "--yes"]));
-    said(place.run("bob", &["fork", "choose", &hers, "--yes"]));
-    let (_, why) = refused(place.run("alice", &["fork", "adopt"]));
-    assert!(why.contains("--although-removed"), "{why}");
-
-    // A second fork, about something else.
-    let by_alice = place.unsynced(|| {
-        ok(place.run("alice", &["members", "revoke", &erin, "--yes"]));
-    });
-    ok(place.run("bob", &["members", "revoke", &erin, "--yes"]));
-    place.sync(by_alice);
-    let shown = ok(place.run("alice", &["fork", "show"]));
-    let hers = branch_with(&shown, OWN);
-    said(place.run("alice", &["fork", "choose", &hers, "--yes"]));
-
-    // What the first fork left open is still open.
-    let left = ok(place.run("alice", &["fork", "changes"]));
-    assert!(
-        left.contains("removed  ") && left.contains("not for carol"),
-        "{left}"
-    );
-    let (_, why) = refused(place.run("alice", &["fork", "adopt"]));
-    assert!(why.contains("--although-removed"), "{why}");
-    // Carol does not read it meanwhile, but only because her device has
-    // not chosen in the fork and stays on the version before it: that
-    // says nothing about her keys.
-    let (_, why) = refused(place.run("carol", &["cat", "not for carol"]));
-    assert!(
-        why.contains("a newer configuration is not here yet"),
-        "{why}"
-    );
-    said(place.run("alice", &["fork", "merge", "--remove", &carol, "--yes"]));
-    said(place.run("alice", &["fork", "adopt"]));
-    assert_eq!(
-        place.cat("alice", "not for carol"),
-        b"written after she was removed"
-    );
-    assert_eq!(
-        ok(place.run("alice", &["members", "list"]))
-            .matches("link")
-            .count(),
-        2
-    );
 }
 
 #[test]
