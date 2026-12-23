@@ -37,8 +37,9 @@ fn check(bytes: &[u8]) {
     if let Ok(v) = EntryFile::decode(bytes) {
         assert_eq!(v.encode(), bytes);
     }
+    // It leaves out what is no longer needed, so the bytes can differ.
     if let Ok(v) = EntryMemory::decode(bytes) {
-        assert_eq!(v.encode(), bytes);
+        assert_eq!(EntryMemory::decode(&v.encode()), Ok(v));
     }
     if let Ok(v) = DeviceState::decode(bytes) {
         assert_eq!(v.encode(), bytes);

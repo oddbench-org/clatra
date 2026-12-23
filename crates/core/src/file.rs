@@ -937,6 +937,20 @@ mod tests {
         assert_eq!(disk.read_all(&disk.open()), b"data");
     }
 
+    /// The blocks may have reached others with the first key.
+    #[test]
+    fn new_file_that_was_not_stored_gets_another_key_after_a_removal() {
+        let mut disk = Disk::new(false);
+        let mut file = disk.create();
+        file.write(0, b"data", disk.fetch()).unwrap();
+        disk.commit_or_lose(&mut file, true);
+        let old = *file.key.expose();
+        disk.follow(rotate(&disk.cfg, &disk.me, &[]).unwrap());
+        disk.commit(&mut file);
+        assert_ne!(file.key.expose(), &old);
+        assert_eq!(disk.read_all(&disk.open()), b"data");
+    }
+
     #[test]
     fn unexpected_write_mode_stops_before_the_first_block() {
         let (mut disk, mut file) = disk_with(&vec![1; BLOCK_SIZE], false);
