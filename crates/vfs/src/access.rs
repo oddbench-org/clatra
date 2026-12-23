@@ -597,26 +597,31 @@ pub(crate) fn signer_fingerprint(config: &Config) -> Result<[u8; FINGERPRINT_LEN
 }
 
 /// All configurations whose content fits their names; others are not ours.
+/// If there are none, says whether one is of another version of the program.
 pub(crate) fn configs<D: Disk>(store: &Store<D>) -> Result<Vec<Config>, Error> {
     let found = store.configs().map_err(|e| match e.kind() {
         ErrorKind::NotFound => Error::NoStorage,
         _ => Error::Io(e),
     })?;
-    let mut configs = Vec::new();
+    let (mut configs, mut other) = (Vec::new(), None);
     for name in found.items {
         let bytes = match store.read_config(&name) {
             // Deleted meanwhile, or a planted giant.
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::FileTooLarge) => continue,
             bytes => bytes?,
         };
-        if let Ok(config) = Config::decode(&bytes)
-            && ConfigName::new(config.seq, &config.hash()) == name
-        {
-            configs.push(config);
+        match Config::decode(&bytes) {
+            Ok(config) if ConfigName::new(config.seq, &config.hash()) == name => {
+                configs.push(config);
+            }
+            Err(e @ (FormatError::UnknownSuite(_) | FormatError::UnknownVersion(_))) => {
+                other = Some(e);
+            }
+            _ => {}
         }
     }
     if configs.is_empty() {
-        return Err(Error::NoStorage);
+        return Err(other.map_or(Error::NoStorage, Error::OtherVersion));
     }
     Ok(configs)
 }
@@ -898,6 +903,41 @@ mod tests {
         )
         .map(drop);
         assert!(matches!(unknown, Err(Error::State(state::Error::Missing))));
+    }
+
+    /// Suite 1 is what storages got by default before.
+    #[test]
+    fn a_storage_of_another_version_is_said_to_be_one() {
+        let world = World::new();
+        drop(world.create());
+        let store = Store::new(&world.disk);
+        let name = store.configs().unwrap().items.remove(0);
+        let good = store.read_config(&name).unwrap();
+        let key = world.identity();
+        let offers = || Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key), None);
+        // The version is after the start of the array, the suite after the
+        // id that follows it.
+        assert_eq!((good[1], good[19]), (1, 2));
+        let changed = |at: usize, value| {
+            let mut bytes = good.clone();
+            bytes[at] = value;
+            bytes
+        };
+        for (bytes, what) in [
+            (changed(19, 1), "unknown algorithm suite 1"),
+            (changed(1, 2), "unknown format version 2"),
+        ] {
+            store.put_config(&name, &bytes).unwrap();
+            let said = format!("this storage was made by another version of Clatra ({what})");
+            assert_eq!(world.try_open().err().unwrap().to_string(), said);
+            assert_eq!(offers().err().unwrap().to_string(), said);
+        }
+        // One that can be read wins over one beside it.
+        store.put_config(&name, &good).unwrap();
+        let beside = ConfigName::new(1, &[7; 32]);
+        store.put_config(&beside, &changed(19, 1)).unwrap();
+        world.open();
+        assert_eq!(offers().unwrap().len(), 1);
     }
 
     #[test]

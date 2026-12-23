@@ -126,7 +126,7 @@ An invited member who opens the storage on a second device is told the fingerpri
 
 Clatra needs Rust 1.100 or newer.
 
-There is no release yet, and none can be built: the storage format is not ready, so `cargo build --release` and `cargo install` stop with `not for release`. To try Clatra out, make a debug build:
+There is no release yet, and none can be built: the storage format is not ready, so `cargo build --release` and `cargo install` stop with `not for release`. Storages made by earlier builds cannot be opened. To try Clatra out, make a debug build:
 
 ```sh
 cargo build --workspace

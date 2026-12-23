@@ -7,9 +7,7 @@
 // key of the first root. Until the format is changed nothing is released. The
 // feature is for measuring release code, and nothing else turns it on.
 #[cfg(all(not(debug_assertions), not(feature = "unfinished-format")))]
-compile_error!(
-    "not for release: names use the key of the first root, see \"Names\" in format-v1.md"
-);
+compile_error!("not for release: names use the key of the first root");
 
 mod aead;
 pub mod blocks;
@@ -29,5 +27,5 @@ pub mod slots;
 mod tree;
 pub mod types;
 
-pub use aead::{open, seal};
+pub use aead::open;
 pub use types::{FormatError, Secret};

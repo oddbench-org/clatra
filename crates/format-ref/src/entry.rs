@@ -386,7 +386,7 @@ mod tests {
         // Another member may have written a target this code would refuse.
         let plain = [&0i64.to_be_bytes()[..], b"a\0b"].concat();
         let aad = meta_aad(&[1; 16], EntryKind::Symlink);
-        let sealed = aead::seal(&key(), &aad, &plain);
+        let sealed = aead::seal_with(&key(), &aad, &plain, &mut fill_random);
         assert_eq!(
             open_meta(&key(), &[1; 16], EntryKind::Symlink, &sealed),
             Err(FormatError::InvalidName)

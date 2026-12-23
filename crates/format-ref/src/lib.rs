@@ -17,5 +17,4 @@ pub mod slots;
 pub mod types;
 pub mod vectors;
 
-pub use aead::{open, seal};
 pub use types::{FormatError, Secret};

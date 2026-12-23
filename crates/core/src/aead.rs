@@ -10,12 +10,12 @@ use crate::types::{FormatError, Secret, fill_random};
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 
-pub(crate) const fn sealed_len(plain_len: usize) -> usize {
+pub(crate) fn sealed_len(plain_len: usize) -> usize {
     NONCE_LEN + plain_len + TAG_LEN
 }
 
 /// Returns `nonce || ciphertext || tag` under a fresh random nonce.
-pub fn seal(key: &Secret<32>, aad: &[u8], msg: &[u8]) -> Vec<u8> {
+pub(crate) fn seal(key: &Secret<32>, aad: &[u8], msg: &[u8]) -> Vec<u8> {
     let mut nonce = [0; NONCE_LEN];
     fill_random(&mut nonce);
     let sealed = XChaCha20Poly1305::new(key.expose().into())

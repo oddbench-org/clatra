@@ -5,20 +5,16 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
 };
 
-use crate::types::{Entropy, FormatError, Secret, fill_random};
+use crate::types::{Entropy, FormatError, Secret};
 
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 
-pub(crate) const fn sealed_len(plain_len: usize) -> usize {
+pub(crate) fn sealed_len(plain_len: usize) -> usize {
     NONCE_LEN + plain_len + TAG_LEN
 }
 
-/// Returns `nonce || ciphertext || tag` under a fresh random nonce.
-pub fn seal(key: &Secret<32>, aad: &[u8], msg: &[u8]) -> Vec<u8> {
-    seal_with(key, aad, msg, &mut fill_random)
-}
-
+/// Returns `nonce || ciphertext || tag`.
 pub(crate) fn seal_with(key: &Secret<32>, aad: &[u8], msg: &[u8], rng: Entropy<'_>) -> Vec<u8> {
     let mut nonce = [0; NONCE_LEN];
     rng(&mut nonce);
@@ -29,7 +25,7 @@ pub(crate) fn seal_with(key: &Secret<32>, aad: &[u8], msg: &[u8], rng: Entropy<'
 }
 
 /// What is returned may be a key: the caller has to wipe it then.
-pub fn open(key: &Secret<32>, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, FormatError> {
+pub(crate) fn open(key: &Secret<32>, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, FormatError> {
     if sealed.len() < sealed_len(0) {
         return Err(FormatError::Truncated);
     }
@@ -45,6 +41,7 @@ pub fn open(key: &Secret<32>, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, Form
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::fill_random;
 
     fn key() -> Secret<32> {
         Secret::from_bytes([1; 32])
@@ -52,14 +49,14 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let sealed = seal(&key(), b"aad", &[9; 32]);
+        let sealed = seal_with(&key(), b"aad", &[9; 32], &mut fill_random);
         assert_eq!(sealed.len(), 24 + 32 + 16);
         assert_eq!(open(&key(), b"aad", &sealed), Ok(vec![9; 32]));
     }
 
     #[test]
     fn wrong_aad_is_rejected() {
-        let sealed = seal(&key(), b"aad", &[9; 32]);
+        let sealed = seal_with(&key(), b"aad", &[9; 32], &mut fill_random);
         assert_eq!(
             open(&key(), b"other", &sealed),
             Err(FormatError::AuthFailed)

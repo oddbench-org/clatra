@@ -282,14 +282,13 @@ impl File {
     }
 
     fn mode_under(&self, cfg: &Config, epoch_key: &Secret<32>) -> WriteMode {
-        let (changed, _) = self.blocks_to_write();
         let current = self.epoch_key.as_ref();
         let other_key = current.is_some_and(|key| !is_equal(key, epoch_key));
         let plain_len = self.next_plain_len().unwrap_or(0);
         // A revoked member may know the key of another epoch.
         if cfg.epoch != self.epoch || other_key {
             WriteMode::Replace
-        } else if changed > 0 {
+        } else if self.changed_blocks() > 0 {
             WriteMode::Overwrite
         } else if plain_len < self.signed.plain_len {
             WriteMode::Cut
@@ -305,19 +304,20 @@ impl File {
         if mode == WriteMode::Replace {
             return self.next_plain_len().unwrap_or(u64::MAX);
         }
-        let (changed, added) = self.blocks_to_write();
-        changed.saturating_add(added).saturating_mul(BLOCK)
+        let blocks = self.next_plain_len().unwrap_or(0).div_ceil(BLOCK);
+        let added = blocks.saturating_sub(self.signed.tree.leaves().len() as u64);
+        self.changed_blocks()
+            .saturating_add(added)
+            .saturating_mul(BLOCK)
     }
 
-    /// Numbers of signed blocks to change and of new blocks.
-    fn blocks_to_write(&self) -> (u64, u64) {
+    /// Number of signed blocks to change.
+    fn changed_blocks(&self) -> u64 {
         let plain_len = self.next_plain_len().unwrap_or(0);
-        let blocks = plain_len.div_ceil(BLOCK);
         let signed_blocks = self.signed.tree.leaves().len() as u64;
-        let changed = (0..blocks.min(signed_blocks))
+        (0..plain_len.div_ceil(BLOCK).min(signed_blocks))
             .filter(|i| self.is_changed(*i, plain_len))
-            .count() as u64;
-        (changed, blocks.saturating_sub(signed_blocks))
+            .count() as u64
     }
 
     /// Signs the current content. `sink` receives every block to be stored, in

@@ -13,6 +13,7 @@ use clatra_core::{
     config::{Config, Trust},
     fingerprint::{FINGERPRINT_LEN, parse_fingerprint},
     slots::fingerprint,
+    types::FormatError,
 };
 use clatra_storage::{Outcome, Store, disk::RealDisk};
 use clatra_vfs::{Key, Notice, Offer, Storage, USUAL_ATTEMPTS, state::State};
@@ -543,9 +544,25 @@ pub fn storage_ids(path: &Path) -> Result<BTreeSet<[u8; 16]>, Failure> {
         Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.into()),
     };
-    let read = |name| Config::decode(&store.read_config(name).ok()?).ok();
-    let ids: BTreeSet<_> = names.iter().filter_map(read).map(|c| c.vault_id).collect();
+    let (mut ids, mut other) = (BTreeSet::new(), None);
+    for name in &names {
+        let Ok(bytes) = store.read_config(name) else {
+            continue;
+        };
+        match Config::decode(&bytes) {
+            Ok(config) => {
+                ids.insert(config.vault_id);
+            }
+            Err(e @ (FormatError::UnknownSuite(_) | FormatError::UnknownVersion(_))) => {
+                other = Some(e);
+            }
+            Err(_) => {}
+        }
+    }
     if ids.is_empty() {
+        if let Some(e) = other {
+            return Err(clatra_vfs::Error::OtherVersion(e).into());
+        }
         return Err(Failure::new(format!(
             "there is no storage in {}, or it is not synced yet",
             path.display()

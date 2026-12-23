@@ -8,6 +8,8 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+use clatra_storage::layout::ConfigName;
+
 /// A storage folder, a state directory and a password file of their own.
 struct Place {
     root: PathBuf,
@@ -110,6 +112,33 @@ fn wrong_password_is_told_apart() {
     assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
     let missing = place.run(&["cat", "nothing"]);
     assert_eq!(missing.status.code(), Some(5));
+}
+
+#[test]
+fn a_storage_of_another_version_is_said_to_be_one() {
+    let place = Place::new();
+    place.create();
+    let mut files = fs::read_dir(place.path("storage").join("config")).unwrap();
+    let config = files.next().unwrap().unwrap().path();
+    let good = fs::read(&config).unwrap();
+    // Suite 1, which storages got by default before.
+    let mut old = good.clone();
+    assert_eq!(old[19], 2);
+    old[19] = 1;
+    fs::write(&config, &old).unwrap();
+    // On the device that made it and on a new one.
+    for state in ["state", "other state"] {
+        let out = place.run_with(&["ls"], state, "password", b"");
+        assert!(!out.status.success());
+        let said = text(&out.stderr);
+        let right = "made by another version of Clatra (unknown algorithm suite 1)";
+        assert!(said.contains(right), "{said}");
+    }
+    // One that can be read wins over one beside it.
+    fs::write(&config, &good).unwrap();
+    let beside = ConfigName::new(1, &[7; 32]).path();
+    fs::write(place.path("storage").join(beside), &old).unwrap();
+    ok(place.run(&["ls"]));
 }
 
 #[test]

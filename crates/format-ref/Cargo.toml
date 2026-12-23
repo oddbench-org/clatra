@@ -10,6 +10,9 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Not used by name. `aes-siv` uses it for names and does not turn on the wiping
+# of its keys; a test in `xtask` watches that somebody does.
+aes = { version = "0.9.2", features = ["zeroize"] }
 aes-siv = { version = "0.8.0", features = ["zeroize"] }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
