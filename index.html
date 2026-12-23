@@ -72,11 +72,11 @@
           <dd>Every file is signed, and each device remembers which versions it has seen. If the service returns a version older than one this device has seen, swaps two files or changes a single byte, Clatra raises an alarm and refuses to open the file. A new device has no such memory yet, and files that are deleted or held back do not raise an alarm. The same happens if a file is edited on two devices before they sync: you see what is in the folder and decide whether to accept it.</dd>
         </div>
         <div>
-          <dt>Shares without a server</dt>
+          <dt>Shares without a server (planned)</dt>
           <dd>To invite someone, they leave a request in the shared folder, and you both compare fingerprints, by QR code, by a link sent in a messenger or as 15 words read aloud. Each member has their own password. Key exchange combines ML-KEM-768 with X25519, so an attacker has to break both, and ML-KEM is designed to withstand quantum computers.</dd>
         </div>
         <div>
-          <dt>Closes new files to removed members</dt>
+          <dt>Closes new files to removed members (planned)</dt>
           <dd>Removing a member starts a new key epoch. The contents of whatever is written afterwards are closed to them, though they can still read file and folder names if they can get at the folder, so stop sharing it with them too. Anything they signed is checked again. Files written earlier stay readable to them until they are re-encrypted, which the command line tool does. Nothing takes back what they have already copied.</dd>
         </div>
         <div>
@@ -112,6 +112,7 @@
         <li>Seeing file sizes (only approximate ones with padding on), the length of names, when and how often each file changes, and which member wrote it.</li>
         <li>The service deleting files or holding them back. Keep a backup.</li>
         <li>A forgotten password with no recovery key. There is no reset, so create a recovery key at setup.</li>
+        <li>Someone who knows your old password and can reach the folder. Changing the password does not shut them out; moving the files to a new storage does.</li>
       </ul>
     </section>
     <section class="road" aria-labelledby="road">
