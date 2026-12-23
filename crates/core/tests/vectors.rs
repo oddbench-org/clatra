@@ -470,7 +470,7 @@ fn changes() {
         assert_eq!(change.known[..], known, "{name}");
         assert_eq!(change.padding, i["padding"].as_bool(), "{name}");
         let to: Vec<_> = list(&e["wraps"]).iter().map(|w| array(&w["id"])).collect();
-        assert_eq!(change.to, to, "{name}");
+        assert_eq!(change.to[..], to, "{name}");
         assert_eq!(change.check, array(&e["check"]), "{name}");
 
         let root = secret(&e["root"]);

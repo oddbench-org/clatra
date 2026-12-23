@@ -8,7 +8,11 @@
 //! signer an Admin, [`KeyRing::add`] tells. What takes all changes together is
 //! not in this module: which of them count, and who has which role.
 
-use std::{fmt, ops::Deref, sync::OnceLock};
+use std::{
+    fmt,
+    ops::Deref,
+    sync::{Arc, OnceLock},
+};
 
 use data_encoding::HEXLOWER;
 
@@ -68,9 +72,10 @@ impl TryFrom<u64> for Role {
     }
 }
 
-/// Hashes or ids in ascending order, none twice.
+/// Hashes or ids in ascending order, none twice. There can be two million of
+/// them, so a clone shares them.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct HashList(Box<[Id]>);
+pub struct HashList(Arc<[Id]>);
 
 impl HashList {
     pub fn contains(&self, hash: &Id) -> bool {
@@ -96,7 +101,7 @@ impl FromIterator<Id> for HashList {
     }
 }
 
-/// There can be two million of them.
+/// Without them: there can be too many.
 impl fmt::Debug for HashList {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "HashList({} hashes)", self.0.len())
@@ -233,7 +238,7 @@ fn verify_array(
 
 #[cfg(test)]
 mod testing {
-    use std::{collections::BTreeMap, sync::Arc};
+    use std::collections::BTreeMap;
 
     use data_encoding::HEXLOWER;
     use serde_json::Value;
