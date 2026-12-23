@@ -114,6 +114,9 @@ pub enum FormatError {
     /// another one could normalize it differently, and it would not open the
     /// storage there. To open with such a password is only tried.
     InvalidPassword,
+    /// A new key file that is to open the storage alone. It is not stretched
+    /// as a password is, so a short one could be guessed.
+    ShortKeyFile,
     /// The Owner's identity is kept under nothing else.
     OnlyRecoveryKey,
     /// A file or a root was given that belongs to another change.
@@ -159,6 +162,9 @@ impl fmt::Display for FormatError {
             FormatError::InvalidPassword => {
                 f.write_str("the password has a character that is not known here")
             }
+            FormatError::ShortKeyFile => f.write_str(
+                "a key file that opens the storage without a password needs at least 32 bytes",
+            ),
             FormatError::OnlyRecoveryKey => {
                 f.write_str("only a recovery key can open the keys of the Owner")
             }

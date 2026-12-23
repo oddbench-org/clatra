@@ -36,6 +36,8 @@ const KEY_FILE: u16 = 3;
 pub const MAX_WAYS_LEN: usize = 64 << 10;
 /// In one file.
 pub const MAX_WAYS: usize = 16;
+/// Of a new key file that opens a way alone.
+pub const MIN_KEY_FILE_LEN: usize = 32;
 const MAX_FIELDS_LEN: usize = 1024;
 const WRAPPED_LEN: usize = sealed_len(96);
 
@@ -50,8 +52,7 @@ pub enum WayKey<'a> {
     },
     /// 256 random bits, shown once.
     Recovery(&'a Secret<32>),
-    /// Alone it opens the way and is not stretched, so it must contain at
-    /// least 256 random bits. Any other file belongs to a password.
+    /// Alone it opens the way.
     KeyFile(&'a [u8]),
 }
 
@@ -64,6 +65,9 @@ pub enum NewWay<'a> {
         cost: &'a Argon2Params,
     },
     Recovery(&'a Secret<32>),
+    /// Alone it is not stretched, so it must contain at least 256 random bits.
+    /// Whether they are random, nobody can check, only that there are
+    /// [`MIN_KEY_FILE_LEN`] bytes. Any other file belongs to a password.
     KeyFile(&'a [u8]),
 }
 
@@ -162,6 +166,9 @@ impl Way {
                 RECOVERY
             }
             NewWay::KeyFile(file) => {
+                if file.len() < MIN_KEY_FILE_LEN {
+                    return Err(FormatError::ShortKeyFile);
+                }
                 let wrapped = seal_identity(&key_file_kek(file), LABEL_KEY_FILE, identity);
                 w.array(1).bytes(&wrapped);
                 KEY_FILE
@@ -351,6 +358,7 @@ pub struct NewFile {
 ///
 /// - `OnlyRecoveryKey`: a new way for the Owner is of another kind.
 /// - `InvalidPassword`: see [`FormatError::InvalidPassword`].
+/// - `ShortKeyFile`: one that is to open a way alone.
 /// - `Malformed`: no way would be left, or more than [`MAX_WAYS`].
 pub fn replace_ways(
     member: &Identity,
@@ -478,6 +486,8 @@ mod tests {
     /// The highest that these tests allow.
     const MEMORY: u32 = Argon2Params::MIN_M_KIB;
 
+    const FILE: &[u8] = &[7; MIN_KEY_FILE_LEN];
+
     fn cost() -> Argon2Params {
         Argon2Params {
             m_kib: MEMORY,
@@ -587,6 +597,11 @@ mod tests {
                 let key = Secret::from_bytes(array(&way["recovery_key"]));
                 Way::seal(me, &NewWay::Recovery(&key)).unwrap()
             }
+            // The vectors have one that is too short for a new way. To be
+            // removed with it.
+            KEY_FILE if key_file == Some(b"key file contents") => {
+                under_key_file(me, key_file.unwrap())
+            }
             KEY_FILE => Way::seal(me, &NewWay::KeyFile(key_file.unwrap())).unwrap(),
             kind => Way {
                 kind,
@@ -655,7 +670,7 @@ mod tests {
         let make = |files: &[WaysFile], new: &[NewWay]| {
             replace_ways(&owner, &storage_id, files, |_| false, new)
         };
-        for new in [new_password("pw", &cost), NewWay::KeyFile(b"file")] {
+        for new in [new_password("pw", &cost), NewWay::KeyFile(FILE)] {
             let refused = make(&[], &[NewWay::Recovery(&key), new]);
             assert_eq!(refused, Err(FormatError::OnlyRecoveryKey));
             // Another member may have them.
@@ -671,7 +686,7 @@ mod tests {
         };
         let ways = [
             Way::seal(&owner, &new_password("pw", &cost)).unwrap(),
-            Way::seal(&owner, &NewWay::KeyFile(b"file")).unwrap(),
+            Way::seal(&owner, &NewWay::KeyFile(FILE)).unwrap(),
             malformed,
             recovery.clone(),
         ];
@@ -679,13 +694,47 @@ mod tests {
         let kinds: Vec<_> = file.ways().map(|way| way.kind()).collect();
         assert_eq!(kinds[..3], [const { WayKind::NotForTheOwner }; 3]);
         assert_eq!(kinds[3], WayKind::Recovery);
-        for (way, key) in file.ways().zip([password("pw"), WayKey::KeyFile(b"file")]) {
+        for (way, key) in file.ways().zip([password("pw"), WayKey::KeyFile(FILE)]) {
             assert_eq!(way.open(&key, MEMORY).err(), Some(FormatError::AuthFailed));
         }
         // They are not taken over, and the rest is.
         let made = make(&[file], &[]).unwrap();
         let file = read(&made.bytes, &storage_id, &owner).unwrap();
         assert_eq!(file.ways, [recovery]);
+    }
+
+    /// Alone it is not stretched, so a short one could be guessed.
+    #[test]
+    fn short_key_file_is_tried_but_not_set_alone() {
+        let (me, cost) = (identity(1), cost());
+        let make = |new| replace_ways(&me, &STORAGE, &[], |_| false, &[new]);
+        assert!(make(NewWay::KeyFile(FILE)).is_ok());
+        for short in [&FILE[1..], &[]] {
+            let refused = make(NewWay::KeyFile(short));
+            assert_eq!(refused, Err(FormatError::ShortKeyFile));
+            // Another program has taken it all the same.
+            let way = file_with(&me, &STORAGE, &[under_key_file(&me, short)]);
+            let opened = way.ways().next().unwrap();
+            assert!(opened.open(&WayKey::KeyFile(short), 0).is_ok());
+            // The password beside it is stretched.
+            let new = NewWay::Password {
+                text: "pw",
+                key_file: Some(short),
+                cost: &cost,
+            };
+            assert!(make(new).is_ok());
+        }
+    }
+
+    /// As [`Way::seal`] makes it, of any length.
+    fn under_key_file(me: &Identity, file: &[u8]) -> Way {
+        let wrapped = seal_identity(&key_file_kek(file), LABEL_KEY_FILE, me);
+        let mut w = Writer::default();
+        w.array(1).bytes(&wrapped);
+        Way {
+            kind: KEY_FILE,
+            fields: w.finish(),
+        }
     }
 
     #[test]
@@ -744,12 +793,12 @@ mod tests {
     #[test]
     fn unknown_kind_is_not_tried_whatever_its_fields_are() {
         let me = identity(1);
-        let mut way = Way::seal(&me, &NewWay::KeyFile(b"file")).unwrap();
+        let mut way = Way::seal(&me, &NewWay::KeyFile(FILE)).unwrap();
         way.kind = 4;
         let file = file_with(&me, &STORAGE, &[way]);
         let way = file.ways().next().unwrap();
         assert_eq!(way.kind(), WayKind::Unknown);
-        let opened = way.open(&WayKey::KeyFile(b"file"), MEMORY);
+        let opened = way.open(&WayKey::KeyFile(FILE), MEMORY);
         assert_eq!(opened.err(), Some(FormatError::AuthFailed));
     }
 
