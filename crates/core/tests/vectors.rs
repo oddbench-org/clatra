@@ -1,5 +1,5 @@
 //! The core must read everything in `vectors` and reject what is invalid. The
-//! cases of `next/ed25519` and `next/xwing` are read in `header` and `slots`,
+//! cases of `next/ed25519` and `next/xwing` are read in `header` and `identity`,
 //! which have the functions for them.
 
 use std::{fs, path::Path};

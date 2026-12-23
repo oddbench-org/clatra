@@ -189,7 +189,7 @@ pub struct FileHeader {
     pub meta_enc: Vec<u8>,
     pub wrapped_file_key: Vec<u8>,
     pub merkle_root: [u8; 32],
-    /// Id of the member who signed the header, see [`crate::slots::member_id`].
+    /// Id of the member who signed the header, see [`crate::identity::member_id`].
     pub signer: [u8; 32],
 }
 

@@ -12,7 +12,7 @@ use crate::{
     cbor::{Reader, Writer},
     fingerprint::{FINGERPRINT_LEN, fingerprint_bytes},
     header::{SIGNATURE_LEN, VerifyingKey},
-    slots::{Identity, KemPublicKey, member_id},
+    identity::{Identity, KemPublicKey, member_id},
     types::FormatError,
 };
 

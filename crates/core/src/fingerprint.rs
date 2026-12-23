@@ -4,7 +4,7 @@
 use data_encoding::BASE32_NOPAD;
 use sha2::{Digest, Sha256};
 
-use crate::{header::VerifyingKey, slots::KemPublicKey, types::FormatError};
+use crate::{header::VerifyingKey, identity::KemPublicKey, types::FormatError};
 
 const LABEL_FINGERPRINT: &str = "clatra/v1/fingerprint";
 const LABEL_WORDS: &str = "clatra/v1/fingerprint-words";

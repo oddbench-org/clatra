@@ -19,6 +19,7 @@ pub mod entry;
 pub mod file;
 pub mod fingerprint;
 pub mod header;
+pub mod identity;
 pub mod keys;
 pub mod memory;
 pub mod names;
