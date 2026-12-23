@@ -7,7 +7,8 @@ use std::{
 };
 
 use clatra_core::{
-    config::{Config, DeviceState, Member, Trust, advance, create_vault},
+    access::change_of_epoch,
+    config::{Config, DeviceState, EpochAccess, Member, Trust, advance, create_vault},
     entry::open_entry,
     fingerprint::{FINGERPRINT_LEN, fingerprint_bytes},
     header::VerifyingKey,
@@ -80,9 +81,11 @@ pub enum Notice {
 /// Somebody who was a member.
 pub(crate) struct Former {
     pub key: VerifyingKey,
-    /// Last epoch as a member. A later entry is a forgery, even if it has a
-    /// valid wrapped key: that can be copied from another entry.
-    pub last_epoch: u32,
+    /// The last root as a member. An entry under a later one is a forgery,
+    /// even if it has a valid wrapped key: that can be copied from another
+    /// entry.
+    /// Until the switch the names of roots tell which is later.
+    pub last_root: [u8; 32],
     /// Hash of the first configuration without them.
     pub removed_by: [u8; 32],
 }
@@ -138,7 +141,8 @@ pub struct Storage<D, L> {
     pub(crate) changes: Changes<D, L>,
     pub(crate) config: Config,
     pub(crate) me: SlotPayload,
-    pub(crate) name_key: Secret<64>,
+    /// What `config` and the root in `me` answer to entries and files.
+    pub(crate) access: EpochAccess,
     behind: Option<Behind>,
     /// Everybody who was a member before, some still are.
     pub(crate) former: BTreeMap<[u8; 32], Former>,
@@ -319,7 +323,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         }
         let mut storage = Storage {
             changes: Changes::new(store, local, journal),
-            name_key: config.name_key(&me.root)?,
+            access: EpochAccess::new(&config, &me.root)?,
             config,
             me,
             behind: None,
@@ -429,8 +433,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.notices.extend(kept.into_iter().map(Notice::Kept));
         // Looked at before `refresh` has: nothing may be written first.
         let available = configs(self.changes.store())?;
-        let end = find_update(&self.config, &available).end;
-        if !finishing || matches!(end, End::Split(_)) {
+        if let End::Split(_) = find_update(&self.config, &available).end {
+            self.behind = Some(Behind::Split);
+        }
+        if !finishing || self.before_writing().is_err() {
             self.is_unfinished = self.changes.is_unfinished()?;
         } else if let Err(e) = self.finish_changes() {
             // Reading is still possible.
@@ -446,19 +452,26 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let Ok(bytes) = self.changes.store().read_entry(dir_id, name) else {
             return;
         };
-        if let Ok((entry, _, meta)) = open_entry(&self.config, &self.me.root, dir_id, name, &bytes)
-        {
+        if let Ok((entry, _, meta)) = open_entry(&self.access, dir_id, name, &bytes) {
             let _ = self.state.observe(&entry, &meta);
         }
     }
 
-    /// Finishes interrupted changes, if there can be any. Every method that
-    /// writes to the storage comes here first, so this is also where they are
-    /// all refused while [`Storage::is_split`].
-    pub(crate) fn finish_changes(&mut self) -> Result<(), Error> {
+    /// Whether this device may write to the storage now. Everything that
+    /// writes, deletes or renames there comes here first, usually by way of
+    /// [`Storage::finish_changes`]; only [`Storage::repair`] decides for
+    /// itself.
+    pub(crate) fn before_writing(&mut self) -> Result<(), Error> {
         if self.is_split() {
             return Err(Error::Unsettled);
         }
+        Ok(())
+    }
+
+    /// Finishes interrupted changes, if there can be any and if this device
+    /// may write. Every method that changes entries begins with it.
+    pub(crate) fn finish_changes(&mut self) -> Result<(), Error> {
+        self.before_writing()?;
         if self.is_unfinished {
             let outcomes = self.changes.recover()?;
             for (_, outcome) in &outcomes {
@@ -502,6 +515,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         self.behind = behind;
         (self.former, self.is_history_whole) = former_members(&self.config, &available);
+        self.access.set_former(keys(&self.former));
         // Whoever can write to the folder can take old versions away, and
         // with them the trace of somebody whose access was taken away.
         let current = self.config.members.iter().map(|m| m.id());
@@ -512,40 +526,69 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(())
     }
 
+    /// Goes over to the last version that can be used, also if an error
+    /// follows after it.
     fn follow(&mut self, available: &[Config]) -> Result<Option<Behind>, Error> {
         let update = find_update(&self.config, available);
-        for next in update.versions {
-            let device = advance(self.state.device(), &self.config, &next)?;
-            let seq = next.seq;
-            if !self.move_to(next, device)? {
-                return Ok(Some(Behind::BadConfig { seq }));
-            }
-        }
-        Ok(match update.end {
+        let mut end = Ok(match update.end {
             End::UpToDate => None,
             End::MissingHistory => Some(Behind::MissingHistory),
             End::Split(_) => Some(Behind::Split),
-        })
+        });
+        let mut reached: Option<(Config, SlotPayload, DeviceState)> = None;
+        for next in update.versions {
+            let (current, device) = match &reached {
+                Some((config, _, device)) => (config, device),
+                None => (&self.config, self.state.device()),
+            };
+            match self.open_next(current, device, &next) {
+                Ok(Some((me, device))) => {
+                    if !self.state.has_published(&next.hash()) {
+                        self.notices.extend(members_notice(current, &next));
+                    }
+                    reached = Some((next, me, device));
+                }
+                Ok(None) => {
+                    end = Ok(Some(Behind::BadConfig { seq: next.seq }));
+                    break;
+                }
+                Err(e) => {
+                    end = Err(e);
+                    break;
+                }
+            }
+        }
+        if let Some((config, me, device)) = reached {
+            // Only for the last one: it derives the keys of all epochs.
+            let mut access = EpochAccess::new(&config, &me.root)?;
+            // Until `refresh` has looked who else is one by now.
+            access.set_former(keys(&self.former));
+            self.state.set_device(device);
+            (self.config, self.me, self.access) = (config, me, access);
+        }
+        end
     }
 
-    /// Returns `false` if the configuration cannot be used.
-    fn move_to(&mut self, config: Config, device: DeviceState) -> Result<bool, Error> {
+    /// `None` if the configuration cannot be used.
+    fn open_next(
+        &self,
+        current: &Config,
+        device: &DeviceState,
+        next: &Config,
+    ) -> Result<Option<(SlotPayload, DeviceState)>, Error> {
+        let device = advance(device, current, next)?;
         let identity = Identity::from_seed(&self.me.identity.seed());
-        let opened = payload(&config, identity).and_then(|me| {
-            config.open(&me)?;
-            Ok((config.name_key(&me.root)?, me))
+        let opened = payload(next, identity).and_then(|me| {
+            // All that `EpochAccess::new` asks for.
+            next.open(&me)?;
+            next.name_key(&me.root)?;
+            Ok(me)
         });
-        let (name_key, me) = match opened {
-            Err(FormatError::NotAMember) => return Err(Error::Revoked),
-            Err(_) => return Ok(false),
-            Ok(opened) => opened,
-        };
-        if !self.state.has_published(&config.hash()) {
-            self.notices.extend(members_notice(&self.config, &config));
+        match opened {
+            Err(FormatError::NotAMember) => Err(Error::Revoked),
+            Err(_) => Ok(None),
+            Ok(me) => Ok(Some((me, device))),
         }
-        self.state.set_device(device);
-        (self.config, self.me, self.name_key) = (config, me, name_key);
-        Ok(true)
     }
 }
 
@@ -593,13 +636,18 @@ fn former_members(current: &Config, available: &[Config]) -> (BTreeMap<[u8; 32],
             // The latest membership counts, if there were several.
             former.entry(member.id()).or_insert_with(|| Former {
                 key: member.verifying_key.clone(),
-                last_epoch: previous.epoch,
+                last_root: change_of_epoch(previous.epoch),
                 removed_by,
             });
         }
         config = previous;
     }
     (former, config.prev_hash.is_none())
+}
+
+fn keys(former: &BTreeMap<[u8; 32], Former>) -> BTreeMap<[u8; 32], VerifyingKey> {
+    let keys = former.iter().map(|(id, f)| (*id, f.key.clone()));
+    keys.collect()
 }
 
 fn members_notice(before: &Config, after: &Config) -> Option<Notice> {

@@ -8,11 +8,11 @@ use std::{
 };
 
 use clatra_core::{
+    access::{Access, verify_file},
     blocks::BLOCK_SIZE,
     config::Config,
     entry::{EntryFile, EntryKind, EntryMeta, open_entry},
     fingerprint::fingerprint_groups,
-    header::verify_header,
     names::shorten,
     request::open_request,
     update::find_update,
@@ -582,7 +582,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if self.is_unfinished {
             // Blocks and headers can be halfway between two versions.
             scan.blind += 1;
-            let journal = format!("{}/journal", State::<L>::dir(&self.config.vault_id));
+            let journal = format!("{}/journal", State::<L>::dir(self.access.storage_id()));
             let detail = match self.is_split() {
                 true => {
                     "changes of this device were interrupted and are not finished. They wait \
@@ -1095,7 +1095,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             ["request", file] => {
                 let stem = file.strip_suffix(".clq").expect("it fits the format");
                 let bytes = disk.read(&path, MAX_REQUEST_LEN).unwrap_or_default();
-                open_request(&bytes, &self.config.vault_id, stem).is_ok()
+                open_request(&bytes, self.access.storage_id(), stem).is_ok()
             }
             // By what is in it, itself perhaps in another case.
             ["d" | "b", _] => {
@@ -1198,7 +1198,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
             bytes => bytes?,
         };
-        let request = match open_request(&bytes, &self.config.vault_id, &stem) {
+        let request = match open_request(&bytes, self.access.storage_id(), &stem) {
             Ok(request) => request,
             Err(clatra_core::FormatError::UnknownVersion(version)) => {
                 let detail = format!("a request of version {version}, which a newer program reads");
@@ -1269,9 +1269,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     fn signed_for(&self, dir_id: &[u8; 16], bytes: &[u8]) -> Option<EntryFile> {
         let entry = EntryFile::decode(bytes).ok()?;
         let h = &entry.header;
-        let signer = self.config.members.iter().find(|m| m.id() == h.signer)?;
-        let key = &signer.verifying_key;
-        let is_signed = verify_header(h, &self.config.vault_id, &entry.signature, key).is_ok();
+        let is_signed = verify_file(&self.access, h, &entry.signature).is_ok();
         (is_signed && h.parent_dir_id == *dir_id).then_some(entry)
     }
 
@@ -1291,7 +1289,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let h = &entry.header;
         let name = match &entry.long_name {
             // The header says it.
-            Some(full) => shorten(full, self.config.shorten_threshold),
+            Some(full) => shorten(full, self.access.shorten_threshold()),
             // Only its extension or its folder is in another case.
             None if *Sha256::digest(stem) == h.enc_name_hash => Some(stem.to_string()),
             None if searched.present.contains_key(&(*dir_id, h.enc_name_hash)) => {
@@ -1305,8 +1303,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let Some(name) = name.filter(|name| name.eq_ignore_ascii_case(stem)) else {
             return Named::Unrelated;
         };
-        let root = &self.me.root;
-        match open_entry(&self.config, root, dir_id, &name, bytes) {
+        match open_entry(&self.access, dir_id, &name, bytes) {
             Ok((_, _, meta)) => Named::Right {
                 name,
                 dir_id: match meta {
@@ -1557,7 +1554,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 // Nothing leads into it until it has its name back.
                 scan.held.extend(dir_id);
                 let right = layout::entry_path(dir.id(), &name);
-                let plain = open_entry(&self.config, &self.me.root, dir.id(), &name, &bytes);
+                let plain = open_entry(&self.access, dir.id(), &name, &bytes);
                 let named = plain.ok().map(|(_, plain, _)| join(path, &plain));
                 if let Some(other) = store.in_the_way(&disk_path, &right)? {
                     let detail = format!(
@@ -1594,8 +1591,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             Ok(Some(found)) => found,
             Err(Error::FormerMember) => self.open_former(dir, disk_name, bytes).ok()?.0,
             _ => {
-                let root = &self.me.root;
-                let opened = open_entry(&self.config, root, dir.id(), disk_name, bytes);
+                let opened = open_entry(&self.access, dir.id(), disk_name, bytes);
                 let (_, name, meta) = opened.ok()?;
                 return Some((name, meta));
             }
@@ -1847,6 +1843,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// it, and does nothing else. `InvalidInput` if there is none, `Changed` if
     /// the finding is no longer as it was shown.
     pub fn repair(&mut self, finding: &Finding) -> Result<(), Error> {
+        // Not `before_writing`: this writes no content and only gives a name
+        // back, perhaps to the very file that something waits for.
         if self.is_split() {
             return Err(Error::Unsettled);
         }

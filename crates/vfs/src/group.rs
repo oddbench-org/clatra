@@ -2,6 +2,7 @@
 //! See [`clatra_storage::Group`] for the order and for what a crash leaves.
 
 use clatra_core::{
+    access::Access,
     change::create_directory,
     entry::{EntryFile, EntryMeta},
     file::File,
@@ -80,7 +81,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if spot.hash.is_some() {
             return Ok(false);
         }
-        let mut file = File::create(&self.config)?;
+        let mut file = File::create(&self.access, self.access.current_root())?;
         let nothing = |_| -> Result<Vec<u8>, Error> { Err(Error::BlocksMissing) };
         file.write(0, content, nothing)?;
         let file_id = *file.file_id();
@@ -166,11 +167,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// [`Storage::hold_saves`].
     pub fn store_group<T>(&mut self, group: Group<T>) -> Vec<NotStored<T>> {
         // The other change may have arrived since the entries were added.
-        if self.is_split() {
+        if let Err(error) = self.before_writing() {
             let entries = group.members.into_iter().map(|(entry, ..)| entry);
-            return not_stored(entries.collect(), Error::Unsettled)
-                .into_iter()
-                .collect();
+            return not_stored(entries.collect(), error).into_iter().collect();
         }
         let state = &mut self.state;
         let reserve = || Ok::<_, Error>(state.save()?);
@@ -205,7 +204,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// in it.
     fn check_known<T>(&self, group: &Group<T>, dir: &Dir) -> Result<(), Error> {
         let id = dir.id();
-        let is_known = *id == self.config.vault_id
+        let is_known = id == self.access.storage_id()
             || group.stored.has_directory(id)
             || self.state.memory().parent_of(id).is_some();
         is_known.then_some(()).ok_or(Error::DirectoryMissing)

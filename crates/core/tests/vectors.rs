@@ -3,9 +3,9 @@
 use std::{fs, path::Path};
 
 use clatra_core::{
-    Secret,
+    FormatError, Secret,
     blocks::open_block,
-    config::{Config, Trust, verify_successor},
+    config::{Config, EpochAccess, Trust, verify_successor},
     entry::{EntryFile, EntryKind, EntryMeta, open_entry, open_meta, padded_len},
     fingerprint::{fingerprint_bytes, fingerprint_link, fingerprint_words, parse_fingerprint},
     header::{VerifyingKey, leaf_hash, merkle_root, unwrap_file_key, verify_header},
@@ -282,13 +282,13 @@ fn invalid() {
             "decode_config" => decode("config").map(drop),
             "decode_entry" => EntryFile::decode(&hex(&i["file"])).map(drop),
             "open_entry" => open_entry(
-                &decode("config").unwrap(),
-                &secret(&i["root"]),
+                &EpochAccess::new(&decode("config").unwrap(), &secret(&i["root"])).unwrap(),
                 &array(&i["dir_id"]),
                 i["disk_name"].as_str().unwrap(),
                 &hex(&i["file"]),
             )
-            .map(drop),
+            .map(drop)
+            .map_err(FormatError::in_present_words),
             "decode_request" => open_request(
                 &hex(&i["request"]),
                 &array(&i["vault_id"]),

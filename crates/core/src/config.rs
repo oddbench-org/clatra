@@ -1,14 +1,15 @@
 //! Storage configuration: members, epochs and the signed version chain.
 
-use std::ops::RangeInclusive;
+use std::{collections::BTreeMap, ops::RangeInclusive};
 
 use hkdf::hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::{
+    access::{Access, RootKeys},
     aead::{seal, sealed_len},
     cbor::{Reader, Writer},
-    header::{FileHeader, SIGNATURE_LEN, VerifyingKey, verify_header},
+    header::{SIGNATURE_LEN, VerifyingKey},
     keys::{derive_epoch_keys, unwrap_secret},
     names::SHORTEN_THRESHOLD,
     slots::{
@@ -188,15 +189,18 @@ impl Config {
         }
         let mut current = Secret::from_bytes(*root.expose());
         for e in (epoch..self.epoch).rev() {
-            let wrapped = self
-                .wrapped_prev_roots
-                .get(e as usize)
-                .ok_or(FormatError::Malformed)?;
-            let keys = derive_epoch_keys(&current, &self.vault_id, e + 1);
-            let aad = prev_root_aad(&self.vault_id, e);
-            current = unwrap_secret(&keys.epoch_chain, &aad, wrapped)?;
+            current = self.root_before(&current, e)?;
         }
         Ok(current)
+    }
+
+    /// Root of `epoch`, given the root of the next one.
+    fn root_before(&self, next: &Secret<32>, epoch: u32) -> Result<Secret<32>, FormatError> {
+        let wrapped = self.wrapped_prev_roots.get(epoch as usize);
+        let wrapped = wrapped.ok_or(FormatError::Malformed)?;
+        let keys = derive_epoch_keys(next, &self.vault_id, epoch + 1);
+        let aad = prev_root_aad(&self.vault_id, epoch);
+        unwrap_secret(&keys.epoch_chain, &aad, wrapped)
     }
 
     pub fn name_key(&self, root: &Secret<32>) -> Result<Secret<64>, FormatError> {
@@ -235,7 +239,7 @@ impl Config {
     }
 
     /// Whether `root` is the root of the current epoch.
-    pub(crate) fn check_root(&self, root: &Secret<32>) -> Result<(), FormatError> {
+    fn check_root(&self, root: &Secret<32>) -> Result<(), FormatError> {
         let mac = self.keyed_mac(root).verify_slice(&self.mac);
         mac.map_err(|_| FormatError::AuthFailed)
     }
@@ -511,13 +515,98 @@ pub fn advance(
     Ok(new_state)
 }
 
-/// Checks that a current member signed the file header.
-pub fn verify_file(cfg: &Config, h: &FileHeader, sig: &[u8]) -> Result<(), FormatError> {
-    // A file from a future epoch means that `cfg` itself is out of date.
-    if h.epoch > cfg.epoch {
-        return Err(FormatError::EpochRollback);
+/// What a configuration and its root answer to entries and files.
+pub struct EpochAccess {
+    storage_id: [u8; 16],
+    shorten_threshold: u16,
+    padding: bool,
+    name_key: Secret<64>,
+    members: BTreeMap<[u8; 32], VerifyingKey>,
+    former: BTreeMap<[u8; 32], VerifyingKey>,
+    /// Item `e` is the root of epoch `e`.
+    roots: Vec<RootKeys>,
+}
+
+impl EpochAccess {
+    /// `root` is that of the current epoch; another one is `AuthFailed`.
+    pub fn new(cfg: &Config, root: &Secret<32>) -> Result<EpochAccess, FormatError> {
+        // Also tells a configuration that was changed after it was made.
+        cfg.check_root(root)?;
+        let name_key = cfg.name_key(root)?;
+        // With room for all: a list that grows leaves the keys behind in the
+        // memory that it gives back.
+        let mut roots = Vec::with_capacity(cfg.epoch as usize + 1);
+        roots.push(RootKeys::of_epoch(root, &cfg.vault_id, cfg.epoch));
+        let mut next = Secret::from_bytes(*root.expose());
+        for epoch in (0..cfg.epoch).rev() {
+            // Whoever started an epoch may have wrapped something else than
+            // the root before it. Keys that open nothing take its place:
+            // the entries under it are damaged, not from the future.
+            next = cfg
+                .root_before(&next, epoch)
+                .unwrap_or_else(|_| Secret::random());
+            roots.push(RootKeys::of_epoch(&next, &cfg.vault_id, epoch));
+        }
+        roots.reverse();
+        Ok(EpochAccess::of(cfg, name_key, roots))
     }
-    verify_header(h, &cfg.vault_id, sig, &cfg.member(&h.signer)?.verifying_key)
+
+    fn of(cfg: &Config, name_key: Secret<64>, roots: Vec<RootKeys>) -> EpochAccess {
+        let members = cfg.members.iter();
+        EpochAccess {
+            storage_id: cfg.vault_id,
+            shorten_threshold: cfg.shorten_threshold,
+            padding: cfg.padding,
+            name_key,
+            members: members.map(|m| (m.id(), m.verifying_key.clone())).collect(),
+            former: BTreeMap::new(),
+            roots,
+        }
+    }
+
+    /// Everybody who was a member before; it does not matter if some still
+    /// are. The configuration itself does not say who.
+    pub fn set_former(&mut self, former: BTreeMap<[u8; 32], VerifyingKey>) {
+        self.former = former;
+    }
+
+    /// The root to write under: that of the current epoch.
+    pub fn current_root(&self) -> &RootKeys {
+        self.roots.last().expect("every epoch has a root")
+    }
+}
+
+impl Access for EpochAccess {
+    fn storage_id(&self) -> &[u8; 16] {
+        &self.storage_id
+    }
+
+    fn padding(&self) -> bool {
+        self.padding
+    }
+
+    fn shorten_threshold(&self) -> u16 {
+        self.shorten_threshold
+    }
+
+    fn name_key(&self) -> &Secret<64> {
+        &self.name_key
+    }
+
+    fn keys_of(&self, signer: &[u8; 32]) -> Option<&VerifyingKey> {
+        let member = self.members.get(signer);
+        member.or_else(|| self.former.get(signer))
+    }
+
+    /// Nothing by a former member counts until a member has signed it again,
+    /// whatever the entry is.
+    fn counts(&self, signer: &[u8; 32], _header: &[u8; 32]) -> bool {
+        self.members.contains_key(signer)
+    }
+
+    fn root(&self, change: &[u8; 32]) -> Option<&RootKeys> {
+        self.roots.iter().find(|root| root.change == *change)
+    }
 }
 
 fn name_key_aad(vault_id: &[u8; 16]) -> Vec<u8> {
@@ -649,8 +738,9 @@ fn decode_list<'a, T>(
 mod tests {
     use super::*;
     use crate::{
+        access::change_of_epoch,
         entry::EntryKind,
-        header::{merkle_root, sign_header},
+        header::{FileHeader, merkle_root, sign_header},
         slots::{Argon2Params, open_recipient_slot, seal_password_slot},
     };
 
@@ -703,6 +793,16 @@ mod tests {
         (h, sig)
     }
 
+    /// Asks the interface, as entries do. The root is not needed for that.
+    fn verify_file(cfg: &Config, h: &FileHeader, sig: &[u8]) -> Result<(), FormatError> {
+        let root = |epoch| RootKeys::of_epoch(&Secret::random(), &cfg.vault_id, epoch);
+        let roots = (0..=cfg.epoch).map(root).collect();
+        let access = EpochAccess::of(cfg, Secret::random(), roots);
+        let checked = crate::access::verify_file(&access, h, sig);
+        let checked = checked.and_then(|()| crate::access::root_of(&access, h).map(drop));
+        checked.map_err(FormatError::in_present_words)
+    }
+
     #[test]
     fn encoding_roundtrip() {
         let (_, _, cfg) = shared();
@@ -712,6 +812,42 @@ mod tests {
             Config::decode(&bytes[..bytes.len() - 1]).err(),
             Some(FormatError::Malformed)
         );
+    }
+
+    #[test]
+    fn access_tells_former_members_and_unknown_roots_apart() {
+        let (owner, other, cfg) = shared();
+        let (next, root) = rotate(&cfg, &owner, &[id(&other)]).unwrap();
+        let wrong = EpochAccess::new(&next, &owner.root);
+        assert_eq!(wrong.err(), Some(FormatError::AuthFailed));
+        let mut access = EpochAccess::new(&next, &root).unwrap();
+        assert_eq!(access.current_root().change, change_of_epoch(1));
+        assert!(access.root(&change_of_epoch(0)).is_some());
+        assert!(access.root(&change_of_epoch(2)).is_none());
+
+        let check = |access: &EpochAccess, by: &SlotPayload| {
+            let (h, sig) = signed_header(&next, by, 0);
+            crate::access::verify_file(access, &h, &sig)
+        };
+        assert_eq!(check(&access, &owner), Ok(()));
+        assert_eq!(check(&access, &other), Err(FormatError::UnknownSigner));
+        let members = cfg.members.iter();
+        access.set_former(members.map(|m| (m.id(), m.verifying_key.clone())).collect());
+        assert_eq!(check(&access, &owner), Ok(()));
+        assert_eq!(check(&access, &other), Err(FormatError::DoesNotCount));
+        // A name is a number of 32 bytes: nothing of it is cut off.
+        let mut large = change_of_epoch(1);
+        large[0] = 1;
+        assert!(access.root(&large).is_none());
+    }
+
+    #[test]
+    fn configuration_changed_after_it_was_made_gives_no_access() {
+        let (owner, other, mut cfg) = shared();
+        assert!(EpochAccess::new(&cfg, &owner.root).is_ok());
+        cfg.members.retain(|m| m.id() != id(&other));
+        let result = EpochAccess::new(&cfg, &owner.root);
+        assert_eq!(result.err(), Some(FormatError::AuthFailed));
     }
 
     #[test]

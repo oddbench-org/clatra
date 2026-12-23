@@ -11,6 +11,7 @@ use clatra_core::{
     entry::{EntryFile, EntryKind, EntryMeta, check_directory},
     file::{File, Target, WriteMode},
     memory::Alarm,
+    types::FormatError,
 };
 use clatra_storage::{BlockFile, Outcome, Place, Signed, Via, disk::Disk};
 use sha2::{Digest, Sha256};
@@ -60,7 +61,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// A new file, which does not exist until the first commit.
     pub fn create_file(&mut self, dir: &Dir, name: &str) -> Result<Edit, Error> {
         let spot = self.free_spot(dir, name)?;
-        let file = File::create(&self.config)?;
+        let file = File::create(&self.access, self.access.current_root())?;
         let blocks = BlockFile {
             file_id: *file.file_id(),
             sealed_len: sealed_len(),
@@ -137,8 +138,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             self.check_current(&file_id, hash)?;
         }
         let target = Target {
-            cfg: &self.config,
-            me: &self.me,
+            access: &self.access,
+            root: self.access.current_root(),
+            signer: &self.me.identity,
             dir_id: *edit.dir.id(),
             enc_name: &edit.enc_name,
             mtime_ms,
@@ -299,7 +301,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             replaced = self.blocks_of(old)?;
         }
         let target = self.target(&file_id, to, &spot, mtime_ms);
-        let (entry, meta) = relocate(&target, &item.entry)?;
+        let moved = relocate(&target, &item.entry);
+        let (entry, meta) = moved.map_err(FormatError::in_present_words)?;
         self.state.reserve(&entry)?;
         let old_place = place_of(from, item);
         let new_place = Place {
@@ -520,8 +523,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     ) -> Target<'a> {
         let used = self.used_version(file_id, dir, &spot.enc_name);
         Target {
-            cfg: &self.config,
-            me: &self.me,
+            access: &self.access,
+            root: self.access.current_root(),
+            signer: &self.me.identity,
             dir_id: *dir.id(),
             enc_name: &spot.enc_name,
             mtime_ms,
@@ -538,8 +542,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         mtime_ms: i64,
     ) -> Target<'a> {
         Target {
-            cfg: &self.config,
-            me: &self.me,
+            access: &self.access,
+            root: self.access.current_root(),
+            signer: &self.me.identity,
             dir_id: *dir.id(),
             enc_name,
             mtime_ms,
@@ -604,7 +609,7 @@ pub(crate) fn stored_len(blocks: &BlockFile, plain_len: u64) -> u64 {
 mod tests {
     use std::collections::BTreeMap;
 
-    use clatra_core::{config::rotate, slots::Identity, types::FormatError};
+    use clatra_core::{config::rotate, slots::Identity};
     use clatra_storage::testing::{Fault, TestDisk};
 
     use super::*;
@@ -784,7 +789,7 @@ mod tests {
         s.commit(&mut edit, 1, BLOCK as u64).unwrap();
         // Everything is written again with a new key.
         let (next, root_key) = rotate(&s.config, &s.me, &[]).unwrap();
-        (s.config, s.me.root) = (next, root_key);
+        s.use_config(next, root_key);
         let item = s.get(&root, "a").unwrap();
         let mut edit = s.edit_file(&root, &item).unwrap();
         let result = s.commit(&mut edit, 1, BLOCK as u64 - 1);
@@ -800,7 +805,7 @@ mod tests {
         let old = save(&mut s, &root, "a", b"old").unwrap();
         let dir = s.create_dir(&root, "d", 3).unwrap();
         let (next, root_key) = rotate(&s.config, &s.me, &[]).unwrap();
-        (s.config, s.me.root) = (next, root_key);
+        s.use_config(next, root_key);
         let moved = s.rename(&root, &old, &root, "b", 9).unwrap();
         let (before, after) = (&old.entry.header, &moved.entry.header);
         assert_eq!((after.epoch, moved.meta.clone()), (0, old.meta));

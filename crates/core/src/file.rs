@@ -9,14 +9,13 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
+    access::{Access, RootKeys, check_root, root_of, verify_file},
     aead::sealed_len,
     blocks::{BLOCK_SIZE, open_block, seal_block},
     change::sign,
-    config::{Config, verify_file},
     entry::{EntryFile, EntryKind, EntryMeta, check_size, open_meta, padded_len, seal_meta},
     header::{FileHeader, leaf_hash, unwrap_file_key, wrap_file_key},
-    keys::derive_epoch_keys,
-    slots::SlotPayload,
+    slots::Identity,
     tree::Tree,
     types::{FormatError, Secret, fill_random},
 };
@@ -32,10 +31,11 @@ pub struct File {
     file_id: [u8; 16],
     padding: bool,
     key: Secret<32>,
-    epoch: u32,
-    /// Key that wraps the file key, `None` before the first commit. Branches
-    /// of a fork can have epochs with the same number but different keys.
-    epoch_key: Option<Secret<32>>,
+    /// The root that wraps the file key: its name, and the key it gives, which
+    /// is `None` before the first commit. Until the switch two roots can have
+    /// the same name: two devices can each start an epoch with one number.
+    root: [u8; 32],
+    root_key: Option<Secret<32>>,
     version: u64,
     /// Highest version ever given out. A prepared version that was not stored
     /// may still have reached another device, so its number is not used again.
@@ -75,9 +75,10 @@ pub enum WriteMode {
 
 /// Where and by whom a file is written.
 pub struct Target<'a> {
-    pub cfg: &'a Config,
-    /// With the root of the current epoch of `cfg`, see [`Config::open`].
-    pub me: &'a SlotPayload,
+    pub access: &'a dyn Access,
+    /// To write under. Whoever has it can read what is written.
+    pub root: &'a RootKeys,
+    pub signer: &'a Identity,
     pub dir_id: [u8; 16],
     /// Full encrypted name.
     pub enc_name: &'a str,
@@ -96,7 +97,7 @@ pub struct Prepared<'a> {
     file: &'a mut File,
     entry: EntryFile,
     new_key: Option<Secret<32>>,
-    epoch_key: Secret<32>,
+    root_key: Secret<32>,
     signed: Signed,
 }
 
@@ -111,8 +112,8 @@ impl Prepared<'_> {
         if let Some(key) = self.new_key {
             file.key = key;
         }
-        file.epoch = self.entry.header.epoch;
-        file.epoch_key = Some(self.epoch_key);
+        file.root = self.entry.header.root();
+        file.root_key = Some(self.root_key);
         file.version = self.entry.header.version;
         file.kept = self.signed.size;
         file.signed = self.signed;
@@ -122,16 +123,17 @@ impl Prepared<'_> {
 }
 
 impl File {
-    /// A new empty file, which does not exist until the first commit.
-    pub fn create(cfg: &Config) -> Result<File, FormatError> {
+    /// A new empty file, which does not exist until the first commit. If that
+    /// is under another root than `root`, it also gets another key.
+    pub fn create(access: &dyn Access, root: &RootKeys) -> Result<File, FormatError> {
         let mut file_id = [0; 16];
         fill_random(&mut file_id);
         Ok(File {
             file_id,
-            padding: cfg.padding,
+            padding: access.padding(),
             key: Secret::random(),
-            epoch: cfg.epoch,
-            epoch_key: None,
+            root: root.change,
+            root_key: None,
             version: 0,
             used_version: 0,
             signed: Signed {
@@ -147,16 +149,16 @@ impl File {
 
     /// Checks the signature again, but not the place of the entry: use
     /// [`crate::entry::open_entry`] for that.
-    pub fn open(cfg: &Config, root: &Secret<32>, entry: &EntryFile) -> Result<File, FormatError> {
+    pub fn open(access: &dyn Access, entry: &EntryFile) -> Result<File, FormatError> {
         let h = &entry.header;
-        verify_file(cfg, h, &entry.signature)?;
-        let keys = derive_epoch_keys(&cfg.epoch_root(root, h.epoch)?, &cfg.vault_id, h.epoch);
-        let key = unwrap_file_key(&keys, &h.file_id, &h.wrapped_file_key)?;
+        verify_file(access, h, &entry.signature)?;
+        let root = root_of(access, h)?;
+        let key = unwrap_file_key(&root.keys, &h.file_id, &h.wrapped_file_key)?;
         let meta = open_meta(&key, &h.file_id, h.kind, &h.meta_enc)?;
         let EntryMeta::File { size, .. } = meta else {
             return Err(FormatError::Malformed);
         };
-        check_size(size, h.plain_len, cfg.padding)?;
+        check_size(size, h.plain_len, access.padding())?;
         let tree = Tree::new(entry.leaves.clone());
         if size > MAX_FILE_SIZE {
             return Err(FormatError::TooLarge);
@@ -169,10 +171,10 @@ impl File {
         }
         Ok(File {
             file_id: h.file_id,
-            padding: cfg.padding,
+            padding: access.padding(),
             key,
-            epoch: h.epoch,
-            epoch_key: Some(keys.file_wrap),
+            root: root.change,
+            root_key: Some(copy(&root.keys.file_wrap)),
             version: h.version,
             used_version: h.version,
             signed: Signed {
@@ -277,16 +279,11 @@ impl File {
 
     /// What the next commit will do to the stored blocks.
     pub fn write_mode(&self, target: &Target<'_>) -> WriteMode {
-        let keys = derive_epoch_keys(&target.me.root, &target.cfg.vault_id, target.cfg.epoch);
-        self.mode_under(target.cfg, &keys.file_wrap)
-    }
-
-    fn mode_under(&self, cfg: &Config, epoch_key: &Secret<32>) -> WriteMode {
-        let current = self.epoch_key.as_ref();
-        let other_key = current.is_some_and(|key| !is_equal(key, epoch_key));
+        let current = self.root_key.as_ref();
+        let other_key = current.is_some_and(|key| !target.root.wraps_with(key));
         let plain_len = self.next_plain_len().unwrap_or(0);
-        // A revoked member may know the key of another epoch.
-        if cfg.epoch != self.epoch || other_key {
+        // A former member may know the key under another root.
+        if target.root.change != self.root || other_key {
             WriteMode::Replace
         } else if self.changed_blocks() > 0 {
             WriteMode::Overwrite
@@ -334,13 +331,19 @@ impl File {
         mut fetch: impl FnMut(u64) -> Result<Vec<u8>, E>,
         mut sink: impl FnMut(u64, &[u8]) -> Result<(), E>,
     ) -> Result<Prepared<'_>, E> {
-        let Target { cfg, me, .. } = target;
-        if cfg.epoch < self.epoch {
+        let Target {
+            access,
+            root,
+            signer,
+            ..
+        } = target;
+        // Whoever gives no answer about the root this file has by now is older
+        // than the file.
+        if access.root(&self.root).is_none() {
             return Err(FormatError::EpochRollback.into());
         }
-        cfg.check_root(&me.root)?;
-        let keys = derive_epoch_keys(&me.root, &cfg.vault_id, cfg.epoch);
-        if self.mode_under(cfg, &keys.file_wrap) != mode {
+        check_root(*access, root)?;
+        if self.write_mode(target) != mode {
             return Err(FormatError::WriteModeChanged.into());
         }
         let plain_len = self.next_plain_len().ok_or(FormatError::TooLarge)?;
@@ -375,7 +378,7 @@ impl File {
         };
         let header = FileHeader {
             kind: EntryKind::File,
-            epoch: cfg.epoch,
+            epoch: root.epoch(),
             file_id: self.file_id,
             parent_dir_id: target.dir_id,
             enc_name_hash: Sha256::digest(target.enc_name).into(),
@@ -383,9 +386,9 @@ impl File {
             plain_len,
             key_writes: 0,
             meta_enc: seal_meta(key, &self.file_id, &meta)?,
-            wrapped_file_key: wrap_file_key(&keys, &self.file_id, key),
+            wrapped_file_key: wrap_file_key(&root.keys, &self.file_id, key),
             merkle_root: tree.root(),
-            signer: me.identity.id(),
+            signer: signer.id(),
         };
         let entry = sign(target, header, tree.leaves().to_vec());
         self.used_version = version;
@@ -398,7 +401,7 @@ impl File {
             file: self,
             entry,
             new_key,
-            epoch_key: keys.file_wrap,
+            root_key: copy(&root.keys.file_wrap),
             signed,
         })
     }
@@ -446,10 +449,8 @@ impl File {
     }
 }
 
-fn is_equal(a: &Secret<32>, b: &Secret<32>) -> bool {
-    use hkdf::hmac::digest::CtOutput;
-    let hash = |key: &Secret<32>| CtOutput::<Sha256>::new(Sha256::digest(key.expose()));
-    hash(a) == hash(b)
+fn copy(key: &Secret<32>) -> Secret<32> {
+    Secret::from_bytes(*key.expose())
 }
 
 /// Blocks covering `start..end`, each with the covered part of it.
@@ -472,11 +473,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::{Member, create_vault, rotate},
+        config::{Config, EpochAccess, Member, create_vault, rotate},
         entry::open_entry,
         header::sign_header,
         names::encrypt_name,
-        slots::{Identity, seal_recipient_slot},
+        slots::{SlotPayload, seal_recipient_slot},
     };
 
     const BLOCK: u64 = BLOCK_SIZE as u64;
@@ -485,6 +486,7 @@ mod tests {
     struct Disk {
         cfg: Config,
         me: SlotPayload,
+        access: EpochAccess,
         blocks: BTreeMap<u64, Vec<u8>>,
         entry: Option<EntryFile>,
         fetched: Cell<u32>,
@@ -505,12 +507,23 @@ mod tests {
             };
             let cfg = create_vault(padding, member, &me);
             Disk {
+                access: EpochAccess::new(&cfg, &me.root).unwrap(),
                 cfg,
                 me,
                 blocks: BTreeMap::new(),
                 entry: None,
                 fetched: Cell::new(0),
             }
+        }
+
+        fn create(&self) -> File {
+            File::create(&self.access, self.access.current_root()).unwrap()
+        }
+
+        /// Goes on with another configuration and its root.
+        fn follow(&mut self, (cfg, root): (Config, Secret<32>)) {
+            self.access = EpochAccess::new(&cfg, &root).unwrap();
+            (self.cfg, self.me.root) = (cfg, root);
         }
 
         fn fetch(&self) -> impl FnMut(u64) -> Result<Vec<u8>, FormatError> {
@@ -521,8 +534,7 @@ mod tests {
         }
 
         fn enc(&self) -> String {
-            let key = self.cfg.name_key(&self.me.root).unwrap();
-            encrypt_name(&key, &self.cfg.vault_id, "name").unwrap()
+            encrypt_name(self.access.name_key(), &self.cfg.vault_id, "name").unwrap()
         }
 
         fn mode(&self, file: &File) -> WriteMode {
@@ -531,8 +543,9 @@ mod tests {
 
         fn target<'a>(&'a self, enc_name: &'a str) -> Target<'a> {
             Target {
-                cfg: &self.cfg,
-                me: &self.me,
+                access: &self.access,
+                root: self.access.current_root(),
+                signer: &self.me.identity,
                 dir_id: self.cfg.vault_id,
                 enc_name,
                 mtime_ms: 5,
@@ -576,15 +589,14 @@ mod tests {
         fn open(&self) -> File {
             let bytes = self.entry.as_ref().unwrap().encode();
             let dir = self.cfg.vault_id;
-            let (entry, _, meta) =
-                open_entry(&self.cfg, &self.me.root, &dir, &self.enc(), &bytes).unwrap();
+            let (entry, _, meta) = open_entry(&self.access, &dir, &self.enc(), &bytes).unwrap();
             for (i, leaf) in entry.leaves.iter().enumerate() {
                 let sealed = &self.blocks[&(i as u64)];
                 assert_eq!(leaf_hash(sealed), *leaf);
                 let len = entry.header.block_len(i as u64).unwrap() as usize;
                 assert_eq!(sealed.len(), sealed_len(len));
             }
-            let file = File::open(&self.cfg, &self.me.root, &entry).unwrap();
+            let file = File::open(&self.access, &entry).unwrap();
             assert!(matches!(meta, EntryMeta::File { size, .. } if size == file.size()));
             file
         }
@@ -596,7 +608,7 @@ mod tests {
 
     fn disk_with(data: &[u8], padding: bool) -> (Disk, File) {
         let mut disk = Disk::new(padding);
-        let mut file = File::create(&disk.cfg).unwrap();
+        let mut file = disk.create();
         file.write(0, data, disk.fetch()).unwrap();
         disk.commit(&mut file);
         (disk, file)
@@ -633,7 +645,7 @@ mod tests {
             steps in prop::collection::vec(step(), 1..14),
         ) {
             let mut disk = Disk::new(padding);
-            let mut file = File::create(&disk.cfg).unwrap();
+            let mut file = disk.create();
             let mut model = Vec::new();
             for step in steps {
                 match step {
@@ -811,8 +823,7 @@ mod tests {
     fn new_epoch_replaces_the_key() {
         let (mut disk, mut file) = disk_with(&vec![1; 2 * BLOCK_SIZE], false);
         let (id, old) = (file.file_id, *file.key.expose());
-        let (cfg, root) = rotate(&disk.cfg, &disk.me, &[]).unwrap();
-        (disk.cfg, disk.me.root) = (cfg, root);
+        disk.follow(rotate(&disk.cfg, &disk.me, &[]).unwrap());
         assert_eq!(disk.mode(&file), WriteMode::Replace);
         assert_eq!(disk.commit(&mut file), [0, 1]);
         assert_ne!(file.key.expose(), &old);
@@ -847,12 +858,12 @@ mod tests {
     #[test]
     fn older_configuration_cannot_be_used_for_writing() {
         let (mut disk, mut file) = disk_with(b"data", false);
-        let old = disk.cfg.clone();
-        let (cfg, root) = rotate(&disk.cfg, &disk.me, &[]).unwrap();
-        (disk.cfg, disk.me.root) = (cfg, root);
+        let old = EpochAccess::new(&disk.cfg, &disk.me.root).unwrap();
+        disk.follow(rotate(&disk.cfg, &disk.me, &[]).unwrap());
         disk.commit(&mut file);
         let target = Target {
-            cfg: &old,
+            access: &old,
+            root: old.current_root(),
             ..disk.target("name")
         };
         let result = file.commit(&target, WriteMode::Append, disk.fetch(), |_, _| Ok(()));
@@ -865,7 +876,7 @@ mod tests {
         let (disk, _) = disk_with(b"data", false);
         let mut entry = disk.entry.clone().unwrap();
         entry.signature[0] ^= 1;
-        let opened = File::open(&disk.cfg, &disk.me.root, &entry);
+        let opened = File::open(&disk.access, &entry);
         assert_eq!(opened.err(), Some(FormatError::BadSignature));
     }
 
@@ -886,8 +897,7 @@ mod tests {
     #[test]
     fn lost_new_key_is_not_used() {
         let (mut disk, mut file) = disk_with(b"data", false);
-        let (cfg, root) = rotate(&disk.cfg, &disk.me, &[]).unwrap();
-        (disk.cfg, disk.me.root) = (cfg, root);
+        disk.follow(rotate(&disk.cfg, &disk.me, &[]).unwrap());
         disk.commit_or_lose(&mut file, true);
         assert_eq!(disk.read_all(&file), b"data");
         disk.commit(&mut file);
@@ -900,8 +910,7 @@ mod tests {
         file.write(BLOCK, b"new", disk.fetch()).unwrap();
         let mode = disk.mode(&file);
         assert_eq!(mode, WriteMode::Append);
-        let (cfg, root) = rotate(&disk.cfg, &disk.me, &[]).unwrap();
-        (disk.cfg, disk.me.root) = (cfg, root);
+        disk.follow(rotate(&disk.cfg, &disk.me, &[]).unwrap());
         let enc = disk.enc();
         let result = file.commit(&disk.target(&enc), mode, disk.fetch(), |_, _| {
             panic!("nothing may be stored")
@@ -913,12 +922,12 @@ mod tests {
     #[test]
     fn same_epoch_number_in_another_branch_replaces_the_key() {
         let (mut disk, mut file) = disk_with(b"data", false);
-        let (one, root_one) = rotate(&disk.cfg, &disk.me, &[]).unwrap();
-        let (two, root_two) = rotate(&disk.cfg, &disk.me, &[]).unwrap();
-        (disk.cfg, disk.me.root) = (one, root_one);
+        let one = rotate(&disk.cfg, &disk.me, &[]).unwrap();
+        let two = rotate(&disk.cfg, &disk.me, &[]).unwrap();
+        disk.follow(one);
         disk.commit(&mut file);
         assert_eq!(disk.mode(&file), WriteMode::Append);
-        (disk.cfg, disk.me.root) = (two, root_two);
+        disk.follow(two);
         assert_eq!(disk.mode(&file), WriteMode::Replace);
         disk.commit(&mut file);
         assert_eq!(disk.read_all(&disk.open()), b"data");
@@ -927,8 +936,13 @@ mod tests {
     #[test]
     fn root_must_belong_to_the_configuration() {
         let (mut disk, mut file) = disk_with(b"data", false);
-        disk.cfg = rotate(&disk.cfg, &disk.me, &[]).unwrap().0;
-        let target = disk.target("name");
+        let old = Secret::from_bytes(*disk.me.root.expose());
+        disk.follow(rotate(&disk.cfg, &disk.me, &[]).unwrap());
+        let root = RootKeys::of_epoch(&old, &disk.cfg.vault_id, 1);
+        let target = Target {
+            root: &root,
+            ..disk.target("name")
+        };
         let mode = file.write_mode(&target);
         let result = file.commit(&target, mode, disk.fetch(), |_, _| Ok(()));
         assert_eq!(result.map(Prepared::confirm), Err(FormatError::AuthFailed));

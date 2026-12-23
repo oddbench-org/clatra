@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 
 use clatra_core::{
+    config::{Config, EpochAccess},
     entry::{EntryFile, EntryMeta, seal_meta},
     file::{File, Target},
     header::{FileHeader, merkle_root, sign_header, wrap_file_key},
@@ -98,6 +99,14 @@ pub struct SignedAgain {
 }
 
 impl<D: Disk, L: Disk> Storage<D, L> {
+    /// Goes over to another configuration and its root, which are not in the
+    /// storage. Returns those before.
+    pub fn use_config(&mut self, config: Config, root: Secret<32>) -> (Config, Secret<32>) {
+        self.access = EpochAccess::new(&config, &root).unwrap();
+        let config = std::mem::replace(&mut self.config, config);
+        (config, std::mem::replace(&mut self.me.root, root))
+    }
+
     /// Signs what this device knew before a revocation again, in all
     /// directories.
     pub fn sign_known_again(&mut self) -> Result<SignedAgain, Error> {
@@ -134,12 +143,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 /// Stores a new file whose version is one above `version`.
 pub fn put_file(s: &Test<'_>, dir: &Dir, name: &str, content: &[u8], version: u64) -> EntryFile {
     let (enc_name, disk_name) = s.disk_name(dir, name).unwrap();
-    let mut file = File::create(&s.config).unwrap();
+    let mut file = File::create(&s.access, s.access.current_root()).unwrap();
     let none = |_| -> Result<Vec<u8>, Error> { panic!("nothing is stored yet") };
     file.write(0, content, none).unwrap();
     let target = Target {
-        cfg: &s.config,
-        me: &s.me,
+        access: &s.access,
+        root: s.access.current_root(),
+        signer: &s.me.identity,
         dir_id: *dir.id(),
         enc_name: &enc_name,
         mtime_ms: 1,

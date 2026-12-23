@@ -3,12 +3,12 @@
 use std::io::ErrorKind;
 
 use clatra_core::{
+    access::{Access, verify_file},
     blocks::BLOCK_SIZE,
     entry::{
         EntryFile, EntryKind, EntryMeta, check_directory, open_entry, open_entry_of_former_member,
     },
     file::File,
-    header::verify_header,
     memory::{Acceptance, Alarm, Cause},
     names::{encrypt_name, shorten},
     types::FormatError,
@@ -186,7 +186,7 @@ pub(crate) type Found = (EntryFile, String, EntryMeta, [u8; 32]);
 impl<D: Disk, L: Disk> Storage<D, L> {
     pub fn root(&self) -> Dir {
         Dir {
-            ids: vec![self.config.vault_id],
+            ids: vec![*self.access.storage_id()],
         }
     }
 
@@ -362,7 +362,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if h.kind != EntryKind::File {
             return Err(Error::NotAFile);
         }
-        let file = File::open(&self.config, &self.me.root, &item.entry)?;
+        let file = File::open(&self.access, &item.entry);
+        let file = file.map_err(FormatError::in_present_words)?;
         Ok(Content {
             file,
             blocks: BlockFile {
@@ -443,8 +444,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if self.state.memory().acceptance(&found.0, &found.2) > agreed {
             return Err(Error::ConsentNeeded);
         }
-        let signer = found.0.header.signer;
-        if self.config.members.iter().all(|m| m.id() != signer) {
+        if !self.does_count(&found.0) {
             return Err(Error::FormerMember);
         }
         self.state.accept(&found.0, &found.2);
@@ -453,8 +453,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     /// The full encrypted name and the one on the disk.
     pub(crate) fn disk_name(&self, dir: &Dir, name: &str) -> Result<(String, String), Error> {
-        let full = encrypt_name(&self.name_key, dir.id(), name)?;
-        let short = shorten(&full, self.config.shorten_threshold);
+        let full = encrypt_name(self.access.name_key(), dir.id(), name)?;
+        let short = shorten(&full, self.access.shorten_threshold());
         let on_disk = short.unwrap_or_else(|| full.clone());
         Ok((full, on_disk))
     }
@@ -465,21 +465,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             bytes => bytes?,
         };
-        let opened = open_entry(&self.config, &self.me.root, dir.id(), disk_name, &bytes);
-        let (entry, name, meta) = match opened {
-            Err(FormatError::EpochRollback) => {
-                return Err(self.judge_epoch(dir, disk_name, &bytes)?);
-            }
-            Err(FormatError::NotAMember) => {
-                let (found, _) = self.open_former(dir, disk_name, &bytes)?;
-                // What is older than the entry in effect is no different from
-                // any other: a trace of a move or an alarm.
-                return match self.state.memory().check(&found.0, &found.2) {
-                    Err(Alarm::Leftover | Alarm::Rollback | Alarm::Conflict) => Ok(Some(found)),
-                    Ok(()) | Err(Alarm::Reused) => Err(Error::FormerMember),
-                };
-            }
-            opened => opened?,
+        let (entry, name, meta) = match open_entry(&self.access, dir.id(), disk_name, &bytes) {
+            Ok(opened) => opened,
+            Err(e) => return self.judge(dir, disk_name, &bytes, e).map(Some),
         };
         if let EntryMeta::Directory { dir_id, .. } = &meta {
             check_directory(dir_id, &dir.ids)?;
@@ -487,7 +475,43 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(Some((entry, name, meta, Sha256::digest(bytes).into())))
     }
 
-    /// An entry signed by a former member, with the key it was signed with.
+    /// Whether this is an entry by somebody whose entries are used.
+    pub(crate) fn does_count(&self, entry: &EntryFile) -> bool {
+        let h = &entry.header;
+        self.access.counts(&h.signer, &h.hash())
+    }
+
+    /// What to say of an entry that does not open.
+    ///
+    /// Until the switch the root and the signer come before everything else,
+    /// whatever `error` is: in the present format an entry with two faults is
+    /// told by these.
+    fn judge(
+        &self,
+        dir: &Dir,
+        disk_name: &str,
+        bytes: &[u8],
+        error: FormatError,
+    ) -> Result<Found, Error> {
+        let Ok(entry) = EntryFile::decode(bytes) else {
+            return Err(error.into());
+        };
+        if self.access.root(&entry.header.root()).is_none() {
+            return Err(self.judge_root(dir, disk_name, &entry)?);
+        }
+        if self.does_count(&entry) {
+            return Err(error.into());
+        }
+        let (found, _) = self.open_former(dir, disk_name, bytes)?;
+        // What is older than the entry in effect is no different from any
+        // other: a trace of a move or an alarm.
+        match self.state.memory().check(&found.0, &found.2) {
+            Err(Alarm::Leftover | Alarm::Rollback | Alarm::Conflict) => Ok(found),
+            Ok(()) | Err(Alarm::Reused) => Err(Error::FormerMember),
+        }
+    }
+
+    /// An entry signed by a former member, and who that was.
     pub(crate) fn open_former(
         &self,
         dir: &Dir,
@@ -497,28 +521,30 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let header = EntryFile::decode(bytes)?.header;
         let signer = self.former.get(&header.signer);
         let signer = signer.ok_or(FormatError::NotAMember)?;
-        if header.epoch > signer.last_epoch {
+        if header.root() > signer.last_root {
             return Err(FormatError::NotAMember);
         }
-        let key = &signer.key;
-        let root = &self.me.root;
         let (entry, name, meta) =
-            open_entry_of_former_member(&self.config, root, dir.id(), disk_name, bytes, key)?;
+            open_entry_of_former_member(&self.access, dir.id(), disk_name, bytes)?;
         if let EntryMeta::Directory { dir_id, .. } = &meta {
             check_directory(dir_id, &dir.ids)?;
         }
         Ok(((entry, name, meta, Sha256::digest(bytes).into()), signer))
     }
 
-    /// The core reports a newer epoch before it looks at the signature and the
-    /// place, so that alone can be a forgery.
-    fn judge_epoch(&self, dir: &Dir, disk_name: &str, bytes: &[u8]) -> Result<Error, FormatError> {
-        let entry = EntryFile::decode(bytes)?;
-        entry.check_place(dir.id(), disk_name, self.config.shorten_threshold)?;
-        let h = &entry.header;
-        let signer = self.config.members.iter().find(|m| m.id() == h.signer);
-        let key = &signer.ok_or(FormatError::NotAMember)?.verifying_key;
-        verify_header(h, &self.config.vault_id, &entry.signature, key)?;
+    /// An entry under a root that is not here. Anybody can write that into a
+    /// header, so by itself it can be a forgery.
+    fn judge_root(
+        &self,
+        dir: &Dir,
+        disk_name: &str,
+        entry: &EntryFile,
+    ) -> Result<Error, FormatError> {
+        entry.check_place(dir.id(), disk_name, self.access.shorten_threshold())?;
+        if !self.does_count(entry) {
+            return Err(FormatError::NotAMember);
+        }
+        verify_file(&self.access, &entry.header, &entry.signature)?;
         // While there are two versions, waiting brings nothing.
         match self.is_split() {
             true => Ok(Error::Unsettled),
@@ -598,8 +624,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             let Ok(bytes) = store.read_entry(&dir_id, &name) else {
                 continue;
             };
-            let root = &self.me.root;
-            if let Ok((entry, ..)) = open_entry(&self.config, root, &dir_id, &name, &bytes)
+            if let Ok((entry, ..)) = open_entry(&self.access, &dir_id, &name, &bytes)
                 && entry.header.file_id == old.header.file_id
                 && entry.header.version > old.header.version
             {
@@ -607,7 +632,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
             // It may wait to be signed again after a revocation.
             let hash = Sha256::digest(&bytes).into();
-            let threshold = self.config.shorten_threshold;
+            let threshold = self.access.shorten_threshold();
             if self.state.memory().is_current(&old.header.file_id, &hash)
                 && EntryFile::decode(&bytes)
                     .is_ok_and(|e| e.check_place(&dir_id, &name, threshold).is_ok())
@@ -621,10 +646,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
 #[cfg(test)]
 mod tests {
-    use clatra_core::config::rotate;
+    use clatra_core::{
+        config::{replace_slots, rotate},
+        header::sign_header,
+        slots::{Identity, SlotPayload},
+    };
 
     use super::*;
-    use crate::testing::{World, put_dir, put_dir_at, put_dir_entry, put_dir_with_id, put_file};
+    use crate::testing::{
+        Person, World, put_dir, put_dir_at, put_dir_entry, put_dir_with_id, put_file,
+    };
 
     fn names(listing: &Listing) -> Vec<&str> {
         listing.items.iter().map(|i| &i.name[..]).collect()
@@ -845,16 +876,45 @@ mod tests {
         assert!(matches!(listing.problems[0].why, Why::NotHere));
     }
 
+    /// Whoever starts an epoch wraps the root before it for everybody. If that
+    /// is something else, waiting does not help.
+    #[test]
+    fn entry_under_a_root_that_was_not_passed_on_is_damaged() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        put_file(&s, &root, "old", b"", 0);
+        let (mut next, root_key) = rotate(&s.config, &s.me, &[]).unwrap();
+        next.wrapped_prev_roots[0][0] ^= 1;
+        // Signed again: somebody who does this has the keys for it.
+        let me = SlotPayload {
+            root: root_key,
+            identity: Identity::from_seed(&s.me.identity.seed()),
+        };
+        let slots = next.members[0].slots.clone();
+        let next = replace_slots(&next, &me, slots).unwrap();
+        s.use_config(next, me.root);
+        put_file(&s, &root, "new", b"", 0);
+        let listing = s.list(&root).unwrap();
+        assert_eq!(names(&listing), ["new"]);
+        assert!(matches!(
+            listing.problems[..],
+            [Problem {
+                why: Why::Invalid(FormatError::AuthFailed),
+                ..
+            }]
+        ));
+    }
+
     #[test]
     fn entry_of_an_epoch_to_come_is_not_called_damaged() {
         let world = World::new();
         let mut s = world.create();
         let root = s.root();
-        let (next, me) = rotate(&s.config, &s.me, &[]).unwrap();
-        let before = std::mem::replace(&mut s.config, next);
-        let root_before = std::mem::replace(&mut s.me.root, me);
+        let (next, root_key) = rotate(&s.config, &s.me, &[]).unwrap();
+        let before = s.use_config(next, root_key);
         put_file(&s, &root, "a", b"", 0);
-        (s.config, s.me.root) = (before, root_before);
+        s.use_config(before.0, before.1);
         let listing = s.list(&root).unwrap();
         assert!(matches!(listing.problems[0].why, Why::NewerConfig));
         assert!(matches!(s.get(&root, "a"), Err(Error::NewerConfig)));
@@ -875,6 +935,56 @@ mod tests {
         let store = s.changes.store();
         store.put_entry(root.id(), name, &forged.encode()).unwrap();
         assert_eq!(invalid(&mut s), FormatError::NotAMember);
+    }
+
+    /// The epoch comes before the name: nobody knows yet what else is new
+    /// there.
+    #[test]
+    fn unreadable_name_in_an_epoch_to_come_is_not_called_damaged() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let (next, root_key) = rotate(&s.config, &s.me, &[]).unwrap();
+        let before = s.use_config(next, root_key);
+        let mut entry = put_file(&s, &root, "a", b"", 0);
+        s.use_config(before.0, before.1);
+        // Encrypted for another directory, so it does not decrypt in this one.
+        let name = encrypt_name(s.access.name_key(), &[9; 16], "a").unwrap();
+        let mut put = |epoch| {
+            let h = &mut entry.header;
+            h.epoch = epoch;
+            h.enc_name_hash = Sha256::digest(&name).into();
+            entry.signature = sign_header(h, s.access.storage_id(), &s.me.identity.signing);
+            let store = s.changes.store();
+            store.put_entry(root.id(), &name, &entry.encode()).unwrap();
+            s.find(&root, &name).err()
+        };
+        assert!(matches!(put(1), Some(Error::NewerConfig)));
+        let known = put(0);
+        assert!(
+            matches!(known, Some(Error::Format(FormatError::AuthFailed))),
+            "{known:?}"
+        );
+    }
+
+    /// Who signed comes before whether the signature is right: nothing by a
+    /// former member is waited for.
+    #[test]
+    fn former_member_in_an_epoch_to_come_is_no_member_whatever_the_signature() {
+        let (world, carol) = (World::new(), Person::new());
+        let mut s = world.create();
+        let root = s.root();
+        let c = carol.join(&world, &mut s);
+        let mut entry = put_file(&c, &root, "a", b"", 0);
+        s.revoke(&[carol.id()]).unwrap();
+        // Not signed again, so the signature is not that of this header.
+        entry.header.epoch = s.config.epoch + 1;
+        let (_, name) = s.disk_name(&root, "a").unwrap();
+        let store = s.changes.store();
+        store.put_entry(root.id(), &name, &entry.encode()).unwrap();
+        let result = s.find(&root, &name).err();
+        let expected = matches!(result, Some(Error::Format(FormatError::NotAMember)));
+        assert!(expected, "{result:?}");
     }
 
     #[test]

@@ -80,11 +80,11 @@ macro_rules! write_storage {
 
 /// Reads it with the other crate, starting from the recovery key only.
 macro_rules! read_storage {
-    ($lib:ident, $storage:expr) => {{
+    ($lib:ident, $open:expr, $storage:expr) => {{
         use $lib::{
             Secret,
             config::{Config, Trust, verify_successor},
-            entry::{EntryMeta, open_entry},
+            entry::EntryMeta,
             header::unwrap_file_key,
             keys::derive_epoch_keys,
             slots::open_recovery_slot,
@@ -98,7 +98,7 @@ macro_rules! read_storage {
         assert_eq!(cfg.open(&me), Ok(Trust::SignedBySelf));
 
         let (entry, name, meta) =
-            open_entry(&cfg, &me.root, &cfg.vault_id, &s.disk_name, &s.entry).unwrap();
+            $open(&cfg, &me.root, &cfg.vault_id, &s.disk_name, &s.entry).unwrap();
         assert_eq!(name, "имя ".repeat(20));
         assert_eq!(
             meta,
@@ -126,12 +126,21 @@ struct Storage {
 
 #[test]
 fn reference_reads_core() {
-    read_storage!(reference, write_storage!(core, false));
+    read_storage!(
+        reference,
+        reference::entry::open_entry,
+        write_storage!(core, false)
+    );
 }
 
 #[test]
 fn core_reads_reference() {
-    read_storage!(core, write_storage!(reference));
+    // It asks an interface for what the reference is given.
+    let open = |cfg: &_, root: &_, dir_id: &_, name: &str, bytes: &[u8]| {
+        let access = core::config::EpochAccess::new(cfg, root)?;
+        core::entry::open_entry(&access, dir_id, name, bytes)
+    };
+    read_storage!(core, open, write_storage!(reference));
 }
 
 /// A request written by one crate, and the fingerprint in each of its forms.

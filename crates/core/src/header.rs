@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
+    access::change_of_epoch,
     aead::{seal, sealed_len},
     blocks::BLOCK_SIZE,
     cbor::{Reader, Writer},
@@ -242,6 +243,17 @@ impl FileHeader {
         Ok(header)
     }
 
+    /// SHA-256 of the encoding, without the signature.
+    pub fn hash(&self) -> [u8; 32] {
+        Sha256::digest(self.encode()).into()
+    }
+
+    /// The name of the root that wraps the file key: the change that brought
+    /// it. Until the switch that is the number of the epoch.
+    pub fn root(&self) -> [u8; 32] {
+        change_of_epoch(self.epoch)
+    }
+
     /// Plaintext length of block `index`, `None` past the end.
     pub fn block_len(&self, index: u64) -> Option<u64> {
         let size = BLOCK_SIZE as u64;
@@ -254,7 +266,7 @@ pub fn sign_header(h: &FileHeader, vault_id: &[u8; 16], sk: &SigningKey) -> Vec<
     sk.sign(LABEL_SIGN_FILE, &signed_message(h, vault_id))
 }
 
-/// Checks the signature only. [`crate::config::verify_file`] also finds the key
+/// Checks the signature only. [`crate::access::verify_file`] also finds the key
 /// by the `signer` field.
 pub fn verify_header(
     h: &FileHeader,

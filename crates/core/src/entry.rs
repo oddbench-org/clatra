@@ -7,14 +7,12 @@ use std::ops::RangeInclusive;
 use sha2::{Digest, Sha256};
 
 use crate::{
+    access::{Access, root_of, verify_file},
     aead,
     cbor::{Reader, Writer},
-    config::{Config, verify_file},
     header::{
-        FileHeader, SIGNATURE_LEN, VerifyingKey, check_length, merkle_root, unwrap_file_key,
-        verify_header,
+        FileHeader, SIGNATURE_LEN, check_length, merkle_root, unwrap_file_key, verify_header,
     },
-    keys::derive_epoch_keys,
     names::{decrypt_name, shorten},
     types::{FormatError, Secret},
 };
@@ -178,7 +176,7 @@ impl EntryFile {
     }
 
     /// Checks everything that needs no key. The signature still has to be
-    /// verified with [`crate::config::verify_file`].
+    /// verified with [`crate::access::verify_file`].
     pub fn decode(bytes: &[u8]) -> Result<EntryFile, FormatError> {
         let mut f = Reader::new(bytes);
         f.array_of(4)?;
@@ -239,50 +237,49 @@ impl EntryFile {
 /// The caller still has to compare the entry with what the device remembers,
 /// check that a directory is not its own ancestor, and check every block.
 pub fn open_entry(
-    cfg: &Config,
-    root: &Secret<32>,
+    access: &dyn Access,
     dir_id: &[u8; 16],
     disk_name: &str,
     bytes: &[u8],
 ) -> Result<(EntryFile, String, EntryMeta), FormatError> {
     let entry = EntryFile::decode(bytes)?;
-    verify_file(cfg, &entry.header, &entry.signature)?;
-    open_verified(cfg, root, dir_id, disk_name, entry)
+    verify_file(access, &entry.header, &entry.signature)?;
+    open_verified(access, dir_id, disk_name, entry)
 }
 
-/// As [`open_entry`], for an entry signed by a former member with the key
-/// `signer`. It proves little: after the revocation that person can still make
+/// As [`open_entry`], also for an entry signed by a former member, which does
+/// not count. It proves little: after the revocation that person can still make
 /// entries of past epochs. Use it only to decide whether to sign the entry
 /// again, see [`crate::change::sign_again`].
 pub fn open_entry_of_former_member(
-    cfg: &Config,
-    root: &Secret<32>,
+    access: &dyn Access,
     dir_id: &[u8; 16],
     disk_name: &str,
     bytes: &[u8],
-    signer: &VerifyingKey,
 ) -> Result<(EntryFile, String, EntryMeta), FormatError> {
     let entry = EntryFile::decode(bytes)?;
-    verify_header(&entry.header, &cfg.vault_id, &entry.signature, signer)?;
-    open_verified(cfg, root, dir_id, disk_name, entry)
+    let h = &entry.header;
+    let key = access.keys_of(&h.signer);
+    let key = key.ok_or(FormatError::UnknownSigner)?;
+    verify_header(h, access.storage_id(), &entry.signature, key)?;
+    open_verified(access, dir_id, disk_name, entry)
 }
 
 fn open_verified(
-    cfg: &Config,
-    root: &Secret<32>,
+    access: &dyn Access,
     dir_id: &[u8; 16],
     disk_name: &str,
     entry: EntryFile,
 ) -> Result<(EntryFile, String, EntryMeta), FormatError> {
     let h = &entry.header;
-    let enc = entry.check_place(dir_id, disk_name, cfg.shorten_threshold)?;
-    let name = decrypt_name(&cfg.name_key(root)?, dir_id, enc)?;
-    let keys = derive_epoch_keys(&cfg.epoch_root(root, h.epoch)?, &cfg.vault_id, h.epoch);
-    let file_key = unwrap_file_key(&keys, &h.file_id, &h.wrapped_file_key)?;
+    let enc = entry.check_place(dir_id, disk_name, access.shorten_threshold())?;
+    let name = decrypt_name(access.name_key(), dir_id, enc)?;
+    let root = root_of(access, h)?;
+    let file_key = unwrap_file_key(&root.keys, &h.file_id, &h.wrapped_file_key)?;
     let meta = open_meta(&file_key, &h.file_id, h.kind, &h.meta_enc)?;
     match &meta {
-        EntryMeta::File { size, .. } => check_size(*size, h.plain_len, cfg.padding)?,
-        EntryMeta::Directory { dir_id, .. } if *dir_id == cfg.vault_id => {
+        EntryMeta::File { size, .. } => check_size(*size, h.plain_len, access.padding())?,
+        EntryMeta::Directory { dir_id, .. } if dir_id == access.storage_id() => {
             return Err(FormatError::Malformed);
         }
         _ => {}
@@ -329,8 +326,9 @@ mod tests {
     use super::*;
     use crate::{
         blocks::seal_block,
-        config::{Member, create_vault},
+        config::{EpochAccess, Member, create_vault},
         header::{leaf_hash, sign_header, wrap_file_key},
+        keys::derive_epoch_keys,
         names::encrypt_name,
         slots::{Identity, SlotPayload, seal_recipient_slot},
     };
@@ -564,7 +562,7 @@ mod tests {
     }
 
     /// A storage with one member, and an entry in its root directory.
-    fn stored(meta: &EntryMeta, plain_len: u64) -> (Config, SlotPayload, String, EntryFile) {
+    fn stored(meta: &EntryMeta, plain_len: u64) -> (EpochAccess, String, EntryFile) {
         let identity = Identity::generate();
         let root = Secret::random();
         let kem = identity.kem.public_key();
@@ -590,7 +588,7 @@ mod tests {
         h.wrapped_file_key = wrap_file_key(&keys, &h.file_id, &key());
         h.signer = owner.identity.id();
         e.signature = sign_header(h, &cfg.vault_id, &owner.identity.signing);
-        (cfg, owner, enc, e)
+        (EpochAccess::new(&cfg, &owner.root).unwrap(), enc, e)
     }
 
     #[test]
@@ -601,17 +599,30 @@ mod tests {
             } else {
                 0
             };
-            let (cfg, me, enc, e) = stored(&meta, plain_len);
-            let opened = open_entry(&cfg, &me.root, &cfg.vault_id, &enc, &e.encode()).unwrap();
+            let (access, enc, e) = stored(&meta, plain_len);
+            let opened = open_entry(&access, access.storage_id(), &enc, &e.encode()).unwrap();
             assert_eq!(opened, (e, "name".into(), meta));
         }
     }
 
     #[test]
+    fn nothing_opens_with_a_wrong_signature_whoever_made_it() {
+        let (access, enc, mut e) = stored(&metas()[1], 0);
+        let dir_id = access.storage_id();
+        let opened = open_entry_of_former_member(&access, dir_id, &enc, &e.encode());
+        assert!(opened.is_ok());
+        e.signature[0] ^= 1;
+        for open in [open_entry, open_entry_of_former_member] {
+            let result = open(&access, dir_id, &enc, &e.encode());
+            assert_eq!(result, Err(FormatError::BadSignature));
+        }
+    }
+
+    #[test]
     fn stored_entry_with_wrong_size_is_rejected() {
-        let (cfg, me, enc, e) = stored(&metas()[0], 11);
+        let (access, enc, e) = stored(&metas()[0], 11);
         assert_eq!(
-            open_entry(&cfg, &me.root, &cfg.vault_id, &enc, &e.encode()),
+            open_entry(&access, access.storage_id(), &enc, &e.encode()),
             Err(FormatError::Malformed)
         );
     }
