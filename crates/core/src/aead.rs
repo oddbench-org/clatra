@@ -10,7 +10,7 @@ use crate::types::{FormatError, Secret, fill_random};
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 
-pub(crate) fn sealed_len(plain_len: usize) -> usize {
+pub(crate) const fn sealed_len(plain_len: usize) -> usize {
     NONCE_LEN + plain_len + TAG_LEN
 }
 

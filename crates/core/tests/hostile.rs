@@ -1,5 +1,5 @@
 //! Damaged data must never cause a panic, and whatever is accepted must have
-//! exactly one encoding.
+//! exactly one encoding. The reference implementation must accept the same.
 
 use std::{fs, path::Path, sync::LazyLock};
 
@@ -9,11 +9,25 @@ use clatra_core::{
     memory::EntryMemory,
     request::Request,
 };
+use clatra_format_ref as reference;
 use data_encoding::HEXLOWER;
 use proptest::{prelude::*, sample::Index};
 use serde_json::Value;
 
 fn check(bytes: &[u8]) {
+    // The reference reads with a library, the core by itself.
+    assert_eq!(
+        Config::decode(bytes).is_ok(),
+        reference::config::Config::decode(bytes).is_ok()
+    );
+    assert_eq!(
+        EntryFile::decode(bytes).is_ok(),
+        reference::entry::EntryFile::decode(bytes).is_ok()
+    );
+    assert_eq!(
+        Request::decode(bytes).is_ok(),
+        reference::request::Request::decode(bytes).is_ok()
+    );
     if let Ok(v) = Config::decode(bytes) {
         assert_eq!(v.encode(), bytes);
     }
@@ -91,22 +105,39 @@ proptest! {
     }
 }
 
+fn is_accepted(bytes: &[u8]) -> bool {
+    check(bytes);
+    Config::decode(bytes).is_ok()
+        || EntryFile::decode(bytes).is_ok()
+        || EntryMemory::decode(bytes).is_ok()
+        || DeviceState::decode(bytes).is_ok()
+        || Request::decode(bytes).is_ok()
+}
+
 #[test]
 fn valid_data_is_accepted() {
+    assert!(VALID.iter().all(|bytes| is_accepted(bytes)));
+}
+
+#[test]
+fn missing_and_extra_fields_are_refused() {
     for bytes in VALID.iter() {
-        let accepted = Config::decode(bytes).is_ok()
-            || EntryFile::decode(bytes).is_ok()
-            || EntryMemory::decode(bytes).is_ok()
-            || DeviceState::decode(bytes).is_ok()
-            || Request::decode(bytes).is_ok();
-        assert!(accepted);
-        check(bytes);
+        let fields: ciborium::Value = ciborium::from_reader(&bytes[..]).unwrap();
+        let fields = fields.into_array().unwrap();
+        let (mut short, mut long) = (fields.clone(), fields);
+        short.pop();
+        long.push(ciborium::Value::Null);
+        for fields in [short, long] {
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&ciborium::Value::Array(fields), &mut bytes).unwrap();
+            assert!(!is_accepted(&bytes));
+        }
     }
 }
 
 #[test]
 fn deep_nesting_and_huge_lengths() {
-    check(&vec![0x81; 100_000]);
+    assert!(!is_accepted(&vec![0x81; 100_000]));
     for major in 0..8u8 {
         check(&[&[major << 5 | 27][..], &[0xff; 8]].concat());
         check(&[&[0x81, major << 5 | 27][..], &[0x7f; 8]].concat());

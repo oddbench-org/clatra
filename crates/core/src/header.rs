@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 use crate::{
     aead::{seal, sealed_len},
     blocks::BLOCK_SIZE,
-    cbor,
+    cbor::{Reader, Writer},
     entry::EntryKind,
     keys::{EpochKeys, unwrap_secret},
     types::{FormatError, SUITE, Secret, check_suite},
@@ -19,6 +19,8 @@ use crate::{
 
 const LABEL_SIGN_FILE: &str = "clatra/v1/sign-file";
 const LABEL_FILE_KEY: &str = "clatra/v1/file-key";
+
+const HEADER_FIELDS: usize = 13;
 
 const ML_DSA_SIGNATURE_LEN: usize = 3309;
 const ML_DSA_PUBLIC_LEN: usize = 1952;
@@ -183,41 +185,47 @@ pub struct FileHeader {
 
 impl FileHeader {
     pub fn encode(&self) -> Vec<u8> {
-        cbor::encode(vec![
-            SUITE.into(),
-            (self.kind as u8).into(),
-            self.epoch.into(),
-            cbor::bytes(&self.file_id),
-            cbor::bytes(&self.parent_dir_id),
-            cbor::bytes(&self.enc_name_hash),
-            self.version.into(),
-            self.plain_len.into(),
-            self.key_writes.into(),
-            cbor::bytes(&self.meta_enc),
-            cbor::bytes(&self.wrapped_file_key),
-            cbor::bytes(&self.merkle_root),
-            cbor::bytes(&self.signer),
-        ])
+        Writer::default()
+            .array(HEADER_FIELDS)
+            .uint(SUITE)
+            .uint(self.kind as u8)
+            .uint(self.epoch)
+            .bytes(&self.file_id)
+            .bytes(&self.parent_dir_id)
+            .bytes(&self.enc_name_hash)
+            .uint(self.version)
+            .uint(self.plain_len)
+            .uint(self.key_writes)
+            .bytes(&self.meta_enc)
+            .bytes(&self.wrapped_file_key)
+            .bytes(&self.merkle_root)
+            .bytes(&self.signer)
+            .finish()
     }
 
     pub fn decode(bytes: &[u8]) -> Result<FileHeader, FormatError> {
-        let mut f = cbor::decode(bytes)?;
-        check_suite(f.int()?)?;
+        let mut f = Reader::new(bytes);
+        let fields = f.array()?;
+        check_suite(f.uint()?)?;
+        // Only now: another suite can have another number of them.
+        if fields != HEADER_FIELDS {
+            return Err(FormatError::Malformed);
+        }
         let header = FileHeader {
-            kind: EntryKind::from_id(f.int()?)?,
-            epoch: f.int()?,
-            file_id: f.array()?,
-            parent_dir_id: f.array()?,
-            enc_name_hash: f.array()?,
-            version: f.int()?,
-            plain_len: f.int()?,
-            key_writes: f.int()?,
-            meta_enc: f.bytes()?,
-            wrapped_file_key: f.bytes()?,
-            merkle_root: f.array()?,
-            signer: f.array()?,
+            kind: EntryKind::from_id(f.uint()?)?,
+            epoch: f.uint()?,
+            file_id: *f.fixed()?,
+            parent_dir_id: *f.fixed()?,
+            enc_name_hash: *f.fixed()?,
+            version: f.uint()?,
+            plain_len: f.uint()?,
+            key_writes: f.uint()?,
+            meta_enc: f.bytes()?.to_vec(),
+            wrapped_file_key: f.bytes()?.to_vec(),
+            merkle_root: *f.fixed()?,
+            signer: *f.fixed()?,
         };
-        f.finish()?;
+        f.end()?;
         let is_empty = header.plain_len == 0 && header.merkle_root == merkle_root(&[]);
         let meta_len = header.kind.meta_len();
         let meta_len = sealed_len(*meta_len.start())..=sealed_len(*meta_len.end());
