@@ -460,6 +460,11 @@ impl<'a> Rules<'a> {
     /// Rules 2 and 4.
     fn role(&self, who: &Id) -> u8 {
         use Question::*;
+        // Without a first change nothing is here, and not even the Owner has a
+        // role.
+        if self.here.is_empty() {
+            return NOBODY;
+        }
         if *who == self.owner {
             return OWNER;
         }
@@ -822,7 +827,9 @@ mod tests {
         assert!(nothing.here.is_empty() && nothing.roles.is_empty());
         // By the Owner, but without the keys of the Owner.
         let by_owner = change(12, O, &[(A, 3)], &[], &[]);
-        assert!(view(&[by_owner, adding], &[]).here.is_empty());
+        let nothing = view(&[by_owner, adding], &[file(50, O, 12)]);
+        assert!(nothing.here.is_empty() && nothing.files.is_empty());
+        assert_eq!(roles(&nothing, &[O]), [0]);
     }
 
     #[test]

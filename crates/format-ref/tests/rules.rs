@@ -294,7 +294,8 @@ fn named_sets_by_hand() {
     assert_eq!(c.roles(&[O, D, B, X]), [4, 2, 3, 2]);
     assert_eq!(c.0.marked, numbers([D]));
     let c = case("extra-nothing-is-here-without-an-entry-for-the-owner");
-    assert!(c.0.here.is_empty() && c.0.roles.is_empty());
+    assert!(c.0.here.is_empty() && c.0.files.is_empty() && c.0.missing.is_empty());
+    assert_eq!(c.0.roles, BTreeMap::from([(number(O), 0)]));
     // R1 looks only at changes that count, so it does not see that M has it.
     let c = case("extra-root-in-use-is-handed-to-somebody-removed");
     assert_eq!((c.role(M), c.root()), (0, Some(4)));

@@ -385,6 +385,11 @@ fn extra() -> Vec<(String, Tale)> {
             "nothing-is-here-without-an-entry-for-the-owner",
             Tale(Arrived {
                 changes: Tale::begin(&EVERYBODY).then(O, &[(X, ADMIN)]).0.changes[1..].to_vec(),
+                files: vec![FileSaid {
+                    hash: id(1),
+                    signer: id(O),
+                    root: id(2),
+                }],
                 ..Tale::begin(&[(D, ADMIN)]).0
             }),
         ),
