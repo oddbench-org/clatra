@@ -6,11 +6,10 @@
 //! key, and binds the keys to this storage. Whose keys they are, a member
 //! learns by comparing the fingerprint over another channel.
 
-use ciborium::Value;
 use data_encoding::HEXLOWER;
 
 use crate::{
-    cbor,
+    cbor::{Reader, Writer},
     fingerprint::{FINGERPRINT_LEN, fingerprint_bytes},
     header::{SIGNATURE_LEN, VerifyingKey},
     slots::{Identity, KemPublicKey, member_id},
@@ -19,6 +18,8 @@ use crate::{
 
 const LABEL_SIGN_REQUEST: &str = "clatra/v1/sign-request";
 const VERSION: u16 = 1;
+/// All but the signature.
+const SIGNED_FIELDS: usize = 6;
 
 /// A request is read before anything in it is checked, and anybody can leave
 /// one.
@@ -62,7 +63,7 @@ impl Request {
             signature: Vec::new(),
         };
         request.check_name()?;
-        let message = cbor::encode(request.signed_fields());
+        let message = request.signed_fields(SIGNED_FIELDS).finish();
         request.signature = identity.signing.sign(LABEL_SIGN_REQUEST, &message);
         Ok(request)
     }
@@ -77,24 +78,22 @@ impl Request {
         }
     }
 
-    fn signed_fields(&self) -> Vec<Value> {
-        vec![
-            VERSION.into(),
-            cbor::bytes(&self.vault_id),
-            cbor::bytes(&self.verifying_key.encode()),
-            cbor::bytes(&self.kem_public.encode()),
-            self.created_ms.into(),
-            match &self.name {
-                Some(name) => Value::Text(name.clone()),
-                None => Value::Null,
-            },
-        ]
+    /// The beginning of an array of `len` fields: the signed ones.
+    fn signed_fields(&self, len: usize) -> Writer {
+        let mut w = Writer::default();
+        w.array(len)
+            .uint(VERSION)
+            .bytes(&self.vault_id)
+            .bytes(&self.verifying_key.encode())
+            .bytes(&self.kem_public.encode())
+            .uint(self.created_ms)
+            .optional(self.name.as_deref(), Writer::text);
+        w
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut fields = self.signed_fields();
-        fields.push(cbor::bytes(&self.signature));
-        cbor::encode(fields)
+        let mut w = self.signed_fields(SIGNED_FIELDS + 1);
+        w.bytes(&self.signature).finish()
     }
 
     /// Checks the form and the signature. Whether the request is for this
@@ -110,20 +109,29 @@ impl Request {
         if bytes.len() > MAX_REQUEST_LEN {
             return Err(FormatError::TooLarge);
         }
-        let mut f = cbor::decode(bytes)?;
-        let version = f.int()?;
+        let mut f = Reader::new(bytes);
+        let fields = f.array()?;
+        // It has no version at all.
+        if fields == 0 {
+            return Err(FormatError::Malformed);
+        }
+        let version = f.uint()?;
         if version != VERSION {
             return Err(FormatError::UnknownVersion(version));
         }
+        // Only now: another version can have another number of them.
+        if fields != SIGNED_FIELDS + 1 {
+            return Err(FormatError::Malformed);
+        }
         let request = Request {
-            vault_id: f.array()?,
-            verifying_key: VerifyingKey::decode(&f.bytes()?)?,
-            kem_public: KemPublicKey::decode(&f.bytes()?)?,
-            created_ms: f.int()?,
-            name: f.optional_text()?,
-            signature: f.bytes()?,
+            vault_id: *f.fixed()?,
+            verifying_key: VerifyingKey::decode(f.bytes()?)?,
+            kem_public: KemPublicKey::decode(f.bytes()?)?,
+            created_ms: f.uint()?,
+            name: f.optional(Reader::text)?.map(String::from),
+            signature: f.bytes()?.to_vec(),
         };
-        f.finish()?;
+        f.end()?;
         request.check_name()?;
         if request.signature.len() != SIGNATURE_LEN {
             return Err(FormatError::Malformed);
@@ -132,7 +140,7 @@ impl Request {
     }
 
     fn verify(&self) -> Result<(), FormatError> {
-        let message = cbor::encode(self.signed_fields());
+        let message = self.signed_fields(SIGNED_FIELDS).finish();
         let key = &self.verifying_key;
         key.verify(LABEL_SIGN_REQUEST, &message, &self.signature)
     }
@@ -288,7 +296,7 @@ mod tests {
             );
         }
         // A signature made for something else does not serve.
-        let message = cbor::encode(request.signed_fields());
+        let message = request.signed_fields(SIGNED_FIELDS).finish();
         let signature = identity(1).signing.sign("clatra/v1/sign-config", &message);
         let relabelled = Request {
             signature,

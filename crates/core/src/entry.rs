@@ -4,11 +4,11 @@
 
 use std::ops::RangeInclusive;
 
-use ciborium::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    aead, cbor,
+    aead,
+    cbor::{Reader, Writer},
     config::{Config, verify_file},
     header::{
         FileHeader, SIGNATURE_LEN, VerifyingKey, check_length, merkle_root, unwrap_file_key,
@@ -168,29 +168,32 @@ pub struct EntryFile {
 
 impl EntryFile {
     pub fn encode(&self) -> Vec<u8> {
-        let long_name = self.long_name.as_ref();
-        cbor::encode(vec![
-            cbor::bytes(&self.header.encode()),
-            cbor::bytes(&self.signature),
-            long_name.map_or(Value::Null, |n| cbor::bytes(n.as_bytes())),
-            cbor::bytes(&self.leaves.concat()),
-        ])
+        Writer::default()
+            .array(4)
+            .bytes(&self.header.encode())
+            .bytes(&self.signature)
+            .optional(self.long_name.as_ref(), |w, n| w.bytes(n.as_bytes()))
+            .bytes(self.leaves.as_flattened())
+            .finish()
     }
 
     /// Checks everything that needs no key. The signature still has to be
     /// verified with [`crate::config::verify_file`].
     pub fn decode(bytes: &[u8]) -> Result<EntryFile, FormatError> {
-        let mut f = cbor::decode(bytes)?;
-        let header = FileHeader::decode(&f.bytes()?)?;
+        let mut f = Reader::new(bytes);
+        f.array_of(4)?;
+        let header = f.bytes()?;
         let signature = f.bytes()?;
-        let long_name = f.optional_bytes()?.map(String::from_utf8).transpose();
-        let long_name = long_name.map_err(|_| FormatError::Malformed)?;
+        let long_name = f.optional(Reader::bytes)?;
         let leaves = f.bytes()?;
-        f.finish()?;
-        let name_matches = |n: &String| header.enc_name_hash == *Sha256::digest(n);
+        f.end()?;
+        let header = FileHeader::decode(header)?;
+        let long_name = long_name.map(std::str::from_utf8).transpose();
+        let long_name = long_name.map_err(|_| FormatError::Malformed)?;
+        let name_matches = |n: &str| header.enc_name_hash == *Sha256::digest(n);
         if signature.len() != SIGNATURE_LEN
             || leaves.len() % 32 != 0
-            || !long_name.as_ref().is_none_or(name_matches)
+            || !long_name.is_none_or(name_matches)
         {
             return Err(FormatError::Malformed);
         }
@@ -201,8 +204,8 @@ impl EntryFile {
         }
         Ok(EntryFile {
             header,
-            signature,
-            long_name,
+            signature: signature.to_vec(),
+            long_name: long_name.map(String::from),
             leaves,
         })
     }

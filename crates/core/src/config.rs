@@ -2,13 +2,12 @@
 
 use std::ops::RangeInclusive;
 
-use ciborium::Value;
 use hkdf::hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::{
     aead::{seal, sealed_len},
-    cbor::{self, Fields},
+    cbor::{Reader, Writer},
     header::{FileHeader, SIGNATURE_LEN, VerifyingKey, verify_header},
     keys::{derive_epoch_keys, unwrap_secret},
     names::SHORTEN_THRESHOLD,
@@ -20,6 +19,9 @@ use crate::{
 };
 
 pub const FORMAT_VERSION: u16 = 1;
+
+/// All but the signature and the MAC.
+const SIGNED_FIELDS: usize = 12;
 
 const STATE_VERSION: u8 = 1;
 
@@ -99,29 +101,38 @@ impl Config {
     /// Checks the version, the suite and the slot parameters, so that no key
     /// operation ever runs on unsupported or weak input.
     pub fn decode(bytes: &[u8]) -> Result<Config, FormatError> {
-        let mut f = cbor::decode(bytes)?;
-        let format_version = f.int()?;
+        let mut f = Reader::new(bytes);
+        let fields = f.array()?;
+        // It has no version at all.
+        if fields == 0 {
+            return Err(FormatError::Malformed);
+        }
+        let format_version = f.uint()?;
         if format_version != FORMAT_VERSION {
             return Err(FormatError::UnknownVersion(format_version));
         }
-        let vault_id = f.array()?;
-        check_suite(f.int()?)?;
+        let vault_id = *f.fixed()?;
+        check_suite(f.uint()?)?;
+        // Only now: another version can have another number of them.
+        if fields != SIGNED_FIELDS + 2 {
+            return Err(FormatError::Malformed);
+        }
         let cfg = Config {
             format_version,
             vault_id,
-            epoch: f.int()?,
-            seq: f.int()?,
-            prev_hash: f.optional_array()?,
-            shorten_threshold: f.int()?,
-            padding: f.bool()?,
-            members: decode_list(f.nested()?, |f| decode_member(f.nested()?))?,
-            wrapped_prev_roots: decode_list(f.nested()?, Fields::bytes)?,
-            wrapped_name_key: f.bytes()?,
-            signer: f.array()?,
-            signature: f.bytes()?,
-            mac: f.array()?,
+            epoch: f.uint()?,
+            seq: f.uint()?,
+            prev_hash: f.optional(Reader::fixed)?.copied(),
+            shorten_threshold: f.uint()?,
+            padding: f.boolean()?,
+            members: decode_list(&mut f, decode_member)?,
+            wrapped_prev_roots: decode_list(&mut f, decode_prev_root)?,
+            wrapped_name_key: f.bytes()?.to_vec(),
+            signer: *f.fixed()?,
+            signature: f.bytes()?.to_vec(),
+            mac: *f.fixed()?,
         };
-        f.finish()?;
+        f.end()?;
         let mut ids: Vec<_> = cfg.members.iter().map(Member::id).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -131,32 +142,26 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Checks lengths and numbers that do not need any key.
+    /// Checks lengths and numbers that do not need any key. Those of slots and
+    /// earlier roots are checked where they are read.
     fn has_valid_shape(&self) -> bool {
-        let roots = &self.wrapped_prev_roots;
-        let slots = self.members.iter().flat_map(|m| &m.slots);
         self.signature.len() == SIGNATURE_LEN
             && self.prev_hash.is_none() == (self.seq == 0)
             && THRESHOLD_RANGE.contains(&self.shorten_threshold)
-            && roots.len() as u64 == u64::from(self.epoch)
-            && roots.iter().all(|r| r.len() == sealed_len(32))
+            && self.wrapped_prev_roots.len() as u64 == u64::from(self.epoch)
             && self.wrapped_name_key.len() == sealed_len(64)
-            && slots.into_iter().all(|s| s.has_valid_shape())
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut fields = self.signed_fields();
-        fields.push(cbor::bytes(&self.signature));
-        fields.push(cbor::bytes(&self.mac));
-        cbor::encode(fields)
+        let mut w = self.signed_fields(SIGNED_FIELDS + 2);
+        w.bytes(&self.signature).bytes(&self.mac).finish()
     }
 
     /// SHA-256 of the signed fields and the signature. The MAC is left out: it
     /// cannot be checked without the root, so a device must not remember it.
     pub fn hash(&self) -> [u8; 32] {
-        let mut fields = self.signed_fields();
-        fields.push(cbor::bytes(&self.signature));
-        Sha256::digest(cbor::encode(fields)).into()
+        let mut w = self.signed_fields(SIGNED_FIELDS + 1);
+        Sha256::digest(w.bytes(&self.signature).finish()).into()
     }
 
     /// Authenticates a configuration with an opened slot.
@@ -210,26 +215,23 @@ impl Config {
             .ok_or(FormatError::NotAMember)
     }
 
-    fn signed_fields(&self) -> Vec<Value> {
-        vec![
-            self.format_version.into(),
-            cbor::bytes(&self.vault_id),
-            SUITE.into(),
-            self.epoch.into(),
-            self.seq.into(),
-            self.prev_hash.map_or(Value::Null, |h| cbor::bytes(&h)),
-            self.shorten_threshold.into(),
-            self.padding.into(),
-            Value::Array(self.members.iter().map(encode_member).collect()),
-            Value::Array(
-                self.wrapped_prev_roots
-                    .iter()
-                    .map(|w| cbor::bytes(w))
-                    .collect(),
-            ),
-            cbor::bytes(&self.wrapped_name_key),
-            cbor::bytes(&self.signer),
-        ]
+    /// The beginning of an array of `len` fields: the signed ones.
+    fn signed_fields(&self, len: usize) -> Writer {
+        let mut w = Writer::default();
+        w.array(len)
+            .uint(self.format_version)
+            .bytes(&self.vault_id)
+            .uint(SUITE)
+            .uint(self.epoch)
+            .uint(self.seq)
+            .optional(self.prev_hash.as_ref(), |w, h| w.bytes(h))
+            .uint(self.shorten_threshold)
+            .boolean(self.padding)
+            .list(self.members.iter(), encode_member)
+            .list(self.wrapped_prev_roots.iter(), |w, root| w.bytes(root))
+            .bytes(&self.wrapped_name_key)
+            .bytes(&self.signer);
+        w
     }
 
     /// Whether `root` is the root of the current epoch.
@@ -245,7 +247,7 @@ impl Config {
     }
 
     fn verify_signature(&self, key: &VerifyingKey) -> Result<(), FormatError> {
-        let message = cbor::encode(self.signed_fields());
+        let message = self.signed_fields(SIGNED_FIELDS).finish();
         key.verify(LABEL_SIGN_CONFIG, &message, &self.signature)
     }
 
@@ -254,13 +256,13 @@ impl Config {
         let keys = derive_epoch_keys(root, &self.vault_id, self.epoch);
         Hmac::<Sha512>::new_from_slice(keys.config_mac.expose())
             .expect("HMAC accepts any key length")
-            .chain_update(cbor::encode(self.signed_fields()))
+            .chain_update(self.signed_fields(SIGNED_FIELDS).finish())
             .chain_update(&self.signature)
     }
 
     pub(crate) fn seal(mut self, identity: &Identity, root: &Secret<32>) -> Config {
         self.signer = identity.id();
-        let message = cbor::encode(self.signed_fields());
+        let message = self.signed_fields(SIGNED_FIELDS).finish();
         self.signature = identity.signing.sign(LABEL_SIGN_CONFIG, &message);
         self.mac = self.keyed_mac(root).finalize().into_bytes().into();
         self
@@ -437,27 +439,29 @@ impl DeviceState {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        cbor::encode(vec![
-            STATE_VERSION.into(),
-            cbor::bytes(&self.vault_id),
-            self.epoch.into(),
-            self.seq.into(),
-            cbor::bytes(&self.config_hash),
-        ])
+        Writer::default()
+            .array(5)
+            .uint(STATE_VERSION)
+            .bytes(&self.vault_id)
+            .uint(self.epoch)
+            .uint(self.seq)
+            .bytes(&self.config_hash)
+            .finish()
     }
 
     pub fn decode(bytes: &[u8]) -> Result<DeviceState, FormatError> {
-        let mut f = cbor::decode(bytes)?;
-        if f.int::<u8>()? != STATE_VERSION {
+        let mut f = Reader::new(bytes);
+        f.array_of(5)?;
+        if f.uint::<u8>()? != STATE_VERSION {
             return Err(FormatError::Malformed);
         }
         let state = DeviceState {
-            vault_id: f.array()?,
-            epoch: f.int()?,
-            seq: f.int()?,
-            config_hash: f.array()?,
+            vault_id: *f.fixed()?,
+            epoch: f.uint()?,
+            seq: f.uint()?,
+            config_hash: *f.fixed()?,
         };
-        f.finish()?;
+        f.end()?;
         Ok(state)
     }
 }
@@ -523,21 +527,20 @@ fn prev_root_aad(vault_id: &[u8; 16], epoch: u32) -> Vec<u8> {
     [LABEL_PREV_ROOT.as_bytes(), vault_id, &epoch.to_be_bytes()].concat()
 }
 
-fn encode_member(m: &Member) -> Value {
-    Value::Array(vec![
-        cbor::bytes(&m.verifying_key.encode()),
-        cbor::bytes(&m.kem_public.encode()),
-        Value::Array(m.slots.iter().map(encode_slot).collect()),
-    ])
+fn encode_member<'a>(w: &'a mut Writer, m: &Member) -> &'a mut Writer {
+    w.array(3)
+        .bytes(&m.verifying_key.encode())
+        .bytes(&m.kem_public.encode())
+        .list(m.slots.iter(), encode_slot)
 }
 
-fn decode_member(mut f: Fields) -> Result<Member, FormatError> {
+fn decode_member(f: &mut Reader) -> Result<Member, FormatError> {
+    f.array_of(3)?;
     let member = Member {
-        verifying_key: VerifyingKey::decode(&f.bytes()?)?,
-        kem_public: KemPublicKey::decode(&f.bytes()?)?,
-        slots: decode_list(f.nested()?, |f| decode_slot(f.nested()?))?,
+        verifying_key: VerifyingKey::decode(f.bytes()?)?,
+        kem_public: KemPublicKey::decode(f.bytes()?)?,
+        slots: decode_list(f, decode_slot)?,
     };
-    f.finish()?;
     if member.slots.is_empty() {
         return Err(FormatError::Malformed);
     }
@@ -545,50 +548,57 @@ fn decode_member(mut f: Fields) -> Result<Member, FormatError> {
 }
 
 /// `[type, sealed root, type-specific fields...]`
-pub(crate) fn encode_slot(slot: &Slot) -> Value {
+fn encode_slot<'a>(w: &'a mut Writer, slot: &Slot) -> &'a mut Writer {
     let (kind, root) = match slot {
-        Slot::Password { root, .. } => (1, root),
+        Slot::Password { root, .. } => (1u8, root),
         Slot::Recovery { root, .. } => (2, root),
         Slot::Keyfile { root, .. } => (3, root),
         Slot::Recipient { root } => (4, root),
     };
-    let mut fields = vec![
-        kind.into(),
-        cbor::bytes(&root.kem_ct),
-        cbor::bytes(&root.wrapped),
-    ];
+    w.array(slot_fields(kind))
+        .uint(kind)
+        .bytes(&root.kem_ct)
+        .bytes(&root.wrapped);
     match slot {
         Slot::Password {
             params, wrapped, ..
-        } => fields.extend([
-            cbor::bytes(wrapped),
-            params.m_kib.into(),
-            params.t.into(),
-            params.p.into(),
-            cbor::bytes(&params.salt),
-        ]),
-        Slot::Recovery { wrapped, .. } | Slot::Keyfile { wrapped, .. } => {
-            fields.push(cbor::bytes(wrapped));
-        }
-        Slot::Recipient { .. } => {}
+        } => w
+            .bytes(wrapped)
+            .uint(params.m_kib)
+            .uint(params.t)
+            .uint(params.p)
+            .bytes(&params.salt),
+        Slot::Recovery { wrapped, .. } | Slot::Keyfile { wrapped, .. } => w.bytes(wrapped),
+        Slot::Recipient { .. } => w,
     }
-    Value::Array(fields)
 }
 
-fn decode_slot(mut f: Fields) -> Result<Slot, FormatError> {
-    let kind: u8 = f.int()?;
+fn slot_fields(kind: u8) -> usize {
+    match kind {
+        1 => 8,
+        2 | 3 => 4,
+        _ => 3,
+    }
+}
+
+fn decode_slot(f: &mut Reader) -> Result<Slot, FormatError> {
+    let fields = f.array()?;
+    let kind: u8 = f.uint()?;
+    if fields != slot_fields(kind) {
+        return Err(FormatError::Malformed);
+    }
     let root = SealedRoot {
-        kem_ct: f.bytes()?,
-        wrapped: f.bytes()?,
+        kem_ct: f.bytes()?.to_vec(),
+        wrapped: f.bytes()?.to_vec(),
     };
     let slot = match kind {
         1 => {
-            let wrapped = f.bytes()?;
+            let wrapped = f.bytes()?.to_vec();
             let params = Argon2Params {
-                m_kib: f.int()?,
-                t: f.int()?,
-                p: f.int()?,
-                salt: f.array()?,
+                m_kib: f.uint()?,
+                t: f.uint()?,
+                p: f.uint()?,
+                salt: *f.fixed()?,
             };
             params.validate()?;
             Slot::Password {
@@ -598,27 +608,38 @@ fn decode_slot(mut f: Fields) -> Result<Slot, FormatError> {
             }
         }
         2 => Slot::Recovery {
-            wrapped: f.bytes()?,
+            wrapped: f.bytes()?.to_vec(),
             root,
         },
         3 => Slot::Keyfile {
-            wrapped: f.bytes()?,
+            wrapped: f.bytes()?.to_vec(),
             root,
         },
         4 => Slot::Recipient { root },
         _ => return Err(FormatError::Malformed),
     };
-    f.finish()?;
+    if !slot.has_valid_shape() {
+        return Err(FormatError::Malformed);
+    }
     Ok(slot)
 }
 
-fn decode_list<T>(
-    mut items: Fields,
-    read: impl Fn(&mut Fields) -> Result<T, FormatError>,
+fn decode_prev_root(f: &mut Reader) -> Result<Vec<u8>, FormatError> {
+    let root = f.fixed::<{ sealed_len(32) }>()?;
+    Ok(root.to_vec())
+}
+
+/// Nothing is reserved in advance, so the list costs what `read` accepts. A slot
+/// or a root takes about as much memory as its bytes. A member takes about ten
+/// times as much, because its keys are kept unpacked: a configuration full of
+/// valid members still costs that much.
+fn decode_list<'a, T>(
+    f: &mut Reader<'a>,
+    read: impl Fn(&mut Reader<'a>) -> Result<T, FormatError>,
 ) -> Result<Vec<T>, FormatError> {
     let mut out = Vec::new();
-    while !items.is_empty() {
-        out.push(read(&mut items)?);
+    for _ in 0..f.array()? {
+        out.push(read(f)?);
     }
     Ok(out)
 }

@@ -6,11 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ciborium::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    cbor::{self, Fields},
+    cbor::{Reader, Writer},
     entry::{EntryFile, EntryMeta},
     types::FormatError,
 };
@@ -464,44 +463,37 @@ impl EntryMemory {
         has_file: impl Fn(&[u8; 16]) -> bool,
         has_place: impl Fn(&Place) -> bool,
     ) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.array(5).uint(MEMORY_VERSION);
         let records = self.records.iter().filter(|(id, _)| has_file(id));
-        let records = records.map(|(id, r)| {
-            let mut fields = vec![
-                cbor::bytes(id),
-                r.version.into(),
-                cbor::bytes(&r.hash),
-                cbor::bytes(&r.place.0),
-                cbor::bytes(&r.place.1),
-                r.dir_id.map_or(Value::Null, |d| cbor::bytes(&d)),
-                r.end.is_some().into(),
-            ];
+        w.list(records, |w, (id, r)| {
             // Without this it can be either, in a memory that was saved before
             // the two were told apart.
-            if r.end == Some(End::Replaced) {
-                fields.push(true.into());
+            let replaced = r.end == Some(End::Replaced);
+            w.array(if replaced { 8 } else { 7 })
+                .bytes(id)
+                .uint(r.version)
+                .bytes(&r.hash)
+                .bytes(&r.place.0)
+                .bytes(&r.place.1)
+                .optional(r.dir_id.as_ref(), |w, d| w.bytes(d))
+                .boolean(r.end.is_some());
+            if replaced {
+                w.boolean(true);
             }
-            Value::Array(fields)
+            w
         });
-        let of_places = |versions: &BTreeMap<Place, u64>| {
+        let write_places = |w: &mut Writer, versions: &BTreeMap<Place, u64>| {
             let versions = versions.iter().filter(|(place, _)| has_place(place));
-            let versions = versions.map(|((dir_id, name), version)| {
-                Value::Array(vec![
-                    cbor::bytes(dir_id),
-                    cbor::bytes(name),
-                    (*version).into(),
-                ])
+            w.list(versions, |w, ((dir_id, name), version)| {
+                w.array(3).bytes(dir_id).bytes(name).uint(*version)
             });
-            Value::Array(versions.collect())
         };
+        write_places(&mut w, &self.versions);
         let reserved = self.reserved_files.iter().filter(|(id, _)| has_file(id));
-        let reserved = reserved.map(|(id, v)| Value::Array(vec![cbor::bytes(id), (*v).into()]));
-        cbor::encode(vec![
-            MEMORY_VERSION.into(),
-            Value::Array(records.collect()),
-            of_places(&self.versions),
-            Value::Array(reserved.collect()),
-            of_places(&self.reserved_places),
-        ])
+        w.list(reserved, |w, (id, v)| w.array(2).bytes(id).uint(*v));
+        write_places(&mut w, &self.reserved_places);
+        w.finish()
     }
 
     pub fn decode(bytes: &[u8]) -> Result<EntryMemory, FormatError> {
@@ -541,32 +533,43 @@ impl EntryMemory {
     }
 
     fn add(&mut self, part: &[u8]) -> Result<(), FormatError> {
-        let mut f = cbor::decode(part)?;
-        if f.int::<u8>()? != MEMORY_VERSION {
+        let mut f = Reader::new(part);
+        f.array_of(5)?;
+        if f.uint::<u8>()? != MEMORY_VERSION {
             return Err(FormatError::Malformed);
         }
-        let records = decode_map(f.nested()?, |f| {
-            let id = f.array()?;
+        let records = decode_map(&mut f, |f| {
+            let fields = f.array()?;
+            if !(7..=8).contains(&fields) {
+                return Err(FormatError::Malformed);
+            }
+            let id = *f.fixed()?;
             let mut record = Record {
-                version: f.int()?,
-                hash: f.array()?,
-                place: (f.array()?, f.array()?),
-                dir_id: f.optional_array()?,
-                end: f.bool()?.then_some(End::Deleted),
+                version: f.uint()?,
+                hash: *f.fixed()?,
+                place: (*f.fixed()?, *f.fixed()?),
+                dir_id: f.optional(Reader::fixed)?.copied(),
+                end: f.boolean()?.then_some(End::Deleted),
             };
-            if !f.is_empty() {
-                if !f.bool()? || record.end.is_none() {
+            if fields == 8 {
+                if !f.boolean()? || record.end.is_none() {
                     return Err(FormatError::Malformed);
                 }
                 record.end = Some(End::Replaced);
             }
             Ok((id, record))
         })?;
-        let version_at = |f: &mut Fields| Ok(((f.array()?, f.array()?), f.int()?));
-        let versions = decode_map(f.nested()?, version_at)?;
-        let reserved_files = decode_map(f.nested()?, |f| Ok((f.array()?, f.int()?)))?;
-        let reserved_places = decode_map(f.nested()?, version_at)?;
-        f.finish()?;
+        let version_at = |f: &mut Reader| {
+            f.array_of(3)?;
+            Ok(((*f.fixed()?, *f.fixed()?), f.uint()?))
+        };
+        let versions = decode_map(&mut f, version_at)?;
+        let reserved_files = decode_map(&mut f, |f| {
+            f.array_of(2)?;
+            Ok((*f.fixed()?, f.uint()?))
+        })?;
+        let reserved_places = decode_map(&mut f, version_at)?;
+        f.end()?;
         self.records.extend(records);
         self.versions.extend(versions);
         self.reserved_files.extend(reserved_files);
@@ -577,14 +580,12 @@ impl EntryMemory {
 
 /// Reads a list of items in strictly ascending order of their keys.
 fn decode_map<K: Ord, V>(
-    mut list: Fields,
-    read: impl Fn(&mut Fields) -> Result<(K, V), FormatError>,
+    f: &mut Reader,
+    read: impl Fn(&mut Reader) -> Result<(K, V), FormatError>,
 ) -> Result<BTreeMap<K, V>, FormatError> {
     let mut map = BTreeMap::new();
-    while !list.is_empty() {
-        let mut item = list.nested()?;
-        let (key, value) = read(&mut item)?;
-        item.finish()?;
+    for _ in 0..f.array()? {
+        let (key, value) = read(f)?;
         if map.last_key_value().is_some_and(|(last, _)| *last >= key) {
             return Err(FormatError::Malformed);
         }
