@@ -6,15 +6,15 @@ use ciborium::Value as Cbor;
 
 use super::{
     access::{
-        PASSWORD_TEXT, People, Person, Story, asking, cost, some_hashes, ways_for_request_of_len,
-        ways_of_len,
+        KEY_FILE_BYTES, PASSWORD_TEXT, People, Person, Story, asking, cost, only_read, some_hashes,
+        ways_for_request_of_len, ways_of_len,
     },
     *,
 };
 use crate::{
     change_set::{
-        ADMIN, EDITOR, LABEL_SIGN_CONFIG, MAX_CHANGE_LEN, NOBODY, OWNER, PublicKeys, VIEWER,
-        file_hash, older_roots_aad, read_change,
+        ADMIN, EDITOR, LABEL_SIGN_CONFIG, MAX_CHANGE_LEN, NOBODY, OWNER, OlderRoot, PublicKeys,
+        VIEWER, file_hash, older_roots_aad, read_change,
     },
     invitation_request::{
         InvitationRequest, LABEL_SIGN_REQUEST, MAX_INVITATION_REQUEST_LEN, read_invitation_request,
@@ -156,6 +156,20 @@ fn faults_of_any_file(
         ("ml-dsa-half-of-signature-changed", flipped_first),
         ("ed25519-half-of-signature-changed", flipped_last),
     ]
+}
+
+/// The same for a message that no encoder makes.
+fn signed_bytes(label: &str, signer: &Person, message: &[u8]) -> Vec<u8> {
+    let signature = cbor::encode(vec![sign(label, signer, message)]);
+    // One field more, and the signature without the array around it.
+    [&[message[0] + 1], &message[1..], &signature[1..]].concat()
+}
+
+/// Puts `undefined` where `null` is.
+fn undefined(mut bytes: Vec<u8>, at: usize) -> Vec<u8> {
+    assert_eq!(bytes[at], 0xf6, "null");
+    bytes[at] = 0xf7;
+    bytes
 }
 
 fn error_of<T>(name: &str, result: Result<T, FormatError>) -> Value {
@@ -392,6 +406,23 @@ impl<'a> Changes<'a> {
             "of-another-storage",
             other_name(own, fixed("another storage")),
         );
+        let newer = signed(LABEL_SIGN_CONFIG, &p.admin, changed(0, 2.into()));
+        for (name, vault_id, here) in [
+            (
+                "version-2-of-another-storage",
+                fixed("another storage"),
+                Some(&p.admin),
+            ),
+            ("version-2-nothing-gives-keys", p.vault_id, None),
+        ] {
+            let asked = Asked {
+                file: newer.clone(),
+                stem: None,
+                vault_id,
+                here,
+            };
+            self.add(name, asked);
+        }
 
         // Each field changed after signing. What comes out is in order again.
         let mut fields = array(&file);
@@ -461,6 +492,31 @@ impl<'a> Changes<'a> {
             outer
         };
         // The end of the body: `null` for the padding.
+        // The same body without older roots, whose `sealed` is `null`. Behind it
+        // are the wrappings and the padding.
+        let mut none_older = good.clone();
+        *at(&mut none_older, &[2, 1]) = cbor::bytes(&[]);
+        *at(&mut none_older, &[2, 2]) = Cbor::Null;
+        let wraps = at(&mut none_older, &[2, 3]).clone();
+        let none_older = cbor::encode(none_older);
+        let behind = cbor::encode(vec![wraps, Cbor::Null]).len() - 1;
+        // One entry with role 2. In front of `files` are three arrays, both
+        // keys and the role.
+        let mut adding = self.removing();
+        *at(&mut adding, &[0, 0]) = Self::entry(&p.editor, EDITOR, 0);
+        let in_front = 3 + (3 + 1984) + (3 + 1216) + 1;
+        let undefined_ones = [
+            (
+                "padding-undefined",
+                undefined(bytes.clone(), bytes.len() - 1),
+            ),
+            (
+                "sealed-undefined",
+                undefined(none_older.clone(), none_older.len() - 1 - behind),
+            ),
+            ("files-undefined", undefined(cbor::encode(adding), in_front)),
+        ]
+        .map(|(name, body)| (name, outer(body)));
         let encodings = [
             ("body-empty", Vec::new()),
             ("body-truncated", bytes[..bytes.len() - 1].to_vec()),
@@ -471,7 +527,7 @@ impl<'a> Changes<'a> {
             ),
         ]
         .map(|(name, body)| (name, outer(body)));
-        for (name, outer) in encodings {
+        for (name, outer) in encodings.into_iter().chain(undefined_ones) {
             self.add_outer(name, &p.admin, outer);
         }
         let changed = |path: &[usize], value: Cbor| {
@@ -786,6 +842,17 @@ impl<'a> Changes<'a> {
             ),
             ("files-with-role-3", &p.owner, with(ADMIN, 0, empty)),
             ("known-and-older", &p.admin, twice),
+            // For whoever takes only an entry with role 4 for the Owner's.
+            (
+                "owner-with-role-0-in-a-later-change",
+                &p.admin,
+                one(Self::entry(&p.owner, NOBODY, 0)),
+            ),
+            (
+                "owner-with-role-3-in-a-later-change",
+                &p.owner,
+                one(Self::entry(&p.owner, ADMIN, 0)),
+            ),
         ] {
             self.add_body(name, signer, body);
         }
@@ -851,7 +918,7 @@ fn changes_that_do_not_open(story: &Story) -> Vec<Value> {
         ("older-roots-exchanged", sealed(&p.vault_id, hashes, [b, a])),
         (
             "older-root-is-another",
-            sealed(&p.vault_id, hashes, [a, fixed("no root")]),
+            sealed(&p.vault_id, hashes, [fixed("no root"), b]),
         ),
         (
             "sealed-for-another-storage",
@@ -899,6 +966,10 @@ fn changes_that_do_not_open(story: &Story) -> Vec<Value> {
     *at(&mut other_root, &[2, 3, at_admin, 1]) = cbor::bytes(&wrapped.kem_ct);
     *at(&mut other_root, &[2, 3, at_admin, 2]) = cbor::bytes(&wrapped.wrapped);
     bodies.push(("wrapping-gives-another-root", other_root));
+    // Nothing is wrong with the last one, but one of the older changes is not
+    // here.
+    let missing = "older-change-is-not-here";
+    bodies.push((missing, good.clone()));
 
     let here = [p.admin.keys.clone()];
     let mut out = Vec::new();
@@ -915,22 +986,137 @@ fn changes_that_do_not_open(story: &Story) -> Vec<Value> {
         );
         let stem = stem(&file);
         let read = read_change(&file, &stem, &p.vault_id, &here).expect(name);
-        let result = read
-            .open_root(&p.admin.identity)
-            .and_then(|root| read.open_older_roots(&root, &checks));
-        let older: Vec<_> = (hashes.iter().zip(&checks))
-            .map(|(hash, check)| json!({ "change": hex(hash), "check": hex(check) }))
+        let checks: Vec<_> = (hashes.iter().zip(&checks).enumerate())
+            .map(|(i, (hash, check))| (*hash, (name != missing || i > 0).then_some(*check)))
             .collect();
+        let older_in: Vec<_> = (checks.iter())
+            .map(|(hash, check)| {
+                json!({ "change": hex(hash), "check": check.map(|check| hex(&check)) })
+            })
+            .collect();
+        let error = |e: FormatError| Value::from(format!("{e:?}"));
+        let (root, older) = match read.open_root(&p.admin.identity) {
+            // Nothing can be said about the others.
+            Err(e) => (error(e), Value::Null),
+            Ok(root) => {
+                let check_of = |change: &[u8; 32]| {
+                    let known = checks.iter().find(|(hash, _)| hash == change);
+                    known.and_then(|(_, check)| *check)
+                };
+                let older = match read.open_older_roots(&root, check_of) {
+                    Err(e) => hashes.iter().map(|_| error(e)).collect(),
+                    Ok(older) => (older.iter())
+                        .map(|older| match older {
+                            OlderRoot::Fits(root) => hex(root.expose()).into(),
+                            OlderRoot::DoesNotFit => error(FormatError::AuthFailed),
+                            OlderRoot::Unchecked => Value::from("unchecked"),
+                        })
+                        .collect(),
+                };
+                (hex(root.expose()).into(), older)
+            }
+        };
         out.push(vector(
             format!("open-change-{name}"),
             json!({
                 "operation": "open_change", "vault_id": hex(&p.vault_id),
                 "file_name": format!("{stem}.clc"), "change": hex(&file),
                 "signer_identity": hex(&p.admin.seed), "identity": hex(&p.admin.seed),
-                "older": older,
+                "older": older_in,
             }),
-            error_of(name, result),
+            json!({ "root": root, "older": older }),
         ));
+    }
+    out
+}
+
+/// Ways of the kinds 1 to 3 that are not of their form or cost too little or too
+/// much. Beside each stands a recovery key that opens.
+pub(super) fn ways_not_tried(p: &People) -> Vec<Value> {
+    let person = &p.editor;
+    let nonce = &mut |b: &mut [u8]| b.copy_from_slice(&fixed::<24>("nonce of a way"));
+    let secret = fixed("recovery key of the editor");
+    let password = seal_password_way_with(&person.identity, PASSWORD_TEXT, None, &cost(), nonce)
+        .expect("the cost is allowed");
+    let recovery = seal_recovery_way_with(&person.identity, &Secret::from_bytes(secret), nonce);
+    let key_file = seal_key_file_way_with(&person.identity, KEY_FILE_BYTES, nonce);
+    let with_fields = |way: &Way, fields: Vec<u8>| Way {
+        kind: way.kind,
+        fields,
+    };
+    // The array inside `fields` of a way, changed.
+    let inside = |way: &Way, change: &dyn Fn(&mut Vec<Cbor>)| {
+        let mut fields = array(&way.fields);
+        change(&mut fields);
+        with_fields(way, cbor::encode(fields))
+    };
+    let costs = |field: usize, value: u32| inside(&password, &|f| f[field] = value.into());
+    let cases = [
+        ("password-65535-kib", costs(1, 65_535)),
+        ("password-4194305-kib", costs(1, 4_194_305)),
+        ("password-2-passes", costs(2, 2)),
+        ("password-65-passes", costs(2, 65)),
+        ("password-parallelism-0", costs(3, 0)),
+        ("password-parallelism-17", costs(3, 17)),
+        (
+            "password-salt-of-15-bytes",
+            inside(&password, &|f| resize(&mut f[4], -1)),
+        ),
+        (
+            "password-salt-of-17-bytes",
+            inside(&password, &|f| resize(&mut f[4], 1)),
+        ),
+        (
+            "password-identity-of-135-bytes",
+            inside(&password, &|f| resize(&mut f[0], -1)),
+        ),
+        (
+            "password-missing-field",
+            inside(&password, &|f| drop(f.pop())),
+        ),
+        (
+            "password-extra-field",
+            inside(&password, &|f| f.push(Cbor::Null)),
+        ),
+        (
+            "recovery-key-identity-of-135-bytes",
+            inside(&recovery, &|f| resize(&mut f[0], -1)),
+        ),
+        (
+            "recovery-key-extra-field",
+            inside(&recovery, &|f| f.push(Cbor::Null)),
+        ),
+        (
+            "recovery-key-trailing-byte",
+            with_fields(&recovery, [&recovery.fields[..], &[0]].concat()),
+        ),
+        ("recovery-key-empty", with_fields(&recovery, vec![])),
+        (
+            "key-file-identity-of-137-bytes",
+            inside(&key_file, &|f| resize(&mut f[0], 1)),
+        ),
+        (
+            "key-file-extra-field",
+            inside(&key_file, &|f| f.push(Cbor::Null)),
+        ),
+        // The length of the identity in three bytes instead of two.
+        ("key-file-length-in-three-bytes", {
+            let fields = [&[0x81, 0x59, 0x00], &key_file.fields[2..]].concat();
+            with_fields(&key_file, fields)
+        }),
+    ];
+    let mut out = Vec::new();
+    for (name, bad) in cases {
+        let ways = vec![bad, recovery.clone()];
+        let file = WaysFile::new(&person.identity, &p.vault_id, vec![], ways).expect(name);
+        assert_eq!(
+            [0, 1].map(|i| file.is_tried(&file.ways[i])),
+            [false, true],
+            "{name}"
+        );
+        let mut vector = only_read(p, &format!("not-tried-{name}"), person, &file.encode());
+        vector["inputs"]["recovery_key"] = hex(&secret).into();
+        out.push(vector);
     }
     out
 }
@@ -939,10 +1125,8 @@ fn all_ways(p: &People) -> Vec<Value> {
     let person = &p.editor;
     let nonce = &mut |b: &mut [u8]| b.copy_from_slice(&fixed::<24>("nonce of a way"));
     let key = Secret::from_bytes(fixed("recovery key of the editor"));
-    let password = seal_password_way_with(&person.identity, PASSWORD_TEXT, None, &cost(), nonce)
-        .expect("the cost is allowed");
     let recovery = seal_recovery_way_with(&person.identity, &key, nonce);
-    let key_file = seal_key_file_way_with(&person.identity, b"key file contents", nonce);
+    let key_file = seal_key_file_way_with(&person.identity, KEY_FILE_BYTES, nonce);
     let way = |way: &Way| Cbor::Array(vec![way.kind.into(), cbor::bytes(&way.fields)]);
     // Fields 0-4, with one way.
     let with_way = |value: Cbor| {
@@ -994,15 +1178,10 @@ fn all_ways(p: &People) -> Vec<Value> {
     let [a, b] = [hashes[0], hashes[1]];
     let of_kind =
         |kind: Cbor, fields: &[u8]| with_way(Cbor::Array(vec![kind, cbor::bytes(fields)]));
-    // The array inside `fields` of a way, changed.
-    let inside = |way: &Way, change: &dyn Fn(&mut Vec<Cbor>)| {
-        let mut fields = array(&way.fields);
-        change(&mut fields);
-        of_kind(way.kind.into(), &cbor::encode(fields))
-    };
-    let costs = |field: usize, value: u32| inside(&password, &|f| f[field] = value.into());
     let cases = [
+        ("version-0", changed(0, 0.into())),
         ("version-2", changed(0, 2.into())),
+        ("version-65536", changed(0, 65_536.into())),
         ("vault-id-of-15-bytes", resized(1, -1)),
         ("vault-id-of-17-bytes", resized(1, 1)),
         ("member-of-31-bytes", resized(2, -1)),
@@ -1043,58 +1222,6 @@ fn all_ways(p: &People) -> Vec<Value> {
                 Cbor::Array(array(&recovery.fields)),
             ])),
         ),
-        ("password-65535-kib", costs(1, 65_535)),
-        ("password-4194305-kib", costs(1, 4_194_305)),
-        ("password-2-passes", costs(2, 2)),
-        ("password-65-passes", costs(2, 65)),
-        ("password-parallelism-0", costs(3, 0)),
-        ("password-parallelism-17", costs(3, 17)),
-        (
-            "password-salt-of-15-bytes",
-            inside(&password, &|f| resize(&mut f[4], -1)),
-        ),
-        (
-            "password-salt-of-17-bytes",
-            inside(&password, &|f| resize(&mut f[4], 1)),
-        ),
-        (
-            "password-identity-of-135-bytes",
-            inside(&password, &|f| resize(&mut f[0], -1)),
-        ),
-        (
-            "password-missing-field",
-            inside(&password, &|f| drop(f.pop())),
-        ),
-        (
-            "password-extra-field",
-            inside(&password, &|f| f.push(Cbor::Null)),
-        ),
-        (
-            "recovery-key-identity-of-135-bytes",
-            inside(&recovery, &|f| resize(&mut f[0], -1)),
-        ),
-        (
-            "recovery-key-extra-field",
-            inside(&recovery, &|f| f.push(Cbor::Null)),
-        ),
-        (
-            "recovery-key-trailing-byte",
-            of_kind(2.into(), &[&recovery.fields[..], &[0]].concat()),
-        ),
-        ("recovery-key-empty", of_kind(2.into(), &[])),
-        (
-            "key-file-identity-of-137-bytes",
-            inside(&key_file, &|f| resize(&mut f[0], 1)),
-        ),
-        (
-            "key-file-extra-field",
-            inside(&key_file, &|f| f.push(Cbor::Null)),
-        ),
-        // The length of the identity in three bytes instead of two.
-        ("key-file-length-in-three-bytes", {
-            let fields = [&[0x81, 0x59, 0x00], &key_file.fields[2..]].concat();
-            of_kind(3.into(), &fields)
-        }),
     ];
     for (name, fields) in cases {
         let file = signed(LABEL_SIGN_WAYS, person, fields);
@@ -1252,7 +1379,9 @@ fn all_requests(p: &People) -> Vec<Value> {
     let mut none = ways_fields;
     none[4] = Cbor::Array(vec![]);
     let cases = [
+        ("version-0", changed(0, 0.into())),
         ("version-2", changed(0, 2.into())),
+        ("version-65536", changed(0, 65_536.into())),
         ("vault-id-of-15-bytes", resized(1, -1)),
         ("vault-id-of-17-bytes", resized(1, 1)),
         ("signing-key-of-1983-bytes", resized(2, -1)),
@@ -1270,6 +1399,10 @@ fn all_requests(p: &People) -> Vec<Value> {
         ("name-is-bytes", changed(5, cbor::bytes(b"Anna"))),
         ("name-empty", changed(5, text(""))),
         ("name-of-65-bytes", changed(5, text(&"a".repeat(65)))),
+        (
+            "name-of-33-characters-in-66-bytes",
+            changed(5, text(&"щ".repeat(33))),
+        ),
         ("ways-empty", changed(6, cbor::bytes(&[]))),
         ("ways-of-another-person", changed(6, of_ways(&another))),
         // Signed by the one who asks, so only the identifier tells.
@@ -1291,22 +1424,46 @@ fn all_requests(p: &People) -> Vec<Value> {
             changed(6, cbor::bytes(&signed(LABEL_SIGN_WAYS, person, none))),
         ),
     ];
+    // The name of the file goes with the keys in it, also with bad ones.
+    let stem_of = |fields: &[Cbor]| {
+        let [signing, kem] = [2, 3].map(|field| fields[field].as_bytes().expect("bytes"));
+        let id = Sha256::new()
+            .chain_update("clatra/v1/member")
+            .chain_update(signing)
+            .chain_update(kem)
+            .finalize();
+        hex(&id[..16])
+    };
     for (name, fields) in cases {
+        let stem = stem_of(&fields);
         let file = signed(LABEL_SIGN_REQUEST, person, fields);
+        add(name, &file, &stem, &p.vault_id);
+    }
+
+    // What is signed ends with the name and then `null` for the ways.
+    let message = cbor::encode(good.clone());
+    let end = message.len();
+    let without_name = cbor::encode(changed(5, Cbor::Null));
+    let mut not_utf_8 = message.clone();
+    not_utf_8[end - 2] = 0xff;
+    for (name, message) in [
+        ("ways-undefined", undefined(message, end - 1)),
+        (
+            "name-undefined",
+            undefined(without_name.clone(), without_name.len() - 2),
+        ),
+        ("name-is-not-utf-8", not_utf_8),
+    ] {
+        let file = signed_bytes(LABEL_SIGN_REQUEST, person, &message);
         add(name, &file, &good_stem, &p.vault_id);
     }
 
     // With a bad signing key no signature is valid. The name fits the keys.
     for (name, half, key) in bad_keys(&person.keys) {
         let fields = changed(2 + half, cbor::bytes(&key));
-        let halves = [2, 3].map(|field| fields[field].as_bytes().expect("bytes").clone());
-        let id = Sha256::new()
-            .chain_update("clatra/v1/member")
-            .chain_update(&halves[0])
-            .chain_update(&halves[1])
-            .finalize();
+        let stem = stem_of(&fields);
         let file = signed(LABEL_SIGN_REQUEST, person, fields);
-        add(name, &file, &hex(&id[..16]), &p.vault_id);
+        add(name, &file, &stem, &p.vault_id);
     }
 
     let file = without.encode();
@@ -1440,10 +1597,22 @@ mod tests {
             let file = HEXLOWER.decode(file.as_bytes()).unwrap();
 
             let file_name = i["file_name"].as_str().unwrap();
-            let fits = file_name.starts_with(&stem(&file));
             if operation == "decode-request-" {
-                assert!(file_name.ends_with(".clq"));
+                // Where the keys cannot be found, the name is that of the
+                // request before the fault.
+                let keys = |fields: Vec<Cbor>| {
+                    let keys = [fields.get(2)?.as_bytes()?, fields.get(3)?.as_bytes()?];
+                    Some([&b"clatra/v1/member"[..], keys[0], keys[1]].concat())
+                };
+                let fields = ciborium::from_reader::<Cbor, _>(&file[..]).ok();
+                let keys = fields
+                    .and_then(|value| value.into_array().ok())
+                    .and_then(keys);
+                let id = keys.map_or(asking.id, |keys| Sha256::digest(keys).into());
+                let fits = file_name == format!("{}.clq", hex(&id[..16]));
+                assert_eq!(fits, !fault.starts_with("name-of-file-"), "{name}");
             } else {
+                let fits = file_name.starts_with(&stem(&file));
                 assert_eq!(fits, !fault.starts_with("name-"), "{name}");
             }
             if NO_SIGNATURE.contains(&fault) {

@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fs, path::Path, process::Command};
 use clatra_format_ref::{
     FormatError, Secret,
     blocks::open_block,
-    change_set::{Body, ChangeFile, PublicKeys, read_change},
+    change_set::{Body, ChangeFile, OlderRoot, PublicKeys, read_change},
     config::{Config, Trust, verify_successor},
     entry::{EntryFile, open_entry, open_meta},
     fingerprint::{
@@ -465,6 +465,19 @@ fn list(v: &Value) -> Vec<[u8; 32]> {
     v.as_array().unwrap().iter().map(array).collect()
 }
 
+/// The lists that went into a case are in order, except where a maker has to
+/// put them in order.
+fn in_order<T: Ord>(mut given: Vec<T>, name: &Value) -> Vec<T> {
+    let sorted = given.is_sorted();
+    if name == "inputs-not-in-order" {
+        assert!(!sorted, "{name}");
+        given.sort();
+    } else {
+        assert!(sorted, "{name}");
+    }
+    given
+}
+
 /// The name of a file without its extension.
 fn stem<'a>(v: &'a Value, extension: &str) -> &'a str {
     v.as_str().unwrap().strip_suffix(extension).unwrap()
@@ -508,7 +521,6 @@ fn changes_are_read() {
         assert_eq!(change.signer, identity(&i["signer_identity"]).id());
 
         // The keys of the signer can be in the change itself.
-        let people = i["people"].as_array().unwrap();
         let alone = read_change(&file, file_name, &vault_id, &[]);
         if list(&e["people"]).contains(&change.signer) {
             assert_eq!(alone.as_ref(), Ok(&change), "{name}");
@@ -530,25 +542,35 @@ fn changes_are_read() {
         assert_eq!(file.len(), fields.len() + 3 + 3373, "{name}");
 
         // Everything in the body is what went into it.
+        let people = i["people"].as_array().unwrap();
+        let id_of = |given: &Value| {
+            let keys = [hex(&given["verifying_key"]), hex(&given["kem_public"])];
+            let id = [&b"clatra/v1/member"[..], &keys.concat()].concat();
+            array::<32>(&HEXLOWER.encode(&Sha256::digest(id)).into())
+        };
+        let ids = people.iter().map(id_of).collect();
+        assert_eq!(in_order(ids, name), list(&e["people"]), "{name}");
         assert_eq!(body.people.len(), people.len(), "{name}");
-        for ((entry, given), id) in body.people.iter().zip(people).zip(list(&e["people"])) {
+        for (entry, id) in body.people.iter().zip(list(&e["people"])) {
+            let given = people.iter().find(|given| id_of(given) == id).unwrap();
             assert_eq!(entry.keys.id(), id, "{name}");
             assert_eq!(entry.keys.signing.encode(), hex(&given["verifying_key"]));
             assert_eq!(entry.keys.kem.encode(), hex(&given["kem_public"]));
             assert_eq!(given["role"], entry.role, "{name}");
             assert_eq!(given["mark"], entry.mark, "{name}");
-            let files = given["files"].as_array().map(|_| list(&given["files"]));
+            let files = given["files"].as_array();
+            let files = files.map(|_| in_order(list(&given["files"]), name));
             assert_eq!(entry.files, files, "{name}");
         }
-        assert_eq!(body.known, list(&i["known"]), "{name}");
+        assert_eq!(body.known, in_order(list(&i["known"]), name), "{name}");
         assert_eq!(body.padding, i["padding"].as_bool(), "{name}");
-        let older = i["older"].as_array().unwrap();
-        let of_older = |field: &str| -> Vec<[u8; 32]> {
-            older.iter().map(|given| array(&given[field])).collect()
-        };
-        assert_eq!(body.root.older, of_older("change"), "{name}");
+        let older = i["older"].as_array().unwrap().iter();
+        let older = older.map(|given| (array::<32>(&given["change"]), array(&given["root"])));
+        let (hashes, roots): (Vec<[u8; 32]>, Vec<_>) =
+            in_order(older.collect(), name).into_iter().unzip();
+        assert_eq!(body.root.older, hashes, "{name}");
 
-        roots_open(&v, &change, &of_older("root"));
+        roots_open(&v, &change, &roots);
     }
 }
 
@@ -584,6 +606,10 @@ fn roots_open(v: &Value, change: &clatra_format_ref::change_set::Change, older: 
     }
 
     let to = i["to"].as_array().unwrap();
+    let ids = in_order(list(&to.iter().map(|to| to["id"].clone()).collect()), name);
+    let to: Vec<_> = (ids.iter())
+        .map(|id| to.iter().find(|to| array(&to["id"]) == *id).unwrap())
+        .collect();
     let wraps = e["wraps"].as_array().unwrap();
     assert_eq!((to.len(), wraps.len()), (in_file.wraps.len(), to.len()));
     for ((given, wrap), in_file) in to.iter().zip(wraps).zip(&in_file.wraps) {
@@ -613,13 +639,20 @@ fn roots_open(v: &Value, change: &clatra_format_ref::change_set::Change, older: 
         assert_eq!(me.id(), in_file.id, "{name}");
         let opened = change.open_root(&me).unwrap();
         assert_eq!(opened.expose()[..], root, "{name}");
-        let check = |root: &[u8; 32]| kdf(&vault_id, root, "clatra/v1/root-check", b"");
-        let checks: Vec<_> = older
+        let check_of = |older_change: &[u8; 32]| {
+            let mut hashes = change.body.root.older.iter();
+            let at = hashes.position(|hash| hash == older_change)?;
+            let check = kdf(&vault_id, &older[at], "clatra/v1/root-check", b"");
+            Some(check.try_into().unwrap())
+        };
+        let roots = change.open_older_roots(&opened, check_of).unwrap();
+        let roots: Vec<_> = roots
             .iter()
-            .map(|root| check(root).try_into().unwrap())
+            .map(|older| match older {
+                OlderRoot::Fits(root) => *root.expose(),
+                _ => panic!("{name}"),
+            })
             .collect();
-        let roots = change.open_older_roots(&opened, &checks).unwrap();
-        let roots: Vec<_> = roots.iter().map(|root| *root.expose()).collect();
         assert_eq!(roots, older, "{name}");
     }
     assert_eq!(used, randomness.len(), "{name}");
@@ -647,6 +680,7 @@ fn ways_to_sign_in_are_read() {
         assert_eq!(file.ways.len(), expected.len(), "{name}");
         for (way, expected) in file.ways.iter().zip(expected) {
             assert_eq!(way.fields, hex(&expected["fields"]), "{name}");
+            assert_eq!(expected["tried"], file.is_tried(way), "{name}");
         }
         if i["only_read"] == true {
             only_read += 1;
@@ -654,10 +688,23 @@ fn ways_to_sign_in_are_read() {
                 assert_eq!(expected["kind"], way.kind, "{name}");
             }
             assert_eq!(e["replaces_count"], file.replaces.len(), "{name}");
+            // Beside a way that is not tried is one that opens.
+            if let Some(key) = i.get("recovery_key") {
+                let [bad, good] = &file.ways[..] else {
+                    panic!("{name}");
+                };
+                assert!(!file.is_tried(bad) && file.is_tried(good), "{name}");
+                let opened = open_recovery_way(good, &secret(key)).unwrap();
+                assert_eq!(opened.seed().expose(), me.seed().expose(), "{name}");
+            }
             continue;
         }
         made += 1;
-        assert_eq!(file.replaces, list(&i["replaces"]), "{name}");
+        assert_eq!(
+            file.replaces,
+            in_order(list(&i["replaces"]), name),
+            "{name}"
+        );
         // The one who signs writes the same bytes.
         let again = WaysFile::new(&me, &vault_id, file.replaces.clone(), file.ways.clone());
         assert_eq!(again.as_ref(), Ok(&file), "{name}");
@@ -676,7 +723,7 @@ fn ways_to_sign_in_are_read() {
         }
         assert_eq!(nonces.next(), None, "{name}");
     }
-    assert_eq!((made, only_read), (7, 2));
+    assert_eq!((made, only_read), (12, 20));
 }
 
 fn opens_way<'a>(
@@ -699,7 +746,8 @@ fn opens_way<'a>(
             assert_eq!(params.salt, array(&argon2["salt"]));
             let typed = text(&given["password_utf8"]);
             let normalized = text(&expected["password_nfc_utf8"]);
-            assert_ne!(typed, normalized);
+            let changes = typed != normalized;
+            assert_eq!(changes, typed.ends_with('\u{301}'), "{typed}");
             let mut ikm = hex(&expected["argon2id"]);
             if let Some(key_file) = &key_file {
                 let hash = Sha256::digest(key_file);
@@ -742,7 +790,7 @@ fn ways_in_use() {
         .into_iter()
         .filter(|v| v["inputs"].get("files").is_some())
         .collect();
-    assert_eq!(sets.len(), 5);
+    assert_eq!(sets.len(), 6);
     for v in sets {
         let (i, name) = (&v["inputs"], &v["name"]);
         let here: Vec<_> = (i["identities"].as_array().unwrap().iter())
@@ -821,14 +869,8 @@ fn what_is_invalid_in_the_next_form_is_refused() {
             "decode_change" => read().map(drop),
             "open_change" => {
                 // It is in order, and only the one who opens it sees more.
-                let change = read().unwrap();
-                let given = i["older"].as_array().unwrap();
-                let hashes: Vec<_> = given.iter().map(|g| array(&g["change"])).collect();
-                assert_eq!(change.body.root.older, hashes, "{name}");
-                let checks: Vec<_> = given.iter().map(|g| array(&g["check"])).collect();
-                let root = change.open_root(&identity(&i["identity"]));
-                root.and_then(|root| change.open_older_roots(&root, &checks))
-                    .map(drop)
+                opens_as_expected(&v, &read().unwrap());
+                continue;
             }
             "decode_ways" => {
                 let file_name = stem(&i["file_name"], ".clw");
@@ -842,6 +884,44 @@ fn what_is_invalid_in_the_next_form_is_refused() {
         };
         let error = format!("{:?}", result.expect_err("must be refused"));
         assert_eq!(v["expected"]["error"], error, "{name}");
+    }
+}
+
+fn opens_as_expected(v: &Value, change: &clatra_format_ref::change_set::Change) {
+    let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
+    let given = i["older"].as_array().unwrap();
+    let hashes: Vec<_> = given.iter().map(|g| array(&g["change"])).collect();
+    assert_eq!(change.body.root.older, hashes, "{name}");
+    let root = match change.open_root(&identity(&i["identity"])) {
+        Ok(root) => root,
+        Err(error) => {
+            assert_eq!(e["root"], format!("{error:?}"), "{name}");
+            assert!(e["older"].is_null(), "{name}");
+            return;
+        }
+    };
+    assert_eq!(root.expose(), &array(&e["root"]), "{name}");
+    let check_of = |change: &[u8; 32]| {
+        let given = given.iter().find(|g| array(&g["change"]) == *change)?;
+        given["check"].as_str().map(|_| array(&given["check"]))
+    };
+    let expected = e["older"].as_array().unwrap();
+    match change.open_older_roots(&root, check_of) {
+        Err(error) => {
+            assert_eq!(expected.len(), hashes.len(), "{name}");
+            let error = format!("{error:?}");
+            assert!(expected.iter().all(|e| *e == *error), "{name}");
+        }
+        Ok(older) => {
+            assert_eq!(expected.len(), older.len(), "{name}");
+            for (older, expected) in older.iter().zip(expected) {
+                match older {
+                    OlderRoot::Fits(root) => assert_eq!(root.expose(), &array(expected)),
+                    OlderRoot::DoesNotFit => assert_eq!(expected, "AuthFailed", "{name}"),
+                    OlderRoot::Unchecked => assert_eq!(expected, "unchecked", "{name}"),
+                }
+            }
+        }
     }
 }
 
@@ -869,6 +949,10 @@ fn every_kind_of_case_is_there() {
         "lowering-an-admin",
         "without-people-three-older-roots",
         "root-only-known",
+        "owner-entry-in-a-later-change",
+        "mark-1-twice-without-an-entry-of-the-owner",
+        "24-people",
+        "inputs-not-in-order",
     ];
     there("config", "", &changes);
     let ways = [
@@ -880,6 +964,20 @@ fn every_kind_of_case_is_there() {
         "largest",
         "in-use-none-replaces-the-other",
         "in-use-one-replaces-both",
+        "in-use-file-between-is-gone",
+        "password-that-nfkc-changes",
+        "password-with-parallelism-4",
+        "password-and-key-file-of-the-owner-are-not-tried",
+        "replacing-a-file-and-what-it-replaced",
+        "inputs-not-in-order",
+        "not-tried-password-65535-kib",
+        "not-tried-password-4194305-kib",
+        "not-tried-password-2-passes",
+        "not-tried-password-65-passes",
+        "not-tried-password-parallelism-0",
+        "not-tried-password-parallelism-17",
+        "not-tried-recovery-key-empty",
+        "not-tried-key-file-extra-field",
     ];
     there("ways", "", &ways);
     there("request", "", &["with-ways", "without-ways", "largest"]);
@@ -940,6 +1038,11 @@ fn every_kind_of_case_is_there() {
         "ml-dsa-half-of-signature-changed",
         "ed25519-half-of-signature-changed",
         "version-2",
+        "version-2-of-another-storage",
+        "version-2-nothing-gives-keys",
+        "owner-with-role-0-in-a-later-change",
+        "owner-with-role-3-in-a-later-change",
+        "padding-undefined",
         "64-mib-and-1-byte",
     ];
     there("invalid", "decode-change-", &forms);
@@ -947,12 +1050,8 @@ fn every_kind_of_case_is_there() {
         "0-ways",
         "17-ways",
         "fields-of-1025-bytes",
-        "password-65535-kib",
-        "password-4194305-kib",
-        "password-2-passes",
-        "password-65-passes",
-        "password-parallelism-0",
-        "password-parallelism-17",
+        "kind-0",
+        "version-0",
         "signed-by-another",
         "65537-bytes",
     ];
@@ -962,6 +1061,16 @@ fn every_kind_of_case_is_there() {
         "ways-that-name-another-person",
         "ways-for-another-storage",
         "32769-bytes",
+        "version-0",
+        "name-undefined",
+        "name-is-not-utf-8",
+        "name-of-33-characters-in-66-bytes",
     ];
     there("invalid", "decode-request-", &requests);
+    let opening = [
+        "older-roots-exchanged",
+        "older-root-is-another",
+        "older-change-is-not-here",
+    ];
+    there("invalid", "open-change-", &opening);
 }

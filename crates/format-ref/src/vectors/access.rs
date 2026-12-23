@@ -19,7 +19,7 @@ use crate::{
     ways::{
         LABEL_SIGN_WAYS, MAX_FIELDS_LEN, MAX_WAYS, MAX_WAYS_LEN, Way, WaysFile, argon2id,
         files_in_use, key_file_hash, read_ways, recovery_key_text, seal_key_file_way_with,
-        seal_password_way_with, seal_recovery_way_with, signed_fields,
+        seal_password_way_with, seal_recovery_way_with, signed_fields, to_replace,
     },
 };
 use unicode_normalization::UnicodeNormalization;
@@ -125,6 +125,8 @@ struct Case<'a> {
     /// Somebody who gets the root and whose private keys nobody has.
     to_keys: Option<PublicKeys>,
     padding: Option<bool>,
+    /// Hands over every list in the wrong order. The file has them in order.
+    backwards: bool,
 }
 
 /// Somebody who gets the root of a change.
@@ -267,8 +269,74 @@ impl Story {
                 ..Case::default()
             },
         );
+        let owner_again = tell(
+            "owner-entry-in-a-later-change",
+            &p.owner,
+            Case {
+                people: vec![entry(&p.owner, OWNER, 0), entry(&p.daily, EDITOR, 1)],
+                known: vec![&removing],
+                older: vec![&first, &adding],
+                to: vec![&p.owner, &p.daily],
+                padding: Some(true),
+                ..Case::default()
+            },
+        );
+        // Only a change with an entry of the Owner needs exactly one.
+        let two_marks = tell(
+            "mark-1-twice-without-an-entry-of-the-owner",
+            &p.owner,
+            Case {
+                people: vec![entry(&p.daily, EDITOR, 1), entry(&p.admin, ADMIN, 1)],
+                older: vec![&first],
+                to: vec![&p.owner],
+                ..Case::default()
+            },
+        );
+        // The number of people takes two bytes, the length of the body five.
+        let guests = (1..=24).map(|i| Person::new(&format!("guest {i}")));
+        let many = tell(
+            "24-people",
+            &p.admin,
+            Case {
+                people: guests.map(|guest| entry(&guest, EDITOR, 0)).collect(),
+                older: vec![&first],
+                to: vec![&p.admin],
+                ..Case::default()
+            },
+        );
+        assert!(many.change.body.encode().len() > 0x1_0000);
+        let backwards = tell(
+            "inputs-not-in-order",
+            &p.admin,
+            Case {
+                people: vec![
+                    with_files(NOBODY, 3),
+                    Entry {
+                        files: Some(some_hashes(2)),
+                        ..entry(&p.viewer, NOBODY, 0)
+                    },
+                ],
+                known: vec![&removing, &to_viewer],
+                older: vec![&first, &adding],
+                to: vec![&p.owner, &p.daily, &p.admin],
+                backwards: true,
+                ..Case::default()
+            },
+        );
         let others = vec![
-            padded, removing_0, removing_3, to_viewer, lowering, moving, nobody, none_older, odd,
+            padded,
+            removing_0,
+            removing_3,
+            to_viewer,
+            lowering,
+            moving,
+            nobody,
+            none_older,
+            odd,
+            owner_again,
+            two_marks,
+            many,
+            backwards,
         ];
         Story {
             people: p,
@@ -308,8 +376,8 @@ fn told(p: &People, name: &str, signer: &Person, case: Case<'_>) -> Told {
         list.sort_by_key(|told| told.change.hash);
         list.iter().map(|t| (t.change.hash, t.root)).collect()
     };
-    let known: Vec<_> = sorted(case.known).iter().map(|(hash, _)| *hash).collect();
-    let older = sorted(case.older);
+    let mut known: Vec<_> = sorted(case.known).iter().map(|(hash, _)| *hash).collect();
+    let mut older = sorted(case.older);
     let mut people = case.people;
     people.sort_by_key(|entry| entry.keys.id());
     let mut to: Vec<_> = (case.to.iter())
@@ -325,6 +393,19 @@ fn told(p: &People, name: &str, signer: &Person, case: Case<'_>) -> Told {
         seed: None,
     }));
     to.sort_by_key(|person| person.id);
+    let turn =
+        |people: &mut Vec<Entry>, known: &mut Vec<_>, older: &mut Vec<_>, to: &mut Vec<_>| {
+            if case.backwards {
+                people.reverse();
+                for files in people.iter_mut().filter_map(|entry| entry.files.as_mut()) {
+                    files.reverse();
+                }
+                known.reverse();
+                older.reverse();
+                to.reverse();
+            }
+        };
+    turn(&mut people, &mut known, &mut older, &mut to);
 
     let mut rng = Recorder::new(&format!("change {name}"));
     let draft = Draft {
@@ -369,6 +450,7 @@ fn told(p: &People, name: &str, signer: &Person, case: Case<'_>) -> Told {
         "padding": case.padding,
         "randomness": hex(&rng.bytes),
     });
+    turn(&mut people, &mut known, &mut older, &mut to);
     let expected = in_steps(p, &older, &to, &rng.bytes, &file, &root);
     let here = [signer.keys.clone()];
     let stem = hex(&file_hash(&file));
@@ -488,11 +570,26 @@ fn cost_value(params: &Argon2Params) -> Value {
 }
 
 /// How a way is made.
+#[derive(Clone)]
 enum Making {
-    Password { key_file: bool },
+    Password {
+        text: &'static str,
+        parallelism: u32,
+        key_file: bool,
+    },
     RecoveryKey([u8; 32]),
     KeyFile,
     Unknown(u16, Vec<u8>),
+}
+
+impl Making {
+    fn password() -> Making {
+        Making::Password {
+            text: PASSWORD_TEXT,
+            parallelism: 1,
+            key_file: false,
+        }
+    }
 }
 
 /// The way with what goes into it and what comes out on the way there.
@@ -501,16 +598,22 @@ fn make_way(identity: &Identity, making: &Making, rng: &mut Recorder) -> (Way, V
     let mut fill = |b: &mut [u8]| rng.fill(b);
     let hash = &key_file_hash(KEY_FILE_BYTES)[..];
     let (way, inputs, mut expected, label, ikm) = match making {
-        Making::Password { key_file } => {
-            let params = cost();
+        Making::Password {
+            text,
+            parallelism,
+            key_file,
+        } => {
+            let params = Argon2Params {
+                p: *parallelism,
+                ..cost()
+            };
             let key_file = key_file.then_some(KEY_FILE_BYTES);
-            let way = seal_password_way_with(identity, PASSWORD_TEXT, key_file, &params, &mut fill)
+            let way = seal_password_way_with(identity, text, key_file, &params, &mut fill)
                 .expect("the cost is allowed");
-            let normalized: String = PASSWORD_TEXT.nfc().collect();
-            assert_ne!(normalized, PASSWORD_TEXT);
-            let stretched = argon2id(PASSWORD_TEXT, &params).expect("the cost is allowed");
+            let normalized: String = text.nfc().collect();
+            let stretched = argon2id(text, &params).expect("the cost is allowed");
             let mut inputs = json!({
-                "kind": 1, "password_utf8": hex(PASSWORD_TEXT.as_bytes()),
+                "kind": 1, "password_utf8": hex(text.as_bytes()),
                 "argon2": cost_value(&params),
             });
             let mut expected = json!({
@@ -584,6 +687,7 @@ fn ways_file_values(file: &WaysFile, mut expected: Value) -> Value {
     expected
 }
 
+/// `replaces` goes into the vector as it is given.
 fn ways_vector(
     p: &People,
     name: &str,
@@ -600,11 +704,14 @@ fn ways_vector(
         expected.push(e);
     }
     let file = WaysFile::new(&person.identity, &p.vault_id, replaces.to_vec(), ways).expect(name);
+    for (way, expected) in file.ways.iter().zip(&mut expected) {
+        expected["tried"] = file.is_tried(way).into();
+    }
     let vector = vector(
         name,
         json!({
             "vault_id": hex(&p.vault_id), "identity": hex(&person.seed),
-            "replaces": hexes(&file.replaces), "ways": inputs, "randomness": hex(&rng.bytes),
+            "replaces": hexes(replaces), "ways": inputs, "randomness": hex(&rng.bytes),
         }),
         ways_file_values(&file, json!({ "ways": expected })),
     );
@@ -642,13 +749,17 @@ pub(super) fn ways_of_len(person: &Person, vault_id: &[u8; 16], len: usize) -> V
     file
 }
 
-/// A file that a reader takes and that is not worth making again.
-fn only_read(p: &People, name: &str, person: &Person, bytes: &[u8]) -> Value {
+/// A file that a reader takes and that is not made in the vectors.
+pub(super) fn only_read(p: &People, name: &str, person: &Person, bytes: &[u8]) -> Value {
     let stem = hex(&file_hash(bytes));
     let here = [person.keys.clone()];
     let file = read_ways(bytes, &stem, &p.vault_id, &here).expect(name);
     let ways: Vec<_> = (file.ways.iter())
-        .map(|way| json!({ "kind": way.kind, "fields": hex(&way.fields) }))
+        .map(|way| {
+            json!({
+                "kind": way.kind, "fields": hex(&way.fields), "tried": file.is_tried(way),
+            })
+        })
         .collect();
     vector(
         name,
@@ -669,15 +780,18 @@ pub(super) fn ways() -> Vec<Value> {
         let fields = (0..len).map(|i| i as u8).collect();
         Making::Unknown(kind, fields)
     };
-    let password = Making::Password { key_file: false };
     let (first, second, third) = (
-        ways_vector(&p, "password", &p.editor, &[], &[password]),
+        ways_vector(&p, "password", &p.editor, &[], &[Making::password()]),
         ways_vector(
             &p,
             "password-with-key-file",
             &p.editor,
             &[],
-            &[Making::Password { key_file: true }],
+            &[Making::Password {
+                text: PASSWORD_TEXT,
+                parallelism: 1,
+                key_file: true,
+            }],
         ),
         ways_vector(&p, "key-file", &p.editor, &[], &[Making::KeyFile]),
     );
@@ -704,14 +818,18 @@ pub(super) fn ways() -> Vec<Value> {
         &[],
         &[unknown(9, MAX_FIELDS_LEN)],
     );
-    let two = [first.0.hash(), third.0.hash()];
+    let theirs = |files: &[&WaysFile]| {
+        let files: Vec<_> = files.iter().map(|file| (*file).clone()).collect();
+        to_replace(&files, &p.editor.id)
+    };
+    let two = theirs(&[&first.0, &third.0]);
     let several = ways_vector(
         &p,
         "several-ways-replacing-two-files",
         &p.editor,
         &two,
         &[
-            Making::Password { key_file: false },
+            Making::password(),
             Making::RecoveryKey(fixed("recovery key of the editor")),
             Making::KeyFile,
             unknown(9, 1),
@@ -720,8 +838,73 @@ pub(super) fn ways() -> Vec<Value> {
             unknown(u16::MAX, 0),
         ],
     );
+    // NFKC would make two letters of the first one.
+    let ligature = ways_vector(
+        &p,
+        "password-that-nfkc-changes",
+        &p.editor,
+        &[],
+        &[Making::Password {
+            text: "\u{fb01}sh",
+            parallelism: 1,
+            key_file: false,
+        }],
+    );
+    let parallel = ways_vector(
+        &p,
+        "password-with-parallelism-4",
+        &p.editor,
+        &[],
+        &[Making::Password {
+            text: PASSWORD_TEXT,
+            parallelism: 4,
+            key_file: false,
+        }],
+    );
+    // No program makes such a file. Both ways would open.
+    let owner_with_others = ways_vector(
+        &p,
+        "password-and-key-file-of-the-owner-are-not-tried",
+        &p.owner,
+        &[],
+        &[
+            Making::password(),
+            Making::KeyFile,
+            Making::RecoveryKey(recovery),
+        ],
+    );
+    // Only the last file is here, and it names what that one replaced.
+    let all_before = theirs(&[&several.0]);
+    assert_eq!(all_before.len(), 3);
+    let last = ways_vector(
+        &p,
+        "replacing-a-file-and-what-it-replaced",
+        &p.editor,
+        &all_before,
+        &[Making::KeyFile],
+    );
+    let mut backwards = all_before;
+    backwards.reverse();
+    let not_in_order = ways_vector(
+        &p,
+        "inputs-not-in-order",
+        &p.editor,
+        &backwards,
+        &[Making::KeyFile],
+    );
     let mut out: Vec<Value> = [
-        &first, &second, &third, &of_owner, &of_daily, &kind_9, &several,
+        &first,
+        &second,
+        &third,
+        &of_owner,
+        &of_daily,
+        &kind_9,
+        &several,
+        &ligature,
+        &parallel,
+        &owner_with_others,
+        &last,
+        &not_in_order,
     ]
     .map(|(_, vector)| vector.clone())
     .to_vec();
@@ -748,12 +931,14 @@ pub(super) fn ways() -> Vec<Value> {
     out.push(only_read(&p, "highest-cost", &p.editor, &file.encode()));
     let largest = ways_of_len(&p.viewer, &p.vault_id, MAX_WAYS_LEN);
     out.push(only_read(&p, "largest", &p.viewer, &largest));
-    out.extend(ways_in_use(&p, &first.0, &third.0, &several.0));
+    out.extend(refused::ways_not_tried(&p));
+    out.extend(ways_in_use(&p, [&first.0, &third.0, &several.0, &last.0]));
     out
 }
 
-/// Which files of the editor are in use, if these are here.
-fn ways_in_use(p: &People, a: &WaysFile, b: &WaysFile, both: &WaysFile) -> Vec<Value> {
+/// Which files of the editor are in use, if these are here: two beside each
+/// other, one that replaces both, and one that replaces all three.
+fn ways_in_use(p: &People, [a, b, both, last]: [&WaysFile; 4]) -> Vec<Value> {
     let replacing = |person: &Person, replaces: Vec<[u8; 32]>| {
         let way = Way {
             kind: 9,
@@ -764,6 +949,7 @@ fn ways_in_use(p: &People, a: &WaysFile, b: &WaysFile, both: &WaysFile) -> Vec<V
     let mut forged = replacing(&p.editor, vec![a.hash(), b.hash()]);
     *forged.signature.last_mut().expect("a signature") ^= 1;
     let by_another = replacing(&p.viewer, vec![a.hash(), b.hash()]);
+    // It does not name what `both` names, as a new file should.
     let next = replacing(&p.editor, vec![both.hash()]);
     let cases = [
         ("in-use-none-replaces-the-other", vec![a, b], vec![a, b]),
@@ -773,6 +959,7 @@ fn ways_in_use(p: &People, a: &WaysFile, b: &WaysFile, both: &WaysFile) -> Vec<V
             vec![a, b, both, &next],
             vec![&next],
         ),
+        ("in-use-file-between-is-gone", vec![a, b, last], vec![last]),
         (
             "in-use-forged-file-replaces-nothing",
             vec![a, b, &forged],

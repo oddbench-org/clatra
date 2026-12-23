@@ -4,6 +4,8 @@
 //! Written from the specification, sentence by sentence, to check the core
 //! against.
 
+use std::collections::BTreeSet;
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use ciborium::Value;
 use data_encoding::BASE32_NOPAD;
@@ -14,7 +16,7 @@ use zeroize::Zeroizing;
 use crate::{
     aead::seal_with,
     cbor,
-    change_set::{PublicKeys, check_name, file_hash, find_keys},
+    change_set::{PublicKeys, check_name, file_hash, find_keys, is_owner},
     header::{SIGNATURE_LEN, VerifyingKey},
     keys::{hkdf_sha512, unwrap_secret},
     slots::{Argon2Params, Identity, LABEL_KEYFILE, LABEL_PASSWORD, LABEL_RECOVERY},
@@ -61,6 +63,7 @@ pub enum WayFields {
 }
 
 impl Way {
+    /// An error means that this way is not tried. The file around it holds.
     pub fn read_fields(&self) -> Result<WayFields, FormatError> {
         if !(PASSWORD..=KEY_FILE).contains(&self.kind) {
             return Ok(WayFields::Unknown);
@@ -243,7 +246,8 @@ pub fn open_key_file_way(way: &Way, key_file: &[u8]) -> Result<Identity, FormatE
 pub struct WaysFile {
     pub vault_id: [u8; 16],
     pub member: [u8; 32],
-    /// The hashes of all such files of this member that were here.
+    /// The hashes of all such files of this member that were here, and all that
+    /// these name.
     pub replaces: Vec<[u8; 32]>,
     pub ways: Vec<Way>,
     pub signature: Vec<u8>,
@@ -268,6 +272,7 @@ pub(crate) fn signed_fields(
 
 impl WaysFile {
     /// Signed with the identity that the ways hold. `replaces` is put in order.
+    /// Ways from an older file can be among them, also some that are not tried.
     pub fn new(
         identity: &Identity,
         vault_id: &[u8; 16],
@@ -305,8 +310,10 @@ impl WaysFile {
         }
         let mut f = cbor::decode(file)?;
         let version: u16 = f.int()?;
-        if version != 1 {
-            return Err(FormatError::UnknownVersion(version));
+        match version {
+            0 => return Err(FormatError::Malformed),
+            1 => {}
+            _ => return Err(FormatError::UnknownVersion(version)),
         }
         let vault_id = f.array()?;
         let member = f.array()?;
@@ -327,11 +334,9 @@ impl WaysFile {
         if ways.is_empty() || ways.len() > MAX_WAYS {
             return Err(FormatError::Malformed);
         }
-        for way in &ways {
-            if way.kind == 0 || way.fields.len() > MAX_FIELDS_LEN {
-                return Err(FormatError::Malformed);
-            }
-            way.read_fields()?;
+        // What is in `fields` does not matter here, see `is_tried`.
+        if (ways.iter()).any(|way| way.kind == 0 || way.fields.len() > MAX_FIELDS_LEN) {
+            return Err(FormatError::Malformed);
         }
         Ok(WaysFile {
             vault_id,
@@ -352,6 +357,19 @@ impl WaysFile {
 
     pub fn hash(&self) -> [u8; 32] {
         file_hash(&self.encode())
+    }
+
+    /// Whether a program tries this way of the file with what a person gives.
+    /// It does not if the kind is unknown, if `fields` is not of the form for
+    /// its kind or the cost is outside the limits, and if the identity of the
+    /// Owner stands under anything but a recovery key.
+    pub fn is_tried(&self, way: &Way) -> bool {
+        let of_owner = is_owner(&self.member, &self.vault_id);
+        match way.read_fields() {
+            Err(_) | Ok(WayFields::Unknown) => false,
+            Ok(WayFields::RecoveryKey { .. }) => true,
+            Ok(WayFields::Password { .. } | WayFields::KeyFile { .. }) => !of_owner,
+        }
     }
 }
 
@@ -383,6 +401,13 @@ pub fn files_in_use<'a>(files: &'a [WaysFile], member: &[u8; 32]) -> Vec<&'a Way
     let is_replaced = |file: &WaysFile| theirs.iter().any(|f| f.replaces.contains(&file.hash()));
     let in_use = theirs.iter().filter(|file| !is_replaced(file));
     in_use.copied().collect()
+}
+
+/// What a new file of this member names in `replaces`, if these are here.
+pub fn to_replace(files: &[WaysFile], member: &[u8; 32]) -> Vec<[u8; 32]> {
+    let theirs = files.iter().filter(|file| &file.member == member);
+    let named = theirs.flat_map(|file| file.replaces.iter().copied().chain([file.hash()]));
+    named.collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 /// The first 4 base32 characters of the first 3 bytes of the hash.
@@ -482,6 +507,41 @@ mod tests {
             let made = WaysFile::new(&identity, &STORAGE, vec![], vec![way.clone(); count]);
             assert_eq!(made.err(), error, "{count}");
         }
+    }
+
+    #[test]
+    fn a_bad_way_leaves_the_others() {
+        let identity = Identity::generate();
+        let good = seal_recovery_way(&identity, &Secret::random());
+        let key_file = seal_key_file_way(&identity, b"file");
+        let bad = Way {
+            kind: RECOVERY_KEY,
+            fields: vec![],
+        };
+        let ways = vec![bad, key_file, good];
+        let tried = |vault_id: &[u8; 16]| -> Vec<bool> {
+            let file = WaysFile::new(&identity, vault_id, vec![], ways.clone()).unwrap();
+            file.ways.iter().map(|way| file.is_tried(way)).collect()
+        };
+        assert_eq!(tried(&STORAGE), [false, true, true]);
+        // In the storage of which this identity is the Owner.
+        let own = identity.id()[..16].try_into().unwrap();
+        assert_eq!(tried(&own), [false, false, true]);
+    }
+
+    #[test]
+    fn a_new_file_names_all_before() {
+        let identity = Identity::generate();
+        let way = seal_recovery_way(&identity, &Secret::random());
+        let file = |replaces| WaysFile::new(&identity, &STORAGE, replaces, vec![way.clone()]);
+        let mut files = vec![file(vec![]).unwrap()];
+        for count in 1..4 {
+            let replaces = to_replace(&files, &identity.id());
+            assert_eq!(replaces.len(), count);
+            // Only the last one is left; it names what is gone.
+            files = vec![file(replaces).unwrap()];
+        }
+        assert!(to_replace(&files, &[0; 32]).is_empty());
     }
 
     #[test]

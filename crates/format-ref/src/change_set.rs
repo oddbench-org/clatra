@@ -403,6 +403,9 @@ pub(crate) fn make_change_with(
     rng: Entropy<'_>,
 ) -> Result<(Vec<u8>, Secret<32>), FormatError> {
     draft.people.sort_by_key(|entry| entry.keys.id());
+    for files in draft.people.iter_mut().filter_map(|e| e.files.as_mut()) {
+        files.sort();
+    }
     draft.known.sort();
     draft.older.sort_by_key(|(hash, _)| *hash);
     draft.to.sort_by_key(|(id, _)| *id);
@@ -480,31 +483,46 @@ impl Change {
         Ok(root)
     }
 
-    /// The roots of the changes in `older`, in their order. Each has to fit the
-    /// `check` in the change that brought it, which this one does not hold:
-    /// `checks` gives them in the same order.
+    /// What `sealed` holds for each change in `older`, in their order. If it
+    /// does not open at all, there is nothing for any of them.
+    ///
+    /// `check_of` gives the `check` of the change that brought a root, if that
+    /// change is here.
     pub fn open_older_roots(
         &self,
         root: &Secret<32>,
-        checks: &[[u8; 32]],
-    ) -> Result<Vec<Secret<32>>, FormatError> {
+        check_of: impl Fn(&[u8; 32]) -> Option<[u8; 32]>,
+    ) -> Result<Vec<OlderRoot>, FormatError> {
         let Some(sealed) = &self.body.root.sealed else {
             return Ok(Vec::new());
         };
         let older = &self.body.root.older;
-        assert_eq!(checks.len(), older.len(), "one for each older root");
         let keys = RootKeys::of(root, &self.vault_id);
         let aad = older_roots_aad(&self.vault_id, older);
         let plain = Zeroizing::new(open(&keys.older_roots, &aad, sealed)?);
         let (roots, _) = plain.as_chunks::<32>();
-        let roots: Vec<_> = roots.iter().map(|root| Secret::from_bytes(*root)).collect();
-        for (root, check) in roots.iter().zip(checks) {
-            if RootKeys::of(root, &self.vault_id).check != *check {
-                return Err(FormatError::AuthFailed);
+        let compare = |(change, root): (&[u8; 32], &[u8; 32])| {
+            let root = Secret::from_bytes(*root);
+            match check_of(change) {
+                None => OlderRoot::Unchecked,
+                Some(check) if RootKeys::of(&root, &self.vault_id).check == check => {
+                    OlderRoot::Fits(root)
+                }
+                Some(_) => OlderRoot::DoesNotFit,
             }
-        }
-        Ok(roots)
+        };
+        Ok(older.iter().zip(roots).map(compare).collect())
     }
+}
+
+/// One of the older roots in a change. One that does not fit does not spoil the
+/// others.
+pub enum OlderRoot {
+    Fits(Secret<32>),
+    /// The change that brought it has another `check`.
+    DoesNotFit,
+    /// The change that brought it is not here, so nobody can tell yet.
+    Unchecked,
 }
 
 #[cfg(test)]
@@ -573,12 +591,13 @@ mod tests {
         let added = read(&here).unwrap();
         let opened = added.open_root(&guest).unwrap();
         assert_eq!(opened.expose(), new_root.expose());
-        let older = added.open_older_roots(&opened, &[made.body.root.check]);
-        assert_eq!(older.unwrap()[0].expose(), root.expose());
-        assert_eq!(
-            added.open_older_roots(&opened, &[[0; 32]]).err(),
-            Some(FormatError::AuthFailed)
-        );
+        let older = |check| added.open_older_roots(&opened, |_| check).unwrap();
+        let [OlderRoot::Fits(fits)] = &older(Some(made.body.root.check))[..] else {
+            panic!("the root of the first change fits");
+        };
+        assert_eq!(fits.expose(), root.expose());
+        assert!(matches!(older(Some([0; 32]))[..], [OlderRoot::DoesNotFit]));
+        assert!(matches!(older(None)[..], [OlderRoot::Unchecked]));
     }
 
     #[test]

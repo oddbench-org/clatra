@@ -101,8 +101,10 @@ pub fn read_invitation_request(
     }
     let mut f = cbor::decode(file)?;
     let version: u16 = f.int()?;
-    if version != 1 {
-        return Err(FormatError::UnknownVersion(version));
+    match version {
+        0 => return Err(FormatError::Malformed),
+        1 => {}
+        _ => return Err(FormatError::UnknownVersion(version)),
     }
     let request = InvitationRequest {
         vault_id: f.array()?,
@@ -137,7 +139,7 @@ pub fn read_invitation_request(
 /// Whether field 6 is a valid file of ways of this very person for this
 /// storage. Whatever is wrong with it is one and the same reason to skip the
 /// request. Above all, a newer version of that file does not make the request
-/// one of a newer version.
+/// one of a newer version. A way in it that is not tried is nothing wrong.
 fn is_valid_file_of(file: &[u8], keys: &PublicKeys, vault_id: &[u8; 16]) -> bool {
     WaysFile::decode(file).is_ok_and(|ways| {
         &ways.vault_id == vault_id && ways.member == keys.id() && ways.verify(&keys.signing).is_ok()
