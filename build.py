@@ -1,7 +1,7 @@
 import base64, random, os, json, html
 OUT = os.path.dirname(os.path.abspath(__file__))
-SITE = 'https://clatra.app'
-REPO = 'https://github.com/yujinio/clatra'
+SITE = 'https://oddbench-org.github.io/clatra'
+REPO = 'https://github.com/oddbench-org/clatra'
 rnd = random.Random(7)
 def cipher(n):
     return base64.urlsafe_b64encode(bytes(rnd.randrange(256) for _ in range(n))).decode().rstrip('=')
@@ -207,7 +207,7 @@ def page(lang):
     </section>
   </main>
   <footer>
-    <p>{e(t['footer_licence'])} <a href="{REPO}">github.com/yujinio/clatra</a></p>
+    <p>{e(t['footer_licence'])} <a href="{REPO}">github.com/oddbench-org/clatra</a></p>
     <p>{t['footer_name']}</p>
     <p>{e(t['trademarks'])}</p>
   </footer>
