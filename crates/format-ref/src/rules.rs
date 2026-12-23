@@ -173,8 +173,18 @@ fn files_to_list(arrived: &Arrived, who: &Id) -> BTreeSet<Id> {
 }
 
 /// Every question that the rules ask and that has two answers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Question {
+macro_rules! questions {
+    ($($name:ident,)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum Question { $($name,)* }
+
+        impl Question {
+            pub const ALL: [Question; [$(Question::$name),*].len()] = [$(Question::$name),*];
+        }
+    };
+}
+
+questions! {
     // Step 4 of "Checks when reading".
     SignedByTheOwner,
     OwnerHasAnEntry,
@@ -428,18 +438,22 @@ impl<'a> Rules<'a> {
         if (self.probe).ask(AnswersTheLoweringDirectly, office.answers(lowering, who)) {
             return true;
         }
-        // All that it answers by way of others. A set made by hand can go round
-        // in a circle, so nothing is looked at twice.
-        let mut reached = BTreeSet::from([office.hash]);
-        let mut at = vec![office];
-        while let Some(from) = at.pop() {
-            for to in self.by_owner.iter().filter(|to| from.answers(to, who)) {
-                if reached.insert(to.hash) {
-                    at.push(to);
-                }
+        // A set made by hand can go round in a circle, so nothing is looked at
+        // twice.
+        let answered_by = |from: &Said| -> Vec<&'a Said> {
+            let all = self.by_owner.iter().copied();
+            all.filter(|to| from.answers(to, who)).collect()
+        };
+        let mut others = answered_by(office);
+        others.retain(|other| other.hash != lowering.hash);
+        let mut looked_at = BTreeSet::new();
+        let mut by_another = false;
+        while let Some(other) = others.pop() {
+            if looked_at.insert(other.hash) {
+                by_another |= other.answers(lowering, who);
+                others.extend(answered_by(other));
             }
         }
-        let by_another = office.hash != lowering.hash && reached.contains(&lowering.hash);
         self.probe.ask(AnswersTheLoweringByAnother, by_another)
     }
 
@@ -516,14 +530,13 @@ impl<'a> Rules<'a> {
                 if newer.older.is_empty() || !self.probe.ask(NewerOneCounts, counts) {
                     continue;
                 }
-                let with_it = before[&newer.hash].clone();
+                let with_it = |who: &&Id| {
+                    let has_it = before[&newer.hash].contains(*who);
+                    self.probe.ask(HasTheRootOfANewerOne, has_it)
+                };
                 for older in &newer.older {
-                    let Some(holders) = holders.get_mut(older) else {
-                        continue;
-                    };
-                    let news = with_it.iter().any(|who| !holders.contains(who));
-                    if self.probe.ask(HasTheRootOfANewerOne, news) {
-                        holders.extend(&with_it);
+                    if let Some(holders) = holders.get_mut(older) {
+                        holders.extend(people.iter().filter(with_it));
                     }
                 }
             }
