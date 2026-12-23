@@ -112,7 +112,7 @@ impl Prepared<'_> {
         if let Some(key) = self.new_key {
             file.key = key;
         }
-        file.root = self.entry.header.root();
+        file.root = self.entry.header.root;
         file.root_key = Some(self.root_key);
         file.version = self.entry.header.version;
         file.kept = self.signed.size;
@@ -153,7 +153,7 @@ impl File {
         let h = &entry.header;
         verify_file(access, h, &entry.signature)?;
         let root = root_of(access, h)?;
-        let key = unwrap_file_key(&root.keys, &h.file_id, &h.wrapped_file_key)?;
+        let key = unwrap_file_key(root, &h.file_id, &h.wrapped_file_key)?;
         let meta = open_meta(&key, &h.file_id, h.kind, &h.meta_enc)?;
         let EntryMeta::File { size, .. } = meta else {
             return Err(FormatError::Malformed);
@@ -174,7 +174,7 @@ impl File {
             padding: access.padding(),
             key,
             root: root.change,
-            root_key: Some(copy(&root.keys.file_wrap)),
+            root_key: Some(copy(&root.file_wrap)),
             version: h.version,
             used_version: h.version,
             signed: Signed {
@@ -378,15 +378,14 @@ impl File {
         };
         let header = FileHeader {
             kind: EntryKind::File,
-            epoch: root.epoch(),
+            root: root.change,
             file_id: self.file_id,
             parent_dir_id: target.dir_id,
             enc_name_hash: Sha256::digest(target.enc_name).into(),
             version,
             plain_len,
-            key_writes: 0,
             meta_enc: seal_meta(key, &self.file_id, &meta)?,
-            wrapped_file_key: wrap_file_key(&root.keys, &self.file_id, key),
+            wrapped_file_key: wrap_file_key(root, &self.file_id, key),
             merkle_root: tree.root(),
             signer: signer.id(),
         };
@@ -401,7 +400,7 @@ impl File {
             file: self,
             entry,
             new_key,
-            root_key: copy(&root.keys.file_wrap),
+            root_key: copy(&root.file_wrap),
             signed,
         })
     }
@@ -473,9 +472,9 @@ mod tests {
 
     use super::*;
     use crate::{
+        access::change_of_epoch,
         config::{Config, EpochAccess, Member, create_vault, rotate},
         entry::open_entry,
-        header::sign_header,
         names::encrypt_name,
         slots::{SlotPayload, seal_recipient_slot},
     };
@@ -802,19 +801,13 @@ mod tests {
 
     #[test]
     fn a_block_overwritten_many_times_keeps_its_file_key() {
-        let (mut disk, file) = disk_with(&vec![1; 3 * BLOCK_SIZE], false);
+        let (mut disk, mut file) = disk_with(&vec![1; 3 * BLOCK_SIZE], false);
         let key = *file.key.expose();
-        // No count of the writes is kept, whatever an entry says.
-        let entry = disk.entry.as_mut().unwrap();
-        entry.header.key_writes = u64::MAX;
-        entry.signature = sign_header(&entry.header, &disk.cfg.vault_id, &disk.me.identity.signing);
-        let mut file = disk.open();
         for byte in 2..6 {
             file.write(0, &[byte], disk.fetch()).unwrap();
             assert_eq!(disk.mode(&file), WriteMode::Overwrite);
             assert_eq!(disk.commit(&mut file), [0]);
             assert_eq!(file.key.expose(), &key);
-            assert_eq!(disk.entry.as_ref().unwrap().header.key_writes, 0);
         }
         assert_eq!(disk.open().read(0, 2, disk.fetch()), Ok(vec![5, 1]));
     }
@@ -938,7 +931,7 @@ mod tests {
         let (mut disk, mut file) = disk_with(b"data", false);
         let old = Secret::from_bytes(*disk.me.root.expose());
         disk.follow(rotate(&disk.cfg, &disk.me, &[]).unwrap());
-        let root = RootKeys::of_epoch(&old, &disk.cfg.vault_id, 1);
+        let root = RootKeys::of(&old, &disk.cfg.vault_id, change_of_epoch(1));
         let target = Target {
             root: &root,
             ..disk.target("name")

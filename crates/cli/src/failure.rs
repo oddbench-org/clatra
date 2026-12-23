@@ -89,6 +89,10 @@ impl From<Error> for Failure {
                  ({error}). It is neither used nor replaced, so the name stays taken: use \
                  another name for something new. `clatra check` says more"
             ),
+            Error::Format(FormatError::InvalidName) => format!(
+                "{error}. It may be too long, or have a character that this version of the \
+                 program does not know yet"
+            ),
             Error::TooManySlots => {
                 format!("{error}: somebody may have added them to keep this device busy")
             }

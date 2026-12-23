@@ -156,6 +156,18 @@ fn direction_override_in_a_name_is_escaped() {
     assert!(!listing.contains('\u{202e}'), "{listing:?}");
 }
 
+/// It is typed by a human, who sees nothing wrong with it.
+#[test]
+fn name_with_an_unknown_character_is_refused_with_the_reason() {
+    let place = Place::new();
+    place.create("storage");
+    let out = place.run(&["put", "a\u{378}"]);
+    assert_eq!(out.status.code(), Some(1));
+    let why = text(&out.stderr);
+    assert!(why.contains("does not know yet"), "{why}");
+    assert_eq!(ok(place.run(&["ls"])), "");
+}
+
 /// The decision: export refuses and lists every name the target cannot take.
 #[test]
 fn name_too_long_for_the_disk_is_refused_before_anything_is_exported() {

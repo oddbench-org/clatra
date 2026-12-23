@@ -9,22 +9,17 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     header::{FileHeader, VerifyingKey, verify_header},
-    keys::{EpochKeys, derive_epoch_keys},
-    names::SHORTEN_THRESHOLD,
+    keys::hkdf_sha512,
     types::{FormatError, Secret},
 };
+
+const LABEL_FILE_WRAP: &str = "clatra/v1/file-wrap";
 
 /// The answers of one configuration, for the person who has opened it.
 pub trait Access {
     fn storage_id(&self) -> &[u8; 16];
 
     fn padding(&self) -> bool;
-
-    /// Longer encrypted names are replaced by a hash. Until the switch a
-    /// storage can have a number of its own.
-    fn shorten_threshold(&self) -> u16 {
-        SHORTEN_THRESHOLD
-    }
 
     /// The one place that chooses the root for a name.
     fn name_key(&self) -> &Secret<64>;
@@ -37,7 +32,7 @@ pub trait Access {
     /// [`FileHeader::hash`].
     fn counts(&self, signer: &[u8; 32], header: &[u8; 32]) -> bool;
 
-    /// The keys of the root that `change` brought, see [`FileHeader::root`].
+    /// The keys of the root that `change` brought, see `root` in [`FileHeader`].
     fn root(&self, change: &[u8; 32]) -> Option<&RootKeys>;
 }
 
@@ -45,27 +40,21 @@ pub trait Access {
 pub struct RootKeys {
     /// The change of access that brought the root, which is its name.
     pub change: [u8; 32],
-    pub(crate) keys: EpochKeys,
+    pub(crate) file_wrap: Secret<32>,
 }
 
 impl RootKeys {
-    /// Until the switch an epoch brings a root.
-    pub fn of_epoch(root: &Secret<32>, storage_id: &[u8; 16], epoch: u32) -> RootKeys {
+    /// `change` only names the root: the keys do not depend on it.
+    pub fn of(root: &Secret<32>, storage_id: &[u8; 16], change: [u8; 32]) -> RootKeys {
         RootKeys {
-            change: change_of_epoch(epoch),
-            keys: derive_epoch_keys(root, storage_id, epoch),
+            change,
+            file_wrap: hkdf_sha512(storage_id, root.expose(), LABEL_FILE_WRAP, &[]),
         }
-    }
-
-    /// Until the switch, for the header.
-    pub(crate) fn epoch(&self) -> u32 {
-        let [.., a, b, c, d] = self.change;
-        u32::from_be_bytes([a, b, c, d])
     }
 
     pub(crate) fn wraps_with(&self, key: &Secret<32>) -> bool {
         let hash = |key: &Secret<32>| CtOutput::<Sha256>::new(Sha256::digest(key.expose()));
-        hash(&self.keys.file_wrap) == hash(key)
+        hash(&self.file_wrap) == hash(key)
     }
 }
 
@@ -97,13 +86,13 @@ pub(crate) fn root_of<'a>(
     access: &'a dyn Access,
     h: &FileHeader,
 ) -> Result<&'a RootKeys, FormatError> {
-    access.root(&h.root()).ok_or(FormatError::UnknownRoot)
+    access.root(&h.root).ok_or(FormatError::UnknownRoot)
 }
 
 /// Refuses keys to write under that are not those `access` has for this root.
 pub(crate) fn check_root(access: &dyn Access, root: &RootKeys) -> Result<(), FormatError> {
     match access.root(&root.change) {
-        Some(known) if known.wraps_with(&root.keys.file_wrap) => Ok(()),
+        Some(known) if known.wraps_with(&root.file_wrap) => Ok(()),
         _ => Err(FormatError::AuthFailed),
     }
 }

@@ -7,7 +7,6 @@ use clatra_core::{
     entry::{EntryFile, EntryMeta, seal_meta},
     file::{File, Target},
     header::{FileHeader, merkle_root, sign_header, wrap_file_key},
-    keys::derive_epoch_keys,
     names::shorten,
     slots::{Identity, seal_recipient_slot},
     types::Secret,
@@ -201,7 +200,7 @@ pub fn put_dir_entry(
 ) {
     let (enc_name, disk_name) = s.disk_name(dir, name).unwrap();
     let cfg = &s.config;
-    let keys = derive_epoch_keys(&s.me.root, &cfg.vault_id, cfg.epoch);
+    let root = s.access.current_root();
     let key = Secret::random();
     let meta = EntryMeta::Directory {
         dir_id,
@@ -209,22 +208,21 @@ pub fn put_dir_entry(
     };
     let header = FileHeader {
         kind: meta.kind(),
-        epoch: cfg.epoch,
+        root: root.change,
         file_id,
         parent_dir_id: *dir.id(),
         enc_name_hash: Sha256::digest(&enc_name).into(),
         version,
         plain_len: 0,
-        key_writes: 0,
         meta_enc: seal_meta(&key, &file_id, &meta).unwrap(),
-        wrapped_file_key: wrap_file_key(&keys, &file_id, &key),
+        wrapped_file_key: wrap_file_key(root, &file_id, &key),
         merkle_root: merkle_root(&[]),
         signer: s.me.identity.id(),
     };
     let entry = EntryFile {
         signature: sign_header(&header, &cfg.vault_id, &s.me.identity.signing),
         header,
-        long_name: shorten(&enc_name, cfg.shorten_threshold).map(|_| enc_name),
+        long_name: shorten(&enc_name).map(|_| enc_name),
         leaves: Vec::new(),
     };
     let store = s.changes.store();

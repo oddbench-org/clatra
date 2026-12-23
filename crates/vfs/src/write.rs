@@ -6,11 +6,13 @@
 use std::io::ErrorKind;
 
 use clatra_core::{
+    access::Access,
     blocks::{BLOCK_SIZE, sealed_block_len},
     change::{create_directory, create_symlink, relocate},
     entry::{EntryFile, EntryKind, EntryMeta, check_directory},
     file::{File, Target, WriteMode},
     memory::Alarm,
+    names::{encrypt_name, shorten},
     types::FormatError,
 };
 use clatra_storage::{BlockFile, Outcome, Place, Signed, Via, disk::Disk};
@@ -441,9 +443,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
     }
 
-    /// An entry that cannot be trusted is an error: it is not overwritten.
+    /// For an entry that gets this name now. One there that cannot be trusted
+    /// is an error: it is not overwritten.
     pub(crate) fn spot(&mut self, dir: &Dir, name: &str) -> Result<Spot, Error> {
-        let (enc_name, disk_name) = self.disk_name(dir, name)?;
+        let enc_name = encrypt_name(self.access.name_key(), dir.id(), name)?;
+        let disk_name = shorten(&enc_name).unwrap_or_else(|| enc_name.clone());
         let mut spot = Spot {
             enc_name,
             disk_name,
@@ -609,13 +613,13 @@ pub(crate) fn stored_len(blocks: &BlockFile, plain_len: u64) -> u64 {
 mod tests {
     use std::collections::BTreeMap;
 
-    use clatra_core::{config::rotate, slots::Identity};
+    use clatra_core::{access::change_of_epoch, config::rotate, slots::Identity};
     use clatra_storage::testing::{Fault, TestDisk};
 
     use super::*;
     use crate::{
         Key, Notice, Why, state,
-        testing::{Test, World},
+        testing::{Person, Test, World, put_file},
     };
 
     const MAX: u64 = u64::MAX;
@@ -808,19 +812,81 @@ mod tests {
         s.use_config(next, root_key);
         let moved = s.rename(&root, &old, &root, "b", 9).unwrap();
         let (before, after) = (&old.entry.header, &moved.entry.header);
-        assert_eq!((after.epoch, moved.meta.clone()), (0, old.meta));
+        assert_eq!(after.root, change_of_epoch(0));
+        assert_eq!(after.meta_enc, before.meta_enc);
+        assert_eq!(moved.meta, old.meta);
         assert_eq!(after.wrapped_file_key, before.wrapped_file_key);
         assert_eq!(load(&mut s, &root, "b").unwrap(), b"old");
         let changed = save(&mut s, &root, "b", b"old and new").unwrap();
-        assert_eq!(changed.entry.header.epoch, 1);
+        assert_eq!(changed.entry.header.root, change_of_epoch(1));
         assert_ne!(
             changed.entry.header.wrapped_file_key,
             before.wrapped_file_key
         );
         assert_eq!(load(&mut s, &root, "b").unwrap(), b"old and new");
         let dir = s.rename(&root, &dir, &root, "e", 9).unwrap();
-        assert_eq!(dir.entry.header.epoch, 1);
+        assert_eq!(dir.entry.header.root, change_of_epoch(1));
         assert!(matches!(dir.meta, EntryMeta::Directory { mtime_ms: 9, .. }));
+    }
+
+    /// Whoever was removed has every root but the current one.
+    #[test]
+    fn everything_new_is_written_under_the_current_root() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut s = world.create();
+        let root = s.root();
+        for epoch in 0..2 {
+            if epoch == 1 {
+                drop(bob.join(&world, &mut s));
+                s.revoke(&[bob.id()]).unwrap();
+            }
+            let current = change_of_epoch(epoch);
+            assert_eq!(s.access.current_root().change, current);
+            let name = |what: &str| format!("{what} {epoch}");
+            let file = save(&mut s, &root, &name("file"), b"1").unwrap();
+            // One from before the removal, with new content.
+            let again = save(&mut s, &root, "file 0", b"more").unwrap();
+            let dir = s.create_dir(&root, &name("dir"), 1).unwrap();
+            let link = s.create_link(&root, &name("link"), "x", 1).unwrap();
+            let moved = s.rename(&root, &link, &root, &name("moved"), 1);
+            for item in [file, again, dir, link, moved.unwrap()] {
+                assert_eq!(item.entry.header.root, current, "{}", item.name);
+            }
+        }
+        // What was there keeps its root until it is written again.
+        let old = s.get(&root, "dir 0").unwrap();
+        assert_eq!(old.entry.header.root, change_of_epoch(0));
+        let moved = s.rename(&root, &old, &root, "dir", 1).unwrap();
+        assert_eq!(moved.entry.header.root, change_of_epoch(1));
+    }
+
+    /// A newer program may know the character: what it has made is found,
+    /// changed and deleted, but this one makes no such name.
+    #[test]
+    fn name_with_an_unknown_character_is_used_but_not_made() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let name = "new \u{378}";
+        let is_refused = |result: Result<Item, Error>| {
+            matches!(result, Err(Error::Format(FormatError::InvalidName)))
+        };
+        assert!(is_refused(save(&mut s, &root, name, b"1")));
+        assert!(is_refused(s.create_dir(&root, name, 1)));
+        assert!(is_refused(s.create_link(&root, name, "x", 1)));
+        let other = save(&mut s, &root, "other", b"1").unwrap();
+        assert!(is_refused(s.rename(&root, &other, &root, name, 1)));
+
+        put_file(&s, &root, name, b"theirs", 0);
+        assert_eq!(names(&mut s, &root), [name, "other"]);
+        let item = s.get(&root, name).unwrap();
+        let mut edit = s.edit_file(&root, &item).unwrap();
+        s.write(&mut edit, 0, b"ours  ").unwrap();
+        s.commit(&mut edit, 1, MAX).unwrap();
+        assert_eq!(load(&mut s, &root, name).unwrap(), b"ours  ");
+        let item = s.get(&root, name).unwrap();
+        s.rename(&root, &item, &root, "known", 1).unwrap();
+        assert_eq!(names(&mut s, &root), ["known", "other"]);
     }
 
     #[test]

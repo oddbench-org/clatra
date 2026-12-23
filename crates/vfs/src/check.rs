@@ -1289,7 +1289,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let h = &entry.header;
         let name = match &entry.long_name {
             // The header says it.
-            Some(full) => shorten(full, self.access.shorten_threshold()),
+            Some(full) => shorten(full),
             // Only its extension or its folder is in another case.
             None if *Sha256::digest(stem) == h.enc_name_hash => Some(stem.to_string()),
             None if searched.present.contains_key(&(*dir_id, h.enc_name_hash)) => {

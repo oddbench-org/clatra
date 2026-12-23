@@ -524,4 +524,59 @@ mod tests {
         assert_eq!(print(&id), print(&Identity::from_seed(&id.seed())));
         assert_ne!(print(&id), print(&Identity::generate()));
     }
+
+    /// Coefficients of 12 bits, which must be below 3329.
+    #[test]
+    fn kem_key_with_a_coefficient_out_of_range_is_refused() {
+        let good = kem_generate().1.encode();
+        let largest = [0x00, 0x0d];
+        for (first, is_good) in [
+            (largest, true),
+            ([0x01, 0x0d], false),
+            ([0xff, 0x0f], false),
+        ] {
+            // The first one, and the last one before the seed of the matrix.
+            let mut start = good.clone();
+            start[0] = first[0];
+            start[1] = start[1] & 0xf0 | first[1];
+            let mut end = good.clone();
+            let number = u16::from_le_bytes(first);
+            end[1150] = end[1150] & 0x0f | (number << 4) as u8;
+            end[1151] = (number >> 4) as u8;
+            for key in [start, end] {
+                let result = KemPublicKey::decode(&key);
+                assert_eq!(result.is_ok(), is_good, "{number}");
+                if let Ok(key_again) = result {
+                    assert_eq!(key_again.encode(), key);
+                }
+            }
+        }
+        for len in [1215, 1217] {
+            let result = KemPublicKey::decode(&vec![0; len]);
+            assert_eq!(result.err(), Some(FormatError::Malformed));
+        }
+    }
+
+    /// Nobody has the private half, and whoever makes such a key harms only
+    /// themselves. What matters is that all programs do the same.
+    #[test]
+    fn x25519_result_of_zeros_is_used_like_any_other() {
+        let me = Identity::generate();
+        let mut key = me.kem.public_key().encode();
+        key[1184..].fill(0);
+        let zeros = KemPublicKey::decode(&key).unwrap();
+        assert_eq!(zeros.encode(), key);
+        let sealed = seal_root(&zeros, &Secret::random());
+        assert_eq!(sealed.kem_ct.len(), x_wing::CIPHERTEXT_SIZE);
+
+        // The same on the other side: half of a ciphertext.
+        let mut kem_ct = sealed.kem_ct;
+        kem_ct[1088..].fill(0);
+        let shared = me.kem.0.decapsulate(&kem_ct[..].try_into().unwrap());
+        let kek = root_kek(&shared, &kem_ct, &me.kem.public_key());
+        let root = Secret::random();
+        let wrapped = seal(&kek, LABEL_ROOT.as_bytes(), root.expose());
+        let opened = open_root(&me.kem, &SealedRoot { kem_ct, wrapped }).unwrap();
+        assert_eq!(opened.expose(), root.expose());
+    }
 }

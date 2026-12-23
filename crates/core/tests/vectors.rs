@@ -4,12 +4,13 @@ use std::{fs, path::Path};
 
 use clatra_core::{
     FormatError, Secret,
+    access::RootKeys,
     blocks::open_block,
     config::{Config, EpochAccess, Trust, verify_successor},
     entry::{EntryFile, EntryKind, EntryMeta, open_entry, open_meta, padded_len},
     fingerprint::{fingerprint_bytes, fingerprint_link, fingerprint_words, parse_fingerprint},
-    header::{VerifyingKey, leaf_hash, merkle_root, unwrap_file_key, verify_header},
-    keys::derive_epoch_keys,
+    header::{VerifyingKey, leaf_hash, merkle_root, unwrap_file_key, verify_header, wrap_file_key},
+    keys::{check_of, derive_epoch_keys, name_key_of},
     names::{decrypt_name, encrypt_name, shorten},
     open,
     request::{Request, open_request},
@@ -67,9 +68,21 @@ fn keys() {
             let opened = open(&secret(&i["kek"]), &hex(&i["aad"]), &hex(&e["wrapped"]));
             assert_eq!(opened, Ok(hex(&i["key"])), "{}", v["name"]);
         } else {
+            let (root, storage_id) = (secret(&i["root"]), array(&i["vault_id"]));
+            assert_eq!(
+                name_key_of(&root, &storage_id).expose(),
+                &array(&e["name_key"])
+            );
+            assert_eq!(check_of(&root, &storage_id), array(&e["check"]));
+            // The key for file keys is not given out, so it is used.
+            let keys = RootKeys::of(&root, &storage_id, [0; 32]);
+            let wrapped = wrap_file_key(&keys, &[1; 16], &Secret::from_bytes([2; 32]));
+            let aad = [&b"clatra/v1/file-key"[..], &[1; 16]].concat();
+            let opened = open(&secret(&e["file_wrap"]), &aad, &wrapped);
+            assert_eq!(opened, Ok(vec![2; 32]), "{}", v["name"]);
+            // Until the switch.
             let epoch = i["epoch"].as_u64().unwrap() as u32;
-            let keys = derive_epoch_keys(&secret(&i["root"]), &array(&i["vault_id"]), epoch);
-            assert_eq!(keys.file_wrap.expose(), &array(&e["file_wrap"]));
+            let keys = derive_epoch_keys(&root, &storage_id, epoch);
             assert_eq!(keys.config_mac.expose(), &array(&e["config_mac"]));
             assert_eq!(keys.epoch_chain.expose(), &array(&e["epoch_chain"]));
         }
@@ -98,10 +111,9 @@ fn names() {
         assert_eq!(e["encrypted"], encrypted, "{}", v["name"]);
         let name = decrypt_name(&key, &dir, &encrypted).unwrap();
         assert_eq!(e["normalized"], name);
-        let threshold = i["threshold"].as_u64().unwrap() as u16;
         assert_eq!(
             e["shortened"].as_str().map(String::from),
-            shorten(&encrypted, threshold)
+            shorten(&encrypted)
         );
     }
 }
@@ -131,21 +143,19 @@ fn headers() {
         let h = &entry.header;
         assert_eq!(h.encode(), hex(&e["header"]));
         assert_eq!(h.version, i["version"].as_u64().unwrap());
-        assert_eq!(h.key_writes, i["key_writes"].as_u64().unwrap());
 
         let vault_id = array(&i["vault_id"]);
         let vk = VerifyingKey::decode(&hex(&e["verifying_key"])).unwrap();
         assert_eq!(verify_header(h, &vault_id, &entry.signature, &vk), Ok(()));
         let full = i["encrypted_name"].as_str().unwrap();
-        let threshold = i["threshold"].as_u64().unwrap() as u16;
-        let on_disk = shorten(full, threshold).unwrap_or(full.into());
+        let on_disk = shorten(full).unwrap_or(full.into());
         assert_eq!(
-            entry.check_place(&array(&i["parent_dir_id"]), &on_disk, threshold),
+            entry.check_place(&array(&i["parent_dir_id"]), &on_disk),
             Ok(full)
         );
 
-        let keys = derive_epoch_keys(&secret(&i["root"]), &vault_id, h.epoch);
-        let key = unwrap_file_key(&keys, &h.file_id, &h.wrapped_file_key).unwrap();
+        let root = RootKeys::of(&secret(&i["root"]), &vault_id, h.root);
+        let key = unwrap_file_key(&root, &h.file_id, &h.wrapped_file_key).unwrap();
         assert_eq!(key.expose(), &array(&i["file_key"]));
         let m = &i["meta"];
         let mtime_ms = m["mtime_ms"].as_i64().unwrap();

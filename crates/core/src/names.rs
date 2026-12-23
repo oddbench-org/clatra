@@ -3,15 +3,33 @@
 use aes_siv::{KeyInit, siv::Aes256Siv};
 use data_encoding::BASE64URL_NOPAD;
 use sha2::{Digest, Sha256};
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{UnicodeNormalization, char::is_public_assigned};
 
 use crate::types::{FormatError, Secret};
 
-/// Default for new storages: longer encrypted names are replaced by a hash.
-/// Provisional until cloud client limits are measured.
-pub const SHORTEN_THRESHOLD: u16 = 140;
+/// Longer encrypted names are replaced by a hash on the disk.
+pub const SHORTEN_THRESHOLD: usize = 140;
 
+/// Longest name in bytes, after normalization.
+pub const MAX_NAME_LEN: usize = 1024;
+
+/// For a name that is to be made. Refuses one with a character that this
+/// program does not know: another one with newer tables could normalize it
+/// differently, and the file would have two names.
 pub fn encrypt_name(
+    name_key: &Secret<64>,
+    parent_dir_id: &[u8; 16],
+    name: &str,
+) -> Result<String, FormatError> {
+    if !name.chars().all(is_known) {
+        return Err(FormatError::InvalidName);
+    }
+    encrypt_existing_name(name_key, parent_dir_id, name)
+}
+
+/// For a name that is there or is only looked for: a newer program may have
+/// made it.
+pub fn encrypt_existing_name(
     name_key: &Secret<64>,
     parent_dir_id: &[u8; 16],
     name: &str,
@@ -35,16 +53,17 @@ pub fn decrypt_name(
     let name = String::from_utf8(plain).map_err(|_| FormatError::InvalidName)?;
     // Another member may have written a name this implementation would refuse.
     validate(&name)?;
-    if !name.nfc().eq(name.chars()) {
+    // What a character is that these tables do not know, only a newer program
+    // can tell. The normal form of all others is the same for every program.
+    if name.chars().all(is_known) && !name.nfc().eq(name.chars()) {
         return Err(FormatError::InvalidName);
     }
     Ok(name)
 }
 
-/// Returns the replacement for an encrypted name above the threshold, which
-/// comes from the configuration of the storage.
-pub fn shorten(enc: &str, threshold: u16) -> Option<String> {
-    (enc.len() > usize::from(threshold)).then(|| BASE64URL_NOPAD.encode(&Sha256::digest(enc)))
+/// Returns the replacement for an encrypted name above the threshold.
+pub fn shorten(enc: &str) -> Option<String> {
+    (enc.len() > SHORTEN_THRESHOLD).then(|| BASE64URL_NOPAD.encode(&Sha256::digest(enc)))
 }
 
 fn seal_name(name_key: &Secret<64>, parent_dir_id: &[u8; 16], name: &str) -> String {
@@ -55,10 +74,19 @@ fn seal_name(name_key: &Secret<64>, parent_dir_id: &[u8; 16], name: &str) -> Str
 }
 
 fn validate(name: &str) -> Result<(), FormatError> {
-    if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
+    if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) || name.len() > MAX_NAME_LEN {
         return Err(FormatError::InvalidName);
     }
     Ok(())
+}
+
+/// Whether the character is assigned or for private use.
+fn is_known(c: char) -> bool {
+    let is_private = matches!(
+        c,
+        '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}' | '\u{100000}'..='\u{10fffd}'
+    );
+    is_private || is_public_assigned(c)
 }
 
 #[cfg(test)]
@@ -137,16 +165,69 @@ mod tests {
     }
 
     #[test]
-    fn shorten_threshold() {
-        assert_eq!(shorten(&"x".repeat(140), 140), None);
-        assert!(shorten(&"x".repeat(140), 139).is_some());
-        assert_eq!(shorten(&"x".repeat(141), 140).unwrap().len(), 43);
+    fn long_names_are_shortened() {
+        assert_eq!(shorten(&"x".repeat(140)), None);
+        assert_eq!(shorten(&"x".repeat(141)).unwrap().len(), 43);
+    }
+
+    #[test]
+    fn length_counts_after_normalization() {
+        // Two bytes composed, three decomposed.
+        for (name, is_good) in [
+            ("n".repeat(1024), true),
+            ("n".repeat(1025), false),
+            ("e\u{301}".repeat(512), true),
+            ("e\u{301}".repeat(512) + "n", false),
+        ] {
+            assert_eq!(encrypt_name(&key(), &DIR, &name).is_ok(), is_good);
+            let nfc: String = name.nfc().collect();
+            let opened = decrypt_name(&key(), &DIR, &seal_name(&key(), &DIR, &nfc));
+            let expected = if is_good {
+                Ok(nfc)
+            } else {
+                Err(FormatError::InvalidName)
+            };
+            assert_eq!(opened, expected);
+        }
+    }
+
+    /// U+0378 and U+FFFE are not assigned, the second for good.
+    #[test]
+    fn name_with_an_unknown_character_is_read_but_not_made() {
+        for unknown in ['\u{378}', '\u{fffe}'] {
+            // Also where the rest is not in the normal form.
+            for name in [format!("a{unknown}"), format!("e\u{301}{unknown}")] {
+                let made = encrypt_name(&key(), &DIR, &name);
+                assert_eq!(made, Err(FormatError::InvalidName), "{name:?}");
+                let sealed = seal_name(&key(), &DIR, &name);
+                assert_eq!(decrypt_name(&key(), &DIR, &sealed), Ok(name));
+            }
+            // The other rules hold for it all the same.
+            for name in [
+                format!("a/{unknown}"),
+                format!("{}{unknown}", "n".repeat(1024)),
+            ] {
+                let sealed = seal_name(&key(), &DIR, &name);
+                let opened = decrypt_name(&key(), &DIR, &sealed);
+                assert_eq!(opened, Err(FormatError::InvalidName), "{name:?}");
+            }
+            let name = format!("a{unknown}");
+            let looked_for = encrypt_existing_name(&key(), &DIR, &name);
+            assert_eq!(looked_for, Ok(seal_name(&key(), &DIR, &name)));
+        }
+        for private in ['\u{e000}', '\u{f8ff}', '\u{f0000}', '\u{10fffd}'] {
+            assert_eq!(
+                decrypt_name(&key(), &DIR, &enc(&private.to_string())),
+                Ok(private.into())
+            );
+        }
     }
 
     proptest! {
         #[test]
         fn roundtrip_is_nfc(name in "[^/\0]{1,60}") {
-            prop_assume!(name != "." && name != "..");
+            let name: String = name.chars().filter(|c| is_known(*c)).collect();
+            prop_assume!(!matches!(&name[..], "" | "." | ".."));
             let nfc: String = name.nfc().collect();
             prop_assert_eq!(decrypt_name(&key(), &DIR, &enc(&name)), Ok(nfc));
         }
