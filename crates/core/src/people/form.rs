@@ -484,8 +484,11 @@ impl Change {
     }
 
     /// The root that this change brings, from the wrapping for `me`. `None` if
-    /// there is none for them. `AuthFailed` if it does not open or gives
-    /// another root: the maker of the change is to be named then.
+    /// there is none for them.
+    ///
+    /// - `AuthFailed`: it does not open or gives another root. That is the
+    ///   fault of the maker of the change, who is to be named then.
+    /// - `NotOfThisChange`: `file` is another one, by mistake of the caller.
     pub fn open_root(
         &self,
         file: &ChangeFile,
@@ -497,7 +500,7 @@ impl Change {
         };
         let wrap = &body.wraps[at];
         let root = open_root(&me.kem, wrap.kem_ct, wrap.wrapped_root)?;
-        if !fits(&root, &file.start.storage_id, &self.check) {
+        if !fits(&root, &self.storage_id, &self.check) {
             return Err(FormatError::AuthFailed);
         }
         Ok(Some(root))
@@ -505,7 +508,12 @@ impl Change {
 
     /// The roots of the changes in `older`, in their order. `root` is that of
     /// this change, and `check` gives [`Change::check`] of another one that is
-    /// here. `AuthFailed` if they do not open at all.
+    /// here.
+    ///
+    /// - `AuthFailed`: they do not open at all. That is the fault of the maker
+    ///   of the change, who is to be named then.
+    /// - `NotOfThisChange`: `file` or `root` is another one, by mistake of the
+    ///   caller.
     pub fn open_older_roots(
         &self,
         file: &ChangeFile,
@@ -513,10 +521,13 @@ impl Change {
         check: impl Fn(&Id) -> Option<[u8; 32]>,
     ) -> Result<Vec<(Id, OlderRoot)>, FormatError> {
         let body = self.body_in(file)?;
+        let storage_id = &self.storage_id;
+        if !fits(root, storage_id, &self.check) {
+            return Err(FormatError::NotOfThisChange);
+        }
         let Some(sealed) = body.sealed else {
             return Ok(Vec::new());
         };
-        let storage_id = &file.start.storage_id;
         let key = older_roots_key(root, storage_id);
         let roots = Zeroizing::new(open(
             &key,
@@ -542,7 +553,7 @@ impl Change {
     /// The hash has shown that `file` is what was checked before.
     fn body_in<'a>(&self, file: &'a ChangeFile) -> Result<Body<'a>, FormatError> {
         if file.hash != self.hash {
-            return Err(FormatError::AuthFailed);
+            return Err(FormatError::NotOfThisChange);
         }
         file.read_body()
     }
@@ -934,9 +945,11 @@ mod tests {
         let (file, change, root) = first(&owner, &daily).sign(&owner).unwrap();
         let (other, ..) = first(&owner, &daily).sign(&owner).unwrap();
         let wrong = change.open_root(&other, &owner);
-        assert_eq!(wrong.err(), Some(FormatError::AuthFailed));
-        let wrong = change.open_older_roots(&other, &root, |_| None);
-        assert_eq!(wrong.err(), Some(FormatError::AuthFailed));
+        assert_eq!(wrong.err(), Some(FormatError::NotOfThisChange));
+        for (file, root) in [(&other, &root), (&file, &Secret::random())] {
+            let wrong = change.open_older_roots(file, root, |_| None);
+            assert_eq!(wrong.err(), Some(FormatError::NotOfThisChange));
+        }
         assert!(change.open_root(&file, &owner).unwrap().is_some());
         // The everyday identity was given none.
         assert!(change.open_root(&file, &daily).unwrap().is_none());

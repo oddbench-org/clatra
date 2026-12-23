@@ -116,6 +116,8 @@ pub enum FormatError {
     InvalidPassword,
     /// The Owner's identity is kept under nothing else.
     OnlyRecoveryKey,
+    /// A file or a root was given that belongs to another change.
+    NotOfThisChange,
 }
 
 impl FormatError {
@@ -160,6 +162,7 @@ impl fmt::Display for FormatError {
             FormatError::OnlyRecoveryKey => {
                 f.write_str("only a recovery key can open the keys of the Owner")
             }
+            FormatError::NotOfThisChange => f.write_str("it belongs to another change"),
         }
     }
 }
