@@ -8,7 +8,7 @@ use clatra_format_ref::{
     change_set::{OlderRoot, PublicKeys, is_owner, read_change},
     entry::EntryFile,
     header::verify_header,
-    rules::{About, Arrived, FileSaid, Id, Probe, Question, Said, View, Wanted, make},
+    rules::{About, Arrived, FileSaid, Id, Probe, Question, Said, Unheard, View, Wanted, make},
     slots::Identity,
     types::Secret,
 };
@@ -142,6 +142,15 @@ fn is_as_expected(view: &View, e: &Value, name: &Value) {
     let holders = list(&e["holders"]).iter();
     let holders = holders.map(|h| (id(&h["change"]), ids(&h["who"])));
     assert!(view.holders.clone().into_iter().eq(holders), "{name}");
+    let unheard = list(&e["unheard"]).iter().map(|asked| Unheard {
+        by: id(&asked["by"]),
+        who: id(&asked["who"]),
+        role: asked["role"].as_u64().unwrap() as u8,
+        now: asked["now"].as_u64().unwrap() as u8,
+        changes: ids(&asked["changes"]),
+        files: asked.get("files").map(ids),
+    });
+    assert!(view.unheard.iter().cloned().eq(unheard), "{name}");
     assert_eq!(view.roles.len(), list(&e["people"]).len(), "{name}");
     for person in list(&e["people"]) {
         let who = id(&person["who"]);
@@ -454,6 +463,103 @@ fn sets_of_devices_that_have_gone_on() {
     assert_eq!((c.role(M), c.root()), (2, Some(3)));
 }
 
+/// Whose word, about whom, the role by it, the role now, the changes behind it,
+/// and for a removal the files.
+type Asked<'a> = (u64, u64, u8, u8, &'a [u64], Option<&'a [u64]>);
+
+#[test]
+fn sets_of_what_the_lowering_did_not_know() {
+    let sets = vectors("sets.json");
+    let asked = |name: &str| {
+        let set = sets.iter().find(|v| v["name"] == name).expect(name);
+        View::of(&arrived(&set["inputs"])).unheard
+    };
+    let none: &[u64] = &[];
+    let expected: &[(&str, &[Asked])] = &[
+        ("removal", &[(B, E, 0, 2, &[2], Some(&[1, 2]))]),
+        // The second does not count now, and 99 is not here.
+        (
+            "removal-lists-what-does-not-count-now",
+            &[(B, E, 0, 1, &[3], Some(&[1]))],
+        ),
+        ("addition", &[(B, X, 2, 0, &[2], None)]),
+        // E is a Viewer and would be an Editor if all of B counted, but it is H
+        // who had the last word.
+        ("everything-is-answered-by-others", &[]),
+        ("last-word-is-answered-by-another", &[]),
+        (
+            "one-of-two-last-words-is-answered",
+            &[(B, M, 1, 2, &[3], Some(none))],
+        ),
+        (
+            "about-somebody-who-is-an-admin-now",
+            &[(B, W, 2, 1, &[2], None)],
+        ),
+        (
+            "by-an-admin-who-is-one-again",
+            &[(B, M, 0, 2, &[2], Some(none)), (B, X, 2, 0, &[2], None)],
+        ),
+        (
+            "two-last-words-at-once",
+            &[(B, E, 0, 2, &[2, 3], Some(&[1, 2, 3]))],
+        ),
+        (
+            "two-last-words-with-two-roles",
+            &[(B, E, 0, 2, &[2, 3], Some(&[1, 2, 3]))],
+        ),
+        (
+            "other-roles",
+            &[(B, E, 1, 2, &[2], Some(none)), (B, W, 2, 1, &[2], None)],
+        ),
+        ("other-roles-and-back", &[]),
+        (
+            "removal-and-then-another-role",
+            &[(B, M, 1, 2, &[3], Some(none))],
+        ),
+        (
+            "addition-and-then-another-role",
+            &[(B, X, 2, 0, &[3], None)],
+        ),
+        (
+            "another-role-and-then-removal",
+            &[(B, E, 0, 2, &[3], Some(&[1, 2]))],
+        ),
+        // B's word was that E is an Editor, also if E would only be a Viewer.
+        (
+            "last-word-knows-one-of-two-others",
+            &[(B, E, 2, 0, &[4], None)],
+        ),
+        (
+            "by-two-former-admins",
+            &[
+                (B, M, 0, 2, &[2], Some(none)),
+                (H, M, 1, 2, &[3], Some(none)),
+                (H, X, 2, 0, &[3], None),
+            ],
+        ),
+        ("what-they-gave-to-themselves", &[]),
+        ("what-they-took-from-themselves", &[]),
+    ];
+    let of_the_group = |v: &&Value| v["name"].as_str().unwrap().starts_with("unheard-");
+    assert_eq!(sets.iter().filter(of_the_group).count(), expected.len());
+    for (name, expected) in expected {
+        let expected = expected
+            .iter()
+            .map(|(by, who, role, now, changes, files)| Unheard {
+                by: number(*by),
+                who: number(*who),
+                role: *role,
+                now: *now,
+                changes: numbers(changes.iter().copied()),
+                files: files.map(|files| numbers(files.iter().copied())),
+            });
+        assert!(
+            asked(&format!("unheard-{name}")).into_iter().eq(expected),
+            "{name}"
+        );
+    }
+}
+
 /// Every branch of the rules is taken in at least five sets, and in each of
 /// them the vectors notice a rule that is switched off.
 #[test]
@@ -498,7 +604,7 @@ fn every_branch_is_taken_and_noticed() {
 #[test]
 fn signed_sets_are_read() {
     let sets = vectors("signed-sets.json");
-    assert_eq!(sets.len(), 6);
+    assert_eq!(sets.len(), 7);
     for v in &sets {
         let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
         let vault_id: [u8; 16] = hex(&i["vault_id"]).try_into().unwrap();
@@ -550,6 +656,13 @@ fn signed_sets_are_read() {
         };
         let view = View::of(&arrived);
         is_as_expected(&view, e, name);
+        // An identifier is not that of the Owner because it begins like it.
+        let mut like = view
+            .roles
+            .iter()
+            .filter(|(who, _)| is_owner(who, &vault_id) && **who != arrived.owner);
+        let is_there = *name == "wrapping-for-an-identifier-like-the-owner";
+        assert_eq!(like.next().map(|(_, role)| *role), is_there.then_some(0));
         let other = in_other_order(&arrived, &i["other_order"]);
         assert_eq!(View::of(&other), view, "{name}");
 

@@ -41,6 +41,9 @@ const W: u64 = 9;
 /// Somebody who comes later.
 const X: u64 = 10;
 const N: u64 = 11;
+/// In `signed_sets` an identifier that begins with `vault_id` and is not the
+/// Owner's. It belongs to no keys.
+const LIKE_THE_OWNER: u64 = 1001;
 
 const EVERYBODY: [(u64, u8); 8] = [
     (D, ADMIN),
@@ -647,6 +650,7 @@ pub(super) fn all() -> Vec<Value> {
     let sets = (named().into_iter())
         .chain(extra())
         .chain(gone_on())
+        .chain(unheard())
         .chain(random());
     let case = |(name, Tale(arrived)): (String, Tale)| {
         let order = Order::of(&name, &arrived);
@@ -658,6 +662,147 @@ pub(super) fn all() -> Vec<Value> {
         vector(name, inputs(&arrived, &order), expected)
     };
     sets.map(case).collect()
+}
+
+/// What an Admin had decided and what the lowering does not know. Of B, or of H,
+/// unless something else is said.
+fn unheard() -> Vec<(String, Tale)> {
+    let start = Tale::begin(&EVERYBODY);
+    let listing = |mut change: Said, who: u64, files: &[u64]| {
+        let about = change.people.get_mut(&id(who)).expect("an entry for them");
+        about.files = Some(ids(files.iter().copied()));
+        change
+    };
+    // The changes in `lost` are made one after the other, by a device that has
+    // not heard of the lowering, which is made by one that has none of them.
+    let then_lowered = |lost: &Tale, lowered: &[(u64, u8)]| {
+        let lowering = numbered(start.change(O, lowered), lost.next());
+        lost.clone().with([lowering])
+    };
+    let one = |people: &[(u64, u8)]| start.clone().then(B, people);
+    let lower_b = [(B, EDITOR)];
+
+    // The third file has arrived since then.
+    let removal = {
+        let tale = start.clone().with_files(2).then(B, &[(E, NOBODY)]);
+        then_lowered(&tale, &lower_b).with_files(1)
+    };
+    // By C, E is a Viewer whose first file counts. B had not heard of that, and
+    // had listed one more that is not here.
+    let not_counting = {
+        let tale = start.clone().with_files(3);
+        let viewer = listing(tale.change(C, &[(E, VIEWER)]), E, &[1, 3]);
+        let removing = listing(tale.change(B, &[(E, NOBODY)]), E, &[1, 2, 99]);
+        let lowering = numbered(tale.change(O, &lower_b), 4);
+        tale.with([viewer, numbered(removing, 3), lowering])
+    };
+
+    // H's word answers that of B and does not know the one by C, so E stays a
+    // Viewer. If all of B counted, E would be an Editor.
+    let all_answered = {
+        let by_c = by_hand(2, C, [(E, VIEWER)], [1]);
+        let by_b = by_hand(3, B, [(E, EDITOR)], [1, 2]);
+        let by_h = by_hand(4, H, [(E, EDITOR)], [1, 3]);
+        let lowering = by_hand(5, O, lower_b, [1, 2]);
+        start.clone().with([by_c, by_b, by_h, lowering])
+    };
+    let answered = {
+        let tale = one(&[(M, NOBODY)]).then(C, &[(M, VIEWER)]);
+        then_lowered(&tale, &lower_b)
+    };
+    // C has heard of one of two only.
+    let one_answered = {
+        let removing = start.change(B, &[(M, NOBODY)]);
+        let viewer = numbered(start.change(B, &[(M, VIEWER)]), 3);
+        let by_c = start.clone().with([removing.clone()]);
+        let by_c = numbered(by_c.change(C, &[(M, EDITOR)]), 4);
+        then_lowered(&start.clone().with([removing, viewer, by_c]), &lower_b)
+    };
+
+    let admin_now = {
+        let tale = one(&[(M, NOBODY), (X, EDITOR), (W, EDITOR)]);
+        then_lowered(&tale, &[(B, EDITOR), (M, ADMIN), (X, ADMIN)])
+    };
+    let once_more = then_lowered(&one(&[(M, NOBODY), (X, EDITOR)]), &lower_b);
+    let admin_again = once_more.clone().then(O, &[(B, ADMIN)]);
+
+    // Two devices of B, neither of which has heard of the other.
+    let at_once = |other: u8| {
+        let tale = start.clone().with_files(4);
+        let one = listing(tale.change(B, &[(E, NOBODY)]), E, &[1, 2]);
+        let other = listing(tale.change(B, &[(E, other)]), E, &[2, 3]);
+        then_lowered(&tale.with([one, numbered(other, 3)]), &lower_b)
+    };
+
+    let there = one(&[(W, EDITOR), (E, VIEWER)]);
+    let and_back = there.clone().then(B, &[(W, VIEWER), (E, EDITOR)]);
+
+    let removed_then_viewer = one(&[(M, NOBODY)]).then(B, &[(M, VIEWER)]);
+    let viewer_then_editor = one(&[(X, VIEWER)]).then(B, &[(X, EDITOR)]);
+
+    let viewer_then_removed = {
+        let tale = start.clone().with_files(3);
+        let viewer = listing(tale.change(B, &[(E, VIEWER)]), E, &[1, 2, 3]);
+        let tale = tale.with([viewer]);
+        let removing = listing(tale.change(B, &[(E, NOBODY)]), E, &[1, 2]);
+        tale.with([removing])
+    };
+    // C removes E, and H makes E a Viewer at the same time. B has heard of the
+    // first one only and makes E an Editor. With all of that E would be a Viewer.
+    let one_of_two_is_known = {
+        let by_c = start.change(C, &[(E, NOBODY)]);
+        let by_h = numbered(start.change(H, &[(E, VIEWER)]), 3);
+        let of_b = start.clone().with([by_c.clone()]);
+        let by_b = numbered(of_b.change(B, &[(E, EDITOR)]), 4);
+        then_lowered(&start.clone().with([by_c, by_h, by_b]), &lower_b)
+    };
+    // Only a word that knows the lowering would have an effect.
+    let gave_to_themselves = {
+        let lowered = start.clone().then(O, &[(B, VIEWER)]);
+        lowered.with([by_hand(3, B, [(B, EDITOR)], [1, 2])])
+    };
+
+    let by_two = {
+        let of_b = start.change(B, &[(M, NOBODY)]);
+        let of_h = numbered(start.change(H, &[(M, VIEWER), (X, EDITOR)]), 3);
+        let tale = start.clone().with([of_b, of_h]);
+        then_lowered(&tale, &[(B, EDITOR), (H, EDITOR)])
+    };
+    let cases = [
+        ("removal", removal),
+        ("removal-lists-what-does-not-count-now", not_counting),
+        ("addition", then_lowered(&one(&[(X, EDITOR)]), &lower_b)),
+        ("everything-is-answered-by-others", all_answered),
+        ("last-word-is-answered-by-another", answered),
+        ("one-of-two-last-words-is-answered", one_answered),
+        ("about-somebody-who-is-an-admin-now", admin_now),
+        ("by-an-admin-who-is-one-again", admin_again),
+        ("two-last-words-at-once", at_once(NOBODY)),
+        ("two-last-words-with-two-roles", at_once(VIEWER)),
+        ("other-roles", then_lowered(&there, &lower_b)),
+        ("other-roles-and-back", then_lowered(&and_back, &lower_b)),
+        (
+            "removal-and-then-another-role",
+            then_lowered(&removed_then_viewer, &lower_b),
+        ),
+        (
+            "addition-and-then-another-role",
+            then_lowered(&viewer_then_editor, &lower_b),
+        ),
+        (
+            "another-role-and-then-removal",
+            then_lowered(&viewer_then_removed, &lower_b),
+        ),
+        ("last-word-knows-one-of-two-others", one_of_two_is_known),
+        ("by-two-former-admins", by_two),
+        ("what-they-gave-to-themselves", gave_to_themselves),
+        (
+            "what-they-took-from-themselves",
+            then_lowered(&one(&[(B, NOBODY)]), &lower_b),
+        ),
+    ];
+    let named = cases.map(|(name, tale)| (format!("unheard-{name}"), tale));
+    named.into()
 }
 
 fn numbers<'a>(ids: impl IntoIterator<Item = &'a Id>) -> Value {
@@ -830,6 +975,19 @@ fn holds(name: &str, arrived: &Arrived, order: &Order, show: &dyn Fn(&Id) -> Val
     });
     let holders = (view.holders.iter())
         .map(|(change, who)| json!({ "change": show(change), "who": list(who) }));
+    let unheard = view.unheard.iter().map(|asked| {
+        let mut out = json!({
+            "by": show(&asked.by),
+            "who": show(&asked.who),
+            "role": asked.role,
+            "now": asked.now,
+            "changes": list(&asked.changes),
+        });
+        if let Some(files) = &asked.files {
+            out["files"] = list(files);
+        }
+        out
+    });
     json!({
         "here": list(&view.here),
         "counts": list(&view.counts),
@@ -839,6 +997,7 @@ fn holds(name: &str, arrived: &Arrived, order: &Order, show: &dyn Fn(&Id) -> Val
         "people": view.roles.iter().map(person).collect::<Value>(),
         "marked": list(&view.marked),
         "holders": holders.collect::<Value>(),
+        "unheard": unheard.collect::<Value>(),
     })
 }
 
@@ -872,8 +1031,21 @@ pub(super) fn signed() -> Vec<Value> {
             second_removal_with_fewer_files(&few(&[D, B, C, E]), 5, 2).with_files(1),
         ),
         ("11-shared-password-has-ended", shared_password),
+        (
+            "wrapping-for-an-identifier-like-the-owner",
+            handed_to_one_like_the_owner(&few(&[D, B, A])),
+        ),
     ];
     cases.map(|(name, tale)| sign(name, &tale.0)).into()
+}
+
+/// B hands the root to an identifier that begins like the Owner's. It has no
+/// entry, so there is nobody with it.
+fn handed_to_one_like_the_owner(cast: &[(u64, u8)]) -> Tale {
+    let tale = Tale::begin(cast);
+    let mut handing = tale.change(B, &[]);
+    handing.to.insert(id(LIKE_THE_OWNER));
+    tale.with([handing])
 }
 
 fn person(number: u64) -> Person {
@@ -894,6 +1066,15 @@ fn sign(name: &str, set: &Arrived) -> Value {
         .collect();
     let vault_id: [u8; 16] = *people[&set.owner].id.first_chunk().expect("16 of 32");
     let keys: Vec<_> = people.values().map(|p| p.keys.clone()).collect();
+
+    let wrapped_for = |who: &Id| {
+        if *who == id(LIKE_THE_OWNER) {
+            let mut like: Id = fixed("an identifier like the Owner's");
+            like[..16].copy_from_slice(&vault_id);
+            return (like, person(LIKE_THE_OWNER).keys.kem);
+        }
+        (people[who].id, people[who].keys.kem.clone())
+    };
 
     // From the numbers to the hashes, and to the root of each change.
     let mut made: BTreeMap<Id, (Id, [u8; 32])> = BTreeMap::new();
@@ -920,9 +1101,7 @@ fn sign(name: &str, set: &Arrived) -> Value {
             older: (said.older.iter())
                 .map(|change| (made[change].0, Secret::from_bytes(made[change].1)))
                 .collect(),
-            to: (said.to.iter())
-                .map(|who| (people[who].id, people[who].keys.kem.clone()))
-                .collect(),
+            to: said.to.iter().map(wrapped_for).collect(),
             padding: said.people.contains_key(&set.owner).then_some(false),
         };
         let signer = &people[&said.signer].identity;
