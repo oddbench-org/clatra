@@ -1,7 +1,7 @@
 //! Damaged data must never cause a panic, and whatever is accepted must have
 //! exactly one encoding. The reference implementation must accept the same.
 
-use std::{fs, path::Path, sync::Arc, sync::LazyLock};
+use std::{fs, path::Path, sync::LazyLock};
 
 use ciborium::Value as Cbor;
 use clatra_core::{
@@ -11,7 +11,7 @@ use clatra_core::{
     header::FileHeader,
     identity::Identity,
     memory::EntryMemory,
-    people::{self, ChangeFile, KeyRing, PublicKeys, Start, WaysFile},
+    people::{self, ChangeFile, KeyRing, Start, WaysFile},
     request::Request,
     types::Secret,
 };
@@ -362,13 +362,11 @@ static OF_ACCESS: LazyLock<Vec<OfAccess>> = LazyLock::new(|| {
             };
             let seed = hex(&v["inputs"][signer]).unwrap().try_into().unwrap();
             let signer = Identity::from_seed(&Secret::from_bytes(seed));
-            let mut ring = KeyRing::default();
-            ring.insert(Arc::new(PublicKeys::of(&signer)));
             let name = v["expected"]["file_name"].as_str().unwrap();
             all.push(OfAccess {
                 kind,
                 storage_id: hex(&v["inputs"]["vault_id"]).unwrap().try_into().unwrap(),
-                ring,
+                ring: KeyRing::of([&signer]),
                 stem: name.split('.').next().unwrap().into(),
                 bytes,
             });

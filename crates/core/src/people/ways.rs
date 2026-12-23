@@ -380,7 +380,7 @@ pub fn replace_ways(
     let replaces = theirs.flat_map(|file| file.replaces.iter().chain([&file.hash]));
     let made = sign(member, storage_id, &replaces.copied().collect(), &ways);
 
-    let file = WaysFile::read(&made.bytes, &made.hash, storage_id, &KeyRing::of(member))?;
+    let file = WaysFile::read(&made.bytes, &made.hash, storage_id, &KeyRing::of([member]))?;
     for (way, new) in file.ways().skip(kept).zip(new) {
         way.open(&new.key(), u32::MAX)?;
     }
@@ -508,7 +508,7 @@ mod tests {
         member: &Identity,
     ) -> Result<WaysFile, FormatError> {
         let hash = Sha256::digest(bytes).into();
-        WaysFile::read(bytes, &hash, storage_id, &KeyRing::of(member))
+        WaysFile::read(bytes, &hash, storage_id, &KeyRing::of([member]))
     }
 
     fn file_with(member: &Identity, storage_id: &[u8; 16], ways: &[Way]) -> WaysFile {

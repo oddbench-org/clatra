@@ -136,7 +136,7 @@ impl ChangeFile {
     /// What the file is, if everything holds that can be told from it and from
     /// the public keys in `ring`. That the signer, if not the Owner, was made
     /// an Admin by a change of the Owner that this one knows, takes the other
-    /// changes and is left to the caller.
+    /// changes: see [`KeyRing::add`].
     ///
     /// - `Malformed`: every program ignores it.
     /// - `NotAMember`: nobody but the Owner can sign a change that knows none.
@@ -220,6 +220,7 @@ impl ChangeFile {
         let keys = body.people.iter().map(|entry| entry.keys(ring));
         Ok(Change {
             hash: self.hash,
+            storage_id: self.start.storage_id,
             signer: self.start.signer,
             keys: keys.collect::<Result<_, _>>()?,
             people: body.people.iter().map(Entry::about).collect(),
@@ -448,6 +449,7 @@ pub struct About {
 #[non_exhaustive]
 pub struct Change {
     pub hash: Id,
+    pub storage_id: [u8; 16],
     pub signer: Id,
     /// In ascending order of the ids.
     pub people: Vec<About>,
@@ -476,6 +478,11 @@ pub enum OlderRoot {
 }
 
 impl Change {
+    /// Whether its maker knew the change with this hash.
+    pub fn knows(&self, hash: &Id) -> bool {
+        self.known.contains(hash) || self.older.contains(hash)
+    }
+
     /// The root that this change brings, from the wrapping for `me`. `None` if
     /// there is none for them. `AuthFailed` if it does not open or gives
     /// another root: the maker of the change is to be named then.
@@ -618,7 +625,7 @@ impl NewChange<'_> {
         let buffer = sign_array(by, LABEL_SIGN_CONFIG, buffer);
         let hash = Sha256::digest(&buffer[ChangeFile::ROOM_IN_FRONT..]).into();
         let mut file = ChangeFile::read(buffer, &hash, storage_id)?;
-        let change = file.check_known_version(&KeyRing::of(by))?;
+        let change = file.check_known_version(&KeyRing::of([by]))?;
         Ok((file, change, root))
     }
 }
@@ -644,7 +651,9 @@ mod tests {
     use serde_json::Value;
 
     use super::{
-        super::testing::{STORAGE, array, hex, identity, keys, storage_of, vectors},
+        super::testing::{
+            STORAGE, array, entry, first, hex, identity, nothing_new, storage_of, vectors,
+        },
         *,
     };
     use crate::types::fixed;
@@ -667,38 +676,6 @@ mod tests {
             .finish();
         let buffer = sign_array(by, LABEL_SIGN_CONFIG, buffer);
         read(&buffer[ChangeFile::ROOM_IN_FRONT..], storage_id).unwrap()
-    }
-
-    fn entry(who: &Identity, role: Role) -> NewEntry {
-        NewEntry {
-            keys: keys(who),
-            role,
-            files: (role < Role::Editor).then(HashList::default),
-            mark: false,
-        }
-    }
-
-    fn nothing_new(storage_id: [u8; 16], to: &Identity) -> NewChange<'static> {
-        NewChange {
-            storage_id,
-            people: Vec::new(),
-            known: [[1; 32]].into_iter().collect(),
-            older: BTreeMap::new(),
-            to: vec![keys(to)],
-            padding: None,
-        }
-    }
-
-    /// The first change of a storage with an Owner and an everyday identity.
-    fn first(owner: &Identity, daily: &Identity) -> NewChange<'static> {
-        let mut daily = entry(daily, Role::Admin);
-        daily.mark = true;
-        NewChange {
-            people: vec![daily, entry(owner, Role::Owner)],
-            known: HashList::default(),
-            padding: Some(true),
-            ..nothing_new(storage_of(owner), owner)
-        }
     }
 
     /// The error of a change that nobody can sign.
@@ -799,7 +776,7 @@ mod tests {
         let mut forged = file.bytes().to_vec();
         *forged.last_mut().unwrap() ^= 1;
         let check = |bytes: &[u8], ring| read(bytes, &storage_id).unwrap().check(ring).err();
-        let (known, nobody) = (KeyRing::of(&owner), KeyRing::default());
+        let (known, nobody) = (KeyRing::of([&owner]), KeyRing::default());
         assert_eq!(check(&forged, &known), Some(FormatError::BadSignature));
         assert_eq!(check(&forged, &nobody), Some(FormatError::UnknownSigner));
         assert_eq!(check(file.bytes(), &known), Some(FormatError::Malformed));
@@ -897,7 +874,7 @@ mod tests {
     fn newer_version_comes_with_its_signer() {
         let (owner, daily) = (identity(1), identity(2));
         let storage_id = storage_of(&owner);
-        let (known, nobody) = (KeyRing::of(&owner), KeyRing::default());
+        let (known, nobody) = (KeyRing::of([&owner]), KeyRing::default());
         // A body that gives the keys of the signer in the present form.
         let (first, ..) = first(&owner, &daily).sign(&owner).unwrap();
         let body = &first.buffer[first.body.clone()];
@@ -941,9 +918,7 @@ mod tests {
         let (mut file, ..) = first(&owner, &daily).sign(&owner).unwrap();
         let mut ring = KeyRing::default();
         let change = file.check_known_version(&ring).unwrap();
-        for keys in &change.keys {
-            ring.insert(keys.clone());
-        }
+        assert!(ring.add(&change));
         let again = file.check_known_version(&ring).unwrap();
         let same = change.keys.iter().zip(&again.keys);
         assert!(same.into_iter().all(|(a, b)| Arc::ptr_eq(a, b)));
@@ -1009,7 +984,7 @@ mod tests {
                 prop_assert!(read.write() == body);
             }
             let mut file = with_body(&signer, &storage_id, 1, &body);
-            if let Ok(change) = file.check_known_version(&KeyRing::of(&signer)) {
+            if let Ok(change) = file.check_known_version(&KeyRing::of([&signer])) {
                 let root = Secret::from_bytes(array(&v["expected"]["root"]));
                 let _ = change.open_root(&file, &signer);
                 let _ = change.open_older_roots(&file, &root, |_| Some([0; 32]));

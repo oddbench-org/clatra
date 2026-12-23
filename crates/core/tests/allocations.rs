@@ -202,8 +202,7 @@ fn refusing_costs_little_memory() {
     };
     let mut bytes = new.sign(&me).unwrap().0.bytes().to_vec();
     *bytes.last_mut().unwrap() ^= 1;
-    let mut ring = KeyRing::default();
-    ring.insert(Arc::new(PublicKeys::of(&me)));
+    let ring = KeyRing::of([&me]);
     let mut change = read_change(&bytes);
     let cost = cost_of(FormatError::BadSignature, || change.check(&ring));
     println!("{cost} bytes for a change of {}", bytes.len());

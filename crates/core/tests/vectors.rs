@@ -4,7 +4,7 @@
 //! are read here and made in `people`: only inside the crate can random bytes
 //! be given.
 
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, path::Path};
 
 use clatra_core::{
     FormatError, Secret,
@@ -391,11 +391,7 @@ fn identity(v: &Value) -> Identity {
 }
 
 fn ring_of<'a>(identities: impl IntoIterator<Item = &'a Value>) -> KeyRing {
-    let mut ring = KeyRing::default();
-    for v in identities {
-        ring.insert(Arc::new(PublicKeys::of(&identity(v))));
-    }
-    ring
+    KeyRing::of(&identities.into_iter().map(identity).collect::<Vec<_>>())
 }
 
 /// The hash that a file is named by. Another form of the name is none.

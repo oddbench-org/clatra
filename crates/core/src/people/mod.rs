@@ -4,10 +4,11 @@
 //!
 //! Anybody who can write to the folder can leave such a file. So nothing of
 //! one is given out before everything is checked that one file and the keys
-//! of its signer can show. What takes all changes together is not here: who
-//! has which role, and so whether the signer of a change was an Admin.
+//! of its signer can show. Whether a change is there with what makes its
+//! signer an Admin, [`KeyRing::add`] tells. What takes all changes together is
+//! not in this module: which of them count, and who has which role.
 
-use std::{collections::BTreeMap, fmt, ops::Deref, sync::Arc, sync::OnceLock};
+use std::{fmt, ops::Deref, sync::OnceLock};
 
 use data_encoding::HEXLOWER;
 
@@ -21,6 +22,7 @@ use crate::{
 
 mod form;
 mod request;
+mod ring;
 pub(crate) mod ways;
 
 pub use form::{
@@ -28,6 +30,7 @@ pub use form::{
     OlderRoot, Start,
 };
 pub use request::{MAX_REQUEST_LEN, MAX_REQUEST_NAME_LEN, Request};
+pub use ring::KeyRing;
 pub use ways::{
     MAX_WAYS, MAX_WAYS_LEN, NewFile, NewWay, WayKey, WayKind, WayOf, WaysFile, replace_ways,
     ways_in_use,
@@ -161,30 +164,6 @@ impl fmt::Debug for PublicKeys {
     }
 }
 
-/// The keys that the changes of one storage give, each decoded once.
-///
-/// Whoever is in it counts as known. So only changes that are *here* in the
-/// sense of the format may put keys into it: not one that was refused, and
-/// not one by somebody who was never an Admin.
-#[derive(Clone, Debug, Default)]
-pub struct KeyRing(BTreeMap<Id, Arc<PublicKeys>>);
-
-impl KeyRing {
-    pub fn insert(&mut self, keys: Arc<PublicKeys>) {
-        self.0.entry(keys.id).or_insert(keys);
-    }
-
-    pub fn get(&self, id: &Id) -> Option<&Arc<PublicKeys>> {
-        self.0.get(id)
-    }
-
-    fn of(identity: &Identity) -> KeyRing {
-        let mut ring = KeyRing::default();
-        ring.insert(Arc::new(PublicKeys::of(identity)));
-        ring
-    }
-}
-
 /// The start of an array of `fields`, and its version. A higher one is told
 /// before anything else that is wrong, for the rest can have any form then.
 fn read_version(r: &mut Reader, known: u16, fields: usize) -> Result<(), FormatError> {
@@ -254,6 +233,8 @@ fn verify_array(
 
 #[cfg(test)]
 mod testing {
+    use std::{collections::BTreeMap, sync::Arc};
+
     use data_encoding::HEXLOWER;
     use serde_json::Value;
 
@@ -285,6 +266,38 @@ mod testing {
     /// A storage that belongs to this person.
     pub(super) fn storage_of(owner: &Identity) -> [u8; 16] {
         owner.id()[..16].try_into().unwrap()
+    }
+
+    pub(super) fn entry(who: &Identity, role: Role) -> NewEntry {
+        NewEntry {
+            keys: keys(who),
+            role,
+            files: (role < Role::Editor).then(HashList::default),
+            mark: false,
+        }
+    }
+
+    pub(super) fn nothing_new(storage_id: [u8; 16], to: &Identity) -> NewChange<'static> {
+        NewChange {
+            storage_id,
+            people: Vec::new(),
+            known: [[1; 32]].into_iter().collect(),
+            older: BTreeMap::new(),
+            to: vec![keys(to)],
+            padding: None,
+        }
+    }
+
+    /// The first change of a storage with an Owner and an everyday identity.
+    pub(super) fn first(owner: &Identity, daily: &Identity) -> NewChange<'static> {
+        let mut daily = entry(daily, Role::Admin);
+        daily.mark = true;
+        NewChange {
+            people: vec![daily, entry(owner, Role::Owner)],
+            known: HashList::default(),
+            padding: Some(true),
+            ..nothing_new(storage_of(owner), owner)
+        }
     }
 }
 
