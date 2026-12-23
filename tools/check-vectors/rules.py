@@ -12,6 +12,7 @@ to go wrong in that.
   role    3 for an Admin; else the lowest role in force, 3 taken as 2; else 0
   file    counts if its signer has role 2 or more, or if every change in force that gives them less lists it
   kept    what counts, and what is here and named by something that counts
+  knew more    who made a change that names one that is not here, whether anybody misses that one or not
 """
 
 from collections import namedtuple
@@ -78,7 +79,9 @@ class State:
         ]:
             for i in ids - set(self.here):
                 self.missing.setdefault(i, {"changes": set(), "files": set()})[kind].add(name)
+        self.knew_more = {i for i, c in self.here.items() if knows(c) - set(self.here)}
         self.holders = self.who_has()
+        self.holders_by_equals = self.who_has(left_out=self.knew_more)
 
     def in_office(self, change):
         signer = change.signer
@@ -100,11 +103,12 @@ class State:
         lists = [c.people[file.signer].files for c in self.force.get(file.signer, ()) if c.people[file.signer].role < 2]
         return bool(lists) and all(file.id in files for files in lists)
 
-    def who_has(self):
-        """Who has the root of a change, as far as others can tell"""
+    def who_has(self, left_out=frozenset()):
+        """Who has the root of a change, as far as others can tell. The `older` of what is left out do not matter."""
         has = {i: {c.signer, *c.to} for i, c in self.here.items()}
+        through = [(i, c.older & set(self.here)) for i, c in self.counts.items() if i not in left_out]
         while True:
-            more = [(o, i) for i, c in self.counts.items() for o in c.older & set(self.here) if not has[i] <= has[o]]
+            more = [(o, i) for i, older in through for o in older if not has[i] <= has[o]]
             if not more:
                 return has
             for older, i in more:
@@ -123,21 +127,36 @@ class State:
         return out
 
     def root_to_write(self, person):
-        """R1: of a change that counts, exactly the members have it, and it is or knows every lowering.
+        """R1: of a change that counts, exactly the members have it, and it is or knows every lowering and every change
+        that counts and gives role 0.
 
-        Of several the one that knows most, then the one with the smallest hash."""
-        lowerings, opens = set().union(*self.lowerings.values()), self.opens(person)
+        Whoever knew more has decided who has the root, and may have handed on others too. Of several the one that
+        knows most, then the one with the smallest hash."""
+        removals = {i for i, c in self.counts.items() if any(e.role == 0 for e in c.people.values())}
+        to_know, opens = removals.union(*self.lowerings.values()), self.opens(person)
         fit = [
             c
             for i, c in self.counts.items()
-            if i in opens and self.holders[i] == self.members and lowerings <= knows(c) | {i}
+            if i in opens
+            and (i in self.knew_more or self.holders_by_equals[i] <= self.members <= self.holders[i])
+            and to_know <= knows(c) | {i}
         ]
         return min(fit, key=lambda c: (-len(knows(c) & set(self.here)), c.id)).id if fit else None
 
     def makes_a_root(self, person):
-        """R4: an Admin or the Owner, if R1 finds none, or if a member lacks a root that this device has."""
-        lacks = any(not self.members <= self.holders[i] for i in self.opens(person) & self.kept)
+        """R4: an Admin or the Owner, if R1 finds none, or if a member lacks a root that this device can open.
+
+        That of somebody who knew more is no reason."""
+        lacks = any(not self.members <= self.holders[i] for i in self.opens(person) & self.kept - self.knew_more)
         return self.roles.get(person, 0) >= 3 and (self.root_to_write(person) is None or lacks)
+
+    def next_change(self, person):
+        """R3: what the next change by this person has in `known` and in `older`"""
+        older = self.opens(person) & self.kept - self.knew_more
+        return {"who": person, "known": sorted(self.kept - older), "older": sorted(older)}
+
+    def next_changes(self):
+        return [self.next_change(p) for p, role in sorted(self.roles.items()) if role >= 3]
 
     def result(self):
         """In the form of the vectors, everything sorted"""

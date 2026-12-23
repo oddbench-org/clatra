@@ -8,7 +8,7 @@ use clatra_format_ref::{
     change_set::{OlderRoot, PublicKeys, is_owner, read_change},
     entry::EntryFile,
     header::verify_header,
-    rules::{About, Arrived, FileSaid, Id, Probe, Question, Said, View},
+    rules::{About, Arrived, FileSaid, Id, Probe, Question, Said, View, Wanted, make},
     slots::Identity,
     types::Secret,
 };
@@ -116,6 +116,18 @@ fn in_other_order(arrived: &Arrived, order: &Value) -> Arrived {
     }
 }
 
+/// R3: `known` and `older` of the next change by this person.
+fn next_change(arrived: &Arrived, signer: Id) -> (BTreeSet<Id>, BTreeSet<Id>) {
+    let wanted = Wanted {
+        hash: number(u64::MAX),
+        signer,
+        people: BTreeMap::new(),
+        taken_back: BTreeSet::new(),
+    };
+    let made = make(arrived, &wanted);
+    (made.known, made.older)
+}
+
 fn is_as_expected(view: &View, e: &Value, name: &Value) {
     assert_eq!(view.here, ids(&e["here"]), "{name}");
     assert_eq!(view.counts, ids(&e["counts"]), "{name}");
@@ -154,6 +166,15 @@ fn sets_in_both_orders() {
         is_as_expected(&View::of(&arrived), &v["expected"], &v["name"]);
         let other = in_other_order(&arrived, &v["inputs"]["other_order"]);
         is_as_expected(&View::of(&other), &v["expected"], &v["name"]);
+
+        let gone_on = v["name"].as_str().unwrap().starts_with("gone-on-");
+        let next = v["expected"].get("next_changes");
+        assert_eq!(next.is_some(), gone_on, "{}", v["name"]);
+        for next in next.map(list).into_iter().flatten() {
+            let expected = (ids(&next["known"]), ids(&next["older"]));
+            assert_eq!(next_change(&arrived, id(&next["who"])), expected);
+            assert_eq!(next_change(&other, id(&next["who"])), expected);
+        }
     }
 }
 
@@ -325,6 +346,114 @@ fn named_sets_by_hand() {
     assert_eq!(c.opens(D), numbers([1]));
 }
 
+/// "Roots of somebody who knew more", written down by hand from the text.
+#[test]
+fn sets_of_devices_that_have_gone_on() {
+    let sets: BTreeMap<String, Arrived> = (vectors("sets.json").iter())
+        .map(|v| (v["name"].as_str().unwrap().into(), arrived(&v["inputs"])))
+        .collect();
+    let case = |name: &str| Case(View::of(&sets[name]));
+    let root_of = |case: &Case, who: u64| case.0.root_to_write.get(&number(who)).copied();
+    let nobody_makes_one = |case: &Case| case.0.makes_a_root.is_empty();
+    let next = |name: &str, who: u64| next_change(&sets[name], number(who));
+
+    // H does not know that M is gone, or that H is no Admin. The root by C is
+    // the one to write under, M lacks it, and H does not hand it on.
+    for missing in ["a-removal-and-the-own-lowering", "a-removal"] {
+        let name = format!("gone-on-without-{missing}");
+        let c = case(&name);
+        assert_eq!(c.roles(&[H, M]), [3, 2]);
+        assert_eq!(c.0.knew_more, numbers([3]));
+        assert_eq!(root_of(&c, H), Some(number(3)));
+        assert_eq!(root_of(&c, M), Some(number(1)));
+        assert!(nobody_makes_one(&c));
+        assert_eq!(next(&name, H), (numbers([3]), numbers([1])));
+    }
+    // What H makes goes to M as well, and until C makes the next one H writes
+    // under it. For the others nothing changes, whether it counts or not.
+    for (missing, role, counts) in [
+        ("both", 2, numbers(1..=3)),
+        ("a-removal", 3, numbers(1..=4)),
+    ] {
+        let c = case(&format!("gone-on-without-{missing}-and-made-a-change"));
+        assert_eq!((c.root(), nobody_makes_one(&c)), (Some(4), true));
+        assert!(!c.opens(M).contains(&number(3)));
+        let c = case(&format!(
+            "gone-on-without-{missing}-and-the-change-reaches-others"
+        ));
+        assert_eq!(c.roles(&[H, M]), [role, 0]);
+        assert_eq!((c.0.counts.clone(), c.root()), (counts, Some(3)));
+        assert!(!c.opens(M).contains(&number(3)));
+        assert!(nobody_makes_one(&c) && c.0.knew_more.is_empty());
+    }
+
+    // X, whom H does not know, has the root by C and out of it the first one.
+    let c = case("gone-on-without-an-addition");
+    assert_eq!((c.role(X), c.root()), (0, Some(3)));
+    assert!(nobody_makes_one(&c));
+    let c = case("gone-on-without-an-addition-and-a-wrapping-is-broken");
+    assert!(c.0.holders[&number(1)].contains(&number(X)));
+    assert_eq!(
+        (root_of(&c, A), root_of(&c, E)),
+        (Some(number(1)), Some(number(3)))
+    );
+    // X lacks what H made, so there is a new root as soon as X is known.
+    let c = case("gone-on-without-an-addition-and-the-change-reaches-others");
+    assert_eq!((c.role(X), c.root()), (2, Some(3)));
+    assert_eq!(c.0.makes_a_root, numbers([O, D, B, C, H]));
+    let c = case("gone-on-without-an-addition-and-a-new-root-for-all");
+    assert_eq!((c.root(), nobody_makes_one(&c)), (Some(5), true));
+
+    // Most members lack the root of H, which C named: no reason for a new one.
+    let name = "gone-on-change-without-office-names-what-is-not-here";
+    let c = case(name);
+    assert_eq!(
+        (c.0.counts.clone(), c.0.kept.clone()),
+        (numbers([1, 2, 4]), numbers(1..=4))
+    );
+    assert!(c.0.missing.is_empty() && c.opens(C).contains(&number(3)));
+    assert_eq!((c.root(), nobody_makes_one(&c)), (Some(2), true));
+    assert_eq!(next(name, C), (numbers([3]), numbers([1, 2, 4])));
+    // Nor is that of a former Admin whose change counts.
+    let name = "gone-on-former-admin-named-what-nobody-misses";
+    let c = case(name);
+    assert!(c.0.missing.is_empty() && c.0.counts.contains(&number(2)));
+    assert_eq!(c.0.knew_more, numbers([2]));
+    assert_eq!((c.root(), nobody_makes_one(&c)), (Some(3), true));
+    assert_eq!(next(name, C), (numbers([2]), numbers([1, 3])));
+    // M is removed, as only C knew, who is no Admin any more. M gets the root
+    // by the Owner, who does not know it, but not the one by C.
+    let name = "gone-on-without-a-removal-and-who-named-it-is-lowered";
+    let c = case(name);
+    assert_eq!(c.roles(&[C, M]), [2, 2]);
+    assert!(c.0.missing.is_empty() && c.0.counts.contains(&number(3)));
+    assert_eq!((c.root(), nobody_makes_one(&c)), (Some(4), true));
+    assert_eq!(c.opens(M), numbers([1, 4]));
+    assert_eq!(next(name, O), (numbers([3]), numbers([1, 4])));
+
+    // The root by 4 is no root to write under. What 4 hands on does not count
+    // against the one by 3 all the same.
+    let name = "gone-on-who-knew-more-does-not-name-a-removal";
+    let c = case(name);
+    assert_eq!((c.role(M), c.0.knew_more.clone()), (0, numbers([4])));
+    assert!(c.0.holders[&number(3)].contains(&number(M)));
+    assert_eq!((c.root(), nobody_makes_one(&c)), (Some(3), true));
+    assert_eq!(next(name, C), (numbers([4]), numbers(1..=3)));
+
+    // Each of the two roots is that of a removal, and does not know the other.
+    let c = case("extra-two-remove-the-same-person-at-once");
+    assert_eq!((c.role(M), c.root()), (0, None));
+    assert_eq!(c.0.makes_a_root, numbers([O, D, B, C, H]));
+    let c = case("extra-two-remove-the-same-person-and-a-new-root");
+    assert_eq!((c.root(), nobody_makes_one(&c)), (Some(4), true));
+    // The change of 4 knows more, and only members have its root.
+    let c = case("extra-root-in-use-does-not-know-a-removal");
+    assert_eq!((c.root(), nobody_makes_one(&c)), (Some(2), true));
+    // Also a removal that is answered has to be known, and by the change itself.
+    let c = case("extra-root-in-use-does-not-know-a-removal-taken-back");
+    assert_eq!((c.role(M), c.root()), (2, Some(3)));
+}
+
 /// Every branch of the rules is taken in at least five sets, and in each of
 /// them the vectors notice a rule that is switched off.
 #[test]
@@ -332,16 +461,21 @@ fn every_branch_is_taken_and_noticed() {
     let mut taken: BTreeMap<(Question, bool), (u32, u32)> = BTreeMap::new();
     let sets = vectors("sets.json");
     let is_random = |v: &&Value| v["name"].as_str().unwrap().starts_with("random-");
-    assert_eq!(sets.iter().filter(is_random).count(), 300);
+    assert_eq!(sets.iter().filter(is_random).count(), 308);
     for v in &sets {
         let arrived = arrived(&v["inputs"]);
         let probe = Probe::default();
         let view = View::with(&arrived, &probe);
         for (question, answer) in probe.taken() {
-            let wrong = View::with(&arrived, &Probe::always(question, !answer));
             let (count, noticed) = taken.entry((question, answer)).or_default();
             *count += 1;
-            *noticed += u32::from(wrong != view);
+            // Working everything out again is slow, and five times are enough.
+            if *noticed < 5 {
+                let mut wrong = View::with(&arrived, &Probe::always(question, !answer));
+                // The vectors do not say who knew more, only what follows from it.
+                wrong.knew_more = view.knew_more.clone();
+                *noticed += u32::from(wrong != view);
+            }
         }
     }
     let questions: BTreeSet<_> = taken.keys().map(|(question, _)| *question).collect();
@@ -349,7 +483,7 @@ fn every_branch_is_taken_and_noticed() {
     for question in Question::ALL {
         for answer in [true, false] {
             let (count, noticed) = taken.get(&(question, answer)).unwrap_or(&(0, 0));
-            println!("{question:?} {answer}: {count}, noticed in {noticed}");
+            println!("{question:?} {answer}: {count}, noticed in {noticed} (counted up to 5)");
             assert!(*count >= 5, "{question:?} is {answer} only {count} times");
             assert!(
                 *noticed > 0,

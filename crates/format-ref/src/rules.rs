@@ -131,16 +131,16 @@ pub fn make(arrived: &Arrived, wanted: &Wanted) -> Said {
         (*who, about)
     });
     // "All kept changes that are here. In `older` are those whose roots its
-    // maker has."
+    // maker can open", but not that of somebody who knew more.
     let knows: BTreeSet<_> = &view.kept - &wanted.taken_back;
     let nothing = BTreeSet::new();
-    let mine = view.opens.get(&wanted.signer).unwrap_or(&nothing);
+    let mine = view.opens.get(&wanted.signer).unwrap_or(&nothing) - &view.knew_more;
     let mut change = Said {
         hash: wanted.hash,
         signer: wanted.signer,
         people: people.collect(),
-        known: &knows - mine,
-        older: &knows & mine,
+        known: &knows - &mine,
+        older: &knows & &mine,
         to: BTreeSet::new(),
         broken_for: BTreeSet::new(),
         sealed_opens: true,
@@ -217,6 +217,9 @@ questions! {
     HasAWrapping,
     NewerOneCounts,
     HasTheRootOfANewerOne,
+    NewerOneIsByWhoKnewMore,
+    // "Roots of somebody who knew more."
+    KnowsWhatIsNotHere,
     // What a device can open.
     ItsWrappingOpens,
     OpenedOneIsKept,
@@ -224,9 +227,14 @@ questions! {
     // R1.
     RootIsOfAChangeThatCounts,
     CanOpenIt,
-    ExactlyTheMembersHaveIt,
+    IsByWhoKnewMore,
+    AllMembersHaveIt,
+    SomebodyElseHasIt,
     IsTheLowering,
     KnowsTheLowering,
+    GivesRole0,
+    IsTheRemoval,
+    KnowsTheRemoval,
     KnowsMore,
     KnowsAsMany,
     HasTheSmallerHash,
@@ -234,6 +242,7 @@ questions! {
     MayMakeARoot,
     ThereIsARootToWrite,
     RootIsOfAKeptChange,
+    LackedOneIsByWhoKnewMore,
     AMemberLacksARoot,
     // Mark 1.
     OwnerAlwaysMarksThem,
@@ -295,12 +304,14 @@ pub struct View {
     pub missing: BTreeMap<Id, NamedBy>,
     /// Who has the root of each change that is here, as far as others can tell.
     pub holders: BTreeMap<Id, BTreeSet<Id>>,
+    /// The changes that are here whose makers knew more than this device.
+    pub knew_more: BTreeSet<Id>,
     /// The changes whose roots each person can open.
     pub opens: BTreeMap<Id, BTreeSet<Id>>,
     /// By R1, for each member who has one: the change whose root they use.
     pub root_to_write: BTreeMap<Id, Id>,
-    /// Whose device has to make a new root for all, by R4. Nobody makes one
-    /// while something is missing.
+    /// Whose device has to make a new root for all, by R4. While something is
+    /// missing this is what holds once the person has gone on.
     pub makes_a_root: BTreeSet<Id>,
 }
 
@@ -516,8 +527,13 @@ impl<'a> Rules<'a> {
     }
 
     /// Who has the root of each change: who made it, who has a wrapping in it,
-    /// and who has the root of a change that counts and has it in `older`.
-    fn holders(&self, people: &BTreeSet<Id>) -> BTreeMap<Id, BTreeSet<Id>> {
+    /// and who has the root of a change that counts and has it in `older`. The
+    /// `older` of the changes `left_out` are not looked at.
+    fn holders(
+        &self,
+        people: &BTreeSet<Id>,
+        left_out: Option<&BTreeSet<Id>>,
+    ) -> BTreeMap<Id, BTreeSet<Id>> {
         use Question::*;
         let mut holders: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
         for change in &self.here {
@@ -533,6 +549,12 @@ impl<'a> Rules<'a> {
             for newer in &self.here {
                 let counts = self.counting.iter().any(|c| c.hash == newer.hash);
                 if newer.older.is_empty() || !self.probe.ask(NewerOneCounts, counts) {
+                    continue;
+                }
+                if left_out.is_some_and(|left_out| {
+                    let is_left_out = left_out.contains(&newer.hash);
+                    self.probe.ask(NewerOneIsByWhoKnewMore, is_left_out)
+                }) {
                     continue;
                 }
                 let with_it = |who: &&Id| {
@@ -633,13 +655,28 @@ impl<'a> Rules<'a> {
             }
         }
 
-        let holders = self.holders(&people);
+        // "Whoever made a change that names one that is not here knew more than
+        // this device", also if nobody misses that one.
+        let knew_more = |change: &&&Said| {
+            let not_here = change.names().any(|named| !self.is_here(named));
+            self.probe.ask(KnowsWhatIsNotHere, not_here)
+        };
+        let knew_more: BTreeSet<_> = (self.here.iter().filter(knew_more))
+            .map(|change| change.hash)
+            .collect();
+        let gives_role_0 = |change: &&&Said| {
+            let gives = change.people.values().any(|about| about.role == NOBODY);
+            self.probe.ask(GivesRole0, gives)
+        };
+
+        let holders = self.holders(&people, None);
         let opens = (people.iter())
             .map(|who| (*who, self.opens(who, &kept)))
             .collect();
         let roots = Roots {
             rules: self,
             lowerings: people.iter().flat_map(|p| self.lowerings_of(p)).collect(),
+            removals: (self.counting.iter().filter(gives_role_0).copied()).collect(),
             members: (roles.iter())
                 .filter(|(_, role)| **role >= VIEWER)
                 .map(|(who, _)| *who)
@@ -647,6 +684,8 @@ impl<'a> Rules<'a> {
             counts: &counts,
             kept: &kept,
             holders: &holders,
+            holders_by_equals: self.holders(&people, Some(&knew_more)),
+            knew_more: &knew_more,
             opens: &opens,
         };
         let root_to_write: BTreeMap<_, _> = (roots.members.iter())
@@ -667,6 +706,7 @@ impl<'a> Rules<'a> {
             counts,
             kept,
             holders,
+            knew_more,
             opens,
         }
     }
@@ -677,31 +717,40 @@ struct Roots<'a> {
     rules: &'a Rules<'a>,
     /// Every lowering that is here, of whomever.
     lowerings: Vec<&'a Said>,
+    /// Every change that counts and gives somebody role 0.
+    removals: Vec<&'a Said>,
     members: BTreeSet<Id>,
     counts: &'a BTreeSet<Id>,
     kept: &'a BTreeSet<Id>,
     holders: &'a BTreeMap<Id, BTreeSet<Id>>,
+    /// The same without the `older` of changes by those who knew more.
+    holders_by_equals: BTreeMap<Id, BTreeSet<Id>>,
+    knew_more: &'a BTreeSet<Id>,
     opens: &'a BTreeMap<Id, BTreeSet<Id>>,
 }
 
 impl Roots<'_> {
     /// R1: that of a change that counts, which this device can open, which
     /// exactly the members have, and which is, or knows, every lowering that is
-    /// here. Of several it is the one whose change knows most changes that are
-    /// here, then the one with the smallest hash.
+    /// here and every change that counts and gives somebody role 0. Of several
+    /// it is the one whose change knows most changes that are here, then the one
+    /// with the smallest hash.
     fn to_write(&self, me: &Id) -> Option<Id> {
         use Question::*;
         let probe = self.rules.probe;
         let is_good = |change: &&&Said| {
-            let holders = &self.holders[&change.hash];
             probe.ask(
                 RootIsOfAChangeThatCounts,
                 self.counts.contains(&change.hash),
-            ) && probe.ask(ExactlyTheMembersHaveIt, *holders == self.members)
+            ) && self.right_people_have_it(&change.hash)
                 && probe.ask(CanOpenIt, self.opens[me].contains(&change.hash))
                 && self.lowerings.iter().all(|lowering| {
                     probe.ask(IsTheLowering, lowering.hash == change.hash)
                         || probe.ask(KnowsTheLowering, change.knows(&lowering.hash))
+                })
+                && self.removals.iter().all(|removal| {
+                    probe.ask(IsTheRemoval, removal.hash == change.hash)
+                        || probe.ask(KnowsTheRemoval, change.knows(&removal.hash))
                 })
         };
         let knows = |change: &Said| (change.names().filter(|c| self.rules.is_here(c))).count();
@@ -715,15 +764,33 @@ impl Roots<'_> {
         best.map(|change| change.hash)
     }
 
+    /// The root of somebody who knew more "need not be one that exactly the
+    /// members have". "Any other root is good if all members have it, and nobody
+    /// else has it when `Who has the root of a change` is worked out without the
+    /// `older` of such changes."
+    fn right_people_have_it(&self, change: &Id) -> bool {
+        use Question::*;
+        let probe = self.rules.probe;
+        let mut others = self.holders_by_equals[change].difference(&self.members);
+        probe.ask(IsByWhoKnewMore, self.knew_more.contains(change))
+            || probe.ask(
+                AllMembersHaveIt,
+                self.members.is_subset(&self.holders[change]),
+            ) && !probe.ask(SomebodyElseHasIt, others.next().is_some())
+    }
+
     /// R4: a device of an Admin, or one that has the Owner's keys, makes one
     /// when R1 finds no root, or when a member lacks the root of a kept change
-    /// that this device has.
+    /// that this device can open. That of somebody who knew more is no reason.
     fn has_to_make_one(&self, me: &Id, role: u8, to_write: Option<&Id>) -> bool {
         use Question::*;
         let probe = self.rules.probe;
         let mut mine = (self.opens[me].iter())
             .filter(|change| probe.ask(RootIsOfAKeptChange, self.kept.contains(*change)));
-        let is_lacking = mine.any(|change| !self.members.is_subset(&self.holders[change]));
+        let is_lacking = mine.any(|change| {
+            !self.members.is_subset(&self.holders[change])
+                && !probe.ask(LackedOneIsByWhoKnewMore, self.knew_more.contains(change))
+        });
         probe.ask(MayMakeARoot, role >= ADMIN)
             && (!probe.ask(ThereIsARootToWrite, to_write.is_some())
                 || probe.ask(AMemberLacksARoot, is_lacking))
@@ -1112,6 +1179,110 @@ mod tests {
         let staying = change(13, O, &[(E, 2)], &[10], &[]);
         let staying = marks(staying, E);
         assert_eq!(view(&[first, moving, staying], &[]).marked, ids(&[A]));
+    }
+
+    /// The Owner has removed E and nobody who made the first change here knows of
+    /// it: `ghost` is that removal, which is not here.
+    #[test]
+    fn a_device_that_goes_on_without_a_removal() {
+        let (all, others, ghost) = ([O, A, B, E, V], [O, A, B, V], 99);
+        let knows_more = Said {
+            known: ids(&[ghost]),
+            ..change(11, B, &[], &[10], &others)
+        };
+        let gone_on = view(&[first(), knows_more.clone()], &[]);
+        assert_eq!(gone_on.knew_more, ids(&[11]));
+        // E does not have that root, and it is the one to write under. Nobody
+        // corrects it.
+        for who in [O, A, B, V] {
+            assert_eq!(gone_on.root_to_write[&id(who)], id(11));
+        }
+        assert_eq!(gone_on.root_to_write[&id(E)], id(10));
+        assert!(gone_on.makes_a_root.is_empty());
+
+        // What A makes now goes to E too, but does not hand on that root.
+        let arrived = Arrived {
+            owner: id(O),
+            changes: vec![first(), knows_more.clone()],
+            files: Vec::new(),
+        };
+        let wanted = Wanted {
+            hash: id(12),
+            signer: id(A),
+            people: BTreeMap::new(),
+            taken_back: BTreeSet::new(),
+        };
+        let next = make(&arrived, &wanted);
+        assert_eq!((&next.known, &next.older), (&ids(&[11]), &ids(&[10])));
+        assert_eq!(next.to, ids(&all));
+        let after = view(&[first(), knows_more.clone(), next.clone()], &[]);
+        assert_eq!(after.root_to_write[&id(E)], id(12));
+        assert_eq!(after.holders[&id(11)], ids(&others));
+
+        // Once the removal is here, nobody knew more and E is out.
+        let removal = change(ghost, O, &[(E, 0)], &[10], &others);
+        let complete = view(&[first(), removal, knows_more, next], &[]);
+        assert!(complete.knew_more.is_empty());
+        assert_eq!(complete.root_to_write[&id(A)], id(11));
+        assert!(!complete.root_to_write.contains_key(&id(E)));
+    }
+
+    /// It is enough that something named is not here. What only a former Admin
+    /// names is not missing, but it can be a removal all the same.
+    #[test]
+    fn who_knew_more_whatever_counts_and_is_missing() {
+        let ghost = 99;
+        let naming = Said {
+            known: ids(&[ghost]),
+            ..change(11, A, &[], &[10], &[O, A, B, E, V])
+        };
+        let not_known = change(12, O, &[(A, 2)], &[10], &[O, A, B, E, V]);
+        let known = change(12, O, &[(A, 2)], &[10, 11], &[O, A, B, E, V]);
+        let without = view(&[first(), naming.clone(), not_known], &[]);
+        assert!(without.missing.is_empty() && !without.counts.contains(&id(11)));
+        assert_eq!(without.knew_more, ids(&[11]));
+        let with = view(&[first(), naming.clone(), known.clone()], &[]);
+        assert!(with.missing.is_empty() && with.counts.contains(&id(11)));
+        assert_eq!(with.knew_more, ids(&[11]));
+        let with = view(&[first(), naming, known], &[file(50, E, ghost)]);
+        assert!(with.missing.contains_key(&id(ghost)));
+        assert_eq!(with.knew_more, ids(&[11]));
+    }
+
+    /// Others may have what a change that knew more handed on, but not what
+    /// anybody else did.
+    #[test]
+    fn who_else_may_have_a_root() {
+        let (all, others, ghost) = ([O, A, B, E, V], [O, A, B, V], 99);
+        let removal = change(11, O, &[(E, 0)], &[10], &others);
+        // B does not know that E is gone.
+        let handing = |known: &[u8]| Said {
+            known: ids(known),
+            ..change(12, B, &[], &[10, 11], &all)
+        };
+        let by_equal = view(&[first(), removal.clone(), handing(&[])], &[]);
+        assert!(by_equal.root_to_write.is_empty());
+        assert_eq!(by_equal.makes_a_root, ids(&[O, A, B]));
+        let knew_more = view(&[first(), removal, handing(&[ghost])], &[]);
+        assert!(knew_more.holders[&id(11)].contains(&id(E)));
+        assert_eq!(knew_more.root_to_write[&id(V)], id(12));
+        assert!(knew_more.makes_a_root.is_empty());
+    }
+
+    /// A removal by an Admin counts for the root like a lowering.
+    #[test]
+    fn a_root_that_does_not_know_a_removal() {
+        let (all, others) = ([O, A, B, E, V], [O, A, B, V]);
+        let removal = change(11, A, &[(E, 0)], &[10], &others);
+        // It knows most, and by chance only members have it.
+        let more = [
+            change(12, B, &[], &[10], &others),
+            change(13, B, &[], &[10, 12], &others),
+        ];
+        let [one, two] = more;
+        let view = view(&[first(), removal, one, two], &[]);
+        assert_eq!(view.root_to_write[&id(V)], id(11));
+        assert_eq!(view.holders[&id(10)], ids(&all));
     }
 
     /// No hash can be in the file that it is made of, but a set by hand can
