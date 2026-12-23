@@ -10,6 +10,7 @@ use std::{
     alloc::{GlobalAlloc, Layout, System},
     fs,
     path::Path,
+    sync::Arc,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
@@ -19,9 +20,14 @@ use clatra_core::{
     config::{Config, DeviceState},
     entry::EntryFile,
     header::FileHeader,
+    identity::Identity,
     memory::EntryMemory,
+    people::{
+        ChangeFile, HashList, KeyRing, NewChange, NewEntry, PublicKeys, Request, Role, WaysFile,
+    },
 };
 use data_encoding::HEXLOWER;
+use sha2::{Digest, Sha256};
 
 struct Counting;
 
@@ -49,10 +55,37 @@ static ALLOCATOR: Counting = Counting;
 
 /// The most bytes reserved at one time while `read` refuses its input.
 fn cost<T>(read: impl FnOnce() -> Result<T, FormatError>) -> usize {
+    cost_of(FormatError::Malformed, read)
+}
+
+fn cost_of<T>(error: FormatError, read: impl FnOnce() -> Result<T, FormatError>) -> usize {
     let before = NOW.load(Relaxed);
     PEAK.store(before, Relaxed);
-    assert_eq!(read().err(), Some(FormatError::Malformed));
+    assert_eq!(read().err(), Some(error));
     PEAK.load(Relaxed) - before
+}
+
+const STORAGE: [u8; 16] = [7; 16];
+
+fn read_change(file: &[u8]) -> ChangeFile {
+    let buffer = [&[0; ChangeFile::ROOM_IN_FRONT], file].concat();
+    ChangeFile::read(buffer, &Sha256::digest(file).into(), &STORAGE).unwrap()
+}
+
+/// A change with this body in the right outer form, not signed.
+fn change_with(body: &Value) -> ChangeFile {
+    let mut inner = Vec::new();
+    ciborium::into_writer(body, &mut inner).unwrap();
+    let fields = [
+        1.into(),
+        Value::Bytes(STORAGE.to_vec()),
+        Value::Bytes(vec![1; 32]),
+        Value::Bytes(inner),
+        Value::Bytes(vec![0; 3373]),
+    ];
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&Value::Array(fields.into()), &mut bytes).unwrap();
+    read_change(&bytes)
 }
 
 const MIB: usize = 1 << 20;
@@ -114,8 +147,66 @@ fn refusing_costs_little_memory() {
     let config = config_with(None, Some(vec![nothing(); MIB]));
     costs.push(("short roots", cost(|| Config::decode(&config))));
 
+    // Changes: the same in each list of the body.
+    let ring = KeyRing::default();
+    let list = |item: Value| Value::Array(vec![item; MIB / 4]);
+    let short = |fields| Value::Array(vec![nothing(); fields]);
+    let root = |wraps| {
+        Value::Array(vec![
+            Value::Bytes(vec![0; 32]),
+            nothing(),
+            Value::Null,
+            wraps,
+        ])
+    };
+    let none = || Value::Array(Vec::new());
+    for (what, people, wraps) in [
+        ("short people", list(short(5)), none()),
+        ("short wrappings", none(), list(short(3))),
+        ("no people but numbers", list(1.into()), none()),
+    ] {
+        let body = Value::Array(vec![people, nothing(), root(wraps), Value::Null]);
+        let mut change = change_with(&body);
+        costs.push((what, cost(|| change.check(&ring))));
+    }
+    let long = vec![1; 33 * MIB];
+    let name = Sha256::digest(&long[..]).into();
+    let ways = cost_of(FormatError::TooLarge, || {
+        WaysFile::read(&long, &name, &STORAGE, &ring)
+    });
+    costs.push(("ways", ways));
+    let request = cost_of(FormatError::TooLarge, || Request::read(&long, &STORAGE, ""));
+    costs.push(("request", request));
+    drop(long);
+
     println!("{costs:?}");
     for (what, cost) in costs {
         assert!(cost < MIB, "{what}: {cost} bytes");
     }
+
+    // Many people with good keys, by somebody who has not signed it. Unpacked,
+    // their keys would take ten times as much as the file.
+    let people = (0..100).map(|_| NewEntry {
+        keys: Arc::new(PublicKeys::of(&Identity::generate())),
+        role: Role::Editor,
+        files: None,
+        mark: false,
+    });
+    let me = Identity::generate();
+    let new = NewChange {
+        storage_id: STORAGE,
+        people: people.collect(),
+        known: HashList::from_iter([[1; 32]]),
+        older: [].into(),
+        to: vec![Arc::new(PublicKeys::of(&me))],
+        padding: None,
+    };
+    let mut bytes = new.sign(&me).unwrap().0.bytes().to_vec();
+    *bytes.last_mut().unwrap() ^= 1;
+    let mut ring = KeyRing::default();
+    ring.insert(Arc::new(PublicKeys::of(&me)));
+    let mut change = read_change(&bytes);
+    let cost = cost_of(FormatError::BadSignature, || change.check(&ring));
+    println!("{cost} bytes for a change of {}", bytes.len());
+    assert!(cost < 2 * bytes.len());
 }

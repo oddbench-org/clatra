@@ -1,7 +1,7 @@
 //! Damaged data must never cause a panic, and whatever is accepted must have
 //! exactly one encoding. The reference implementation must accept the same.
 
-use std::{fs, path::Path, sync::LazyLock};
+use std::{fs, path::Path, sync::Arc, sync::LazyLock};
 
 use ciborium::Value as Cbor;
 use clatra_core::{
@@ -9,13 +9,17 @@ use clatra_core::{
     config::{Config, DeviceState},
     entry::{EntryFile, EntryKind, EntryMeta},
     header::FileHeader,
+    identity::Identity,
     memory::EntryMemory,
+    people::{self, ChangeFile, KeyRing, PublicKeys, Start, WaysFile},
     request::Request,
+    types::Secret,
 };
 use clatra_format_ref as reference;
 use data_encoding::HEXLOWER;
 use proptest::{prelude::*, sample::Index};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 fn check(bytes: &[u8]) {
     // The reference reads with a library, the core by itself.
@@ -311,6 +315,120 @@ fn header_with_one_wrong_field_is_refused() {
     refused(earlier.clone(), "epoch");
     earlier.insert(8, 0.into());
     refused(earlier, "form of an earlier version");
+}
+
+/// A file of the next form with everything that is needed to read it.
+struct OfAccess {
+    kind: &'static str,
+    storage_id: [u8; 16],
+    ring: KeyRing,
+    stem: String,
+    bytes: Vec<u8>,
+}
+
+impl OfAccess {
+    /// Reads `bytes` as if they lay under their right name.
+    fn read(&self, bytes: &[u8]) -> Result<(), FormatError> {
+        let hash = Sha256::digest(bytes).into();
+        match self.kind {
+            "config" => {
+                let _ = Start::read(bytes);
+                let buffer = [&[0; ChangeFile::ROOM_IN_FRONT][..], bytes].concat();
+                let mut file = ChangeFile::read(buffer, &hash, &self.storage_id)?;
+                let result = file.check(&self.ring).map(drop);
+                assert!(file.bytes() == bytes);
+                result
+            }
+            "ways" => WaysFile::read(bytes, &hash, &self.storage_id, &self.ring).map(drop),
+            _ => people::Request::read(bytes, &self.storage_id, &self.stem).map(drop),
+        }
+    }
+}
+
+static OF_ACCESS: LazyLock<Vec<OfAccess>> = LazyLock::new(|| {
+    let hex = |v: &Value| HEXLOWER.decode(v.as_str()?.as_bytes()).ok();
+    let mut all = Vec::new();
+    for (kind, signer, file) in [
+        ("config", "signer_identity", "change"),
+        ("ways", "identity", "ways_file"),
+        ("request", "identity", "request"),
+    ] {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/next");
+        let text = fs::read(dir.join(format!("{kind}.json"))).unwrap();
+        let vectors: Vec<Value> = serde_json::from_slice(&text).unwrap();
+        for v in &vectors {
+            let Some(bytes) = hex(&v["expected"][file]) else {
+                continue;
+            };
+            let seed = hex(&v["inputs"][signer]).unwrap().try_into().unwrap();
+            let signer = Identity::from_seed(&Secret::from_bytes(seed));
+            let mut ring = KeyRing::default();
+            ring.insert(Arc::new(PublicKeys::of(&signer)));
+            let name = v["expected"]["file_name"].as_str().unwrap();
+            all.push(OfAccess {
+                kind,
+                storage_id: hex(&v["inputs"]["vault_id"]).unwrap().try_into().unwrap(),
+                ring,
+                stem: name.split('.').next().unwrap().into(),
+                bytes,
+            });
+        }
+    }
+    all
+});
+
+#[test]
+fn files_of_access_are_accepted_whole_only() {
+    for file in &*OF_ACCESS {
+        assert_eq!(file.read(&file.bytes), Ok(()));
+        // Two of them are as long as they may be.
+        let one_more = file.read(&[&file.bytes[..], &[0]].concat());
+        let refused = [FormatError::Malformed, FormatError::TooLarge];
+        assert!(refused.contains(&one_more.unwrap_err()));
+        let len = file.bytes.len();
+        // Structure is at both ends, and in between are keys.
+        for cut in (0..len.min(120)).chain(len - 3400..len) {
+            let result = file.read(&file.bytes[..cut]);
+            assert_eq!(result, Err(FormatError::Malformed), "{} {cut}", file.kind);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(3000))]
+
+    #[test]
+    fn damaged_files_of_access_are_refused(
+        which in any::<Index>(),
+        changes in prop::collection::vec((any::<Index>(), 0u8..4, any::<u8>()), 1..4),
+        near_start in any::<bool>(),
+    ) {
+        let file = &OF_ACCESS[which.index(OF_ACCESS.len())];
+        let mut bytes = file.bytes.clone();
+        for (at, kind, byte) in changes {
+            let range = if near_start { bytes.len().min(150) } else { bytes.len() };
+            if range == 0 {
+                break;
+            }
+            let at = at.index(range);
+            match kind {
+                0 => bytes[at] = byte,
+                1 => bytes.truncate(at),
+                2 => bytes.insert(at, byte),
+                _ => drop(bytes.remove(at)),
+            }
+        }
+        // The signature covers all of it.
+        prop_assert_eq!(file.read(&bytes).is_ok(), bytes == file.bytes);
+    }
+
+    #[test]
+    fn random_bytes_are_no_file_of_access(
+        which in any::<Index>(),
+        bytes in prop::collection::vec(any::<u8>(), 0..200),
+    ) {
+        prop_assert!(OF_ACCESS[which.index(OF_ACCESS.len())].read(&bytes).is_err());
+    }
 }
 
 #[test]
