@@ -184,11 +184,15 @@ mod tests {
     #[test]
     fn change_that_is_here_can_be_added_again() {
         let owner = identity(OWNER);
-        let (_, change, _) = first(&owner, &identity(DAILY)).sign(&owner).unwrap();
+        let (mut file, change, _) = first(&owner, &identity(DAILY)).sign(&owner).unwrap();
         let mut ring = KeyRing::default();
         assert!(ring.add(&change));
         let keys = ring.get(&owner.id()).unwrap().clone();
-        assert!(ring.add(&change));
+        // Read once more, it brings its own copy of them. The first one stays.
+        let Ok(Checked::Change(again)) = file.check(&KeyRing::default()) else {
+            panic!("it is right");
+        };
+        assert!(ring.add(&again));
         assert!(Arc::ptr_eq(&keys, ring.get(&owner.id()).unwrap()));
     }
 }

@@ -418,7 +418,8 @@ fn read_change(
     assert!(read.bytes() == file);
     match checked? {
         Checked::Change(change) => Ok((read, change)),
-        // The vectors have one word for this and for a file that is not signed.
+        // The vectors have the same word for this as for other kinds of files,
+        // where it is an error.
         Checked::Newer(newer) => Err(FormatError::UnknownVersion(newer.version)),
     }
 }
