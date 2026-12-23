@@ -684,11 +684,6 @@ mod tests {
                 let key = Secret::from_bytes(array(&way["recovery_key"]));
                 Way::seal(me, &NewWay::Recovery(&key)).unwrap()
             }
-            // The vectors have one that is too short for a new way. To be
-            // removed with it.
-            KEY_FILE if key_file == Some(b"key file contents") => {
-                under_key_file(me, key_file.unwrap())
-            }
             KEY_FILE => Way::seal(me, &NewWay::KeyFile(key_file.unwrap())).unwrap(),
             kind => Way {
                 kind,
