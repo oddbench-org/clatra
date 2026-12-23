@@ -65,6 +65,8 @@ struct State {
     can_push: bool,
     /// Appears just before the next [`Disk::rename_new`] to this path.
     late: Option<(String, Vec<u8>)>,
+    /// Added to this file just before the next [`Disk::read`] of it.
+    growth: Option<(String, Vec<u8>)>,
 }
 
 type Names = BTreeMap<String, usize>;
@@ -137,6 +139,7 @@ impl TestDisk {
             syncs: 0,
             can_push: false,
             late: None,
+            growth: None,
         }))
     }
 
@@ -167,6 +170,12 @@ impl TestDisk {
     /// [`Disk::rename_new`] gives something its name.
     pub fn arrives_late(&self, path: &str, content: &[u8]) {
         self.state().late = Some((path.into(), content.to_vec()));
+    }
+
+    /// A sync client adds to this file in the last moment before the next
+    /// [`Disk::read`] of it.
+    pub fn grows_late(&self, path: &str, content: &[u8]) {
+        self.state().growth = Some((path.into(), content.to_vec()));
     }
 
     /// A disk that takes names in another case for the same name.
@@ -581,6 +590,10 @@ impl Disk for TestDisk {
     }
 
     fn read(&self, path: &str, limit: u64) -> io::Result<Vec<u8>> {
+        let growth = self.state().growth.take_if(|(at, _)| at == path);
+        if let Some((path, content)) = growth {
+            self.write_at(&path, self.len(&path)?, &content)?;
+        }
         let state = self.reading()?;
         let content = state.content(state.find(path)?)?;
         if content.len() as u64 > limit {

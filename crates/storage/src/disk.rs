@@ -48,6 +48,14 @@ pub trait Disk {
     /// Exactly `len` bytes, otherwise `UnexpectedEof`.
     fn read_at(&self, path: &str, offset: u64, len: usize) -> io::Result<Vec<u8>>;
     fn len(&self, path: &str) -> io::Result<u64>;
+    /// Whole file behind `room` zero bytes, so that the caller can put
+    /// something in front without a copy; `FileTooLarge` if the file is
+    /// longer than `limit`.
+    fn read_with_room(&self, path: &str, room: usize, limit: u64) -> io::Result<Vec<u8>> {
+        let mut bytes = self.read(path, limit)?;
+        bytes.splice(0..0, std::iter::repeat_n(0, room));
+        Ok(bytes)
+    }
     /// Names in a directory. One that is not Unicode is given approximately
     /// and as [`NodeKind::Other`].
     fn list(&self, dir: &str) -> io::Result<Vec<(String, NodeKind)>>;
@@ -56,6 +64,15 @@ pub trait Disk {
     fn create_dir(&self, path: &str) -> io::Result<()>;
     /// Makes a file; `AlreadyExists` if there is anything under this name.
     fn create(&self, path: &str, content: &[u8]) -> io::Result<()>;
+    /// [`Disk::create_dir`] for what only this user may read, where the system
+    /// has such rights.
+    fn create_private_dir(&self, path: &str) -> io::Result<()> {
+        self.create_dir(path)
+    }
+    /// [`Disk::create`] for the same.
+    fn create_private(&self, path: &str, content: &[u8]) -> io::Result<()> {
+        self.create(path, content)
+    }
     /// Writes into an existing file.
     fn write_at(&self, path: &str, offset: u64, bytes: &[u8]) -> io::Result<()>;
     fn set_len(&self, path: &str, len: u64) -> io::Result<()>;
@@ -114,6 +131,9 @@ impl<D: Disk + ?Sized> Disk for &D {
     fn len(&self, path: &str) -> io::Result<u64> {
         (**self).len(path)
     }
+    fn read_with_room(&self, path: &str, room: usize, limit: u64) -> io::Result<Vec<u8>> {
+        (**self).read_with_room(path, room, limit)
+    }
     fn list(&self, dir: &str) -> io::Result<Vec<(String, NodeKind)>> {
         (**self).list(dir)
     }
@@ -122,6 +142,12 @@ impl<D: Disk + ?Sized> Disk for &D {
     }
     fn create(&self, path: &str, content: &[u8]) -> io::Result<()> {
         (**self).create(path, content)
+    }
+    fn create_private_dir(&self, path: &str) -> io::Result<()> {
+        (**self).create_private_dir(path)
+    }
+    fn create_private(&self, path: &str, content: &[u8]) -> io::Result<()> {
+        (**self).create_private(path, content)
     }
     fn write_at(&self, path: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
         (**self).write_at(path, offset, bytes)
@@ -229,6 +255,12 @@ impl RealDisk {
         self.open(path, OpenOptions::new().write(true))
     }
 
+    fn create_file(&self, path: &str, content: &[u8], options: &OpenOptions) -> io::Result<()> {
+        let full = self.resolve(path)?;
+        let mut file = options.open(full)?;
+        file.write_all(content)
+    }
+
     /// `fsync`, which on these systems leaves the data in the cache of the
     /// drive. `F_FULLFSYNC`, which is what `sync_all` does, empties that
     /// cache, and so makes sure of everything on the device that was given
@@ -327,10 +359,22 @@ fn is_apfs(file: &File) -> io::Result<bool> {
 
 impl Disk for RealDisk {
     fn read(&self, path: &str, limit: u64) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
+        self.read_with_room(path, 0, limit)
+    }
+
+    fn read_with_room(&self, path: &str, room: usize, limit: u64) -> io::Result<Vec<u8>> {
         let file = self.reader(path)?;
+        // Reserved once, so that a large file is not copied while it is read.
+        let len = file.metadata()?.len().min(limit);
+        let len = usize::try_from(len).map_err(|_| too_large())?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(room.saturating_add(len).saturating_add(1))
+            .map_err(|e| io::Error::new(ErrorKind::OutOfMemory, e))?;
+        bytes.resize(room, 0);
+        // It can have grown meanwhile.
         file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
+        if (bytes.len() - room) as u64 > limit {
             return Err(too_large());
         }
         Ok(bytes)
@@ -368,9 +412,25 @@ impl Disk for RealDisk {
     }
 
     fn create(&self, path: &str, content: &[u8]) -> io::Result<()> {
-        let full = self.resolve(path)?;
-        let mut file = OpenOptions::new().write(true).create_new(true).open(full)?;
-        file.write_all(content)
+        let mut options = OpenOptions::new();
+        self.create_file(path, content, options.write(true).create_new(true))
+    }
+
+    // Windows keeps the folder of the state for one user by itself.
+    #[cfg(unix)]
+    fn create_private_dir(&self, path: &str) -> io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(self.resolve(path)?)
+    }
+
+    #[cfg(unix)]
+    fn create_private(&self, path: &str, content: &[u8]) -> io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = OpenOptions::new();
+        let options = options.write(true).create_new(true).mode(0o600);
+        self.create_file(path, content, options)
     }
 
     fn write_at(&self, path: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
@@ -477,6 +537,15 @@ mod tests {
         assert_eq!(disk.read("a/f", 5).unwrap(), b"12345");
         assert_eq!(kind(disk.read("a/f", 4)), ErrorKind::FileTooLarge);
         assert_eq!(kind(disk.read("a/g", 4)), ErrorKind::NotFound);
+        assert_eq!(disk.read_with_room("a/f", 2, 5).unwrap(), b"\0\x0012345");
+        assert_eq!(disk.read_with_room("a/f", 0, 9).unwrap(), b"12345");
+        let long = disk.read_with_room("a/f", 2, 4);
+        assert_eq!(kind(long), ErrorKind::FileTooLarge);
+        assert_eq!(kind(disk.read_with_room("a/g", 2, 4)), ErrorKind::NotFound);
+        assert_eq!(
+            kind(disk.read_with_room("a", 2, 9)),
+            ErrorKind::InvalidInput
+        );
         assert_eq!(disk.read_at("a/f", 3, 2).unwrap(), b"45");
         assert_eq!(kind(disk.read_at("a/f", 3, 3)), ErrorKind::UnexpectedEof);
         disk.write_at("a/f", 4, b"67").unwrap();
@@ -523,6 +592,14 @@ mod tests {
         disk.remove_file("a/l").unwrap();
         disk.remove_file("a/m").unwrap();
         disk.remove_dir("a").unwrap();
+        disk.create_private_dir("p").unwrap();
+        assert_eq!(kind(disk.create_private_dir("p")), ErrorKind::AlreadyExists);
+        disk.create_private("p/f", b"1").unwrap();
+        let again = disk.create_private("p/f", b"");
+        assert_eq!(kind(again), ErrorKind::AlreadyExists);
+        assert_eq!(disk.read("p/f", 9).unwrap(), b"1");
+        disk.remove_file("p/f").unwrap();
+        disk.remove_dir("p").unwrap();
         for path in ["..", "../g", "/g", "./g", "a//g", "c:g", "..\\g"] {
             assert_eq!(kind(disk.read(path, 9)), ErrorKind::InvalidInput, "{path}");
         }

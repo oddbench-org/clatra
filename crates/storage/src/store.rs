@@ -3,10 +3,11 @@
 use std::io::{self, ErrorKind};
 
 use data_encoding::HEXLOWER;
+use sha2::{Digest, Sha256};
 
 use crate::{
-    disk::{Disk, NodeKind, none_failed_since},
-    layout::{self, BLOCKS, CONFIGS, ConfigName, DIRECTORIES, REQUESTS},
+    disk::{Disk, NodeKind, none_failed_since, too_large},
+    layout::{self, AccessFile, AccessKind, BLOCKS, CONFIGS, ConfigName, DIRECTORIES, REQUESTS},
 };
 
 /// Configurations are read before anything is verified, so a limit keeps a
@@ -15,6 +16,13 @@ pub const MAX_CONFIG_LEN: u64 = 16 << 20;
 /// A request is read before anything in it is checked, and anybody who can
 /// write to the folder can leave one.
 pub const MAX_REQUEST_LEN: u64 = 8192;
+/// A change of who belongs to the storage, see [`AccessKind::Change`].
+pub const MAX_CHANGE_LEN: u64 = 64 << 20;
+/// A file with the ways to sign in, see [`AccessKind::Ways`].
+pub const MAX_WAYS_LEN: u64 = 64 << 10;
+/// An invitation request that carries the ways to sign in. The form without
+/// them, which is the one in use, keeps [`MAX_REQUEST_LEN`].
+pub const MAX_INVITATION_REQUEST_LEN: u64 = 32 << 10;
 
 /// Header of the largest file: 34 bytes for each block of 1 TiB, and the rest.
 pub const MAX_ENTRY_LEN: u64 = (34 << 24) + (64 << 10);
@@ -90,6 +98,47 @@ impl<D: Disk> Store<D> {
     pub fn put_config(&self, name: &ConfigName, bytes: &[u8]) -> io::Result<()> {
         self.make_dirs(CONFIGS)?;
         self.replace(CONFIGS, &name.path(), bytes)
+    }
+
+    // Changes and ways to sign in. Nothing here deletes a file, or puts other
+    // content in the place of one that fits its name.
+
+    /// The changes and files with ways in `config/`, by their names; nothing
+    /// says yet that the content fits. `NotFound` if there is no `config/`.
+    pub fn access_files(&self) -> io::Result<Listing<AccessFile>> {
+        self.listing(CONFIGS, NodeKind::File, AccessFile::parse)
+    }
+
+    pub fn access_file_len(&self, file: &AccessFile) -> io::Result<u64> {
+        self.disk.len(&file.path())
+    }
+
+    /// The first `len` bytes, or all if the file is shorter.
+    pub fn start_of(&self, file: &AccessFile, len: usize) -> io::Result<Vec<u8>> {
+        let path = file.path();
+        let there = self.disk.len(&path)?;
+        let len = usize::try_from(there).map_or(len, |there| there.min(len));
+        self.disk.read_at(&path, 0, len)
+    }
+
+    /// The whole file behind `room_in_front` zero bytes. `FileTooLarge` if it
+    /// is longer than a file of its kind can be; no more than that is read.
+    pub fn read_access_file(&self, file: &AccessFile, room_in_front: usize) -> io::Result<Vec<u8>> {
+        read_access(&self.disk, &file.path(), file.kind, room_in_front)
+    }
+
+    /// Stores a change or a file with ways: afterwards it is in `config/`,
+    /// whole and flushed. `InvalidInput` if the bytes do not have the hash in
+    /// the name, `FileTooLarge` if there are too many of them.
+    ///
+    /// A file that is there under the name is replaced, by the same bytes if
+    /// it was good. So a damaged or half-synced one is repaired, and a good
+    /// one cannot be lost. Where case is ignored and the name there is in
+    /// another one, it can stay so, see [`Store::restore_name`].
+    pub fn put_access_file(&self, file: &AccessFile, bytes: &[u8]) -> io::Result<()> {
+        check_access(file, bytes)?;
+        self.make_dirs(CONFIGS)?;
+        self.replace(CONFIGS, &file.path(), bytes)
     }
 
     // Requests to be invited.
@@ -304,25 +353,8 @@ impl<D: Disk> Store<D> {
 
     // Helpers.
 
-    /// Atomic replacement: write aside, flush, rename, flush the name.
     fn replace(&self, dir: &str, path: &str, bytes: &[u8]) -> io::Result<()> {
-        let mut random = [0; 8];
-        getrandom::fill(&mut random).map_err(io::Error::other)?;
-        // Short, because the name of an entry can be as long as is allowed.
-        let aside = format!("{dir}/{}.tmp", HEXLOWER.encode(&random));
-        let failed_before = self.disk.failed_flushes();
-        let written = self
-            .disk
-            .create(&aside, bytes)
-            .and_then(|()| self.disk.sync(&aside))
-            .and_then(|()| none_failed_since(&self.disk, failed_before))
-            .and_then(|()| self.disk.rename(&aside, path));
-        if let Err(e) = written {
-            // Only tidying: the first error matters.
-            let _ = self.disk.remove_file(&aside);
-            return Err(e);
-        }
-        self.disk.sync_dir(dir)
+        replace(&self.disk, D::create, dir, path, bytes)
     }
 
     /// Succeeds if the file is already gone, so that an interrupted deletion
@@ -365,18 +397,7 @@ impl<D: Disk> Store<D> {
         wanted: NodeKind,
         parse: impl Fn(&str) -> Option<T>,
     ) -> io::Result<Listing<T>> {
-        let (mut items, mut other) = (Vec::new(), Vec::new());
-        for (name, kind) in self.disk.list(dir)? {
-            match parse(&name).filter(|_| kind == wanted) {
-                Some(item) => items.push(item),
-                // Sync clients and systems put theirs anywhere.
-                None if layout::is_of_a_sync_client(&name) => {}
-                None => other.push(format!("{dir}/{name}")),
-            }
-        }
-        items.sort();
-        other.sort();
-        Ok(Listing { items, other })
+        listing(&self.disk, dir, wanted, parse)
     }
 
     /// Ids split into two levels of directories.
@@ -401,6 +422,88 @@ impl<D: Disk> Store<D> {
             other.extend(found.other);
         }
         Ok(Listing { items, other })
+    }
+}
+
+/// Atomic replacement: write aside with `create`, flush, rename, flush the name.
+pub(crate) fn replace<D: Disk>(
+    disk: &D,
+    create: fn(&D, &str, &[u8]) -> io::Result<()>,
+    dir: &str,
+    path: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let mut random = [0; 8];
+    getrandom::fill(&mut random).map_err(io::Error::other)?;
+    // Short, because the name of an entry can be as long as is allowed.
+    let aside = format!("{dir}/{}.tmp", HEXLOWER.encode(&random));
+    let failed_before = disk.failed_flushes();
+    let written = create(disk, &aside, bytes)
+        .and_then(|()| disk.sync(&aside))
+        .and_then(|()| none_failed_since(disk, failed_before))
+        .and_then(|()| disk.rename(&aside, path));
+    if let Err(e) = written {
+        // Only tidying: the first error matters.
+        let _ = disk.remove_file(&aside);
+        return Err(e);
+    }
+    disk.sync_dir(dir)
+}
+
+/// The files in `dir` that `parse` knows, and the paths of the rest.
+pub(crate) fn listing<T: Ord>(
+    disk: &impl Disk,
+    dir: &str,
+    wanted: NodeKind,
+    parse: impl Fn(&str) -> Option<T>,
+) -> io::Result<Listing<T>> {
+    let (mut items, mut other) = (Vec::new(), Vec::new());
+    for (name, kind) in disk.list(dir)? {
+        match parse(&name).filter(|_| kind == wanted) {
+            Some(item) => items.push(item),
+            // Sync clients and systems put theirs anywhere.
+            None if layout::is_of_a_sync_client(&name) => {}
+            None => other.push(format!("{dir}/{name}")),
+        }
+    }
+    items.sort();
+    other.sort();
+    Ok(Listing { items, other })
+}
+
+/// Reads the file of a change or of ways, see [`Store::read_access_file`].
+pub(crate) fn read_access(
+    disk: &impl Disk,
+    path: &str,
+    kind: AccessKind,
+    room: usize,
+) -> io::Result<Vec<u8>> {
+    let limit = max_len(kind);
+    // Nothing is reserved for a file that is too long already.
+    if disk.len(path)? > limit {
+        return Err(too_large());
+    }
+    disk.read_with_room(path, room, limit)
+}
+
+/// Whether `bytes` may be written under the name of `file`. Whatever is there
+/// is replaced, so the name has to be theirs: else a good file could be lost,
+/// for example to a buffer that was changed while it was checked.
+pub(crate) fn check_access(file: &AccessFile, bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() as u64 > max_len(file.kind) {
+        return Err(too_large());
+    }
+    if Sha256::digest(bytes)[..] != file.hash {
+        let text = "the content does not have the hash in the name";
+        return Err(io::Error::new(ErrorKind::InvalidInput, text));
+    }
+    Ok(())
+}
+
+fn max_len(kind: AccessKind) -> u64 {
+    match kind {
+        AccessKind::Change => MAX_CHANGE_LEN,
+        AccessKind::Ways => MAX_WAYS_LEN,
     }
 }
 
@@ -455,7 +558,7 @@ fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         disk::RealDisk,
@@ -479,7 +582,7 @@ mod tests {
     ///
     /// Also stops only the program, or fails only one operation, repeats `act`
     /// and cuts the power after that.
-    fn crash_everywhere(
+    pub(crate) fn crash_everywhere(
         prepare: impl Fn(&Store<TestDisk>),
         act: impl Fn(&Store<TestDisk>) -> io::Result<()>,
         check: impl Fn(&Store<TestDisk>, bool),
@@ -1033,6 +1136,311 @@ mod tests {
         assert_eq!(store.entries(&DIR).unwrap().other, [&*aside]);
         store.restore_name(&aside, &right).unwrap();
         assert_eq!(store.entries(&DIR).unwrap().items, [name]);
+    }
+
+    const BOTH: [AccessKind; 2] = [AccessKind::Change, AccessKind::Ways];
+
+    /// A file in `config/` under the name that its content gives it.
+    fn access(kind: AccessKind, bytes: &[u8]) -> AccessFile {
+        AccessFile {
+            kind,
+            hash: Sha256::digest(bytes).into(),
+        }
+    }
+
+    #[test]
+    fn access_files_are_listed_apart_from_everything_else() {
+        let store = Store::new(TestDisk::new());
+        assert_eq!(
+            store.access_files().unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        let change = access(AccessKind::Change, b"change");
+        let ways = access(AccessKind::Ways, b"ways");
+        store.put_access_file(&ways, b"ways").unwrap();
+        store.put_access_file(&change, b"change").unwrap();
+        let old = ConfigName::new(3, &[3; 32]);
+        store.put_config(&old, b"old").unwrap();
+        let hex = HEXLOWER.encode(&change.hash);
+        let mut other = vec![
+            old.path(),
+            format!("config/{hex} (1).clc"),
+            format!("config/{hex}.sync-conflict-20261220-101010-ABCDEFG.clw"),
+            format!("config/{}.clc", hex.to_uppercase()),
+            format!("config/{hex}.clw.clr"),
+            "config/0123456789abcdef.tmp".to_string(),
+        ];
+        for path in &other[1..] {
+            store.disk.create(path, b"x").unwrap();
+        }
+        // A folder under the name of a file, and a file of a system.
+        let folder = access(AccessKind::Ways, b"folder").path();
+        store.disk.create_dir(&folder).unwrap();
+        store.disk.create("config/.DS_Store", b"").unwrap();
+        other.push(folder);
+        other.sort();
+        let found = store.access_files().unwrap();
+        assert_eq!(found.items, [change, ways]);
+        assert_eq!(found.other, other);
+        // The old listing has its own files only, as before.
+        assert_eq!(store.configs().unwrap().items, [old]);
+    }
+
+    #[test]
+    fn access_files_are_read_whole_behind_the_room_asked_for() {
+        let store = Store::new(TestDisk::new());
+        let bytes: Vec<u8> = (0..200).collect();
+        for kind in BOTH {
+            let file = access(kind, &bytes);
+            store.put_access_file(&file, &bytes).unwrap();
+            assert_eq!(store.access_file_len(&file).unwrap(), 200);
+            assert_eq!(store.read_access_file(&file, 0).unwrap(), bytes);
+            let read = store.read_access_file(&file, 21).unwrap();
+            assert_eq!(read, [&[0; 21][..], &bytes].concat());
+            assert_eq!(store.start_of(&file, 64).unwrap(), bytes[..64]);
+            // A file that is shorter gives all it has.
+            assert_eq!(store.start_of(&file, 1000).unwrap(), bytes);
+            assert_eq!(store.start_of(&file, usize::MAX).unwrap(), bytes);
+        }
+        let absent = access(AccessKind::Change, b"absent");
+        let results = [
+            store.access_file_len(&absent).map(drop),
+            store.start_of(&absent, 64).map(drop),
+            store.read_access_file(&absent, 0).map(drop),
+        ];
+        for result in results {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
+        }
+    }
+
+    #[test]
+    fn ways_over_the_limit_are_not_read_or_written() {
+        let store = Store::new(TestDisk::new());
+        let fits = vec![7; MAX_WAYS_LEN as usize];
+        let file = access(AccessKind::Ways, &fits);
+        store.put_access_file(&file, &fits).unwrap();
+        assert_eq!(
+            store.read_access_file(&file, 21).unwrap().len(),
+            fits.len() + 21
+        );
+
+        let long = vec![7; fits.len() + 1];
+        let file = access(AccessKind::Ways, &long);
+        let refused = store.put_access_file(&file, &long).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::FileTooLarge);
+        assert_eq!(store.access_files().unwrap().other, [""; 0]);
+        store.disk.create(&file.path(), &long).unwrap();
+        let refused = store.read_access_file(&file, 0).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::FileTooLarge);
+        // Its length and its start can still be had.
+        assert_eq!(store.access_file_len(&file).unwrap(), MAX_WAYS_LEN + 1);
+        assert_eq!(store.start_of(&file, 64).unwrap(), [7; 64]);
+    }
+
+    /// A file without content on the disk, so that 64 MiB cost little.
+    #[test]
+    fn change_over_the_limit_is_not_read_or_written() {
+        let dir = TempDir::new();
+        let store = Store::new(RealDisk::new(dir.path()));
+        let file = access(AccessKind::Change, b"");
+        store.put_access_file(&file, b"").unwrap();
+        store.disk.set_len(&file.path(), MAX_CHANGE_LEN).unwrap();
+        let read = store.read_access_file(&file, 21).unwrap();
+        assert_eq!(read.len() as u64, MAX_CHANGE_LEN + 21);
+        store
+            .disk
+            .set_len(&file.path(), MAX_CHANGE_LEN + 1)
+            .unwrap();
+        let refused = store.read_access_file(&file, 21).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::FileTooLarge);
+
+        let long = vec![0; MAX_CHANGE_LEN as usize + 1];
+        let other = access(AccessKind::Change, b"other");
+        let refused = store.put_access_file(&other, &long).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::FileTooLarge);
+        assert_eq!(store.access_files().unwrap().items, [file]);
+    }
+
+    #[test]
+    fn access_file_that_grows_before_it_is_read_is_refused() {
+        let store = Store::new(TestDisk::new());
+        let fits = vec![7; MAX_WAYS_LEN as usize];
+        let file = access(AccessKind::Ways, &fits);
+        store.put_access_file(&file, &fits).unwrap();
+        // After its length was asked for.
+        store.disk.grows_late(&file.path(), b"x");
+        let refused = store.read_access_file(&file, 0).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::FileTooLarge);
+        assert_eq!(store.access_file_len(&file).unwrap(), MAX_WAYS_LEN + 1);
+    }
+
+    #[test]
+    fn access_file_that_cannot_be_read_is_an_error() {
+        let store = Store::new(TestDisk::new());
+        let file = access(AccessKind::Change, b"change");
+        store.put_access_file(&file, b"change").unwrap();
+        type Read = fn(&Store<TestDisk>, &AccessFile) -> io::Result<()>;
+        let read: [Read; 4] = [
+            |s, _| s.access_files().map(drop),
+            |s, f| s.access_file_len(f).map(drop),
+            |s, f| s.start_of(f, 4).map(drop),
+            |s, f| s.read_access_file(f, 0).map(drop),
+        ];
+        for read in read {
+            store.disk.fail_read_after(0);
+            read(&store, &file).unwrap_err();
+            read(&store, &file).unwrap();
+        }
+    }
+
+    #[test]
+    fn bytes_that_do_not_fit_the_name_are_not_written() {
+        let store = Store::new(TestDisk::new());
+        for kind in BOTH {
+            let file = access(kind, b"good");
+            store.put_access_file(&file, b"good").unwrap();
+            for wrong in [&b"goo"[..], b"gooe", b"good and more", b""] {
+                let refused = store.put_access_file(&file, wrong).unwrap_err();
+                assert_eq!(refused.kind(), ErrorKind::InvalidInput);
+                assert_eq!(store.read_access_file(&file, 0).unwrap(), b"good");
+            }
+        }
+    }
+
+    #[test]
+    fn crash_leaves_no_file_or_the_whole_one_and_never_loses_a_good_one() {
+        let new: &[u8] = b"the whole content of the file";
+        for kind in BOTH {
+            let file = access(kind, new);
+            // Nothing there; a part of it, as a sync client can leave; all.
+            for before in [None, Some(&new[..5]), Some(new)] {
+                let prepare = |s: &Store<TestDisk>| {
+                    s.put_access_file(&access(kind, b"other"), b"other")
+                        .unwrap();
+                    if let Some(bytes) = before {
+                        s.disk.create(&file.path(), bytes).unwrap();
+                    }
+                };
+                let act = |s: &Store<TestDisk>| s.put_access_file(&file, new);
+                crash_everywhere(prepare, act, |s, done| {
+                    match s.read_access_file(&file, 0) {
+                        Ok(read) if read == new => {}
+                        Ok(read) => assert!(!done && Some(&*read) == before, "{read:?}"),
+                        Err(e) => {
+                            assert_eq!(e.kind(), ErrorKind::NotFound);
+                            assert!(!done && before.is_none());
+                        }
+                    }
+                    let other = access(kind, b"other");
+                    assert_eq!(s.read_access_file(&other, 0).unwrap(), b"other");
+                });
+            }
+        }
+        // The first file of all: the folder is made with it.
+        let file = access(AccessKind::Ways, new);
+        let act = |s: &Store<TestDisk>| s.put_access_file(&file, new);
+        crash_everywhere(
+            |_| {},
+            act,
+            |s, done| {
+                let read = s.read_access_file(&file, 0);
+                assert!(read.is_ok_and(|b| b == new) || !done);
+            },
+        );
+    }
+
+    #[test]
+    fn full_disk_keeps_a_good_access_file_and_leaves_no_garbage() {
+        let file = access(AccessKind::Change, b"good");
+        for before in [false, true] {
+            let mut done = false;
+            for step in 0..20 {
+                let store = Store::new(TestDisk::new());
+                store.disk.create_dir("config").unwrap();
+                if before {
+                    store.put_access_file(&file, b"good").unwrap();
+                }
+                store.disk.fail_after(step, Fault::Once);
+                done = store.put_access_file(&file, b"good").is_ok();
+                if before {
+                    assert_eq!(store.read_access_file(&file, 0).unwrap(), b"good");
+                }
+                assert_eq!(store.access_files().unwrap().other, [""; 0]);
+                if done {
+                    break;
+                }
+            }
+            assert!(done);
+        }
+    }
+
+    #[test]
+    fn access_files_get_their_case_back() {
+        for disk in [TestDisk::new(), TestDisk::ignoring_case()] {
+            let store = Store::new(disk);
+            // The same content, so that only the kind tells the names apart.
+            let files = BOTH.map(|kind| access(kind, b"same"));
+            for file in files {
+                store.put_access_file(&file, b"same").unwrap();
+                let right = file.path();
+                let (dir, name) = right.rsplit_once('/').unwrap();
+                let found = format!("{dir}/{}", name.to_uppercase());
+                store.disk.rename(&right, &found).unwrap();
+                assert_eq!(store.access_files().unwrap().other, [&*found]);
+                store.restore_name(&found, &right).unwrap();
+            }
+            let listed = store.access_files().unwrap();
+            assert_eq!((listed.items, listed.other), (files.to_vec(), vec![]));
+        }
+    }
+
+    #[test]
+    fn renaming_of_access_files_survives_a_crash_at_every_step() {
+        for kind in BOTH {
+            let file = access(kind, b"content");
+            let right = file.path();
+            let (dir, name) = right.rsplit_once('/').unwrap();
+            let found = format!("{dir}/{}", name.to_uppercase());
+            let aside = layout::renaming_path(&right);
+            let prepare = |s: &Store<TestDisk>| {
+                s.put_access_file(&file, b"content").unwrap();
+                s.disk.rename(&right, &found).unwrap();
+            };
+            // By what is there, and where the name on the way leads.
+            let act = |s: &Store<TestDisk>| match s.disk.len(&right) {
+                Ok(_) => Ok(()),
+                Err(_) => {
+                    let from = match s.disk.len(&found) {
+                        Ok(_) => &found,
+                        Err(_) => &aside,
+                    };
+                    let to = layout::renamed_path(&aside).expect("it leads back");
+                    s.restore_name(from, &to)
+                }
+            };
+            crash_everywhere(prepare, act, |s, _| {
+                act(s).unwrap();
+                assert_eq!(s.read_access_file(&file, 0).unwrap(), b"content");
+                assert_eq!(s.access_files().unwrap().items, [file]);
+            });
+        }
+    }
+
+    /// The name can then stay in the other case, as on APFS, or become the
+    /// right one; the content is the whole file either way.
+    #[test]
+    fn put_over_a_name_in_another_case_leaves_the_whole_file() {
+        let store = Store::new(TestDisk::ignoring_case());
+        let file = access(AccessKind::Change, b"change");
+        store.put_access_file(&file, b"change").unwrap();
+        let right = file.path();
+        let (dir, name) = right.rsplit_once('/').unwrap();
+        let found = format!("{dir}/{}", name.to_uppercase());
+        store.disk.rename(&right, &found).unwrap();
+        store.disk.write_at(&right, 0, b"part").unwrap();
+        store.put_access_file(&file, b"change").unwrap();
+        assert_eq!(store.read_access_file(&file, 0).unwrap(), b"change");
+        assert_eq!(store.disk.list(dir).unwrap().len(), 1);
     }
 
     #[test]
