@@ -1,0 +1,505 @@
+//! What a set of changes says, compared with a second version that is slow and
+//! follows the text of the format sentence by sentence, and in sets made by
+//! hand where the vectors have none.
+
+mod plain;
+mod random;
+
+use std::collections::BTreeSet;
+
+use clatra_core::people::{About, Facts, FileRef, HashList, Id, Role, Unheard, View};
+
+use Role::{Admin, Editor, Nobody, Owner, Viewer};
+use plain::{compare, missing};
+
+const STORAGE: [u8; 16] = [200; 16];
+const OWNER: u8 = 0;
+// Those of the sets made by hand.
+const DAILY: u8 = 1;
+const B: u8 = 2;
+const C: u8 = 3;
+const W: u8 = 4;
+const V: u8 = 5;
+const X: u8 = 6;
+
+fn person(number: u8) -> Id {
+    let mut id = [number; 32];
+    if number == OWNER {
+        id[..16].copy_from_slice(&STORAGE);
+    }
+    id
+}
+
+/// Hashes are in another order than the changes were made in.
+fn hash(number: usize) -> Id {
+    let mut id = [0; 32];
+    id[..8].copy_from_slice(
+        &(number as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .to_be_bytes(),
+    );
+    id[8..16].copy_from_slice(&(number as u64).to_be_bytes());
+    id
+}
+
+#[derive(Clone, Debug)]
+struct Given {
+    hash: Id,
+    signer: Id,
+    people: Vec<About>,
+    known: HashList,
+    older: HashList,
+    to: HashList,
+}
+
+impl Given {
+    fn facts(&self) -> Facts<'_> {
+        Facts {
+            hash: self.hash,
+            signer: self.signer,
+            people: &self.people,
+            known: &self.known,
+            older: &self.older,
+            to: &self.to,
+        }
+    }
+
+    fn knows(&self, change: &Given) -> bool {
+        self.known.contains(&change.hash) || self.older.contains(&change.hash)
+    }
+
+    fn names(&self) -> impl Iterator<Item = &Id> {
+        self.known.iter().chain(self.older.iter())
+    }
+
+    fn about(&self, who: &Id) -> Option<&About> {
+        self.people.iter().find(|about| about.who == *who)
+    }
+
+    fn role_of(&self, who: &Id) -> Option<Role> {
+        self.about(who).map(|about| about.role)
+    }
+}
+
+fn view<'a>(
+    changes: impl IntoIterator<Item = &'a Given>,
+    files: impl IntoIterator<Item = &'a FileRef>,
+) -> Option<View> {
+    View::new(&STORAGE, changes.into_iter().map(Given::facts), files)
+}
+
+fn header(number: u8) -> Id {
+    [number; 32]
+}
+
+/// Begins like the Owner, but nobody has its keys.
+const PHANTOM: Id = [200; 32];
+
+/// A set made by hand. Changes are named by their number in it.
+#[derive(Clone, Default)]
+struct Made(Vec<Given>);
+
+impl Made {
+    /// The Owner, their identity for every day, the Admins B and C, the Editor
+    /// W and the Viewer V.
+    fn storage() -> Made {
+        let mut made = Made::default();
+        let people = [
+            (OWNER, Owner),
+            (DAILY, Admin),
+            (B, Admin),
+            (C, Admin),
+            (W, Editor),
+            (V, Viewer),
+        ];
+        made.add(OWNER, &people, &[]);
+        made
+    }
+
+    /// Its root goes to nobody but the maker, unless `to` says more.
+    fn add(&mut self, by: u8, people: &[(u8, Role)], knows: &[usize]) -> usize {
+        let people = people.iter().map(|(who, role)| About {
+            who: person(*who),
+            role: *role,
+            files: (*role < Editor).then(HashList::default),
+            mark: false,
+        });
+        self.0.push(Given {
+            hash: hash(self.0.len()),
+            signer: person(by),
+            people: people.collect(),
+            known: HashList::default(),
+            older: knows.iter().map(|at| hash(*at)).collect(),
+            to: [person(by)].into_iter().collect(),
+        });
+        self.0.len() - 1
+    }
+
+    fn to(&mut self, to: &[u8]) -> &mut Made {
+        self.0.last_mut().unwrap().to = to.iter().map(|who| person(*who)).collect();
+        self
+    }
+
+    fn files(&mut self, files: &[u8]) -> &mut Made {
+        let files: HashList = files.iter().map(|number| header(*number)).collect();
+        self.0.last_mut().unwrap().people[0].files = Some(files);
+        self
+    }
+
+    fn view(&self) -> View {
+        // What is said here holds in the slow version too.
+        compare(&self.0, &[], &BTreeSet::new());
+        view(&self.0, []).unwrap()
+    }
+
+    /// What of `admin` is unheard: about whom, what they wanted, and the role
+    /// in force.
+    fn unheard(&self) -> Vec<(u8, u8, Role, Role)> {
+        let view = self.view();
+        let unheard = view.unheard().iter();
+        unheard
+            .map(|one| (one.admin[0], one.who[0], one.wanted, one.now))
+            .collect()
+    }
+}
+
+fn roles<const N: usize>(view: &View, who: [u8; N]) -> [Role; N] {
+    who.map(|who| view.role(&person(who)))
+}
+
+#[test]
+fn nothing_is_here_without_an_entry_of_the_owner() {
+    let mut set = Made::storage();
+    set.add(OWNER, &[(X, Admin)], &[0]);
+    set.add(X, &[(W, Viewer)], &[0, 1]);
+    let without = &set.0[1..];
+    // Changes of the Owner alone are not enough, however well their keys are
+    // known from somewhere else.
+    assert_eq!(view(without, []), None);
+    assert_eq!(view(&[], []), None);
+    let view = set.view();
+    assert_eq!(roles(&view, [OWNER, X, W]), [Owner, Admin, Viewer]);
+}
+
+/// Whoever makes a change can write down any id as one who gets the root. If
+/// one that begins like the Owner's were taken for a member, no root would ever
+/// be good again, and every device of an Admin would make one after the other.
+#[test]
+fn who_only_looks_like_the_owner_is_nobody() {
+    let everybody = [OWNER, DAILY, B, C, W, V];
+    let mut set = Made::storage();
+    set.to(&everybody);
+    set.add(B, &[], &[0]);
+    set.to(&everybody);
+    let last = set.0.last_mut().unwrap();
+    last.to = last.to.iter().copied().chain([PHANTOM]).collect();
+    let view = set.view();
+    assert_eq!(view.role(&PHANTOM), Nobody);
+    assert_eq!(view.members().count(), 6);
+    assert!(view.holders(&hash(1)).contains(&PHANTOM));
+    assert_eq!(view.root_to_write(|_| true), None);
+
+    set.add(C, &[], &[0, 1]);
+    set.to(&everybody);
+    let view = set.view();
+    assert_eq!(view.root_to_write(|_| true), Some(hash(2)));
+    assert!(!view.needs_new_root(|_| true));
+}
+
+#[test]
+fn removal_that_the_lowering_does_not_know_is_unheard() {
+    let mut set = Made::storage();
+    set.add(B, &[(W, Nobody)], &[0]);
+    set.files(&[1, 2]);
+    set.add(OWNER, &[(B, Editor)], &[0]);
+    let view = set.view();
+    assert_eq!(view.role(&person(W)), Editor);
+    let expected = Unheard {
+        admin: person(B),
+        who: person(W),
+        wanted: Nobody,
+        now: Editor,
+        changes: vec![hash(1)],
+        files: Some([header(1), header(2)].into_iter().collect()),
+    };
+    assert_eq!(view.unheard(), [expected]);
+
+    // Yes: an ordinary change, which does not know that of B.
+    let mut yes = set.clone();
+    yes.add(C, &[(W, Nobody)], &[0, 2]);
+    assert_eq!(yes.view().unheard(), []);
+    // A new root for all is no answer about W.
+    let mut no = set.clone();
+    no.add(C, &[], &[0, 2]);
+    assert_eq!(no.unheard(), [(B, W, Nobody, Editor)]);
+
+    // A lowering that knows it leaves nothing to ask.
+    set.0.pop();
+    set.add(OWNER, &[(B, Editor)], &[0, 1]);
+    let view = set.view();
+    assert_eq!(view.unheard(), []);
+    assert_eq!(view.role(&person(W)), Nobody);
+}
+
+#[test]
+fn addition_that_the_lowering_does_not_know_is_unheard() {
+    let mut set = Made::storage();
+    set.add(B, &[(W, Viewer), (X, Editor)], &[0]);
+    set.add(OWNER, &[(B, Nobody)], &[0]);
+    let unheard = set.unheard();
+    assert_eq!(unheard, [(B, W, Viewer, Editor), (B, X, Editor, Nobody)]);
+    assert_eq!(set.view().unheard()[1].files, None);
+
+    // Raised again, B is an Admin, but what was lost stays lost.
+    set.add(OWNER, &[(B, Admin)], &[0, 2]);
+    assert_eq!(roles(&set.view(), [B, W, X]), [Admin, Editor, Nobody]);
+    assert_eq!(set.unheard(), unheard);
+    // What B says now is heard, also about the same people.
+    set.add(B, &[(X, Editor)], &[0, 2, 3]);
+    assert_eq!(set.unheard(), [(B, W, Viewer, Editor)]);
+}
+
+#[test]
+fn only_the_last_word_of_a_former_admin_is_unheard() {
+    let mut set = Made::storage();
+    set.add(B, &[(W, Nobody), (X, Editor)], &[0]);
+    set.add(B, &[(W, Editor), (X, Nobody)], &[0, 1]);
+    set.add(OWNER, &[(B, Editor)], &[0]);
+    // W is an Editor and X is nobody, as B wanted it in the end.
+    assert_eq!(set.unheard(), []);
+
+    // Two words at the same time, on two devices: the lowest role.
+    set.add(B, &[(W, Viewer)], &[0]);
+    set.files(&[1, 2]);
+    set.add(B, &[(W, Nobody)], &[0]);
+    set.files(&[2, 3]);
+    assert_eq!(set.unheard(), [(B, W, Nobody, Editor)]);
+    let view = set.view();
+    let unheard = &view.unheard()[0];
+    let last: BTreeSet<Id> = unheard.changes.iter().copied().collect();
+    assert_eq!(last, [hash(2), hash(4), hash(5)].into());
+    assert_eq!(unheard.files.as_deref(), Some(&[header(2)][..]));
+}
+
+/// The word would have no effect either if the lowering knew it.
+#[test]
+fn nothing_is_unheard_that_would_change_nothing() {
+    // An Admin has no say about another one, and about the Owner nobody has.
+    let mut set = Made::storage();
+    set.add(B, &[(C, Nobody)], &[0]);
+    set.add(OWNER, &[(B, Editor)], &[0]);
+    assert_eq!(set.unheard(), []);
+
+    // An earlier lowering knew it, so C knows it, and decided otherwise.
+    let mut set = Made::storage();
+    set.add(B, &[(W, Nobody)], &[0]);
+    set.add(OWNER, &[(B, Editor)], &[0, 1]);
+    set.add(C, &[(W, Editor)], &[0, 1, 2]);
+    set.add(OWNER, &[(B, Viewer)], &[0, 2]);
+    let view = set.view();
+    assert!(!view.counts(&hash(1)) && view.is_kept(&hash(1)));
+    assert_eq!(view.unheard(), []);
+
+    // C removed X while B gave them more: less is in effect in any case.
+    let mut set = Made::storage();
+    set.add(C, &[(X, Editor)], &[0]);
+    set.add(C, &[(X, Nobody)], &[0, 1]);
+    set.add(B, &[(X, Editor)], &[0, 1]);
+    set.add(OWNER, &[(B, Editor)], &[0, 1, 2]);
+    assert_eq!(set.unheard(), []);
+    // But not if B knew the removal.
+    set.add(B, &[(X, Editor)], &[0, 1, 2]);
+    assert_eq!(set.unheard(), [(B, X, Editor, Nobody)]);
+}
+
+#[test]
+fn two_former_admins_are_asked_about_separately() {
+    let mut set = Made::storage();
+    set.add(B, &[(W, Nobody)], &[0]);
+    set.add(C, &[(W, Viewer), (X, Viewer)], &[0]);
+    set.add(OWNER, &[(B, Editor), (C, Editor)], &[0]);
+    let expected = [
+        (B, W, Nobody, Editor),
+        (C, W, Viewer, Editor),
+        (C, X, Viewer, Nobody),
+    ];
+    assert_eq!(set.unheard(), expected);
+}
+
+#[test]
+fn new_change_knows_what_is_kept_and_hands_on_what_is_open() {
+    let mut set = Made::storage();
+    let missing = 77;
+    set.add(C, &[(X, Editor)], &[0, missing]);
+    set.add(B, &[(W, Nobody)], &[0]);
+    set.add(B, &[(V, Editor)], &[0, 2]);
+    let view = set.view();
+    let hashes = |numbers: &[usize]| numbers.iter().map(|at| hash(*at)).collect::<HashList>();
+    let some = |numbers: &[usize]| numbers.iter().map(|at| hash(*at)).collect::<BTreeSet<Id>>();
+    let knowledge = |open: &[usize], hand_on: &[usize], take_back: &[usize]| {
+        let open = some(open);
+        let knowledge = view.knowledge(
+            |change| open.contains(change),
+            &some(hand_on),
+            &some(take_back),
+        );
+        (knowledge.known, knowledge.older)
+    };
+    // C knew more, so their root is not handed on, though it is open here.
+    let all = [0, 1, 2, 3];
+    assert_eq!(
+        knowledge(&all, &[], &[]),
+        (hashes(&[1]), hashes(&[0, 2, 3]))
+    );
+    assert_eq!(
+        knowledge(&[0, 1], &[], &[]),
+        (hashes(&[1, 2, 3]), hashes(&[0]))
+    );
+    // Unless a person wants it. Without the root there is nothing to hand on.
+    assert_eq!(knowledge(&all, &[1], &[]), (hashes(&[]), hashes(&all)));
+    assert_eq!(
+        knowledge(&[0], &[1], &[]),
+        (hashes(&[1, 2, 3]), hashes(&[0]))
+    );
+    // What the Owner takes back stands nowhere.
+    assert_eq!(knowledge(&all, &[], &[2]), (hashes(&[1]), hashes(&[0, 3])));
+}
+
+/// The root of a new change goes to those who are members with it.
+#[test]
+fn change_to_be_made_shows_who_gets_its_root() {
+    let mut set = Made::storage();
+    set.add(B, &[(W, Nobody)], &[0]);
+    set.add(B, &[(X, Editor)], &[0, 1]);
+    let before = set.view();
+    let after = |by: u8, people: &[(u8, Role)], take_back: &[usize]| {
+        let take_back = take_back.iter().map(|at| hash(*at)).collect();
+        let knowledge = before.knowledge(|_| true, &BTreeSet::new(), &take_back);
+        let people: Vec<About> = (people.iter())
+            .map(|(who, role)| About {
+                who: person(*who),
+                role: *role,
+                files: (*role < Editor).then(HashList::default),
+                mark: false,
+            })
+            .collect();
+        let changes = set.0.iter().map(Given::facts);
+        let view = View::after(&STORAGE, changes, [], person(by), &people, &knowledge).unwrap();
+        let members: Vec<u8> = view.members().map(|(who, _)| who[0]).collect();
+        // The root is good for writing, and all have it.
+        let new = view.kept().next().copied().unwrap();
+        assert!(!before.is_here(&new));
+        assert_eq!(view.root_to_write(|_| true), Some(new));
+        assert!(!view.needs_new_root(|_| true));
+        assert_eq!(
+            view.holders(&new),
+            view.members().map(|(who, _)| who).collect()
+        );
+        members
+    };
+    let owner = person(OWNER)[0];
+    assert_eq!(after(C, &[], &[]), [DAILY, B, C, V, X, owner]);
+    assert_eq!(
+        after(C, &[(W, Viewer), (X, Nobody)], &[]),
+        [DAILY, B, C, W, V, owner]
+    );
+    assert_eq!(after(OWNER, &[(B, Nobody)], &[]), [DAILY, C, V, X, owner]);
+    // Without both changes of B, W is back and X was never there.
+    assert_eq!(
+        after(OWNER, &[(B, Nobody)], &[1, 2]),
+        [DAILY, C, W, V, owner]
+    );
+}
+
+/// Of a hash that is only named nobody can say what it will be. So a change
+/// that is still to be made is not one that somebody had named already.
+#[test]
+fn change_to_be_made_is_named_by_nobody() {
+    let mut set = Made::storage();
+    set.add(B, &[], &[0, 77]);
+    let before = set.view();
+    let knowledge = before.knowledge(|_| true, &BTreeSet::new(), &BTreeSet::new());
+    let changes = || set.0.iter().map(Given::facts);
+    let file = FileRef {
+        hash: header(1),
+        signer: person(W),
+        root: hash(78),
+    };
+    let people = [];
+    let view = View::after(&STORAGE, changes(), &[file], person(C), &people, &knowledge).unwrap();
+    assert_eq!(
+        missing(&view),
+        [(hash(77), hash(1)), (hash(78), header(1))].into()
+    );
+}
+
+/// What an answer about something missing covers: what nothing that counts
+/// names any more after the change.
+#[test]
+fn change_to_be_made_ends_what_the_removed_person_names() {
+    let set = Made::storage();
+    let files = [70, 71].map(|root| FileRef {
+        hash: header(root as u8),
+        signer: person(if root == 70 { W } else { B }),
+        root: hash(root),
+    });
+    let changes = || set.0.iter().map(Given::facts);
+    let before = View::new(&STORAGE, changes(), &files).unwrap();
+    assert_eq!(missing(&before).len(), 2);
+    let list = before.files_that_stay(&person(W), &files);
+    assert!(list.is_empty());
+    let people = [About {
+        who: person(W),
+        role: Nobody,
+        files: Some(list),
+        mark: false,
+    }];
+    let knowledge = before.knowledge(|_| true, &BTreeSet::new(), &BTreeSet::new());
+    let after = View::after(&STORAGE, changes(), &files, person(C), &people, &knowledge).unwrap();
+    assert_eq!(missing(&after), [(hash(71), header(71))].into());
+}
+
+/// A second removal keeps what the first one kept, and does not bring back
+/// what it had refused.
+#[test]
+fn list_for_somebody_removed_has_what_all_lists_have() {
+    let mut set = Made::storage();
+    let file = |number, root| FileRef {
+        hash: header(number),
+        signer: person(W),
+        root: hash(root),
+    };
+    let files = [file(1, 0), file(2, 0), file(3, 77)];
+    let stay = |set: &Made, files: &[FileRef]| {
+        let list = set.view().files_that_stay(&person(W), files);
+        list.iter().map(|file| file[0]).collect::<Vec<_>>()
+    };
+    assert_eq!(stay(&set, &files), [1, 2]);
+    // Two at the same time. What only one of them lists does not count.
+    set.add(B, &[(W, Nobody)], &[0]);
+    set.files(&[1, 2, 4]);
+    set.add(C, &[(W, Viewer)], &[0]);
+    set.files(&[1, 3, 4]);
+    // The file 4 has not arrived here.
+    assert_eq!(stay(&set, &files), [1, 4]);
+    let file_of_somebody_else = FileRef {
+        signer: person(C),
+        ..file(5, 0)
+    };
+    assert_eq!(stay(&set, &[file_of_somebody_else]), [1, 4]);
+}
+
+/// None of this can come out of a real hash.
+#[test]
+fn changes_that_name_themselves_or_each_other_end() {
+    let mut set = Made::storage();
+    // Itself, and one that comes later.
+    set.add(B, &[(W, Viewer)], &[0, 1, 2]);
+    set.add(B, &[(X, Editor)], &[0, 1]);
+    set.add(OWNER, &[(B, Editor)], &[0, 1, 2, 3, 4]);
+    set.add(OWNER, &[(B, Admin)], &[0, 3, 4]);
+    let view = set.view();
+    // Each of the last two answers the other, so B has no role in force.
+    assert_eq!(roles(&view, [B, W, X]), [Nobody, Viewer, Editor]);
+    assert_eq!(view.kept().count(), 5);
+}

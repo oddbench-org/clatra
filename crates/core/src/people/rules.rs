@@ -109,7 +109,7 @@ pub struct Unheard {
     /// away, otherwise they had given it.
     pub wanted: Role,
     pub now: Role,
-    /// The changes that say it.
+    /// The changes with their last word about this person.
     pub changes: Vec<Id>,
     /// The files of this person that were to stay valid, if `wanted` is less
     /// than an Editor.
