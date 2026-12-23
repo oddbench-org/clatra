@@ -10,7 +10,7 @@ use clatra_core::{
     },
     file::File,
     memory::{Acceptance, Alarm, Cause},
-    names::{encrypt_name_to_find, shorten},
+    names::{encrypt_existing_name, shorten},
     types::FormatError,
 };
 use clatra_storage::{BlockFile, Store, disk::Disk};
@@ -53,8 +53,8 @@ impl Item {
         &self.disk_name
     }
 
-    /// The full encrypted name it was found under. Not to be made again from
-    /// `name`: a newer program may normalize that in another way.
+    /// The full encrypted name it was found under, which it keeps. It is not
+    /// made again from `name`.
     pub(crate) fn enc_name(&self) -> &str {
         self.entry.full_name(&self.disk_name)
     }
@@ -326,18 +326,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         ))
     }
 
-    /// One entry of a directory. Every name of a listing leads to its own.
+    /// One entry of a directory.
     pub fn get(&mut self, dir: &Dir, name: &str) -> Result<Item, Error> {
-        for enc_name in encrypt_name_to_find(self.access.name_key(), dir.id(), name)? {
-            match self.get_at(dir, &on_disk(&enc_name)) {
-                Err(Error::NotFound) => {}
-                result => return result,
-            }
-        }
-        Err(Error::NotFound)
-    }
-
-    fn get_at(&mut self, dir: &Dir, disk_name: &str) -> Result<Item, Error> {
+        let enc_name = encrypt_existing_name(self.access.name_key(), dir.id(), name)?;
+        let disk_name = &on_disk(&enc_name);
         let found = self.find(dir, disk_name).map_err(unusable)?;
         let found = found.ok_or(Error::NotFound)?;
         let item = match self.admit(dir, disk_name, found) {

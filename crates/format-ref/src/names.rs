@@ -41,9 +41,9 @@ pub fn decrypt_name(
     let name = String::from_utf8(plain).map_err(|_| FormatError::InvalidName)?;
     // Another member may have written a name this implementation would refuse.
     validate(&name)?;
-    // A newer program may know a code point that is unknown here, and with it
-    // the normal form.
-    if name.chars().all(is_known) && !name.nfc().eq(name.chars()) {
+    // Code points that are unknown here combine with nothing, so what a newer
+    // program has normalized passes too.
+    if !name.nfc().eq(name.chars()) {
         return Err(FormatError::InvalidName);
     }
     Ok(name)
@@ -177,7 +177,7 @@ mod tests {
     /// U+FFFF is never going to be assigned, U+0378 is not yet.
     #[test]
     fn unknown_code_points_are_read_but_not_written() {
-        for name in ["a\u{ffff}", "\u{378}", "e\u{301}\u{ffff}"] {
+        for name in ["a\u{ffff}", "\u{378}", "\u{e9}\u{ffff}"] {
             assert_eq!(
                 encrypt_name(&key(), &DIR, name),
                 Err(FormatError::InvalidName),
@@ -187,11 +187,14 @@ mod tests {
             assert_eq!(decrypt_name(&key(), &DIR, &sealed), Ok(name.into()));
         }
         // The other rules hold for them too.
-        let sealed = seal_name(&key(), &DIR, "\u{ffff}/");
-        assert_eq!(
-            decrypt_name(&key(), &DIR, &sealed),
-            Err(FormatError::InvalidName)
-        );
+        for name in ["\u{ffff}/", "e\u{301}\u{ffff}"] {
+            let sealed = seal_name(&key(), &DIR, name);
+            assert_eq!(
+                decrypt_name(&key(), &DIR, &sealed),
+                Err(FormatError::InvalidName),
+                "{name:?}"
+            );
+        }
         for private in ["\u{e000}", "\u{f8ff}", "\u{f0000}", "\u{10fffd}"] {
             assert_eq!(
                 decrypt_name(&key(), &DIR, &enc(private)),

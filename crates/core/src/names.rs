@@ -24,33 +24,19 @@ pub fn encrypt_name(
     if !name.chars().all(is_known) {
         return Err(FormatError::InvalidName);
     }
-    let name: String = name.nfc().collect();
-    validate(&name)?;
-    Ok(seal_name(name_key, parent_dir_id, &name))
+    encrypt_existing_name(name_key, parent_dir_id, name)
 }
 
-/// For a name that is looked for: the encrypted names it can have, the
-/// likelier one first. A newer program may have made one with a character that
-/// this one does not know, so it is taken as it is before it is normalized.
-///
-/// An entry that was found keeps the encrypted name it has, see
-/// [`crate::entry::EntryFile::full_name`]: these can be another.
-pub fn encrypt_name_to_find(
+/// For a name that is looked for: a newer program may have made it, and has
+/// normalized it then to what it is here too.
+pub fn encrypt_existing_name(
     name_key: &Secret<64>,
     parent_dir_id: &[u8; 16],
     name: &str,
-) -> Result<Vec<String>, FormatError> {
-    let normal: String = name.nfc().collect();
-    let is_other = normal != name && !name.chars().all(is_known);
-    let names = is_other.then_some(name).into_iter().chain([&normal[..]]);
-    let good = names.filter(|name| validate(name).is_ok());
-    let found: Vec<_> = good
-        .map(|name| seal_name(name_key, parent_dir_id, name))
-        .collect();
-    match found.is_empty() {
-        true => Err(FormatError::InvalidName),
-        false => Ok(found),
-    }
+) -> Result<String, FormatError> {
+    let name: String = name.nfc().collect();
+    validate(&name)?;
+    Ok(seal_name(name_key, parent_dir_id, &name))
 }
 
 pub fn decrypt_name(
@@ -67,9 +53,10 @@ pub fn decrypt_name(
     let name = String::from_utf8(plain).map_err(|_| FormatError::InvalidName)?;
     // Another member may have written a name this implementation would refuse.
     validate(&name)?;
-    // What a character is that these tables do not know, only a newer program
-    // can tell. The normal form of all others is the same for every program.
-    if name.chars().all(is_known) && !name.nfc().eq(name.chars()) {
+    // Also with characters that these tables do not know. They combine with
+    // nothing here, and every part of a normalized name is normalized, so one
+    // by a newer program passes.
+    if !name.nfc().eq(name.chars()) {
         return Err(FormatError::InvalidName);
     }
     Ok(name)
@@ -209,16 +196,19 @@ mod tests {
     #[test]
     fn name_with_an_unknown_character_is_read_but_not_made() {
         for unknown in ['\u{378}', '\u{fffe}'] {
-            // Also where the rest is not in the normal form.
-            for name in [format!("a{unknown}"), format!("e\u{301}{unknown}")] {
-                let made = encrypt_name(&key(), &DIR, &name);
-                assert_eq!(made, Err(FormatError::InvalidName), "{name:?}");
-                let sealed = seal_name(&key(), &DIR, &name);
-                assert_eq!(decrypt_name(&key(), &DIR, &sealed), Ok(name));
+            let name = format!("\u{e9}{unknown}");
+            let made = encrypt_name(&key(), &DIR, &name);
+            assert_eq!(made, Err(FormatError::InvalidName), "{name:?}");
+            let sealed = seal_name(&key(), &DIR, &name);
+            for typed in [&name, &format!("e\u{301}{unknown}")] {
+                let looked_for = encrypt_existing_name(&key(), &DIR, typed);
+                assert_eq!(looked_for.as_ref(), Ok(&sealed), "{typed:?}");
             }
+            assert_eq!(decrypt_name(&key(), &DIR, &sealed), Ok(name));
             // The other rules hold for it all the same.
             for name in [
                 format!("a/{unknown}"),
+                format!("e\u{301}{unknown}"),
                 format!("{}{unknown}", "n".repeat(1024)),
             ] {
                 let sealed = seal_name(&key(), &DIR, &name);
@@ -234,21 +224,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn name_with_an_unknown_character_is_looked_for_as_it_is_first() {
-        let looked_for = |name: &str| encrypt_name_to_find(&key(), &DIR, name);
-        let sealed =
-            |names: &[&str]| Ok(names.iter().map(|n| seal_name(&key(), &DIR, n)).collect());
-        let (composed, decomposed) = ("\u{e9}\u{ffff}", "e\u{301}\u{ffff}");
-        assert_eq!(looked_for(composed), sealed(&[composed]));
-        assert_eq!(looked_for(decomposed), sealed(&[decomposed, composed]));
-        // All of it is known, so no program makes it in another form.
-        assert_eq!(looked_for("e\u{301}"), sealed(&["\u{e9}"]));
-        // U+0958 is longer in the normal form, and only one is short enough.
-        let long = "\u{958}".repeat(340) + "\u{ffff}";
-        assert_eq!(looked_for(&long), sealed(&[&long]));
-        for name in ["", "..", "a/\u{ffff}"] {
-            assert_eq!(looked_for(name), Err(FormatError::InvalidName));
+    /// Mostly characters that combine with others.
+    fn combining() -> impl Strategy<Value = String> {
+        let c = prop_oneof![
+            4 => prop::char::range('\u{300}', '\u{36f}'),
+            3 => prop::char::ranges(vec!['a'..='z', '\u{c0}'..='\u{17f}'].into()),
+            2 => prop::char::ranges(vec!['\u{1100}'..='\u{11ff}', '\u{ac00}'..='\u{ac40}'].into()),
+            2 => prop::char::range('\u{900}', '\u{fbc}'),
+            1 => prop::char::ranges(vec!['\u{fb1d}'..='\u{fb4e}', '\u{1d15e}'..='\u{1d1ad}'].into()),
+            1 => any::<char>(),
+        ];
+        prop::collection::vec(c, 1..12).prop_map(String::from_iter)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4000))]
+
+        /// To an older program some characters of a normalized name are like
+        /// U+0378 to this one.
+        #[test]
+        fn normalized_name_stays_so_with_characters_unknown(
+            name in combining(),
+            unknown in prop::collection::vec(any::<bool>(), 64),
+        ) {
+            let unknown = unknown.iter().cycle();
+            let seen: String = name
+                .nfc()
+                .zip(unknown)
+                .map(|(c, is_unknown)| if *is_unknown { '\u{378}' } else { c })
+                .collect();
+            prop_assert!(seen.nfc().eq(seen.chars()), "{:?}", seen);
         }
     }
 

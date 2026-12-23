@@ -867,10 +867,8 @@ mod tests {
         assert_eq!(moved.entry.header.root, change_of_epoch(1));
     }
 
-    /// A newer program may know the character: what it has made is found,
-    /// changed and deleted, but this one makes no such name.
     #[test]
-    fn name_with_an_unknown_character_is_used_but_not_made() {
+    fn name_with_an_unknown_character_is_not_made() {
         let world = World::new();
         let mut s = world.create();
         let root = s.root();
@@ -883,30 +881,19 @@ mod tests {
         assert!(is_refused(s.create_link(&root, name, "x", 1)));
         let other = save(&mut s, &root, "other", b"1").unwrap();
         assert!(is_refused(s.rename(&root, &other, &root, name, 1)));
-
-        put_file(&s, &root, name, b"theirs", 0);
-        assert_eq!(names(&mut s, &root), [name, "other"]);
-        let item = s.get(&root, name).unwrap();
-        let mut edit = s.edit_file(&root, &item).unwrap();
-        s.write(&mut edit, 0, b"ours  ").unwrap();
-        s.commit(&mut edit, 1, MAX).unwrap();
-        assert_eq!(load(&mut s, &root, name).unwrap(), b"ours  ");
-        let item = s.get(&root, name).unwrap();
-        s.rename(&root, &item, &root, "known", 1).unwrap();
-        assert_eq!(names(&mut s, &root), ["known", "other"]);
+        assert_eq!(names(&mut s, &root), ["other"]);
     }
 
-    /// A newer program, which knows the last character, may have made each of
-    /// these. To the tables here the first two are one name.
+    /// A newer program, which knows the last character, may have made these.
     #[test]
-    fn entry_whose_name_cannot_be_normalized_keeps_its_encrypted_name() {
+    fn entry_with_an_unknown_character_in_its_name_is_worked_on_where_it_is() {
         let (world, bob) = (World::new(), Person::new());
         let mut a = world.create();
         let root = a.root();
         let b = bob.join(&world, &mut a);
-        let long = "e\u{301}".repeat(100) + "\u{ffff}";
-        let files = ["\u{e9}\u{ffff}", "e\u{301}\u{ffff}", &long];
-        let folders = ["\u{e9}d\u{ffff}", "e\u{301}d\u{ffff}"].map(String::from);
+        let long = "\u{e9}".repeat(100) + "\u{ffff}";
+        let files = ["\u{e9}\u{ffff}", "n\u{ffff}", &long];
+        let folders = ["\u{e9}d\u{ffff}", "d\u{ffff}"].map(String::from);
         for name in files {
             put_file(&b, &root, name, name.as_bytes(), 0);
         }
@@ -938,6 +925,8 @@ mod tests {
         }
         let before = files.map(|name| (name, name.as_bytes()));
         look(&mut a, &folders, &before);
+        // As a human may type it.
+        assert_eq!(a.get(&root, "e\u{301}\u{ffff}").unwrap().name, files[0]);
 
         a.revoke(&[bob.id()]).unwrap();
         assert_eq!(a.sign_known_again().unwrap().count, 5);
@@ -974,47 +963,16 @@ mod tests {
             &[0, 1, 2].map(|i| (files[i], contents[i])),
         );
 
-        let good = ["a", "b", "c", "d", "e"];
-        for (from, to) in files
-            .into_iter()
-            .chain(folders.iter().map(|f| &f[..]))
-            .zip(good)
-        {
+        for (from, to) in [(files[0], "a"), (&folders[0], "b")] {
             let item = a.get(&root, from).unwrap();
             a.rename(&root, &item, &root, to, 1).unwrap();
-            assert!(matches!(a.get(&root, from), Err(Error::NotFound)));
         }
-        let folders = ["d", "e"].map(String::from);
-        look(&mut a, &folders, &[0, 1, 2].map(|i| (good[i], contents[i])));
-    }
-
-    /// Of two entries with such names only the one that is meant goes.
-    #[test]
-    fn entry_whose_name_cannot_be_normalized_is_removed_alone() {
-        let world = World::new();
-        let mut s = world.create();
-        let root = s.root();
-        let (composed, decomposed) = ("\u{e9}\u{ffff}", "e\u{301}\u{ffff}");
-        for (first, second) in [(composed, decomposed), (decomposed, composed)] {
-            for name in [first, second] {
-                put_file(&s, &root, name, name.as_bytes(), 1);
-            }
-            let item = s.get(&root, first).unwrap();
-            s.remove(&root, &item).unwrap();
-            assert_eq!(names(&mut s, &root), [second]);
-            assert_eq!(load(&mut s, &root, second).unwrap(), second.as_bytes());
-            assert!(s.check(true).unwrap().findings.is_empty());
-            // A human can type it in the other form, if that is the normal one.
-            let typed = s.get(&root, first).map(|item| item.name);
-            match second == composed {
-                true => assert_eq!(typed.unwrap(), second),
-                false => assert!(matches!(typed, Err(Error::NotFound))),
-            }
-            let item = s.get(&root, second).unwrap();
-            s.remove(&root, &item).unwrap();
-            assert!(store_names(&s, &root).is_empty());
-            assert!(s.check(true).unwrap().findings.is_empty());
+        let left = [("a", contents[0]), (files[1], contents[1])];
+        for name in [files[2], &folders[1]] {
+            let item = a.get(&root, name).unwrap();
+            a.remove(&root, &item).unwrap();
         }
+        look(&mut a, &["b".into()], &left);
     }
 
     #[test]

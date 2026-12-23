@@ -413,8 +413,8 @@ fn names() -> Vec<Value> {
         case(label, name, encrypted)
     })
     .collect();
-    // Not normalized, but with a code point that no version of Unicode assigns.
-    let name = "e\u{301}\u{ffff}";
+    // With a code point that no version of Unicode assigns.
+    let name = "\u{e9}\u{ffff}";
     let mut unknown = case("unknown-code-point", name, seal_name(key, &dir, name));
     unknown["inputs"]["only_read"] = true.into();
     out.push(unknown);
@@ -1200,6 +1200,10 @@ fn invalid_in_place(cfg: &Config, me: &SlotPayload) -> Vec<Value> {
         &[&1u64.to_be_bytes()[..], &[0; 8]].concat(),
     );
     let wrapped = wrap_file_key_with(&keys, &file_id, &file_key, &mut |b| rng.fill(b));
+    // It is known too, but the header does not name it.
+    let earlier = cfg.epoch_root(&me.root, 0).expect("own storage");
+    let earlier = RootKeys::of(&earlier, &cfg.vault_id);
+    let wrapped_earlier = wrap_file_key_with(&earlier, &file_id, &file_key, &mut |b| rng.fill(b));
     let header = FileHeader {
         kind: EntryKind::Symlink,
         root: root_of_epoch(cfg.epoch),
@@ -1236,6 +1240,7 @@ fn invalid_in_place(cfg: &Config, me: &SlotPayload) -> Vec<Value> {
     // Names that another member could have written.
     let seal_any = |name: &str| seal_name(&name_key, &cfg.vault_id, name);
     let (decomposed, slash) = (seal_any("e\u{301}"), seal_any("a/b"));
+    let unknown = seal_any("e\u{301}\u{ffff}");
     let too_long = seal_any(&"n".repeat(1025));
     let directory = |meta: &[u8]| {
         changed(&|h| {
@@ -1271,7 +1276,19 @@ fn invalid_in_place(cfg: &Config, me: &SlotPayload) -> Vec<Value> {
             &short,
             changed(&|h| h.root[0] = 1),
         ),
+        (
+            "key-under-another-root",
+            here,
+            &short,
+            changed(&|h| h.wrapped_file_key = wrapped_earlier.clone()),
+        ),
         ("name-not-normalized", here, &decomposed, named(&decomposed)),
+        (
+            "unknown-code-point-not-normalized",
+            here,
+            &unknown,
+            named(&unknown),
+        ),
         ("name-with-slash", here, &slash, named(&slash)),
         (
             "name-of-1025-bytes",

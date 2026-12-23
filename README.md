@@ -98,7 +98,7 @@ A device that opens a storage for the first time, where somebody else has signed
 
 - `put`, `import` and `rm` replace or remove what you name without asking, as usual on a command line. These ask first: `mv` onto an existing file, `ignore`, and the choices about an alarm and the local state. When the password comes from a file nobody is asked at the terminal, and the command needs `--yes`.
 - Names that begin with `.clatra-part-` are kept for uploads in parts and refused for files and directories.
-- A name longer than 1024 bytes is refused. So is a new name with a character that this version of the program does not know yet, such as an emoji newer than it. A file that a newer version has given a name with such a character can be read, changed and renamed.
+- A name longer than 1024 bytes is refused. So is a new name with a character that this version of the program does not know yet, such as an emoji newer than it. A file that a newer version has given a name with such a character can be read, changed and renamed, but moved to another folder only under another name.
 
 - A changed password does not shut out the old one: it still opens the storage on a device that has not opened it before. Whoever knows it and can get at the folder reads everything, also what is written from then on, and can change files as you if they can write to the folder. If somebody may know it, export your files, import them into a new storage, and stop using this one.
 - On Unix a password file must not be readable or writable by other users (`chmod 600`). On Windows this is not checked.

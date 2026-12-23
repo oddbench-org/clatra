@@ -8,7 +8,7 @@ use clatra_core::{
     entry::{EntryFile, EntryMeta, seal_meta},
     file::{File, Target},
     header::{FileHeader, merkle_root, sign_header, wrap_file_key},
-    names::{encrypt_name_to_find, shorten},
+    names::{encrypt_existing_name, shorten},
     slots::{Identity, seal_recipient_slot},
     types::Secret,
 };
@@ -108,10 +108,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     /// The full encrypted name and the one on the disk. A character that is not
-    /// known is no hindrance here, and such a name stays as it is.
+    /// known is no hindrance here.
     pub fn disk_name(&self, dir: &Dir, name: &str) -> Result<(String, String), Error> {
-        let names = encrypt_name_to_find(self.access.name_key(), dir.id(), name)?;
-        Ok((names[0].clone(), on_disk(&names[0])))
+        let full = encrypt_existing_name(self.access.name_key(), dir.id(), name)?;
+        let disk_name = on_disk(&full);
+        Ok((full, disk_name))
     }
 
     /// Signs what this device knew before a revocation again, in all

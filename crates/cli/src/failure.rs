@@ -90,8 +90,8 @@ impl From<Error> for Failure {
                  another name for something new. `clatra check` says more"
             ),
             Error::Format(FormatError::InvalidName) => format!(
-                "{error}. It may be too long, or have a character that this version of the \
-                 program does not know yet"
+                "{error}. A name is not empty, `.` or `..`, has at most 1024 bytes, and no \
+                 character that this version of the program does not know yet"
             ),
             Error::TooManySlots => {
                 format!("{error}: somebody may have added them to keep this device busy")

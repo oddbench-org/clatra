@@ -13,7 +13,7 @@ use clatra_core::{
     fingerprint::{fingerprint_bytes, fingerprint_link, fingerprint_words, parse_fingerprint},
     header::{VerifyingKey, leaf_hash, merkle_root, unwrap_file_key, verify_header, wrap_file_key},
     keys::{check_of, derive_epoch_keys, name_key_of},
-    names::{decrypt_name, encrypt_name, encrypt_name_to_find, shorten},
+    names::{decrypt_name, encrypt_existing_name, encrypt_name, shorten},
     open,
     request::{Request, open_request},
     slots::{
@@ -148,8 +148,8 @@ fn names() {
         } else {
             assert_eq!(made.as_deref(), Ok(encrypted), "{name}");
         }
-        let looked_for = encrypt_name_to_find(&key, &dir, &given).unwrap();
-        assert_eq!(looked_for[0], encrypted, "{name}");
+        let looked_for = encrypt_existing_name(&key, &dir, &given);
+        assert_eq!(looked_for.as_deref(), Ok(encrypted), "{name}");
         let read = decrypt_name(&key, &dir, encrypted).unwrap();
         assert_eq!(e["normalized"], read, "{name}");
         assert_eq!(e["shortened"].as_str(), shorten(encrypted).as_deref());

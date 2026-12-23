@@ -136,13 +136,13 @@
   },
   {
     "expected": {
-      "encrypted": "yzAXM5wwIQjxEOpH9gSV18733eYGJA",
-      "normalized": "é￿",
+      "encrypted": "HIutmOzGjZ1OlWojpzN7BKwEJreR",
+      "normalized": "é￿",
       "shortened": null
     },
     "inputs": {
       "name_key": "6849274e710a2554dd42966436e3da2a607a76568e92d4614d7429e2583ebce9b659ad0300095fe6dd87da11c14378c03ec5bdc0164a04ffb1a649b938ae0166",
-      "name_utf8": "65cc81efbfbf",
+      "name_utf8": "c3a9efbfbf",
       "only_read": true,
       "parent_dir_id": "d8761a03648177ab4a60342b2d651f96",
       "root": "46312edbfeeae6ead3a6d550482ffeb3350d0b456eb66fd9aeced39020a3564b",
