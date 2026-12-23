@@ -1,0 +1,549 @@
+//! Getting the roots out of the changes that brought them.
+//!
+//! Who should have which root the rules can tell without a key, see
+//! [`View::holders`]. What a device really gets it finds out here: whoever
+//! makes a change can put anything into a wrapping, and nobody but the one it
+//! is for can see that.
+
+use std::collections::BTreeMap;
+
+use super::{
+    Change, ChangeFile, Id, OlderRoot, View,
+    sets::{Bits, places},
+};
+use crate::{access::RootKeys, identity::Identity, types::Secret};
+
+/// The roots that a device could get, and what did not open. Not `Debug`: they
+/// are secret.
+#[derive(Default)]
+pub struct Roots {
+    /// In boxes: what a map moves to another place it leaves behind unwiped.
+    open: BTreeMap<Id, Box<Open>>,
+    locked: Vec<Locked>,
+    unread: Vec<Id>,
+}
+
+struct Open {
+    root: Secret<32>,
+    keys: RootKeys,
+}
+
+/// A kept change that should have given this device a root and did not. Nobody
+/// else can see that, so a person has to be told who made it. If an Admin has
+/// the root, they can make a new one for all, which hands this one on.
+///
+/// The device can have got the root from another change all the same, see
+/// [`Roots::is_open`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Locked {
+    pub change: Id,
+    /// Who made it.
+    pub by: Id,
+    pub what: Lock,
+}
+
+/// What in a change does not fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lock {
+    /// Its root, encrypted to this person, does not open or is another one.
+    Wrapping { to: Id },
+    /// The older roots do not open at all.
+    OlderRoots,
+    /// What it gives as the root of this older change is another one.
+    OlderRoot(Id),
+}
+
+/// Opens as many roots as this device can get, with the keys of everybody in
+/// `me`: the member, and the Owner while their keys are at hand.
+///
+/// They are taken from kept changes only, since others can disappear. `changes`
+/// are those that `view` is made from, or more.
+///
+/// `read` gives the file of a change with [`ChangeFile::ROOM_IN_FRONT`] bytes
+/// in front of it, from the copies of this device or from the folder. It is
+/// asked for as few as possible, mostly for one, and for the next one when the
+/// last one is gone from memory. In a file that was read everything is looked
+/// at, but a fault in one that nobody needs is not found.
+pub fn open_roots(
+    view: &View,
+    changes: &BTreeMap<Id, Change>,
+    me: &[&Identity],
+    mut read: impl FnMut(&Id) -> Option<Vec<u8>>,
+) -> Roots {
+    let mut roots = Roots::default();
+    let me: Vec<(Id, &Identity)> = me.iter().map(|one| (one.id(), *one)).collect();
+    // As in the rules a change is its place in this list: to look up each hash
+    // that each of a thousand changes names takes long.
+    let here = changes.keys().filter(|change| view.is_here(change));
+    let here: Vec<Id> = here.copied().collect();
+    let mut handed_on = Bits::below(here.len());
+    // The newest first. Only a newer change hands on a root, so when its own
+    // change comes nothing but the wrapping can still bring it.
+    for hash in view.kept() {
+        let Ok(at) = here.binary_search(hash) else {
+            roots.unread.push(*hash);
+            continue;
+        };
+        let change = &changes[hash];
+        let mine = me.iter().filter(|(id, _)| change.to.contains(id));
+        let is_needed = if handed_on.contains(at) {
+            let mut older = places(&here, &change.older).into_iter();
+            older.any(|older| !handed_on.contains(older as usize))
+        } else {
+            mine.clone().count() > 0
+        };
+        if !is_needed {
+            continue;
+        }
+        let file = read(hash).map(|file| ChangeFile::read(file, hash, &change.storage_id));
+        let Some(Ok(file)) = file else {
+            roots.unread.push(*hash);
+            continue;
+        };
+        let locked = |what| Locked {
+            change: *hash,
+            by: change.signer,
+            what,
+        };
+        for (to, me) in mine {
+            match change.open_root(&file, me) {
+                Ok(Some(root)) => roots.add(change, &root),
+                _ => roots.locked.push(locked(Lock::Wrapping { to: *to })),
+            }
+        }
+        let Some(root) = roots.root(hash) else {
+            continue;
+        };
+        let place = |older: &Id| here.binary_search(older).ok();
+        let check = |older: &Id| place(older).map(|_| changes[older].check);
+        let Ok(older) = change.open_older_roots(&file, root, check) else {
+            roots.locked.push(locked(Lock::OlderRoots));
+            continue;
+        };
+        for (older, root) in &older {
+            match root {
+                OlderRoot::Right(root) => {
+                    roots.add(&changes[older], root);
+                    handed_on.insert(place(older).expect("it was compared"));
+                }
+                OlderRoot::Wrong => roots.locked.push(locked(Lock::OlderRoot(*older))),
+                OlderRoot::NotHere => {}
+            }
+        }
+    }
+    roots
+}
+
+impl Roots {
+    /// The root is copied. Moved out of a list it would stay there unwiped.
+    fn add(&mut self, change: &Change, root: &Secret<32>) {
+        let open = || Open {
+            root: Secret::from_bytes(*root.expose()),
+            keys: RootKeys::of(root, &change.storage_id, change.hash),
+        };
+        let place = self.open.entry(change.hash);
+        place.or_insert_with(|| Box::new(open()));
+    }
+
+    pub fn is_open(&self, change: &Id) -> bool {
+        self.open.contains_key(change)
+    }
+
+    /// The root that this change brought.
+    pub fn root(&self, change: &Id) -> Option<&Secret<32>> {
+        self.open.get(change).map(|open| &open.root)
+    }
+
+    /// What files need of it.
+    pub fn keys(&self, change: &Id) -> Option<&RootKeys> {
+        self.open.get(change).map(|open| &open.keys)
+    }
+
+    /// The changes whose roots are open.
+    pub fn changes(&self) -> impl Iterator<Item = &Id> {
+        self.open.keys()
+    }
+
+    /// The newest first.
+    pub fn locked(&self) -> &[Locked] {
+        &self.locked
+    }
+
+    /// Kept changes whose files were needed and not given, or not as they were
+    /// when they were checked. Nobody but this device is at fault.
+    pub fn unread(&self) -> &[Id] {
+        &self.unread
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeSet, thread};
+
+    use serde_json::Value;
+
+    use super::{
+        super::{as_files::*, testing::*, *},
+        *,
+    };
+    use crate::identity::{SealedRoot, seal_root};
+
+    /// What of the changes really opens is what the vectors say, and to the
+    /// root that the change was made with.
+    #[test]
+    fn roots_of_all_sets_open_as_the_vectors_say() {
+        let sets = vectors(SETS);
+        let faults = thread::scope(|scope| {
+            let quarters = sets.chunks(sets.len().div_ceil(4));
+            let threads: Vec<_> = (quarters)
+                .map(|sets| scope.spawn(|| sets.iter().map(open_as_everybody).sum::<usize>()))
+                .collect();
+            let faults = threads.into_iter().map(|thread| thread.join().unwrap());
+            faults.sum::<usize>()
+        });
+        assert!(faults > 500, "{faults}");
+    }
+
+    /// How many faults were told.
+    fn open_as_everybody(v: &Value) -> usize {
+        let (set, name) = (SetAsFiles::of(&v["inputs"]), &v["name"]);
+        let people = v["expected"]["people"].as_array().unwrap();
+        let Some(view) = set.view() else {
+            let none = Value::Array(Vec::new());
+            assert!(people.iter().all(|one| one["opens"] == none), "{name}");
+            return 0;
+        };
+        let open_as = |expected: &Value| {
+            let me = &set.people[&number(&expected["who"])];
+            let mut read = Vec::new();
+            let roots = open_roots(&view, &set.changes, &[me], |change| {
+                read.push(*change);
+                Some(set.bytes[change].clone())
+            });
+            let opens: Vec<u64> = numbers(&expected["opens"]).collect();
+            assert_eq!(set.numbers_of(roots.changes()), opens, "{name} {expected}");
+            for change in roots.changes() {
+                let root = roots.root(change).unwrap();
+                assert_eq!(root.expose(), set.roots[change].expose(), "{name}");
+                assert_eq!(roots.keys(change).unwrap().change, *change);
+            }
+
+            assert!(roots.unread().is_empty());
+            let read_once: BTreeSet<&Id> = read.iter().collect();
+            assert_eq!(read_once.len(), read.len(), "{name}");
+            assert!(read.iter().all(|change| view.is_kept(change)), "{name}");
+            let me = me.id();
+            for Locked { change, by, what } in roots.locked() {
+                assert_eq!(*by, set.changes[change].signer, "{name}");
+                let is_so = match what {
+                    Lock::Wrapping { to } => *to == me && set.broken_for.contains(&(*change, me)),
+                    Lock::OlderRoots => set.sealed_broken.contains(change),
+                    Lock::OlderRoot(_) => false,
+                };
+                assert!(is_so, "{name}: {what:?}");
+            }
+            // Whatever is closed and has a wrapping for me is told.
+            let closed = view.kept().filter(|one| !roots.is_open(one));
+            for change in closed.filter(|one| set.changes[*one].to.contains(&me)) {
+                let what = Lock::Wrapping { to: me };
+                let is_it = |one: &Locked| one.change == *change && one.what == what;
+                assert!(roots.locked().iter().any(is_it), "{name}");
+            }
+            roots.locked().len()
+        };
+        people.iter().map(open_as).sum()
+    }
+
+    /// A storage of the Owner 1, the Admin 2 with mark 1, the Admins 3 and 4
+    /// and the Editor 5. Everything else is made change by change.
+    struct Storage {
+        changes: BTreeMap<Id, Change>,
+        bytes: BTreeMap<Id, Vec<u8>>,
+        roots: BTreeMap<Id, Secret<32>>,
+        files: Vec<FileRef>,
+        made: Vec<Id>,
+    }
+
+    impl Storage {
+        fn new() -> Storage {
+            let mut storage = Storage {
+                changes: BTreeMap::new(),
+                bytes: BTreeMap::new(),
+                roots: BTreeMap::new(),
+                files: Vec::new(),
+                made: Vec::new(),
+            };
+            let mut new = first(&identity(1), &identity(2));
+            for (who, role) in [(3, Role::Admin), (4, Role::Admin), (5, Role::Editor)] {
+                new.people.push(entry(&identity(who), role));
+            }
+            new.to = [1, 2, 3, 4, 5].map(|who| keys(&identity(who))).into();
+            let made = new.sign(&identity(1)).unwrap();
+            storage.take(made);
+            storage
+        }
+
+        fn take(&mut self, (file, change, root): (ChangeFile, Change, Secret<32>)) -> Id {
+            let hash = change.hash;
+            self.bytes.insert(hash, with_room(&file));
+            self.changes.insert(hash, change);
+            self.roots.insert(hash, root);
+            self.made.push(hash);
+            hash
+        }
+
+        fn new_root(&self, known: &[Id], older: &[Id], to: &[u8]) -> NewChange<'_> {
+            NewChange {
+                known: known.iter().copied().collect(),
+                older: older.iter().map(|one| (*one, &self.roots[one])).collect(),
+                to: to.iter().map(|who| keys(&identity(*who))).collect(),
+                ..nothing_new(storage_of(&identity(1)), &identity(1))
+            }
+        }
+
+        fn add(&mut self, by: u8, known: &[Id], older: &[Id], to: &[u8]) -> Id {
+            let made = self.new_root(known, older, to).sign(&identity(by)).unwrap();
+            self.take(made)
+        }
+
+        /// The last change once more, but not as its maker should have made it.
+        fn spoil(&mut self, by: u8, wraps: BTreeMap<Id, SealedRoot>, older_roots_open: bool) -> Id {
+            let hash = self.made.pop().unwrap();
+            self.changes.remove(&hash);
+            let file = self.bytes.remove(&hash).unwrap();
+            let file = ChangeFile::read(file, &hash, &storage_of(&identity(1))).unwrap();
+            let file = file.with_faults(&identity(by), &wraps, older_roots_open);
+            let change = file.trust_own_copy(&KeyRing::default()).unwrap();
+            let root = self.roots.remove(&hash).unwrap();
+            self.take((file, change, root))
+        }
+
+        fn view(&self) -> View {
+            let changes = self.changes.values().map(Facts::from);
+            View::new(&storage_of(&identity(1)), changes, &self.files).unwrap()
+        }
+
+        /// The roots, and the files that were read for them, both as numbers in
+        /// the order in which the changes were made.
+        fn open(&self, me: &[u8]) -> (Roots, Vec<usize>, Vec<usize>) {
+            let me: Vec<Identity> = me.iter().map(|who| identity(*who)).collect();
+            let me: Vec<&Identity> = me.iter().collect();
+            let mut read = Vec::new();
+            let roots = open_roots(&self.view(), &self.changes, &me, |change| {
+                read.push(self.number(change));
+                Some(self.bytes[change].clone())
+            });
+            for change in roots.changes() {
+                let root = roots.root(change).unwrap();
+                assert_eq!(root.expose(), self.roots[change].expose());
+            }
+            let mut open: Vec<usize> = roots.changes().map(|one| self.number(one)).collect();
+            open.sort_unstable();
+            (roots, open, read)
+        }
+
+        fn number(&self, change: &Id) -> usize {
+            self.made.iter().position(|one| one == change).unwrap()
+        }
+    }
+
+    const ALL: [u8; 5] = [1, 2, 3, 4, 5];
+
+    #[test]
+    fn newest_change_is_enough_if_it_hands_on_all_others() {
+        let mut storage = Storage::new();
+        for by in [2, 3, 4, 2, 3] {
+            let older = storage.made.clone();
+            storage.add(by, &[], &older, &ALL);
+        }
+        for me in ALL {
+            let (roots, open, read) = storage.open(&[me]);
+            assert_eq!((open, read), (vec![0, 1, 2, 3, 4, 5], vec![5]));
+            assert!(roots.locked().is_empty() && roots.unread().is_empty());
+        }
+        // Without a wrapping there is nothing to read.
+        let (_, open, read) = storage.open(&[6]);
+        assert_eq!((open, read), (vec![], vec![]));
+        // The last two do not know each other, and one does not hand on all.
+        let all = storage.made.clone();
+        storage.add(2, &[], &all, &ALL);
+        storage.add(3, &all[..1], &all[1..], &ALL);
+        let (_, open, read) = storage.open(&[5]);
+        assert_eq!(open, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert!(read == [6, 7] || read == [7, 6], "{read:?}");
+    }
+
+    #[test]
+    fn what_does_not_open_is_told_and_the_rest_opens() {
+        let locked = |storage: &Storage, me: u8, what| {
+            let change = *storage.made.last().unwrap();
+            let by = storage.changes[&change].signer;
+            let (roots, open, _) = storage.open(&[me]);
+            assert_eq!(roots.locked(), [Locked { change, by, what }]);
+            open
+        };
+        let mine = Lock::Wrapping {
+            to: identity(5).id(),
+        };
+        let wrap = |root: &Secret<32>| seal_root(&identity(5).kem.public_key(), root);
+
+        // A wrapping that does not open, and one with another root.
+        let mut broken = wrap(&Secret::random());
+        broken.wrapped[50] ^= 1;
+        for wrap in [broken, wrap(&Secret::random())] {
+            let mut storage = Storage::new();
+            let first = storage.made[0];
+            storage.add(2, &[], &[first], &ALL);
+            storage.add(3, &[], &[first, storage.made[1]], &ALL);
+            storage.spoil(3, [(identity(5).id(), wrap)].into(), true);
+            assert_eq!(locked(&storage, 5, mine), [0, 1]);
+            // Nobody else sees it, and one of them can help.
+            let (roots, open, _) = storage.open(&[4]);
+            assert_eq!((roots.locked(), &open[..]), (&[][..], &[0, 1, 2][..]));
+            let all = storage.made.clone();
+            storage.add(4, &[], &all, &ALL);
+            let (roots, open, read) = storage.open(&[5]);
+            assert_eq!((open, read), (vec![0, 1, 2, 3], vec![3]));
+            assert!(roots.locked().is_empty());
+        }
+
+        // Older roots that do not open. Each can still come from its own change.
+        let mut storage = Storage::new();
+        let first = storage.made[0];
+        storage.add(2, &[first], &[], &[2, 3]);
+        storage.add(3, &[], &[first, storage.made[1]], &ALL);
+        storage.spoil(3, BTreeMap::new(), false);
+        assert_eq!(locked(&storage, 5, Lock::OlderRoots), [0, 2]);
+
+        // One of them is exchanged, first one that is needed, then one that has
+        // a wrapping as well.
+        let other = Secret::random();
+        for (exchanged, expected) in [(1, &[0, 2][..]), (0, &[0, 1, 2])] {
+            let mut storage = Storage::new();
+            let first = storage.made[0];
+            storage.add(2, &[first], &[], &[2, 3]);
+            let exchanged = storage.made[exchanged];
+            let made = {
+                let mut new = storage.new_root(&[], &storage.made, &ALL);
+                new.older.insert(exchanged, &other);
+                new.sign(&identity(3)).unwrap()
+            };
+            storage.take(made);
+            assert_eq!(locked(&storage, 5, Lock::OlderRoot(exchanged)), expected);
+        }
+    }
+
+    /// Others can be gone tomorrow, and with them the root. A change whose
+    /// maker is no Admin any more is one, until something that counts names it.
+    #[test]
+    fn roots_come_from_kept_changes_only() {
+        let mut storage = Storage::new();
+        let first = storage.made[0];
+        // In office the Admin 3 makes a root that the lowering does not know.
+        let hidden = storage.add(3, &[first], &[], &ALL);
+        storage.add(3, &[], &[first, hidden], &ALL);
+        let mut lowering = storage.new_root(&[], &[first], &ALL);
+        lowering.people = vec![entry(&identity(3), Role::Editor)];
+        let made = lowering.sign(&identity(1)).unwrap();
+        storage.take(made);
+        assert_eq!(storage.open(&[5]).1, [0, 3]);
+        assert_eq!(storage.open(&[5]).2, [3]);
+
+        // The last one is kept, and brings the root of one that is not.
+        let last = storage.made[2];
+        storage.files.push(FileRef {
+            hash: [9; 32],
+            signer: identity(5).id(),
+            root: last,
+        });
+        assert!(!storage.view().is_kept(&hidden));
+        assert_eq!(storage.open(&[5]).1, [0, 1, 2, 3]);
+    }
+
+    /// The change that a root is named by has to be there to compare it with.
+    #[test]
+    fn root_of_a_change_that_is_not_here_is_not_used() {
+        let mut storage = Storage::new();
+        let older = storage.made.clone();
+        let missing = storage.add(2, &[], &older, &ALL);
+        let (all, bytes) = (storage.made.clone(), storage.bytes[&missing].clone());
+        storage.add(3, &[], &all, &ALL);
+        let change = storage.changes.remove(&missing).unwrap();
+        let (roots, open, read) = storage.open(&[5]);
+        assert_eq!((open, read), (vec![0, 2], vec![2]));
+        assert!(roots.locked().is_empty());
+        // Nor is one that somebody has signed who is no Admin.
+        let by_an_editor = storage
+            .new_root(&all[..1], &[], &ALL)
+            .sign(&identity(5))
+            .unwrap();
+        let stranger = storage.take(by_an_editor);
+        storage.add(2, &[], &[all[0], stranger], &ALL);
+        assert!(!storage.open(&[5]).0.is_open(&stranger));
+
+        storage.changes.insert(missing, change);
+        storage.bytes.insert(missing, bytes);
+        assert_eq!(storage.open(&[5]).1, [0, 1, 2, 4]);
+    }
+
+    #[test]
+    fn all_identities_of_a_person_are_tried() {
+        let mut storage = Storage::new();
+        let first = storage.made[0];
+        storage.add(2, &[first], &[], &[1, 2]);
+        storage.add(2, &[first], &[], &[2]);
+        storage.add(3, &[first], &[], &[1, 3]);
+        assert_eq!(storage.open(&[1]).1, [0, 1, 3]);
+        assert_eq!(storage.open(&[2]).1, [0, 1, 2]);
+        assert_eq!(storage.open(&[2, 1]).1, [0, 1, 2, 3]);
+        assert!(storage.open(&[]).1.is_empty());
+
+        // If the wrapping for one is wrong, that for the other still opens.
+        storage.add(3, &[first], &[], &[1, 2]);
+        let wrong = seal_root(&identity(1).kem.public_key(), &Secret::random());
+        let change = storage.spoil(3, [(identity(1).id(), wrong)].into(), true);
+        let (roots, open, _) = storage.open(&[1, 2]);
+        assert_eq!(open, [0, 1, 2, 3, 4]);
+        let (by, to) = (identity(3).id(), identity(1).id());
+        let what = Lock::Wrapping { to };
+        assert_eq!(roots.locked(), [Locked { change, by, what }]);
+    }
+
+    #[test]
+    fn file_that_cannot_be_read_is_no_fault_of_its_maker() {
+        let mut storage = Storage::new();
+        let first = storage.made[0];
+        let newest = storage.add(3, &[first], &[], &ALL);
+        let whole = storage.bytes[&newest].clone();
+        let mut damaged = whole.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        let another = storage.bytes[&first].clone();
+        for given in [
+            None,
+            Some(damaged),
+            Some(another),
+            Some(whole[1..].to_vec()),
+            Some(vec![]),
+        ] {
+            let me = identity(5);
+            let roots = open_roots(&storage.view(), &storage.changes, &[&me], |change| {
+                if *change == newest {
+                    given.clone()
+                } else {
+                    Some(storage.bytes[change].clone())
+                }
+            });
+            assert_eq!(roots.unread(), [newest]);
+            assert!(roots.locked().is_empty());
+            assert!(roots.changes().eq([&first]));
+        }
+        // A change that the caller did not hand in is none of another either.
+        let mut changes = storage.changes.clone();
+        changes.remove(&newest);
+        let roots = open_roots(&storage.view(), &changes, &[&identity(5)], |change| {
+            Some(storage.bytes[change].clone())
+        });
+        assert_eq!(roots.unread(), [newest]);
+        assert!(roots.changes().eq([&first]));
+    }
+}

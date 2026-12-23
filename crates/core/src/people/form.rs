@@ -8,6 +8,8 @@ use zeroize::Zeroizing;
 use super::{
     HashList, Id, KeyRing, PublicKeys, Role, is_owner, read_hashes, read_in_order, sign_array,
 };
+#[cfg(test)]
+use crate::identity::SealedRoot;
 use crate::{
     aead::{open, seal, sealed_len},
     cbor::{Reader, Writer},
@@ -600,6 +602,21 @@ impl NewChange<'_> {
     /// - `NotAMember`: it knows no change, and `by` is not the Owner.
     /// - `TooLarge`: over [`MAX_CHANGE_LEN`].
     pub fn sign(mut self, by: &Identity) -> Result<(ChangeFile, Change, Secret<32>), FormatError> {
+        let (body, root) = self.body();
+        let storage_id = &self.storage_id;
+        let buffer = sign_array(
+            by,
+            LABEL_SIGN_CONFIG,
+            labelled(by, storage_id, VERSION, &body),
+        );
+        let hash = Sha256::digest(&buffer[ChangeFile::ROOM_IN_FRONT..]).into();
+        let mut file = ChangeFile::read(buffer, &hash, storage_id)?;
+        let change = file.check_known_version(&KeyRing::of([by]))?;
+        Ok((file, change, root))
+    }
+
+    /// The body, and the new root in it.
+    fn body(&mut self) -> (Vec<u8>, Secret<32>) {
         self.people.sort_by_key(|entry| *entry.keys.id());
         self.to.sort_by_key(|keys| *keys.id());
         let storage_id = &self.storage_id;
@@ -631,19 +648,19 @@ impl NewChange<'_> {
                 .collect(),
             padding: self.padding,
         };
-        let buffer = Writer::after(LABEL_SIGN_CONFIG)
-            .array(4)
-            .uint(VERSION)
-            .bytes(storage_id)
-            .bytes(&by.id())
-            .bytes(&body.write())
-            .finish();
-        let buffer = sign_array(by, LABEL_SIGN_CONFIG, buffer);
-        let hash = Sha256::digest(&buffer[ChangeFile::ROOM_IN_FRONT..]).into();
-        let mut file = ChangeFile::read(buffer, &hash, storage_id)?;
-        let change = file.check_known_version(&KeyRing::of([by]))?;
-        Ok((file, change, root))
+        (body.write(), root)
     }
+}
+
+/// What is signed: the label and all fields but the signature.
+fn labelled(by: &Identity, storage_id: &[u8; 16], version: u16, body: &[u8]) -> Vec<u8> {
+    Writer::after(LABEL_SIGN_CONFIG)
+        .array(4)
+        .uint(version)
+        .bytes(storage_id)
+        .bytes(&by.id())
+        .bytes(body)
+        .finish()
 }
 
 impl NewEntry {
@@ -655,6 +672,55 @@ impl NewEntry {
             role: self.role,
             files: self.files.as_deref(),
             mark: self.mark,
+        }
+    }
+}
+
+/// To sign takes much longer than everything else, and whoever only opens roots
+/// does not look at it. These files are read with
+/// [`ChangeFile::trust_own_copy`].
+#[cfg(test)]
+mod unsigned {
+    use super::*;
+
+    fn file(by: &Identity, storage_id: &[u8; 16], body: &[u8]) -> ChangeFile {
+        let mut buffer = labelled(by, storage_id, VERSION, body);
+        buffer[ChangeFile::ROOM_IN_FRONT] += 1;
+        buffer.extend(Writer::default().bytes(&[0; SIGNATURE_LEN]).finish());
+        let hash = Sha256::digest(&buffer[ChangeFile::ROOM_IN_FRONT..]).into();
+        ChangeFile::read(buffer, &hash, storage_id).unwrap()
+    }
+
+    impl NewChange<'_> {
+        /// As [`NewChange::sign`].
+        pub fn leave_unsigned(mut self, by: &Identity) -> (ChangeFile, Secret<32>) {
+            let (body, root) = self.body();
+            (file(by, &self.storage_id, &body), root)
+        }
+    }
+
+    impl ChangeFile {
+        /// With other wrappings, or with older roots that do not open. Only
+        /// those who open it can see that.
+        pub fn with_faults(
+            &self,
+            by: &Identity,
+            wraps: &BTreeMap<Id, SealedRoot>,
+            older_roots_open: bool,
+        ) -> ChangeFile {
+            let mut body = self.read_body().unwrap();
+            for wrap in &mut body.wraps {
+                if let Some(other) = wraps.get(wrap.id) {
+                    wrap.kem_ct = &other.kem_ct;
+                    wrap.wrapped_root = &other.wrapped;
+                }
+            }
+            let mut sealed = body.sealed.map(<[u8]>::to_vec);
+            if let Some(last) = sealed.as_mut().and_then(|sealed| sealed.last_mut()) {
+                *last ^= u8::from(!older_roots_open);
+            }
+            body.sealed = sealed.as_deref();
+            file(by, &self.start.storage_id, &body.write())
         }
     }
 }
@@ -683,13 +749,7 @@ mod tests {
 
     /// A file with this body, signed by `by`, whatever the body is.
     fn with_body(by: &Identity, storage_id: &[u8; 16], version: u16, body: &[u8]) -> ChangeFile {
-        let buffer = Writer::after(LABEL_SIGN_CONFIG)
-            .array(4)
-            .uint(version)
-            .bytes(storage_id)
-            .bytes(&by.id())
-            .bytes(body)
-            .finish();
+        let buffer = labelled(by, storage_id, version, body);
         let buffer = sign_array(by, LABEL_SIGN_CONFIG, buffer);
         read(&buffer[ChangeFile::ROOM_IN_FRONT..], storage_id).unwrap()
     }

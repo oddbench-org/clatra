@@ -23,7 +23,7 @@ use clatra_core::{
     open,
     people::{
         self, About, Change, ChangeFile, Checked, Facts, FileRef, HashList, Id, KeyRing, OlderRoot,
-        PublicKeys, Role, View, WayKey, WayKind, WaysFile, ways_in_use,
+        PublicKeys, Role, View, WayKey, WayKind, WaysFile, open_roots, ways_in_use,
     },
     request::{Request, open_request},
     slots::{
@@ -957,7 +957,7 @@ fn sets() {
 
 /// The changes that are here after the files have arrived in this order, with
 /// the keys that they bring.
-fn read_in(files: &[&Value], storage_id: &Value) -> (KeyRing, BTreeMap<Id, (ChangeFile, Change)>) {
+fn read_in(files: &[&Value], storage_id: &Value) -> (KeyRing, BTreeMap<Id, Change>) {
     let mut ring = KeyRing::default();
     let mut here = BTreeMap::new();
     let mut waiting = files.to_vec();
@@ -967,8 +967,8 @@ fn read_in(files: &[&Value], storage_id: &Value) -> (KeyRing, BTreeMap<Id, (Chan
         waiting.retain(|v| {
             let read = read_change(&hex(&v["change"]), &v["file_name"], storage_id, &ring);
             match read {
-                Ok((file, change)) if ring.add(&change) => {
-                    here.insert(change.hash, (file, change));
+                Ok((_, change)) if ring.add(&change) => {
+                    here.insert(change.hash, change);
                     false
                 }
                 Ok(_) | Err(FormatError::UnknownSigner) => true,
@@ -1007,7 +1007,7 @@ fn signed_sets() {
                 }
             });
             let files: Vec<FileRef> = files.collect();
-            let facts = here.values().map(|(_, change)| Facts::from(change));
+            let facts = here.values().map(Facts::from);
             let view = View::new(&storage_id, facts, &files).unwrap();
             (view, here, files)
         };
@@ -1019,6 +1019,13 @@ fn signed_sets() {
         assert_eq!(view, other, "{name}");
 
         let identities: Vec<Identity> = list(&i["identities"]).iter().map(identity).collect();
+        let bytes: BTreeMap<Id, Vec<u8>> = (arrived.iter())
+            .map(|v| {
+                let hash = hash_in_name(&v["file_name"], ".clc").unwrap();
+                let file = [&[0xaa; ChangeFile::ROOM_IN_FRONT], &hex(&v["change"])[..]].concat();
+                (hash, file)
+            })
+            .collect();
         // What really opens, and to the right root.
         let opens = |view: &View, me: &Id| {
             let Some(me) = identities.iter().find(|one| one.id() == *me) else {
@@ -1026,30 +1033,16 @@ fn signed_sets() {
                 assert!(me[..16] == storage_id && view.role(me) == Role::Nobody);
                 return BTreeSet::new();
             };
-            let mut open: BTreeMap<Id, Secret<32>> = BTreeMap::new();
-            for change in view.kept() {
-                let (file, change) = &here[change];
-                if let Some(root) = change.open_root(file, me).unwrap() {
-                    open.insert(change.hash, root);
-                }
-                let Some(root) = open.get(&change.hash) else {
-                    continue;
-                };
-                let check = |id: &Id| here.get(id).map(|(_, change)| change.check);
-                for (id, root) in change.open_older_roots(file, root, check).unwrap() {
-                    if let OlderRoot::Right(root) = root {
-                        open.insert(id, root);
-                    }
-                }
-            }
-            for (change, root) in &open {
+            let read = |change: &Id| Some(bytes[change].clone());
+            let open = open_roots(view, &here, &[me], read);
+            for change in open.changes() {
+                let root = open.root(change).unwrap();
                 assert_eq!(root.expose(), &array(&roots[change]), "{name}");
             }
-            open.into_keys().collect()
+            assert!(open.locked().is_empty() && open.unread().is_empty());
+            open.changes().copied().collect()
         };
-        let facts: Vec<Facts> = (here.values())
-            .map(|(_, change)| Facts::from(change))
-            .collect();
+        let facts: Vec<Facts> = here.values().map(Facts::from).collect();
         let hex = |id: &Id| Value::from(HEXLOWER.encode(id));
         let mut said = said_by(Some(&view), &facts, &files, opens, hex, hex);
         // What an identifier without keys can open cannot be tried.

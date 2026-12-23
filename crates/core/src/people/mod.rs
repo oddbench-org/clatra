@@ -24,9 +24,12 @@ use crate::{
     types::FormatError,
 };
 
+#[cfg(test)]
+mod as_files;
 mod form;
 mod request;
 mod ring;
+mod roots;
 mod rules;
 mod sets;
 pub(crate) mod ways;
@@ -37,6 +40,7 @@ pub use form::{
 };
 pub use request::{MAX_REQUEST_LEN, MAX_REQUEST_NAME_LEN, Request};
 pub use ring::KeyRing;
+pub use roots::{Lock, Locked, Roots, open_roots};
 pub use rules::{Facts, FileRef, Knowledge, Unheard, View};
 pub use ways::{
     MAX_WAYS, MAX_WAYS_LEN, MIN_KEY_FILE_LEN, NewFile, NewWay, WayKey, WayKind, WayOf, WaysFile,
@@ -265,6 +269,11 @@ mod testing {
 
     pub(super) fn identity(n: u8) -> Identity {
         Identity::from_seed(&Secret::from_bytes([n; 96]))
+    }
+
+    /// As a caller reads it.
+    pub(super) fn with_room(file: &ChangeFile) -> Vec<u8> {
+        [&[0; ChangeFile::ROOM_IN_FRONT], file.bytes()].concat()
     }
 
     pub(super) fn keys(identity: &Identity) -> Arc<PublicKeys> {
