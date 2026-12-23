@@ -97,8 +97,8 @@ struct Person {
     stay: Option<HashList>,
 }
 
-/// Something that an Admin has said and that has no effect, because the
-/// change that ended their office does not know it.
+/// Something that an Admin has said and that has no effect, because a change
+/// that ended their office does not know it. They can be an Admin again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unheard {
     /// Who has said it.
@@ -109,10 +109,12 @@ pub struct Unheard {
     /// away, otherwise they had given it.
     pub wanted: Role,
     pub now: Role,
-    /// The changes with their last word about this person.
+    /// The changes with their last word about this person: more than one if none
+    /// of them knows the others. Then `wanted` is the lowest role in them.
     pub changes: Vec<Id>,
-    /// The files of this person that were to stay valid, if `wanted` is less
-    /// than an Editor.
+    /// If they had taken something away: the files of this person that all of
+    /// these changes let stay, without those that do not count now. The headers
+    /// need not be here.
     pub files: Option<HashList>,
 }
 
@@ -172,10 +174,10 @@ impl View {
                 has_mark: offices.marked.contains(who),
                 stay: files_in_all_lists(&in_force),
             };
-            people.insert(*who, person);
             if role < Role::Admin {
-                unheard.extend(links.unheard(&here, counts, *who, role, said));
+                unheard.extend(links.unheard(&here, counts, *who, &person, said));
             }
+            people.insert(*who, person);
         }
         unheard.sort_by_key(|unheard| (unheard.admin, unheard.who));
 
@@ -473,17 +475,17 @@ fn lowest_role(said: &[Said]) -> Role {
 
 fn files_in_all_lists(said: &[Said]) -> Option<HashList> {
     let below = said.iter().filter(|said| said.about.role < Role::Editor);
-    let mut lists: Vec<HashList> = below
-        .map(|said| said.about.files.clone().unwrap_or_default())
-        .collect();
-    lists.sort_by_key(|list| list.len());
-    lists.into_iter().reduce(|common, list| {
-        let places = places(&common, &list);
-        if places.len() == common.len() {
-            return common;
-        }
-        places.iter().map(|at| common[*at as usize]).collect()
-    })
+    let lists = below.map(|said| said.about.files.clone().unwrap_or_default());
+    lists.reduce(|some, others| in_both(&some, &others))
+}
+
+fn in_both(some: &HashList, others: &HashList) -> HashList {
+    let places = places(some, others);
+    // Mostly so, and a new list for each of many takes long.
+    if places.len() == some.len() {
+        return some.clone();
+    }
+    places.iter().map(|at| some[*at as usize]).collect()
 }
 
 /// Those that are here in the sense of the format, in ascending order of their
@@ -676,13 +678,13 @@ impl Links {
     }
 
     /// What changes that do not count say about `who`, for each Admin who made
-    /// them: if theirs counted, the role would not be `now`.
+    /// them, if the role would be another one if theirs counted.
     fn unheard(
         &self,
         here: &[Facts],
         counts: &[bool],
         who: Id,
-        now: Role,
+        person: &Person,
         said: &[Said],
     ) -> Vec<Unheard> {
         let (counting, others): (Vec<Said>, Vec<Said>) =
@@ -692,21 +694,34 @@ impl Links {
             let admin = here[said.change].signer;
             by_admin.entry(admin).or_default().push(said);
         }
+        let now = person.role;
         let mut unheard = Vec::new();
         for (admin, others) in by_admin {
-            // Somebody else can have known it and decided otherwise.
             let mut last = self.in_force([&counting[..], &others].concat());
             if lowest_role(&last) == now {
                 continue;
             }
             last.retain(|said| !counts[said.change]);
+            let wanted = lowest_role(&last);
+            // Somebody who knew all of it has decided since, or the Owner has
+            // decided about this Admin.
+            if last.is_empty() || admin == who && wanted > now {
+                continue;
+            }
+            // A file that does not count now must not come back by an answer.
+            // Of an Editor all count, and there is no list in force.
+            let files = files_in_all_lists(&last).filter(|_| wanted < now);
+            let files = files.map(|files| match &person.stay {
+                Some(stay) => in_both(&files, stay),
+                None => files,
+            });
             unheard.push(Unheard {
                 admin,
                 who,
-                wanted: lowest_role(&last),
+                wanted,
                 now,
                 changes: last.iter().map(|said| here[said.change].hash).collect(),
-                files: files_in_all_lists(&last),
+                files,
             });
         }
         unheard

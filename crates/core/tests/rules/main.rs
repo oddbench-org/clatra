@@ -507,6 +507,72 @@ fn list_for_somebody_removed_has_what_all_lists_have() {
     assert_eq!(stay(&set, &[file_of_somebody_else]), [1, 4]);
 }
 
+/// The example shows why: B's word was answered by a change that counts, but
+/// that does not know what B had answered. So W is a Viewer, and would be an
+/// Editor if B's word counted, though B has taken nothing from them.
+#[test]
+fn word_that_a_change_that_counts_has_answered_is_not_unheard() {
+    let mut set = Made::storage();
+    set.add(C, &[(W, Viewer)], &[0]);
+    set.add(B, &[(W, Editor)], &[0, 1]);
+    set.add(DAILY, &[(W, Editor)], &[0, 2]);
+    set.add(OWNER, &[(B, Editor)], &[0, 1]);
+    assert_eq!(set.view().role(&person(W)), Viewer);
+    assert_eq!(set.unheard(), []);
+}
+
+/// Who says yes to a removal takes over this list.
+#[test]
+fn unheard_list_has_only_files_that_count_now() {
+    let mut set = Made::storage();
+    set.add(C, &[(W, Viewer)], &[0]);
+    set.files(&[1, 2]);
+    set.add(B, &[(W, Nobody), (X, Viewer)], &[0, 1]);
+    set.files(&[1, 9]);
+    set.add(OWNER, &[(B, Nobody)], &[0, 1]);
+    let view = set.view();
+    assert!(!view.accepts(&person(W), &header(9)));
+    let files = view.unheard().iter().map(|one| one.files.as_deref());
+    // X was nobody, so that is an addition.
+    assert_eq!(files.collect::<Vec<_>>(), [Some(&[header(1)][..]), None]);
+}
+
+/// Two devices of B, neither of which knows what the other one has said.
+#[test]
+fn unheard_list_has_only_files_that_all_last_words_have() {
+    let unheard = |said: [(Role, Option<&[u8]>); 2]| {
+        let mut set = Made::storage();
+        for (role, files) in said {
+            set.add(B, &[(W, role)], &[0]);
+            if let Some(files) = files {
+                set.files(files);
+            }
+        }
+        set.add(OWNER, &[(B, Nobody)], &[0]);
+        let view = set.view();
+        let [one] = view.unheard() else { panic!() };
+        assert_eq!((one.wanted, one.now), (said[0].0, Editor));
+        assert_eq!(one.changes, [hash(2), hash(1)]);
+        let files = one.files.as_ref().unwrap();
+        files.iter().map(|file| file[0]).collect::<Vec<_>>()
+    };
+    let removed = (Nobody, Some(&[1, 2][..]));
+    assert_eq!(unheard([removed, (Viewer, Some(&[2, 3]))]), [2]);
+    // An Editor needs no list, so it takes nothing from the other one.
+    assert_eq!(unheard([removed, (Editor, None)]), [1, 2]);
+}
+
+/// The Owner has decided about B. That B wanted less is worth a question.
+#[test]
+fn what_somebody_gave_to_themselves_is_not_unheard() {
+    let mut set = Made::storage();
+    set.add(OWNER, &[(B, Viewer)], &[0]);
+    set.add(B, &[(B, Editor)], &[0, 1]);
+    assert_eq!(set.unheard(), []);
+    set.add(B, &[(B, Nobody)], &[0, 1, 2]);
+    assert_eq!(set.unheard(), [(B, B, Nobody, Viewer)]);
+}
+
 /// None of this can come out of a real hash.
 #[test]
 fn changes_that_name_themselves_or_each_other_end() {

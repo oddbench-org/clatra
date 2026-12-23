@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use clatra_core::people::{FileRef, Id, Knowledge, Role, Unheard, View};
+use clatra_core::people::{FileRef, HashList, Id, Knowledge, Role, Unheard, View};
 
 use super::{Given, PHANTOM, STORAGE, person, view};
 use Role::{Admin, Editor, Nobody, Owner};
@@ -260,36 +260,62 @@ impl<'a> Plain<'a> {
             })
     }
 
+    /// "What the lowering did not know."
     fn unheard(&self) -> Vec<Unheard> {
         let is_counting = |one: &Given| self.counting.iter().any(|other| other.hash == one.hash);
         let signers: BTreeSet<Id> = self.here.iter().map(|one| one.signer).collect();
         let mut unheard = Vec::new();
         for admin in signers {
-            for who in self.everybody.iter().filter(|who| self.role(who) < Admin) {
-                let now = self.role(who);
-                // As if everything by this one Admin counted.
+            for who in &self.everybody {
+                // "Of B's changes about them that do not count, and that
+                // neither another one by B nor one that counts answers, the
+                // lowest role."
+                let is_answered = |one: &Given| {
+                    self.here.iter().any(|other| {
+                        other.hash != one.hash
+                            && other.about(who).is_some()
+                            && (other.signer == admin || is_counting(other))
+                            && other.knows(one)
+                    })
+                };
+                let last = self.here.iter().copied().filter(|one| {
+                    let is_about_them = one.signer == admin && one.about(who).is_some();
+                    is_about_them && !is_counting(one) && !is_answered(one)
+                });
+                let last: Vec<&Given> = last.collect();
+                let (wanted, now) = (lowest(&last, who), self.role(who));
+                // "If they would have the same role if everything by B
+                // counted."
                 let heard = self.here.iter().copied();
                 let heard = heard.filter(|one| is_counting(one) || one.signer == admin);
                 let in_force = in_force(&heard.collect::<Vec<_>>(), who);
-                if lowest(&in_force, who) == now {
+                if last.is_empty()
+                    || now >= Admin
+                    || lowest(&in_force, who) == now
+                    || admin == *who && wanted > now
+                {
                     continue;
                 }
-                let last: Vec<&Given> = (in_force.into_iter())
-                    .filter(|one| !is_counting(one))
-                    .collect();
-                let files = last.iter().filter_map(|one| one.about(who)?.files.as_ref());
-                let files = files.map(|files| files.iter().copied().collect::<BTreeSet<Id>>());
+                let lists = last.iter().filter_map(|one| one.about(who)?.files.as_ref());
+                let lists: Vec<&HashList> = lists.collect();
+                // "For a removal the hashes that the lists in B's last words
+                // have in common and, if W is below Editor now, that all lists
+                // in force hold too, whether the header is here or not."
+                let files = (wanted < now).then(|| {
+                    let files = lists[0].iter().filter(|file| {
+                        lists.iter().all(|list| list.contains(file)) && self.accepts(who, file)
+                    });
+                    files.copied().collect()
+                });
                 let mut changes: Vec<Id> = last.iter().map(|one| one.hash).collect();
                 changes.sort();
                 unheard.push(Unheard {
                     admin,
                     who: *who,
-                    wanted: lowest(&last, who),
+                    wanted,
                     now,
                     changes,
-                    files: files
-                        .reduce(|a, b| &a & &b)
-                        .map(|files| files.into_iter().collect()),
+                    files,
                 });
             }
         }
