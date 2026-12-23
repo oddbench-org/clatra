@@ -405,18 +405,14 @@ fn extra() -> Vec<(String, Tale)> {
 /// with the membership.
 fn what_only_seems_known() -> [(&'static str, Tale); 4] {
     // `older` is all that a change knows, `to` who gets a wrapping.
-    let change = |signer: u64, people: &[(u64, u8)], older: &[u64], to: &[u64]| {
-        (signer, people.to_vec(), older.to_vec(), to.to_vec())
+    let change = |signer: u64, people: &[(u64, u8)], older: &[u64], to: &[u64]| Said {
+        older: ids(older.iter().copied()),
+        to: ids(to.iter().copied()),
+        ..by_hand(0, signer, people.iter().copied(), [])
     };
-    let tale = |others: &[(u64, u8)], changes: &[(u64, Vec<(u64, u8)>, Vec<u64>, Vec<u64>)]| {
-        let later = (2..)
-            .zip(changes)
-            .map(|(hash, (signer, people, older, to))| Said {
-                older: ids(older.iter().copied()),
-                to: ids(to.iter().copied()),
-                ..by_hand(hash, *signer, people.iter().copied(), [])
-            });
-        Tale::begin(others).with(later)
+    let tale = |others: &[(u64, u8)], changes: &[Said]| {
+        let later = changes.iter().cloned().zip(2..);
+        Tale::begin(others).with(later.map(|(change, hash)| numbered(change, hash)))
     };
     let (one_admin, two_admins) = (
         [(D, EDITOR), (B, ADMIN)],
