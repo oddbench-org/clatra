@@ -18,7 +18,7 @@ use crate::{
 };
 
 const LABEL_SIGN_CONFIG: &str = "clatra/v1/sign-config";
-const VERSION: u16 = 1;
+pub(super) const VERSION: u16 = 1;
 
 pub const MAX_CHANGE_LEN: usize = 64 << 20;
 

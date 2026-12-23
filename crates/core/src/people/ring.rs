@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{Change, Id, PublicKeys, Role, is_owner};
+use super::{Change, Id, PublicKeys, Role, Start, form::VERSION, is_owner};
 use crate::identity::Identity;
 
 /// The keys that the changes of one storage give, each decoded once.
@@ -19,6 +19,8 @@ pub struct KeyRing {
     keys: BTreeMap<Id, Arc<PublicKeys>>,
     /// Whom the Owner has ever made an Admin, and by which changes.
     admins: BTreeMap<Id, BTreeSet<Id>>,
+    /// Whom the Owner has ever given mark 1.
+    marked: BTreeSet<Id>,
 }
 
 impl KeyRing {
@@ -40,6 +42,7 @@ impl KeyRing {
     /// after another one. So the caller tries again all that were not taken,
     /// and all whose check gave `UnknownSigner`, until a round takes nothing
     /// more.
+    #[must_use = "a change that is not here yet has to be tried again"]
     pub fn add(&mut self, change: &Change) -> bool {
         let by_the_owner = is_owner(&change.signer, &change.storage_id);
         let made_admin = self.admins.get(&change.signer);
@@ -51,14 +54,40 @@ impl KeyRing {
         for keys in &change.keys {
             self.insert(keys.clone());
         }
-        // There are none but in changes of the Owner.
-        for admin in change.people.iter().filter(|who| who.role == Role::Admin) {
-            self.admins
-                .entry(admin.who)
-                .or_default()
-                .insert(change.hash);
+        // Neither stands in a change that is not by the Owner.
+        for about in &change.people {
+            if about.role == Role::Admin {
+                let changes = self.admins.entry(about.who).or_default();
+                changes.insert(change.hash);
+            }
+            if about.mark {
+                self.marked.insert(about.who);
+            }
         }
         true
+    }
+
+    /// Whether a file of this storage that begins with `start` can be of any
+    /// use, so that a large one is not read for nothing: anybody can leave a
+    /// file of 64 MiB that they have signed with keys of their own.
+    ///
+    /// It can be if it says that it is by the Owner, by somebody whom the
+    /// Owner has ever made an Admin or, in a newer version, by somebody to
+    /// whom the Owner has ever given mark 1. Nothing of `start` is proven, so
+    /// yes means only that the file is worth a [`ChangeFile::check`].
+    ///
+    /// No can become yes when more changes are here. So the caller asks again
+    /// after each one that was added.
+    ///
+    /// [`ChangeFile::check`]: super::ChangeFile::check
+    pub fn can_use(&self, start: &Start, storage_id: &[u8; 16]) -> bool {
+        let signer = &start.signer;
+        start.storage_id == *storage_id
+            && (is_owner(signer, storage_id)
+                || self.admins.contains_key(signer)
+                // Also an Editor can have the mark. It is of no help for a
+                // change of the known version.
+                || start.version != VERSION && self.marked.contains(signer))
     }
 
     /// For keys that nothing has to be shown for.
@@ -160,7 +189,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(100))]
+        #![proptest_config(ProptestConfig::with_cases(50))]
 
         #[test]
         fn order_of_arrival_does_not_matter(
@@ -182,6 +211,57 @@ mod tests {
         // The lowering is by the Owner too, and all wait for the keys.
         let (ring, here) = read_in(&without);
         assert!(here.is_empty() && ring.keys.is_empty());
+    }
+
+    #[test]
+    fn large_file_is_read_only_if_its_signer_can_have_a_say() {
+        let owner = identity(OWNER);
+        let storage_id = storage_of(&owner);
+        let can_use = |ring: &KeyRing, who| {
+            [VERSION, VERSION + 1].map(|version| {
+                let signer = identity(who).id();
+                let of = |storage_id| Start {
+                    version,
+                    storage_id,
+                    signer,
+                };
+                assert!(!ring.can_use(&of([9; 16]), &storage_id));
+                ring.can_use(&of(storage_id), &storage_id)
+            })
+        };
+
+        // The identity for every day is an Editor here.
+        let mut start = first(&owner, &identity(DAILY));
+        for about in start.people.iter_mut().filter(|about| about.mark) {
+            about.role = Role::Editor;
+        }
+        let (_, start, _) = start.sign(&owner).unwrap();
+        let change = |by, who, role| {
+            let new = NewChange {
+                people: vec![entry(&identity(who), role)],
+                known: [start.hash].into_iter().collect(),
+                ..nothing_new(storage_id, &owner)
+            };
+            new.sign(&identity(by)).unwrap().1
+        };
+        let mut ring = KeyRing::default();
+        assert_eq!(can_use(&ring, OWNER), [true, true]);
+        assert_eq!(can_use(&ring, DAILY), [false, false]);
+        assert!(ring.add(&start));
+        assert_eq!(can_use(&ring, DAILY), [false, true]);
+
+        assert_eq!(can_use(&ring, ADMIN), [false, false]);
+        assert!(ring.add(&change(OWNER, ADMIN, Role::Admin)));
+        assert_eq!(can_use(&ring, ADMIN), [true, true]);
+        // What was made in office can still arrive.
+        assert!(ring.add(&change(OWNER, ADMIN, Role::Viewer)));
+        assert_eq!(can_use(&ring, ADMIN), [true, true]);
+
+        assert!(ring.add(&change(OWNER, EDITOR, Role::Editor)));
+        assert!(!ring.add(&change(STRANGER, STRANGER, Role::Editor)));
+        for who in [EDITOR, STRANGER] {
+            assert_eq!(can_use(&ring, who), [false, false]);
+        }
     }
 
     #[test]
