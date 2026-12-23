@@ -145,10 +145,21 @@ fn seal_identity(ikm: &[u8], label: &str, identity: &Identity, rng: Entropy<'_>)
     seal_with(&kek, label.as_bytes(), identity.seed().expose(), rng)
 }
 
-fn open_identity(ikm: &[u8], label: &str, wrapped: &[u8]) -> Result<Identity, FormatError> {
+/// The identity has to be that of `member`, whom the file names. If it is another
+/// one, the way counts as not opened.
+fn open_identity(
+    member: &[u8; 32],
+    ikm: &[u8],
+    label: &str,
+    wrapped: &[u8],
+) -> Result<Identity, FormatError> {
     let kek = hkdf_sha512(&[], ikm, label, &[]);
     let seed = unwrap_secret(&kek, label.as_bytes(), wrapped)?;
-    Ok(Identity::from_seed(&seed))
+    let identity = Identity::from_seed(&seed);
+    if &identity.id() != member {
+        return Err(FormatError::AuthFailed);
+    }
+    Ok(identity)
 }
 
 pub fn seal_password_way(
@@ -207,8 +218,10 @@ pub(crate) fn seal_key_file_way_with(
     }
 }
 
+/// `member` is the one whom the file around this way names.
 pub fn open_password_way(
     way: &Way,
+    member: &[u8; 32],
     password: &str,
     key_file: Option<&[u8]>,
 ) -> Result<Identity, FormatError> {
@@ -220,21 +233,32 @@ pub fn open_password_way(
         return Err(FormatError::Malformed);
     };
     let ikm = password_ikm(password, key_file, &params)?;
-    open_identity(&ikm, LABEL_PASSWORD, &wrapped_identity)
+    open_identity(member, &ikm, LABEL_PASSWORD, &wrapped_identity)
 }
 
-pub fn open_recovery_way(way: &Way, key: &Secret<32>) -> Result<Identity, FormatError> {
+/// `member` is the one whom the file around this way names.
+pub fn open_recovery_way(
+    way: &Way,
+    member: &[u8; 32],
+    key: &Secret<32>,
+) -> Result<Identity, FormatError> {
     let WayFields::RecoveryKey { wrapped_identity } = way.read_fields()? else {
         return Err(FormatError::Malformed);
     };
-    open_identity(key.expose(), LABEL_RECOVERY, &wrapped_identity)
+    open_identity(member, key.expose(), LABEL_RECOVERY, &wrapped_identity)
 }
 
-pub fn open_key_file_way(way: &Way, key_file: &[u8]) -> Result<Identity, FormatError> {
+/// `member` is the one whom the file around this way names.
+pub fn open_key_file_way(
+    way: &Way,
+    member: &[u8; 32],
+    key_file: &[u8],
+) -> Result<Identity, FormatError> {
     let WayFields::KeyFile { wrapped_identity } = way.read_fields()? else {
         return Err(FormatError::Malformed);
     };
     open_identity(
+        member,
         &key_file_hash(key_file)[..],
         LABEL_KEYFILE,
         &wrapped_identity,
@@ -468,25 +492,32 @@ mod tests {
         let same = |opened: Result<Identity, FormatError>| {
             assert_eq!(opened.unwrap().seed().expose(), identity.seed().expose());
         };
+        let member = identity.id();
         let wrong = Some(FormatError::AuthFailed);
 
         // The same password typed in composed and decomposed form.
         let way = seal_password_way(&identity, "caf\u{e9}", None, &params()).unwrap();
-        same(open_password_way(&way, "cafe\u{301}", None));
-        assert_eq!(open_password_way(&way, "cafe", None).err(), wrong);
+        same(open_password_way(&way, &member, "cafe\u{301}", None));
+        assert_eq!(open_password_way(&way, &member, "cafe", None).err(), wrong);
         let way = seal_password_way(&identity, "pw", Some(b"file"), &params()).unwrap();
-        same(open_password_way(&way, "pw", Some(b"file")));
-        assert_eq!(open_password_way(&way, "pw", None).err(), wrong);
+        same(open_password_way(&way, &member, "pw", Some(b"file")));
+        assert_eq!(open_password_way(&way, &member, "pw", None).err(), wrong);
 
         let key = Secret::random();
         let way = seal_recovery_way(&identity, &key);
-        same(open_recovery_way(&way, &key));
-        assert_eq!(open_recovery_way(&way, &Secret::random()).err(), wrong);
-        let way = seal_key_file_way(&identity, b"file");
-        same(open_key_file_way(&way, b"file"));
-        assert_eq!(open_key_file_way(&way, b"other").err(), wrong);
+        same(open_recovery_way(&way, &member, &key));
+        // The file names somebody else than the way holds.
+        let other = Identity::from_seed(&Secret::random()).id();
+        assert_eq!(open_recovery_way(&way, &other, &key).err(), wrong);
         assert_eq!(
-            open_recovery_way(&way, &key).err(),
+            open_recovery_way(&way, &member, &Secret::random()).err(),
+            wrong
+        );
+        let way = seal_key_file_way(&identity, b"file");
+        same(open_key_file_way(&way, &member, b"file"));
+        assert_eq!(open_key_file_way(&way, &member, b"other").err(), wrong);
+        assert_eq!(
+            open_recovery_way(&way, &member, &key).err(),
             Some(FormatError::Malformed)
         );
     }

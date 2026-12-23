@@ -932,6 +932,7 @@ pub(super) fn ways() -> Vec<Value> {
     let largest = ways_of_len(&p.viewer, &p.vault_id, MAX_WAYS_LEN);
     out.push(only_read(&p, "largest", &p.viewer, &largest));
     out.extend(refused::ways_not_tried(&p));
+    out.push(refused::way_of_another_identity(&p));
     out.extend(ways_in_use(&p, [&first.0, &third.0, &several.0, &last.0]));
     out
 }

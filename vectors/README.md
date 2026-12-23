@@ -17,7 +17,7 @@ Every file is a JSON array of cases `{name, inputs, expected}`.
 | `error` | Meaning |
 | --- | --- |
 | `TooLarge`, `Truncated`, `Malformed` | The length or the form is wrong |
-| `UnknownVersion(n)`, `UnknownSuite(n)` | A version or suite that this form does not have |
+| `UnknownVersion(n)`, `UnknownSuite(n)` | A version or suite that this form does not have. For a higher version of a `.clw` or `.clq` file the fields after the version do not matter |
 | `AuthFailed` | The name of the file or the storage is another one, or something does not decrypt |
 | `UnknownSigner` | Nothing here gives the public keys of the signer |
 | `BadSignature` | The signature is not right |
@@ -55,7 +55,7 @@ Every file is a JSON array of cases `{name, inputs, expected}`.
 
 - `randomness`: one nonce for each way of kind 1 to 3, in the order of `ways`. Ways of another kind are taken over as they are and **take no random bytes**.
 - `expected.ways` is in the order of the file. `tried` says whether a program tries this way. It is `false` for an unknown kind, for `fields` of the wrong form, for a cost outside the limits, and for a password or a key file of the Owner. The file is valid all the same.
-- With `only_read`, `expected.ways` has only `kind`, `fields` and `tried`, and `replaces_count` is the number of hashes in `replaces`. If there is a `recovery_key`, it opens the way that is tried. `highest-cost` is there to be read: running it takes 4 GiB of memory.
+- With `only_read`, `expected.ways` has only `kind`, `fields` and `tried`, and `replaces_count` is the number of hashes in `replaces`. If there is a `recovery_key`, every way also has `opens`: whether the key opens it. In `recovery-key-opens-another-identity` the key decrypts both ways, but the first one holds the identity of somebody else than `member_id`. Such a way counts as **not opened**: it has `tried: true` and `opens: false`, and the program goes on to the next one. `highest-cost` is there to be read: running it takes 4 GiB of memory.
 - The cases `in-use-…` have several files of one member. `in_use` are the hashes of those that no other valid one replaces, **sorted**, whatever the order of `files`. `identities` are the people whose keys are known.
 
 ### `request`: invitation requests (`.clq`)
@@ -64,7 +64,7 @@ Nothing in it is random. `name_utf8` and `ways_file` are `null` if the request h
 
 ### `invalid`: what must be refused
 
-- `operation` is `decode_change`, `decode_ways`, `decode_request` or `open_change`. Each file has one fault: where the fault is another one, the name fits the bytes and the signature is right for them.
+- `operation` is `decode_change`, `decode_ways`, `decode_request` or `open_change`. Each file has one fault: where the fault is another one, the name fits the bytes and the signature is right for them. Only `decode-change-owner-with-role-0-in-a-later-change` and `decode-change-owner-with-role-3-in-a-later-change` break the rule about the entry of the Owner in more than one way.
 - `signer_identity` stands for **keys known from another change**: whoever reads knows the public keys of this person. Without it nobody's keys are known, except those in the file itself.
 - `zeros: n` stands in place of `change` for a file of `n` zero bytes.
 - `open_change` has changes that are in order for everybody who only reads them; what is wrong shows only when `identity` opens them. `older[].check` is the `check` of that older change, or `null` if the change is not here. There is no `error`. `expected.root` is the root or `AuthFailed`. `expected.older` is `null` if the root did not open, otherwise it has one result for each older change: its root, `AuthFailed` if it does not open or does not fit `check`, or `unchecked` if there is no `check` to compare with. One that does not fit does not spoil the others.

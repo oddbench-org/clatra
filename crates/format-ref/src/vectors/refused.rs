@@ -21,7 +21,7 @@ use crate::{
     },
     types::FormatError,
     ways::{
-        LABEL_SIGN_WAYS, MAX_FIELDS_LEN, MAX_WAYS_LEN, Way, WaysFile, read_ways,
+        LABEL_SIGN_WAYS, MAX_FIELDS_LEN, MAX_WAYS_LEN, Way, WaysFile, open_recovery_way, read_ways,
         seal_key_file_way_with, seal_password_way_with, seal_recovery_way_with,
     },
 };
@@ -1116,9 +1116,42 @@ pub(super) fn ways_not_tried(p: &People) -> Vec<Value> {
         );
         let mut vector = only_read(p, &format!("not-tried-{name}"), person, &file.encode());
         vector["inputs"]["recovery_key"] = hex(&secret).into();
+        vector["expected"]["ways"][0]["opens"] = false.into();
+        vector["expected"]["ways"][1]["opens"] = true.into();
         out.push(vector);
     }
     out
+}
+
+/// The recovery key decrypts both ways of the file, but the first one holds the
+/// identity of somebody else, so it counts as not opened.
+pub(super) fn way_of_another_identity(p: &People) -> Value {
+    let (person, other) = (&p.editor, &p.viewer);
+    let secret: [u8; 32] = fixed("recovery key");
+    let key = Secret::from_bytes(secret);
+    let way = |identity, purpose| {
+        let nonce = &mut |b: &mut [u8]| b.copy_from_slice(&fixed::<24>(purpose));
+        seal_recovery_way_with(identity, &key, nonce)
+    };
+    let ways = vec![
+        way(&other.identity, "nonce of a way to another identity"),
+        way(&person.identity, "nonce of a way"),
+    ];
+    let file = WaysFile::new(&person.identity, &p.vault_id, vec![], ways).expect("two ways");
+    let [first, second] = &file.ways[..] else {
+        unreachable!()
+    };
+    // Nothing but the identity is wrong with the first one.
+    assert!(open_recovery_way(first, &other.id, &key).is_ok());
+    let opens = [first, second].map(|way| open_recovery_way(way, &file.member, &key).is_ok());
+    assert_eq!(opens, [false, true]);
+    let name = "recovery-key-opens-another-identity";
+    let mut vector = only_read(p, name, person, &file.encode());
+    vector["inputs"]["recovery_key"] = hex(&secret).into();
+    for (at, opens) in opens.into_iter().enumerate() {
+        vector["expected"]["ways"][at]["opens"] = opens.into();
+    }
+    vector
 }
 
 fn all_ways(p: &People) -> Vec<Value> {
@@ -1176,11 +1209,17 @@ fn all_ways(p: &People) -> Vec<Value> {
     };
     let hashes = some_hashes(2);
     let [a, b] = [hashes[0], hashes[1]];
+    // Whatever comes after the version, a higher one is of a newer program.
+    let newer_with_one_more = [changed(0, 2.into()), vec![Cbor::Null]].concat();
+    let mut newer_with_text = changed(0, 2.into());
+    newer_with_text[1] = Cbor::Text("new".into());
     let of_kind =
         |kind: Cbor, fields: &[u8]| with_way(Cbor::Array(vec![kind, cbor::bytes(fields)]));
     let cases = [
         ("version-0", changed(0, 0.into())),
         ("version-2", changed(0, 2.into())),
+        ("version-2-with-one-field-more", newer_with_one_more),
+        ("version-2-with-a-field-of-another-type", newer_with_text),
         ("version-65536", changed(0, 65_536.into())),
         ("vault-id-of-15-bytes", resized(1, -1)),
         ("vault-id-of-17-bytes", resized(1, 1)),
@@ -1376,11 +1415,17 @@ fn all_requests(p: &People) -> Vec<Value> {
     newer[0] = 2.into();
     let mut names_another = ways_fields.clone();
     names_another[2] = cbor::bytes(&p.editor.id);
+    // Whatever comes after the version, a higher one is of a newer program.
+    let newer_with_one_more = [changed(0, 2.into()), vec![Cbor::Null]].concat();
+    let mut newer_with_text = changed(0, 2.into());
+    newer_with_text[1] = Cbor::Text("new".into());
     let mut none = ways_fields;
     none[4] = Cbor::Array(vec![]);
     let cases = [
         ("version-0", changed(0, 0.into())),
         ("version-2", changed(0, 2.into())),
+        ("version-2-with-one-field-more", newer_with_one_more),
+        ("version-2-with-a-field-of-another-type", newer_with_text),
         ("version-65536", changed(0, 65_536.into())),
         ("vault-id-of-15-bytes", resized(1, -1)),
         ("vault-id-of-17-bytes", resized(1, 1)),

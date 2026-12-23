@@ -688,14 +688,24 @@ fn ways_to_sign_in_are_read() {
                 assert_eq!(expected["kind"], way.kind, "{name}");
             }
             assert_eq!(e["replaces_count"], file.replaces.len(), "{name}");
-            // Beside a way that is not tried is one that opens.
+            // Beside a way that is not tried, or that holds the identity of
+            // somebody else, is one that opens.
             if let Some(key) = i.get("recovery_key") {
-                let [bad, good] = &file.ways[..] else {
-                    panic!("{name}");
-                };
-                assert!(!file.is_tried(bad) && file.is_tried(good), "{name}");
-                let opened = open_recovery_way(good, &secret(key)).unwrap();
-                assert_eq!(opened.seed().expose(), me.seed().expose(), "{name}");
+                let opens: Vec<_> = expected.iter().map(|way| way["opens"] == true).collect();
+                assert_eq!(opens, [false, true], "{name}");
+                for (way, opens) in file.ways.iter().zip(opens) {
+                    let opened = file.is_tried(way).then(|| {
+                        let opened = open_recovery_way(way, &file.member, &secret(key));
+                        opened.map(|identity| *identity.seed().expose())
+                    });
+                    match opened {
+                        Some(Ok(seed)) => assert!(opens && &seed == me.seed().expose(), "{name}"),
+                        Some(Err(e)) => {
+                            assert_eq!((opens, e), (false, FormatError::AuthFailed), "{name}");
+                        }
+                        None => assert!(!opens, "{name}"),
+                    }
+                }
             }
             continue;
         }
@@ -723,7 +733,7 @@ fn ways_to_sign_in_are_read() {
         }
         assert_eq!(nonces.next(), None, "{name}");
     }
-    assert_eq!((made, only_read), (12, 20));
+    assert_eq!((made, only_read), (12, 21));
 }
 
 fn opens_way<'a>(
@@ -755,7 +765,7 @@ fn opens_way<'a>(
                 ikm.extend(hash);
             }
             assert_eq!(ikm, hex(&expected["ikm"]));
-            let opened = open_password_way(way, &normalized, key_file.as_deref());
+            let opened = open_password_way(way, &me.id(), &normalized, key_file.as_deref());
             ("clatra/v1/slot-password", opened, wrapped_identity)
         }
         WayFields::RecoveryKey { wrapped_identity } => {
@@ -764,11 +774,11 @@ fn opens_way<'a>(
             let text = expected["recovery_key_text"].as_str().unwrap();
             assert_eq!(*recovery_key_text(&key), text);
             assert_eq!(parse_recovery_key(text).unwrap().expose(), key.expose());
-            let opened = open_recovery_way(way, &key);
+            let opened = open_recovery_way(way, &me.id(), &key);
             ("clatra/v1/slot-recovery", opened, wrapped_identity)
         }
         WayFields::KeyFile { wrapped_identity } => {
-            let opened = open_key_file_way(way, key_file.as_ref().unwrap());
+            let opened = open_key_file_way(way, &me.id(), key_file.as_ref().unwrap());
             assert_eq!(expected["ikm"], expected["key_file_hash"]);
             ("clatra/v1/slot-keyfile", opened, wrapped_identity)
         }
@@ -978,6 +988,7 @@ fn every_kind_of_case_is_there() {
         "not-tried-password-parallelism-17",
         "not-tried-recovery-key-empty",
         "not-tried-key-file-extra-field",
+        "recovery-key-opens-another-identity",
     ];
     there("ways", "", &ways);
     there("request", "", &["with-ways", "without-ways", "largest"]);
@@ -1052,6 +1063,8 @@ fn every_kind_of_case_is_there() {
         "fields-of-1025-bytes",
         "kind-0",
         "version-0",
+        "version-2-with-one-field-more",
+        "version-2-with-a-field-of-another-type",
         "signed-by-another",
         "65537-bytes",
     ];
@@ -1062,6 +1075,8 @@ fn every_kind_of_case_is_there() {
         "ways-for-another-storage",
         "32769-bytes",
         "version-0",
+        "version-2-with-one-field-more",
+        "version-2-with-a-field-of-another-type",
         "name-undefined",
         "name-is-not-utf-8",
         "name-of-33-characters-in-66-bytes",
