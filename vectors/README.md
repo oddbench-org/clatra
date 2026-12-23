@@ -112,3 +112,17 @@ cargo run -p clatra-format-ref --bin emit-vectors vectors/v1 vectors/next
 ```
 
 The tests of `clatra-format-ref` fail if a file differs from what this writes.
+
+## Checking them without this code
+
+`tools/check-vectors` is a second program, in Python, that calculates every case again from its inputs. It is written from the specification and shares no code with this repository. It needs Python 3.12 or later and three packages, which `requirements.txt` pins:
+
+```
+python3 -m venv /tmp/check-vectors
+/tmp/check-vectors/bin/pip install --require-hashes --only-binary :all: -r tools/check-vectors/requirements.txt
+/tmp/check-vectors/bin/python tools/check-vectors/check.py
+```
+
+It names the case in which anything differs, and fails as well for a file, a case or a field that it does not know. After new or changed cases, `check.py --known` writes `known.json` again: the names of all cases, and a digest of the inputs of each. The digest is for bytes that have no effect on the result, for example those behind the fault of a file that must be refused.
+
+What it does not calculate: `highest-cost`, which it only reads and names in its output, and ML-DSA signatures, which it checks but cannot make again.
