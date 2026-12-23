@@ -7,6 +7,7 @@
 //! is in it, blocks only by their name.
 
 use clatra_core::{
+    access::Access,
     entry::{EntryFile, EntryMeta, open_entry},
     header::verify_header,
     names::shorten,
@@ -102,13 +103,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// Whoever is or was a member and has signed this header.
     fn signer_of(&self, entry: &EntryFile) -> Option<Signer> {
         let h = &entry.header;
-        let member = self.config.members.iter().find(|m| m.id() == h.signer);
-        let member = member.map(|m| (&m.verifying_key, Signer::Member));
-        let former = self.former.get(&h.signer);
-        let former = former.map(|f| (&f.key, Signer::Former));
-        let (key, signer) = member.or(former)?;
-        let is_signed = verify_header(h, &self.config.vault_id, &entry.signature, key).is_ok();
-        is_signed.then_some(signer)
+        let key = self.access.keys_of(&h.signer)?;
+        verify_header(h, self.access.storage_id(), &entry.signature, key).ok()?;
+        Some(match self.does_count(entry) {
+            true => Signer::Member,
+            false => Signer::Former,
+        })
     }
 
     /// Whether somebody known here has signed this header, and it is not older
@@ -124,7 +124,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// that of the entry which is there.
     fn stem_in(&self, file: &str, entry: &EntryFile) -> Option<String> {
         if let Some(full) = &entry.long_name {
-            return shorten(full, self.config.shorten_threshold);
+            return shorten(full, self.access.shorten_threshold());
         }
         let ends = (1..=file.len()).filter(|end| file.is_char_boundary(*end));
         let mut starts = ends.map(|end| &file[..end]);
@@ -145,7 +145,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     ) -> Option<(String, EntryMeta)> {
         let dir_id = entry.header.parent_dir_id;
         let dir = Dir { ids: vec![dir_id] };
-        if let Ok((_, name, meta)) = open_entry(&self.config, &self.me.root, &dir_id, stem, bytes) {
+        if let Ok((_, name, meta)) = open_entry(&self.access, &dir_id, stem, bytes) {
             return Some((name, meta));
         }
         let found = self.open_former(&dir, stem, bytes);

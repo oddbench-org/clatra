@@ -69,6 +69,24 @@ pub enum FormatError {
     TooLarge,
     /// The commit would not write in the way the caller prepared for.
     WriteModeChanged,
+    /// No configuration here gives the keys of whoever signed the entry.
+    UnknownSigner,
+    /// This device does not have the root the entry was written under.
+    UnknownRoot,
+    /// Signed by somebody whose entries are not used.
+    DoesNotCount,
+}
+
+impl FormatError {
+    /// Until the switch: these three in the words of the present format, which
+    /// are what the user reads and what the test vectors expect.
+    pub fn in_present_words(self) -> FormatError {
+        match self {
+            FormatError::UnknownSigner | FormatError::DoesNotCount => FormatError::NotAMember,
+            FormatError::UnknownRoot => FormatError::EpochRollback,
+            other => other,
+        }
+    }
 }
 
 impl fmt::Display for FormatError {
@@ -92,6 +110,9 @@ impl fmt::Display for FormatError {
             FormatError::MissingHistory => f.write_str("intermediate configurations are missing"),
             FormatError::TooLarge => f.write_str("file is too large"),
             FormatError::WriteModeChanged => f.write_str("the way of writing has changed"),
+            FormatError::UnknownSigner => f.write_str("signer is not known here"),
+            FormatError::UnknownRoot => f.write_str("the key of the storage it needs is not here"),
+            FormatError::DoesNotCount => f.write_str("signed by somebody whose files do not count"),
         }
     }
 }

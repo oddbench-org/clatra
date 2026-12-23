@@ -9,6 +9,7 @@
 #[cfg(all(not(debug_assertions), not(feature = "unfinished-format")))]
 compile_error!("not for release: names use the key of the first root");
 
+pub mod access;
 mod aead;
 pub mod blocks;
 mod cbor;

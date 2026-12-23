@@ -1,4 +1,4 @@
-//! Entries that are not encrypted for the current epoch.
+//! Entries that are not encrypted under the current root.
 
 use std::collections::BTreeMap;
 
@@ -13,7 +13,7 @@ use crate::{
     write::{check_parent, new_item},
 };
 
-/// What is not encrypted for the current epoch, see [`Storage::old_entries`].
+/// What is not encrypted under the current root, see [`Storage::old_entries`].
 #[derive(Debug, Default)]
 pub struct OldEntries {
     /// Readable, but under keys that a former member can know. See
@@ -31,8 +31,8 @@ pub struct OldEntries {
 }
 
 impl<D: Disk, L: Disk> Storage<D, L> {
-    /// Walks the whole tree for entries that are not encrypted for the
-    /// current epoch, and counts what it cannot look into. It reads every
+    /// Walks the whole tree for entries that are not encrypted under the
+    /// current root, and counts what it cannot look into. It reads every
     /// directory, so it takes a while.
     pub fn old_entries(&mut self) -> Result<OldEntries, Error> {
         let mut found = OldEntries::default();
@@ -49,7 +49,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                         Err(_) => found.unread += 1,
                     }
                 }
-                if item.entry.header.epoch < self.config.epoch {
+                if !self.is_under_current_root(&item) {
                     if item.meta.kind() == EntryKind::File {
                         found.bytes += item.entry.header.plain_len;
                     }
@@ -72,11 +72,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(found)
     }
 
-    /// Encrypts an entry of a past epoch again under a new key of the current
-    /// one. A file is written anew, see [`Storage::commit`] for `max_bytes`;
+    /// Encrypts an entry under an older root again, with a new key under the
+    /// current one. A file is written anew, see [`Storage::commit`] for `max_bytes`;
     /// it keeps its time.
     pub fn reencrypt(&mut self, dir: &Dir, item: &Item, max_bytes: u64) -> Result<Item, Error> {
-        if item.entry.header.epoch == self.config.epoch {
+        if self.is_under_current_root(item) {
             return Ok(item.clone());
         }
         if let EntryMeta::File { mtime_ms, .. } = item.meta {
@@ -108,6 +108,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             meta,
             &bytes,
         ))
+    }
+
+    fn is_under_current_root(&self, item: &Item) -> bool {
+        item.entry.header.root() == self.access.current_root().change
     }
 }
 

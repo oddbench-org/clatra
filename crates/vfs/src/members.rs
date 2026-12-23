@@ -104,9 +104,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     pub(crate) fn settle(&mut self) -> Result<(), Error> {
         self.finish_changes()?;
         self.refresh()?;
-        if self.is_split() {
-            return Err(Error::Unsettled);
-        }
+        // The other change may have arrived just now.
+        self.before_writing()?;
         if let Some(seq) = self.bad_version() {
             return Err(Error::BadConfig { seq });
         }

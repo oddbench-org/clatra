@@ -2,6 +2,8 @@
 //! that writes goes through, and nothing in the storage changes. No program
 //! of this version chooses between the two.
 
+use std::{collections::BTreeSet, fs, path::Path};
+
 use clatra_core::{
     config::{Config, add_member, replace_slots, rotate},
     slots::{Identity, Slot, SlotPayload, seal_recipient_slot},
@@ -60,6 +62,72 @@ fn the_message_says_what_happened() {
     assert_eq!(Error::Unsettled.to_string(), MESSAGE);
 }
 
+/// Public methods of [`Storage`] that change nothing in the storage: at most
+/// what this device remembers. The first five make or open one, and `repair`
+/// decides for itself whether it goes on.
+const NOT_WRITING: &[&str] = &[
+    "create",
+    "open",
+    "open_to_look",
+    "offers",
+    "accept_offer",
+    "accept",
+    "can_group",
+    "check",
+    "competing",
+    "config",
+    "edit_file",
+    "enter",
+    "find_dir",
+    "get",
+    "hold_saves",
+    "ignore",
+    "is_behind",
+    "is_split",
+    "kept",
+    "list",
+    "old_entries",
+    "open_file",
+    "own_id",
+    "own_identity",
+    "own_slots",
+    "read",
+    "refresh",
+    "refused",
+    "resize",
+    "root",
+    "save",
+    "stop_ignoring",
+    "take_notices",
+    "write",
+];
+
+/// The names of all public methods of [`Storage`], from the source.
+fn public_methods() -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for file in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap() {
+        let path = file.unwrap().path();
+        // It has methods for tests only.
+        if path.ends_with("testing.rs") {
+            continue;
+        }
+        let text = fs::read_to_string(path).unwrap();
+        let mut is_inside = false;
+        for line in text.lines() {
+            if line.starts_with("impl") {
+                is_inside = line.ends_with(" Storage<D, L> {");
+            }
+            if let (true, Some(rest)) = (is_inside, line.strip_prefix("    pub fn ")) {
+                let end = rest.find(['(', '<']).unwrap();
+                found.insert(rest[..end].to_string());
+            }
+        }
+    }
+    found
+}
+
+/// The one test for all that writes. A new public method has to be tried here
+/// or named in [`NOT_WRITING`].
 #[test]
 fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
     for new_epochs in [false, true] {
@@ -108,32 +176,47 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
         }
         a.refresh().unwrap();
         let before = world.disk.files();
-        let folders = a.changes.store().directories().unwrap().items.len();
+        let folders = || {
+            let store = clatra_storage::Store::new(&world.disk);
+            store.directories().unwrap().items.len()
+        };
+        let folders_before = folders();
+        let mut tried: BTreeSet<_> = NOT_WRITING.iter().map(|name| name.to_string()).collect();
+        let mut refused = |name: &str, error: Option<Error>| {
+            let is_refused = matches!(error, Some(Error::Unsettled));
+            assert!(is_refused, "{name}, epochs: {new_epochs}: {error:?}");
+            let is_same = world.disk.files() == before && folders() == folders_before;
+            assert!(is_same, "{name}, epochs: {new_epochs}");
+            tried.insert(name.into());
+        };
 
-        assert!(is_unsettled(a.create_file(&root, "x").map(drop)));
-        assert!(is_unsettled(a.commit(&mut edit, 9, u64::MAX)));
-        assert!(is_unsettled(a.create_dir(&root, "x", 9)));
-        assert!(is_unsettled(a.create_link(&root, "x", "f", 9)));
-        assert!(is_unsettled(a.rename(&root, &f, &root, "x", 9)));
-        assert!(is_unsettled(a.remove(&root, &new)));
-        assert!(is_unsettled(a.remove(&root, &empty)));
-        for item in [&f, &d, &l] {
-            assert!(is_unsettled(a.reencrypt(&root, item, u64::MAX)));
+        refused("create_file", a.create_file(&root, "x").err());
+        refused("commit", a.commit(&mut edit, 9, u64::MAX).err());
+        refused("create_dir", a.create_dir(&root, "x", 9).err());
+        refused("create_link", a.create_link(&root, "x", "f", 9).err());
+        refused("rename", a.rename(&root, &f, &root, "x", 9).err());
+        for item in [&new, &empty] {
+            refused("remove", a.remove(&root, item).err());
         }
-        assert!(is_unsettled(a.sign_again(&root, by_carol)));
-        assert!(is_unsettled(a.repair(&misnamed)));
+        for item in [&f, &d, &l] {
+            refused("reencrypt", a.reencrypt(&root, item, u64::MAX).err());
+        }
+        refused("sign_again", a.sign_again(&root, by_carol).err());
+        refused("repair", a.repair(&misnamed).err());
         let mut more = Group::default();
-        assert!(is_unsettled(a.add_file(&mut more, &root, "y", b"", 1, ())));
-        assert!(is_unsettled(a.add_dir(&mut more, &root, "y", 1, ())));
-        let not_stored = a.store_group(group);
-        assert!(matches!(not_stored[..], [ref n] if matches!(n.error, Error::Unsettled)));
-        let new_member = Person::new();
-        assert!(is_unsettled(new_member.add(&mut a)));
-        assert!(is_unsettled(a.revoke(&[bob.id()])));
-        assert!(is_unsettled(a.replace_slots(|me| Ok(recipient(me)))));
-        assert!(world.disk.files() == before, "epochs: {new_epochs}");
-        let left = a.changes.store().directories().unwrap().items.len();
-        assert_eq!(left, folders);
+        let added = a.add_file(&mut more, &root, "y", b"", 1, ());
+        refused("add_file", added.err());
+        refused("add_dir", a.add_dir(&mut more, &root, "y", 1, ()).err());
+        let mut not_stored = a.store_group(group);
+        assert_eq!(not_stored.len(), 1);
+        refused("store_group", not_stored.pop().map(|n| n.error));
+        refused("add_member", Person::new().add(&mut a).err());
+        refused("revoke", a.revoke(&[bob.id()]).err());
+        let changed = a.replace_slots(|me| Ok(recipient(me)));
+        refused("replace_slots", changed.err());
+        let changed = a.change_slots(|me, _| Ok(recipient(me)));
+        refused("change_slots", changed.err());
+        assert_eq!(tried, public_methods());
 
         // Reading goes on, on this run and on the next.
         assert_eq!(read(&mut a, &root, "f"), b"first");
