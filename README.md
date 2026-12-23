@@ -10,8 +10,7 @@ The name comes from the Latin *clatra*, "lattice": the post-quantum algorithms C
 
 - **File by file.** A storage is an ordinary folder that any sync client can handle file by file. File names and the times of your files are encrypted; with padding on, exact sizes are hidden too. The sync service still sees how many files there are, when and how often each changes, the length of names and which member wrote it, and it can probably work out how folders are nested.
 - **Integrity across the whole storage.** Every entry is signed, and each device remembers what it has seen. A file that this device has seen before and that is then rolled back, replaced or reused raises an alarm instead of being shown as valid. A new device has nothing to compare with yet, and a file that is deleted or held back raises no alarm: keep a backup.
-- **Sharing without a server.** Members are added by their public keys. Key exchange is hybrid post-quantum (X-Wing: ML-KEM-768 + X25519); signatures combine ML-DSA-65 and Ed25519.
-- **Revocation.** Removing a member starts a new key epoch. The contents of files written afterwards are closed to the former member; names are not, for whoever can still reach the folder. Anything the former member signed is checked again before it is trusted.
+- **Sharing without a server.** Sharing is being rebuilt, so this version of the program cannot invite or remove anybody yet. Key exchange is hybrid post-quantum (X-Wing: ML-KEM-768 + X25519); signatures combine ML-DSA-65 and Ed25519.
 - **Several ways to unlock.** Passwords (Argon2id, optionally with a key file), recovery keys and device keys.
 - **Crash safety.** Changes go through a local journal, so a power loss or a half-synced folder never leaves a file that looks valid but is not.
 - **No network code.** The libraries make no network requests and collect no telemetry.
@@ -37,7 +36,7 @@ Clatra implements no cryptographic primitives of its own: it uses the [RustCrypt
 | `crates/format-ref` | A second copy of the format code, used to catch slips in the first. It shares its design and libraries, so it is not an independent check. |
 | `crates/storage` | The layout of a storage on disk and crash-safe writing. No keys. |
 | `crates/vfs` | Files and directories of an open storage: reading, writing, access management. |
-| `crates/cli` | `clatra`, the command line client: files and folders, members and invitations, checking and repairing. |
+| `crates/cli` | `clatra`, the command line client: files and folders, checking and repairing. |
 | `crates/manifest-sim` | A prototype used to evaluate design options; not part of the product. |
 | `crates/xtask` | Development tasks. |
 | `vectors/v1` | Test vectors for the format. |
@@ -48,11 +47,11 @@ Desktop and mobile clients are planned.
 
 `clatra` works on a storage in a folder given with `--storage DIR`. What the device knows about it is kept in a state directory, `--state-dir` or `CLATRA_STATE_DIR`.
 
-The password is asked every time, at the terminal, or read with `--password-file` or `--password-fd`; it is never an argument. Nothing is kept on the device unless you run `remember`, and commands that change who has access ask for the password even then. Every command for members is in this program, with no licence check.
+The password is asked every time, at the terminal, or read with `--password-file` or `--password-fd`; it is never an argument. Nothing is kept on the device unless you run `remember`, and even then the password is asked for to change it, to accept or ignore what was refused, and to `reencrypt`. Every command is in this program, with no licence check.
 
 | Command | What it does |
 | --- | --- |
-| `create` | Makes a new storage with a password and, unless you decline, a recovery key |
+| `create` | Makes a new storage with a password and, unless you decline, a recovery key. This version cannot make, replace or remove a recovery key later |
 | `status [--full]` | Shows the id of the storage, its version, its members, and whether access was changed on two devices at once, with the versions then. With `--full` it reads every directory and counts what is under old keys |
 | `ls`, `cat`, `put`, `mkdir`, `rm`, `mv` | Work on single files and directories |
 | `import`, `export` | Copy a directory tree in or out. After an interrupted `import`, run it again: it replaces what is there already |
@@ -62,28 +61,13 @@ The password is asked every time, at the terminal, or read with `--password-file
 | `alarm show PATH`, `alarm cat PATH`, `alarm accept PATH --id ID` | Look at a file that contradicts what this device has seen, read it, and accept it, without deleting anything |
 | `state reset` | Puts aside what this device knows about a storage, when that is damaged or lost. An older state of the storage is not noticed afterwards, so it asks first |
 | `members list` | Lists who can open the storage, by fingerprint: as groups, as a link, and as words with `--words` |
-| `members revoke FINGERPRINT…` | Takes access away, then signs the files of the revoked member again |
-| `password` | Changes your password and keeps your recovery key |
-| `recovery-key new`, `recovery-key remove` | Makes a new recovery key, or removes it |
+| `members fingerprint` | Shows your own fingerprint; `--qr` also as a QR code |
+| `password` | Changes your password and keeps your recovery key. The old password is not shut out, see below |
 | `remember`, `forget` | Keeps your keys in the key store of the device, so that the storage opens there without the password, or removes them. Guarded by the login session only |
-| `identity replace` | Makes new keys for you, if somebody may know your password |
-| `sign-again [--confirm PATH…]` | Finishes a revocation: signs what a former member wrote again, after you have looked at it |
-| `join request`, `join show`, `join cancel`, `join finish` | Ask to be let into a storage of somebody else, and finish once a member has added you |
-| `members requests`, `members add`, `members reject`, `members fingerprint` | See who asks, let them in by their fingerprint, and show your own. `--qr` on `join request` and `members fingerprint` also shows the fingerprint as a QR code |
-| `reencrypt [PATH]` | After a revocation: encrypts again what is still under keys the former member knows. It can be interrupted and repeated |
+| `reencrypt [PATH]` | Encrypts again what is still under keys that a former member knows. It can be interrupted and repeated |
 | `licenses` | Shows the notices of third-party parts |
 
-Inviting somebody goes through the folder itself, and takes two messages outside it:
-
-1. Share the folder with them through your provider, as you would share any folder.
-2. They run `clatra join request` and send you the fingerprint it prints, through a messenger or in person.
-3. You run `clatra members add` and paste that fingerprint; then you send them yours, which the command prints.
-4. They run `clatra join finish`, paste your fingerprint, and set their own password and recovery key.
-5. Nobody ever answers "yes" to a fingerprint on the screen: each side pastes what the other has sent, so the provider cannot put itself in between.
-
-Somebody whose access was taken away, or who has lost both the password and the recovery key, asks the same way from their own device with `clatra join request --again`: they get new keys, and the device keeps what it knows about the storage. Revoke the old fingerprint if the keys were lost.
-
-If who has access, or how one opens the storage, is changed on two devices before they have synced, for example two members each remove somebody, this version of the program cannot sort that out. Nothing in the storage can be changed then. A device still reads what was written under the version it has; what was written under the other one it cannot read, or shows as damaged, though other devices may still read it. `clatra status` lists the versions: the file of each, who signed it, and whom it adds or removes, each indented below the one it follows.
+If who has access, or how one opens the storage, is changed on two devices before they have synced, for example when the password is changed on both, this version of the program cannot sort that out. Nothing in the storage can be changed then. A device still reads what was written under the version it has; what was written under the other one it cannot read, or shows as damaged, though other devices may still read it. `clatra status` lists the versions: the file of each, who signed it, and whom it adds or removes, each indented below the one it follows.
 
 Somebody who was removed and still has access to the folder can bring this about too, by signing a new version after an old one. To get out of it, back up the folder first. Then take away the version that the removed person has signed beside their removal, with what is indented below it. Never take away the version that removes them, or one that it is indented below. A device that had accepted a version you took away does not open the storage any more.
 
@@ -107,14 +91,14 @@ A device that only ever runs `check` does not learn which files there are: only 
 
 `check`, `repair` and `ignore` do not finish a change of this device that was interrupted, and say `unfinished`. Any other command that opens the storage does. Do that when syncing is over: if the content of a newer version is here and its header is not, finishing can cut that content short.
 
-An invited member who opens the storage on a second device is told the fingerprint of the member who signed the configuration found there. They compare it with that member over another channel, as when they joined, and then give it once with `--signer`; the program never asks yes or no about it.
+A device that opens a storage for the first time, where somebody else has signed the configuration, is told their fingerprint. Compare it with them over another channel, and then give it once with `--signer`; the program never asks yes or no about it.
 
 `clatra help COMMAND` explains each of them. Some things to know:
 
-- `put`, `import` and `rm` replace or remove what you name without asking, as usual on a command line. These ask first: `mv` onto an existing file, `recovery-key remove`, `identity replace`, `members revoke`, and the choices about an alarm and the local state. When the password comes from a file nobody is asked at the terminal, and the command needs `--yes`.
+- `put`, `import` and `rm` replace or remove what you name without asking, as usual on a command line. These ask first: `mv` onto an existing file, `ignore`, and the choices about an alarm and the local state. When the password comes from a file nobody is asked at the terminal, and the command needs `--yes`.
 - Names that begin with `.clatra-part-` are kept for uploads in parts and refused for files and directories.
 
-- A changed password or recovery key does not close old versions: whoever has the old one and an old copy of the folder still reads that copy. `identity replace` and `members revoke` are for the case that somebody else may know a secret.
+- A changed password does not shut out the old one: it still opens the storage on a device that has not opened it before. Whoever knows it and can get at the folder reads everything, also what is written from then on, and can change files as you if they can write to the folder. If somebody may know it, export your files, import them into a new storage, and stop using this one.
 - On Unix a password file must not be readable or writable by other users (`chmod 600`). On Windows this is not checked.
 
 ## Building

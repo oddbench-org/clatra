@@ -90,9 +90,10 @@ impl Opening {
         self.open(state, Some(keys))
     }
 
-    /// For what changes who has access: always with the password or the
-    /// recovery key. Otherwise whoever sits down at a device that remembers
-    /// could set a password of their own, or put out the other members.
+    /// For what changes how the storage opens or what this device takes for
+    /// true: always with the password or the recovery key. Otherwise whoever
+    /// sits down at a device that remembers could set a password of their
+    /// own.
     pub fn storage_by_secret(&self, state: &Path) -> Result<Open, Failure> {
         self.open(state, None)
     }
@@ -242,10 +243,9 @@ impl Opening {
             Ok(storage) => Ok(Some(storage)),
             Err(clatra_vfs::Error::WrongKey | clatra_vfs::Error::Revoked) => {
                 eprintln!(
-                    "The keys this device remembered do not open the storage any more, for \
-                     example after `identity replace` on another device. Opening with the \
-                     password instead. Afterwards `clatra forget` removes the old keys, and \
-                     `clatra remember` keeps the new ones."
+                    "The keys this device remembered do not open the storage any more. \
+                     Opening with the password instead. Afterwards `clatra forget` removes \
+                     the old keys, and `clatra remember` keeps the new ones."
                 );
                 Ok(None)
             }
@@ -341,7 +341,7 @@ fn confirm_signer(signer: &str, given: Option<Fingerprint>) -> Result<(), Failur
 }
 
 /// A fingerprint as a human gives it: the link, the words or the groups.
-pub fn parse_signer(text: &str) -> Result<Fingerprint, Failure> {
+fn parse_signer(text: &str) -> Result<Fingerprint, Failure> {
     parse_fingerprint(text).map_err(|_| {
         Failure::new(format!(
             "'{}' is not a fingerprint: give the link, the fifteen words or the eight groups, \
@@ -456,7 +456,7 @@ pub fn parse_id(text: &str) -> Result<[u8; 16], Failure> {
     id.ok_or_else(|| Failure::new("the id of a storage is 32 hexadecimal digits"))
 }
 
-pub fn list_ids(ids: &BTreeSet<[u8; 16]>) -> String {
+fn list_ids(ids: &BTreeSet<[u8; 16]>) -> String {
     let ids: Vec<_> = ids.iter().map(|id| HEXLOWER.encode(id)).collect();
     match ids.as_slice() {
         [id] => format!("is {id}"),
@@ -480,7 +480,7 @@ pub fn choose(ids: &BTreeSet<[u8; 16]>) -> Result<[u8; 16], Failure> {
 
 /// Ids of the storages whose configurations are in the folder. Nothing is
 /// verified yet: it only says which local state to use.
-pub fn storage_ids(path: &Path) -> Result<BTreeSet<[u8; 16]>, Failure> {
+fn storage_ids(path: &Path) -> Result<BTreeSet<[u8; 16]>, Failure> {
     let store = Store::new(RealDisk::new(path));
     let names = match store.configs() {
         Ok(listing) => listing.items,

@@ -50,7 +50,8 @@ pub struct Create {
     /// Make a recovery key too. At a terminal this is the default.
     #[arg(long, conflicts_with = "no_recovery_key")]
     recovery_key: bool,
-    /// Make no recovery key: a forgotten password then loses everything.
+    /// Make no recovery key: a forgotten password then loses everything. This
+    /// version of the program cannot make, replace or remove one later.
     #[arg(long)]
     no_recovery_key: bool,
 }
@@ -111,7 +112,7 @@ pub fn create(state: &Path, args: &Create) -> Result<(), Failure> {
         print_recovery(
             key,
             "the storage is made, but its recovery key could not be written. \
-             Delete the folder and make it again, or make another key with `recovery-key new`",
+             Delete the folder and make the storage again",
         )?;
     }
     Ok(())
@@ -120,7 +121,7 @@ pub fn create(state: &Path, args: &Create) -> Result<(), Failure> {
 /// Gives a recovery key to the script that asked for it, on the standard
 /// output, after what it is for has succeeded. `lost` says what to do if it
 /// could not be written anywhere.
-pub fn print_recovery(key: &Secret<32>, lost: &str) -> Result<(), Failure> {
+fn print_recovery(key: &Secret<32>, lost: &str) -> Result<(), Failure> {
     let text = secret::format_recovery(key);
     if writeln!(io::stdout(), "{}", *text)
         .and_then(|()| io::stdout().flush())
@@ -138,7 +139,7 @@ pub fn print_recovery(key: &Secret<32>, lost: &str) -> Result<(), Failure> {
 
 /// At a terminal the key goes only there, and the human types a part of it
 /// back. Without one it is the output, for the script that asked for it.
-pub fn show_recovery(key: &Secret<32>) -> Result<(), Failure> {
+fn show_recovery(key: &Secret<32>) -> Result<(), Failure> {
     let text = secret::format_recovery(key);
     let last = text.rsplit(' ').next().expect("groups").to_owned();
     loop {
@@ -289,11 +290,13 @@ pub fn why_text(why: &Why) -> String {
                 .into()
         }
         Why::FormerMember { is_known: true } => {
-            "signed by a former member before the revocation; sign it again".into()
+            "signed by a former member before the revocation; it is not used, and this version \
+             of the program cannot take it over"
+                .into()
         }
         Why::FormerMember { is_known: false } => {
-            "signed by a former member, and not seen here before the revocation; look at it, then \
-             `sign-again --confirm` or `ignore`"
+            "signed by a former member, and not seen here before the revocation; it is not used, \
+             and `ignore` leaves it alone"
                 .into()
         }
         Why::Io(e) => format!("cannot be read: {e}"),

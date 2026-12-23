@@ -25,7 +25,4 @@ pub use error::Error;
 pub use group::{Group, MOST_GROUPED, NotStored};
 pub use read::{Content, Dir, Item, Listing, Problem, Refused, Why};
 pub use reencrypt::OldEntries;
-pub use requests::{
-    Asking, Asks, MOST_READ, Requests, leave_request, own_request, withdraw_request,
-};
 pub use write::Edit;

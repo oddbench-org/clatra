@@ -158,8 +158,8 @@ fn verdict<'a>(
 ) -> Result<(), Failure> {
     let found: Vec<_> = findings.filter(|f| !f.is_note).collect();
     let alarms = found.iter().filter(|f| f.kind == Kind::Alarm).count();
-    // One that was seen here before the revocation has no id: `sign-again`
-    // takes it without a question.
+    // One that was seen here before the revocation has no id, so `ignore`
+    // cannot take it.
     let is_open = |f: &&&Finding| f.kind == Kind::FormerMember && f.id().is_some();
     let former = found.iter().filter(is_open).count();
     if !is_complete {
@@ -185,9 +185,8 @@ fn verdict<'a>(
     }
     if former > 0 {
         eprintln!(
-            "What a former member has signed is not used until you decide. If it is what you \
-             expect there: `clatra sign-again --confirm PATH`. If not, `clatra ignore ID` has \
-             this device leave it alone."
+            "What a former member has signed is not used. If you do not expect it there, \
+             `clatra ignore ID` has this device leave it alone."
         );
     }
     match (found.len(), alarms) {
@@ -256,7 +255,7 @@ fn finding_json(finding: &Finding) -> String {
 }
 
 /// A string of JSON.
-pub fn quote(text: &str) -> String {
+fn quote(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
         match c {

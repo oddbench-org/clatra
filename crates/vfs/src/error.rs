@@ -58,15 +58,6 @@ pub enum Error {
     /// Members were added or removed since the configuration was looked at, see
     /// [`crate::Notice::Members`]. Decide again with the new list.
     MembersChanged,
-    /// The keys of this request belonged to a member whose access was taken
-    /// away, or may have. See [`crate::Storage::approve_with_care`].
-    WasMember,
-    /// Configurations of more than one storage are in the folder, with
-    /// these ids. A human has to say which one is meant.
-    MixedStorages(Vec<[u8; 16]>),
-    /// The fingerprint is not that of the member who added these keys, or
-    /// the folder does not show who that was.
-    SignerNotCompared,
     NotFound,
     NotADirectory,
     NotAFile,
@@ -137,11 +128,6 @@ impl fmt::Display for Error {
                  program cannot sort that out."
             }
             Error::MembersChanged => "the members have changed meanwhile",
-            Error::WasMember => "these keys belonged to a member whose access was taken away",
-            Error::MixedStorages(_) => "configurations of more than one storage are here",
-            Error::SignerNotCompared => {
-                "the fingerprint is not that of the member who added these keys"
-            }
             Error::NotFound => "not found",
             Error::NotADirectory => "not a directory",
             Error::NotAFile => "not a file",

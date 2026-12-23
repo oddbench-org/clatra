@@ -7,9 +7,6 @@ mod alarm;
 mod check;
 mod commands;
 mod failure;
-#[cfg(test)]
-mod flow;
-mod join;
 mod keys;
 mod names;
 mod place;
@@ -189,7 +186,7 @@ enum Command {
     /// Keeps your keys for this storage in the key store of this device,
     /// so that it opens without the password here. They are guarded by
     /// your login session only, not by a fingerprint or a face. Changing
-    /// who has access still asks for the password. Deleting the state
+    /// your password still asks for the present one. Deleting the state
     /// directory does not remove the keys from the key store: run `forget`
     /// first.
     Remember {
@@ -199,40 +196,15 @@ enum Command {
     /// Removes what `remember` has kept for the storage in this folder. It
     /// needs no password.
     Forget(access::Forget),
-    /// Getting into a storage of somebody else: ask, and finish once a
-    /// member has added you.
-    Join {
-        #[command(subcommand)]
-        command: join::Join,
-    },
     /// Who can open the storage.
     Members {
         #[command(subcommand)]
         command: access::Members,
     },
-    /// Changes your password. A recovery key stays as it is.
+    /// Changes your password. A recovery key stays as it is. The old
+    /// password is not shut out: it still opens the storage on a device that
+    /// has not opened it before.
     Password(access::Password),
-    /// Makes or removes your recovery key.
-    RecoveryKey {
-        #[command(subcommand)]
-        command: access::RecoveryKey,
-    },
-    /// Your own keys.
-    Identity {
-        #[command(subcommand)]
-        command: access::Identity,
-    },
-    /// After a revocation: signs the entries of former members again that
-    /// this device knew before, and lists the others, which a human has to
-    /// look at.
-    SignAgain {
-        #[command(flatten)]
-        open: Opening,
-        /// Entries you have looked at and accept, by their paths inside the
-        /// storage.
-        #[arg(long, value_name = "PATH", num_args = 1..)]
-        confirm: Vec<String>,
-    },
     /// Encrypts again what is still under the keys of an earlier epoch,
     /// which a former member knows: everything, or only a path and what is
     /// below it. It can be interrupted and repeated.
@@ -353,76 +325,14 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             access::Members::List { open, json, words } => {
                 access::list(&open.storage(&state, keys)?, json, words)
             }
-            access::Members::Requests { open, json } => {
-                join::requests(&open.storage(&state, keys)?, json)
-            }
-            // What lets somebody in is never done with remembered keys.
-            access::Members::Add(args) => {
-                join::add(&mut args.open.storage_by_secret(&state)?, &args)
-            }
-            access::Members::Reject { open, fingerprint } => {
-                join::reject(&mut open.storage_by_secret(&state)?, &fingerprint)
-            }
             access::Members::Fingerprint { open, qr } => {
-                join::fingerprint(&open.storage(&state, keys)?, qr)
+                access::fingerprint(&open.storage(&state, keys)?, qr)
             }
-            access::Members::Revoke {
-                open,
-                fingerprints,
-                yes,
-            } => {
-                let consent = Consent::of(&open.source, yes);
-                access::revoke(&mut open.storage_by_secret(&state)?, &fingerprints, consent)
-            }
-        },
-        Command::Join { command } => match command {
-            join::Join::Request {
-                folder,
-                name,
-                storage_id,
-                again,
-                qr,
-            } => join::request(
-                &state,
-                &folder,
-                name.as_deref(),
-                storage_id.as_deref(),
-                again,
-                qr,
-                keys,
-            ),
-            join::Join::Show { folder } => join::show(&state, &folder, keys),
-            join::Join::Cancel { folder } => join::cancel(&state, &folder, keys),
-            join::Join::Finish(args) => join::finish(&state, &args, keys),
         },
         Command::Remember { open } => access::remember(&open.storage(&state, keys)?, &state, keys),
         Command::Forget(args) => access::forget(&state, &args, keys),
         Command::Password(args) => {
             access::password(&mut args.open.storage_by_secret(&state)?, &args)
-        }
-        Command::RecoveryKey { command } => match command {
-            access::RecoveryKey::New { open } => {
-                access::recovery_new(&mut open.storage_by_secret(&state)?, &open)
-            }
-            access::RecoveryKey::Remove { open, yes } => {
-                let consent = Consent::of(&open.source, yes);
-                access::recovery_remove(&mut open.storage_by_secret(&state)?, consent)
-            }
-        },
-        Command::Identity { command } => match command {
-            access::Identity::Replace(args) => {
-                let storage = &mut args.open.storage_by_secret(&state)?;
-                access::replace(storage, &args, &state, keys)
-            }
-        },
-        Command::SignAgain { open, confirm } => {
-            // Vouching for what a former member wrote is a decision of the
-            // member, not of whoever sits at a device that remembers.
-            let mut storage = match confirm.is_empty() {
-                true => open.storage(&state, keys)?,
-                false => open.storage_by_secret(&state)?,
-            };
-            access::sign_again(&mut storage, &confirm)
         }
         Command::Reencrypt { open, path } => {
             reencrypt::reencrypt(&mut open.storage_by_secret(&state)?, path.as_deref())
@@ -487,7 +397,7 @@ mod tests {
         /// The program with this storage, state and key store.
         fn run(&self, password: &str, args: &[&str]) -> Result<(), Failure> {
             let words = match args[0] {
-                "members" | "recovery-key" | "identity" => 2,
+                "members" => 2,
                 _ => 1,
             };
             let (storage, state, password) = (
@@ -579,7 +489,7 @@ mod tests {
         let device = Device::new();
         device.run("password", &["remember"]).unwrap();
         let (name, _) = device.item();
-        // As after `identity replace` on another device: other keys.
+        // Keys that the storage does not know.
         let mut other = vec![1];
         other.extend_from_slice(Identity::generate().seed().expose());
         let broken: [Vec<u8>; 4] = [other, vec![1; 96], vec![2; 97], Vec::new()];
@@ -633,29 +543,6 @@ mod tests {
         assert_eq!(*device.keys.asked.borrow(), asked);
     }
 
-    #[test]
-    fn new_keys_take_the_place_of_remembered_ones() {
-        let device = Device::new();
-        device.run("password", &["remember"]).unwrap();
-        let (_, old) = device.item();
-        device.secret("new", "another password");
-        let new = device.path("new");
-        let args = ["identity", "replace", "--new-password-file", &new, "--yes"];
-        device.run("password", &args).unwrap();
-        let (_, kept) = device.item();
-        assert_ne!(old, kept);
-        device.run("wrong", &["ls"]).unwrap();
-        device.run("new", &["ls", "--no-remembered"]).unwrap();
-        // A new password changes nothing about what is remembered.
-        device.secret("third", "a third password");
-        let third = device.path("third");
-        device
-            .run("new", &["password", "--new-password-file", &third])
-            .unwrap();
-        assert_eq!(device.item().1, kept);
-        device.run("wrong", &["ls"]).unwrap();
-    }
-
     /// As the second person at the same login: Bob, with a state directory
     /// and a password of his own.
     fn as_bob(device: &Device, args: &[&str]) -> Result<(), Failure> {
@@ -677,19 +564,14 @@ mod tests {
     }
 
     /// Makes Bob a member, through the library: the command line cannot
-    /// invite yet. Returns the member ids of the first person and of Bob.
+    /// invite. Returns the member ids of the first person and of Bob.
     fn add_bob(device: &Device) -> ([u8; 32], [u8; 32]) {
-        use clatra_core::{
-            fingerprint::fingerprint_bytes,
-            slots::{Argon2Params, seal_password_slot},
-        };
+        use clatra_core::slots::{Argon2Params, seal_password_slot};
         use clatra_storage::disk::RealDisk;
-        use clatra_vfs::{Key, Storage, USUAL_ATTEMPTS, leave_request};
+        use clatra_vfs::{Key, Storage, USUAL_ATTEMPTS};
 
         let disk = || RealDisk::new(device.path("storage"));
         let bob = Identity::generate();
-        let print = fingerprint_bytes(&bob.kem.public_key(), &bob.signing.verifying_key());
-        leave_request(disk(), &bob, Some("Bob"), 1, None).unwrap();
         let state = device.path("state");
         let id = fs::read_dir(&state).unwrap().find_map(|entry| {
             let name = entry.unwrap().file_name().into_string().unwrap();
@@ -703,11 +585,10 @@ mod tests {
             max_attempts: USUAL_ATTEMPTS,
         };
         let mut alice = Storage::open(disk(), RealDisk::new(&state), &id.unwrap(), &key).unwrap();
-        alice.approve(&bob.id(), &print).unwrap();
+        alice
+            .add_member(bob.signing.verifying_key(), bob.kem.public_key())
+            .unwrap();
         let alice_id = alice.own_id();
-        let me = alice.config().members.iter().find(|m| m.id() == alice_id);
-        let me = me.unwrap();
-        let inviter = fingerprint_bytes(&me.kem_public, &me.verifying_key);
         drop(alice);
         fs::create_dir_all(device.path("bob")).unwrap();
         let key = Key::Identity(&bob);
@@ -721,9 +602,26 @@ mod tests {
             salt: [7; 16],
         };
         let slots = |me: &_| Ok(vec![seal_password_slot("bob's own", None, params, me)?]);
-        joined.finish_joining(&inviter, slots).unwrap();
+        joined.replace_slots(slots).unwrap();
         device.secret("bob password", "bob's own");
         (alice_id, bob.id())
+    }
+
+    /// One item for each state directory and storage: who opens there with
+    /// another password and is remembered takes the place of the one before.
+    #[test]
+    fn keys_remembered_later_take_the_place_of_those_before() {
+        let device = Device::new();
+        let (_, bob) = add_bob(&device);
+        device.run("password", &["remember"]).unwrap();
+        let (_, alices) = device.item();
+        device
+            .run("bob password", &["remember", "--no-remembered"])
+            .unwrap();
+        let (name, bobs) = device.item();
+        assert_ne!(alices, bobs);
+        assert!(name.ends_with(&data_encoding::HEXLOWER.encode(&bob)));
+        device.run("wrong", &["ls"]).unwrap();
     }
 
     /// Two people share one login and one storage, each with a state
@@ -792,49 +690,19 @@ mod tests {
     #[test]
     fn changing_the_password_asks_for_the_present_one() {
         let device = Device::new();
-        let (_, bob) = add_bob(&device);
         device.run("password", &["remember"]).unwrap();
+        let (_, kept) = device.item();
         device.run("wrong", &["ls"]).unwrap();
         device.secret("new", "another password");
         let new = device.path("new");
-        let bob = clatra_core::fingerprint::fingerprint_link(&bob_print(&device, &bob));
         // Whoever sits down at the device does not have the password.
-        let changes: [&[&str]; 5] = [
-            &["password", "--new-password-file", &new],
-            &["recovery-key", "new"],
-            &["recovery-key", "remove", "--yes"],
-            &[
-                "identity",
-                "replace",
-                "--new-password-file",
-                &new,
-                "--no-recovery-key",
-                "--yes",
-            ],
-            &["members", "revoke", &bob, "--yes"],
-        ];
-        for change in changes {
-            assert_eq!(device.code("wrong", change), Some(WRONG_KEY), "{change:?}");
-        }
-        device
-            .run("password", &["members", "revoke", &bob, "--yes"])
-            .unwrap();
-        device
-            .run("password", &["password", "--new-password-file", &new])
-            .unwrap();
+        let change = ["password", "--new-password-file", &new];
+        assert_eq!(device.code("wrong", &change), Some(WRONG_KEY));
+        device.run("password", &change).unwrap();
         device.run("new", &["ls", "--no-remembered"]).unwrap();
-    }
-
-    /// The fingerprint of a member, read from the folder.
-    fn bob_print(device: &Device, id: &[u8; 32]) -> [u8; 20] {
-        use clatra_core::{config::Config, fingerprint::fingerprint_bytes};
-        let configs = Path::new(&device.path("storage")).join("config");
-        let found = fs::read_dir(configs).unwrap().find_map(|file| {
-            let config = Config::decode(&fs::read(file.unwrap().path()).unwrap()).unwrap();
-            let member = config.members.iter().find(|m| m.id() == *id)?;
-            Some(fingerprint_bytes(&member.kem_public, &member.verifying_key))
-        });
-        found.unwrap()
+        // A new password changes nothing about what is remembered.
+        assert_eq!(device.item().1, kept);
+        device.run("wrong", &["ls"]).unwrap();
     }
 
     #[test]

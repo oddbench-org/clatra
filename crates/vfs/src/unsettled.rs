@@ -10,7 +10,7 @@ use clatra_core::{
 use clatra_storage::{disk::Disk, layout, testing::TestDisk};
 
 use crate::{
-    Dir, Error, Group, Item, Key, Kind, Storage, Why, leave_request,
+    Dir, Error, Group, Item, Key, Kind, Storage, Why,
     testing::{Person, Test, World, put_config},
 };
 
@@ -63,12 +63,7 @@ fn the_message_says_what_happened() {
 #[test]
 fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
     for new_epochs in [false, true] {
-        let (world, bob, carol, dave) = (
-            World::with_push(),
-            Person::new(),
-            Person::new(),
-            Person::new(),
-        );
+        let (world, bob, carol) = (World::with_push(), Person::new(), Person::new());
         let mut a = world.create();
         let root = a.root();
         drop(bob.join(&world, &mut a));
@@ -84,9 +79,6 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
         // Of the new epoch: nothing is left to encrypt again for these.
         write(&mut a, &root, "new", b"new");
         a.create_dir(&root, "empty", 1).unwrap();
-        leave_request(&world.disk, &dave.identity, None, 1, None).unwrap();
-        let requests = a.requests().unwrap().shown;
-        let fingerprint = requests[0].request.fingerprint();
 
         // Everything that is prepared before the other change arrives.
         let header = layout::entry_path(root.id(), a.get(&root, "misnamed").unwrap().disk_name());
@@ -139,14 +131,6 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
         assert!(is_unsettled(new_member.add(&mut a)));
         assert!(is_unsettled(a.revoke(&[bob.id()])));
         assert!(is_unsettled(a.replace_slots(|me| Ok(recipient(me)))));
-        assert!(is_unsettled(a.replace_identity(|me| Ok(recipient(me)))));
-        assert!(is_unsettled(a.approve(&dave.id(), &fingerprint)));
-        assert!(is_unsettled(a.approve_with_care(&dave.id(), &fingerprint)));
-        assert!(is_unsettled(a.discard_request(&dave.id())));
-        let signer = a.who_added(&a.own_id()).unwrap().unwrap();
-        assert!(is_unsettled(
-            a.finish_joining(&signer, |me| Ok(recipient(me)))
-        ));
         assert!(world.disk.files() == before, "epochs: {new_epochs}");
         let left = a.changes.store().directories().unwrap().items.len();
         assert_eq!(left, folders);

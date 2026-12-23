@@ -27,9 +27,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// Replaces all ways in which this person opens the storage, for example
     /// to change the password.
     ///
-    /// The old password still opens the earlier versions of the configuration,
-    /// and with them the content. If somebody may know it, use
-    /// [`Storage::replace_identity`].
+    /// The old password is not shut out: the earlier versions of the
+    /// configuration stay, and their slots still give the identity, which
+    /// opens the current version on a device without a state.
     pub fn replace_slots(
         &mut self,
         slots: impl FnOnce(&SlotPayload) -> Result<Vec<Slot>, FormatError>,
@@ -63,42 +63,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.settle_with_same_members()?;
         let (next, _) = rotate(&self.config, &self.me, members)?;
         self.publish(&next)
-    }
-
-    /// Makes new keys for this person and revokes the old ones, for example
-    /// if somebody may know the password. `slots` returns the ways to open the
-    /// storage with the new keys. Other devices of this person have to be
-    /// opened with them too. Entries have to be signed again as after
-    /// [`Storage::revoke`].
-    ///
-    /// Whoever knew the password could also add members: look at the list
-    /// first and revoke strangers afterwards.
-    ///
-    /// If this fails half way, both keys are valid, also after
-    /// `MembersChanged`: go on with the new ones and revoke the old ones.
-    pub fn replace_identity(
-        &mut self,
-        slots: impl FnOnce(&SlotPayload) -> Result<Vec<Slot>, FormatError>,
-    ) -> Result<(), Error> {
-        self.settle_with_same_members()?;
-        let old = self.me.identity.id();
-        let me = SlotPayload {
-            root: clatra_core::Secret::from_bytes(*self.me.root.expose()),
-            identity: Identity::generate(),
-        };
-        let member = Member {
-            verifying_key: me.identity.signing.verifying_key(),
-            kem_public: me.identity.kem.public_key(),
-            slots: slots(&me)?,
-        };
-        if member.slots.is_empty() {
-            return Err(FormatError::InvalidSuccessor.into());
-        }
-        let next = add_member(&self.config, &self.me, member)?;
-        check_opens(&next, &me.identity)?;
-        self.publish(&next)?;
-        self.me = me;
-        self.revoke(&[old])
     }
 
     /// Signs an entry of a former member again, see [`Why::FormerMember`]. If
@@ -208,7 +172,7 @@ fn check_opens(config: &Config, identity: &Identity) -> Result<(), FormatError> 
 mod tests {
     use clatra_core::{
         entry::EntryFile,
-        slots::{Argon2Params, seal_password_slot, seal_recipient_slot},
+        slots::{Argon2Params, seal_password_slot, seal_recipient_slot, seal_recovery_slot},
     };
     use clatra_storage::testing::{Fault, TestDisk};
 
@@ -271,6 +235,18 @@ mod tests {
             a.revoke(&[me]),
             Err(Error::Format(FormatError::InvalidSuccessor))
         ));
+    }
+
+    #[test]
+    fn nobody_is_revoked_while_the_members_have_changed() {
+        let (world, bob, mallory) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let mut b = bob.join(&world, &mut a);
+        mallory.add(&mut b).unwrap();
+        assert!(matches!(a.revoke(&[bob.id()]), Err(Error::MembersChanged)));
+        assert_eq!(a.config().members.len(), 3);
+        a.revoke(&[bob.id(), mallory.id()]).unwrap();
+        assert_eq!(a.config().members.len(), 1);
     }
 
     #[test]
@@ -432,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn password_and_identity_are_replaced() {
+    fn password_is_replaced() {
         let world = World::new();
         let mut s = world.create();
         let root = s.root();
@@ -444,24 +420,55 @@ mod tests {
             s.replace_slots(|_| Ok(Vec::new())),
             Err(Error::Format(FormatError::InvalidSuccessor))
         ));
-        assert!(matches!(
-            s.replace_identity(|_| Ok(Vec::new())),
-            Err(Error::Format(FormatError::InvalidSuccessor))
-        ));
         assert_eq!((s.config().seq, s.me.identity.id()), (1, first));
         drop(s);
         let open = |key| Storage::open(&world.disk, &world.local, &world.id(), &key);
         let mut s = open(password("one")).unwrap();
-
-        s.replace_identity(|me| slot("two", me)).unwrap();
-        assert_ne!(s.me.identity.id(), first);
-        assert_eq!((s.config().epoch, s.config().members.len()), (1, 1));
-        assert_eq!(s.sign_known_again().unwrap().count, 1);
-        assert_eq!(read(&mut s, &root, "x").unwrap(), b"1");
+        s.replace_slots(|me| slot("two", me)).unwrap();
         drop(s);
         assert!(matches!(open(password("one")).err(), Some(Error::WrongKey)));
         let mut s = open(password("two")).unwrap();
         assert_eq!(read(&mut s, &root, "x").unwrap(), b"1");
+    }
+
+    #[test]
+    fn recovery_slot_stays_only_if_it_is_given_back() {
+        let world = World::new();
+        let mut s = world.create();
+        let recovery = clatra_core::Secret::random();
+        s.replace_slots(|me| {
+            let mut slots = slot("one", me)?;
+            slots.push(seal_recovery_slot(&recovery, me));
+            Ok(slots)
+        })
+        .unwrap();
+        // A new password beside the slots that are to stay.
+        let kept: Vec<Slot> = s.own_slots().to_vec();
+        let kept: Vec<Slot> = kept
+            .into_iter()
+            .filter(|s| matches!(s, Slot::Recovery { .. }))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        s.replace_slots(|me| Ok([slot("two", me)?, kept].concat()))
+            .unwrap();
+        assert_eq!(s.own_slots().len(), 2);
+        drop(s);
+        let id = world.id();
+        let open = |key| Storage::open(&world.disk, &world.local, &id, &key);
+        assert!(matches!(open(password("one")).err(), Some(Error::WrongKey)));
+        open(Key::Recovery(&recovery)).unwrap();
+        let mut s = open(password("two")).unwrap();
+
+        // Replacing means all of them: what is not given back is gone.
+        s.replace_slots(|me| slot("three", me)).unwrap();
+        assert_eq!(s.own_slots().len(), 1);
+        drop(s);
+        let open = |key| Storage::open(&world.disk, &world.local, &id, &key);
+        assert!(matches!(
+            open(Key::Recovery(&recovery)).err(),
+            Some(Error::WrongKey)
+        ));
+        open(password("three")).unwrap();
     }
 
     #[test]
@@ -501,34 +508,30 @@ mod tests {
     #[test]
     fn change_of_access_survives_a_power_loss() {
         for count in 0..200 {
-            let (world, bob) = (World::new(), Person::new());
+            let world = World::new();
             let mut a = world.create();
-            drop(bob.join(&world, &mut a));
+            a.replace_slots(|me| slot("one", me)).unwrap();
             let root = a.root();
             write(&mut a, &root, "x", b"1");
             world.disk.settle();
+            world.local.settle();
             let disk = if count % 2 == 0 {
                 &world.disk
             } else {
                 &world.local
             };
             disk.fail_after(count / 2, Fault::PowerLoss);
-            let result = a.replace_identity(|me| {
-                let kem = me.identity.kem.public_key();
-                Ok(vec![seal_recipient_slot(&kem, &me.root)])
-            });
-            let new = Identity::from_seed(&a.me.identity.seed());
+            let result = a.replace_slots(|me| slot("two", me));
             drop(a);
             world.disk.restart(count as u64);
             world.local.restart(count as u64);
-            // The old keys or the new ones open it.
-            let old = world.identity();
-            let opens = [&old, &new].map(|key| {
-                let key = Key::Identity(key);
+            // The old password or the new one opens it.
+            let opens = ["one", "two"].map(|p| {
+                let key = password(p);
                 Storage::open(&world.disk, &world.local, &world.id(), &key).is_ok()
             });
             assert!(opens.contains(&true), "step {count}: {:?}", result.err());
-            if count > 60 && result.is_ok() {
+            if count > 40 && result.is_ok() {
                 return;
             }
         }
@@ -542,27 +545,19 @@ mod tests {
         Storage::accept_offer(&world.disk, local, offers.remove(0)).unwrap()
     }
 
+    /// The device remembers a version in which this person was no member yet.
     #[test]
-    fn other_device_opens_with_the_new_identity() {
-        let world = World::new();
+    fn other_device_opens_for_a_member_added_since() {
+        let (world, bob) = (World::new(), Person::new());
         let mut a = world.create();
         let local = TestDisk::new();
         drop(second_device(&world, &local));
-        let seed = std::cell::RefCell::new(None);
-        a.replace_identity(|me| {
-            *seed.borrow_mut() = Some(me.identity.seed());
-            let kem = me.identity.kem.public_key();
-            Ok(vec![seal_recipient_slot(&kem, &me.root)])
-        })
-        .unwrap();
-        let new = Identity::from_seed(seed.borrow().as_ref().unwrap());
-        let opened = Storage::open(&world.disk, &local, &world.id(), &Key::Identity(&new));
+        bob.add(&mut a).unwrap();
+        let key = Key::Identity(&bob.identity);
+        let opened = Storage::open(&world.disk, &local, &world.id(), &key);
         let notices = opened.unwrap().take_notices();
         assert!(
-            matches!(
-                &notices[..],
-                [Notice::Members { .. }, Notice::Members { .. }]
-            ),
+            matches!(&notices[..], [Notice::Members { .. }]),
             "{notices:?}"
         );
     }
@@ -574,7 +569,7 @@ mod tests {
         a.replace_slots(|me| slot("one", me)).unwrap();
         let local = TestDisk::new();
         drop(second_device(&world, &local));
-        a.replace_identity(|me| slot("two", me)).unwrap();
+        a.replace_slots(|me| slot("two", me)).unwrap();
         let opened = Storage::open(&world.disk, &local, &world.id(), &password("two"));
         assert!(opened.is_ok(), "{:?}", opened.err());
     }
@@ -650,47 +645,6 @@ mod tests {
             offered.is_none(),
             "offered {:?}, signed {signed:?}, moved {moved:?}, still there {there}",
             offered.map(|p| &p.why)
-        );
-    }
-
-    #[test]
-    fn member_added_with_the_old_keys_between_the_steps_is_noticed() {
-        let world = World::new();
-        let mut a = world.create();
-        let root = a.root();
-        let local = TestDisk::new();
-        // Somebody who knows the old password.
-        let mut thief = second_device(&world, &local);
-        let mallory = Person::new();
-
-        // The two steps of `replace_identity`.
-        let old = a.me.identity.id();
-        let me = SlotPayload {
-            root: clatra_core::Secret::from_bytes(*a.me.root.expose()),
-            identity: Identity::generate(),
-        };
-        let kem = me.identity.kem.public_key();
-        let member = Member {
-            verifying_key: me.identity.signing.verifying_key(),
-            kem_public: me.identity.kem.public_key(),
-            slots: vec![seal_recipient_slot(&kem, &me.root)],
-        };
-        a.settle().unwrap();
-        a.publish(&add_member(&a.config, &a.me, member).unwrap())
-            .unwrap();
-        a.me = me;
-        thief.refresh().unwrap();
-        let mut m = mallory.join(&world, &mut thief);
-        let result = a.revoke(&[old]);
-
-        write(&mut a, &root, "after", b"secret");
-        let _ = m.refresh();
-        let leaked = read(&mut m, &root, "after").ok();
-        let members = a.config().members.len();
-        assert!(
-            result.is_err() || members == 1,
-            "{result:?}: {members} members, notices {:?}, stranger reads {leaked:?}",
-            a.take_notices().len()
         );
     }
 

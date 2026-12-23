@@ -26,9 +26,6 @@ const SIGNED_FIELDS: usize = 6;
 pub const MAX_REQUEST_LEN: usize = 8192;
 /// Bytes of UTF-8.
 pub const MAX_REQUEST_NAME_LEN: usize = 64;
-/// A reader shows no more requests than this, so that leaving many of them
-/// does not bury the real one in a list nobody reads to the end.
-pub const MAX_REQUESTS_SHOWN: usize = 64;
 /// Of the file name: the first half of the member id in hex.
 pub const REQUEST_STEM_LEN: usize = 32;
 

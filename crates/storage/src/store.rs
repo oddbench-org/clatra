@@ -124,10 +124,6 @@ impl<D: Disk> Store<D> {
         self.replace(REQUESTS, &path, bytes)
     }
 
-    pub fn remove_request(&self, stem: &str) -> io::Result<()> {
-        self.remove(&request_path(stem)?)
-    }
-
     // Directories and entries.
 
     /// Makes the folder for the entries of a directory. Do this before its
@@ -733,7 +729,6 @@ mod tests {
             let results = [
                 store.read_request(name).map(drop),
                 store.put_request(name, b"x"),
-                store.remove_request(name),
             ];
             for result in results {
                 assert_eq!(
@@ -757,10 +752,6 @@ mod tests {
         let mut expected = junk.to_vec();
         expected.sort();
         assert_eq!(store.requests().unwrap().other, expected);
-
-        store.remove_request(&stem).unwrap();
-        store.remove_request(&stem).unwrap();
-        assert_eq!(store.requests().unwrap().items, [other]);
     }
 
     #[test]

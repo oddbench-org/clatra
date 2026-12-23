@@ -549,13 +549,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 }
 
-/// The fingerprint of the member who signed a configuration.
-pub(crate) fn signer_fingerprint(config: &Config) -> Result<[u8; FINGERPRINT_LEN], Error> {
-    let signer = config.members.iter().find(|m| m.id() == config.signer);
-    let signer = signer.ok_or(FormatError::NotAMember)?;
-    Ok(fingerprint_bytes(&signer.kem_public, &signer.verifying_key))
-}
-
 /// All configurations whose content fits their names; others are not ours.
 /// If there are none, says whether one is of another version of the program.
 pub(crate) fn configs<D: Disk>(store: &Store<D>) -> Result<Vec<Config>, Error> {
@@ -621,9 +614,9 @@ fn members_notice(before: &Config, after: &Config) -> Option<Notice> {
     (!is_same).then_some(Notice::Members { added, removed, by })
 }
 
-/// If this person has new keys, the configuration this device remembers does
-/// not know them. Goes on to the first version that does; every step is signed
-/// by a member of the version before.
+/// The configuration this device remembers may not know these keys yet: their
+/// person was added since, or has new ones. Goes on to the first version that
+/// does; every step is signed by a member of the version before.
 fn catch_up<L: Disk>(
     state: &mut State<L>,
     mut config: Config,

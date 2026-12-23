@@ -15,7 +15,6 @@ use data_encoding::HEXLOWER;
 use crate::{
     commands::{copy_out, parent, why_text},
     failure::{Failure, NOT_FOUND},
-    join::time,
     names::escape,
     secret::Consent,
     session::{Open, Opening, member},
@@ -250,4 +249,45 @@ pub fn accept(
     storage.accept(&dir, &problem, refused.acceptance)?;
     eprintln!("Accepted: {} opens as any other entry now.", escape(path));
     Ok(())
+}
+
+/// A time, in UTC to the minute.
+fn time(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    let (days, minute_of_day) = (minutes / 1440, minutes % 1440);
+    // Days since 1970 to a date of the calendar, by the era of 400 years
+    // that begins on a first of March.
+    let shifted = days + 719_468;
+    let (era, day_of_era) = (shifted / 146_097, shifted % 146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        minute_of_day / 60,
+        minute_of_day % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_is_a_date_of_the_calendar() {
+        assert_eq!(time(0), "1970-01-01 00:00 UTC");
+        assert_eq!(time(951_782_399_000), "2000-02-28 23:59 UTC");
+        assert_eq!(time(951_782_400_000), "2000-02-29 00:00 UTC");
+        assert_eq!(time(1_798_023_845_000), "2026-12-23 11:04 UTC");
+        // Whatever somebody writes into a header.
+        assert!(time(u64::MAX).ends_with("UTC"));
+    }
 }
