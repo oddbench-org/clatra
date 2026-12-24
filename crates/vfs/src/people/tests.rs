@@ -1173,8 +1173,6 @@ fn new_ways_replace_those_of_their_kind_alone() {
     let one = recovery_key(8);
     assert_eq!(set(&mut session, NewWays::Recovery(&one)).unwrap(), 1);
     assert_eq!(opens(&Key::Recovery(&theirs)).unwrap(), who(EDITOR).id());
-    let refused = set(&mut session, of_the_owner(&new));
-    assert!(matches!(refused, Err(NotMade::OneKeyForBoth)));
     assert_eq!(set(&mut session, NewWays::NoRecovery).unwrap(), 1);
     assert!(is_wrong(&Key::Recovery(&theirs)));
     assert_eq!(
@@ -1191,6 +1189,194 @@ fn new_ways_replace_those_of_their_kind_alone() {
     session.act(|people, desk| people.saw_all(desk, headers));
     let refused = set(&mut session, NewWays::NoRecovery);
     assert!(matches!(refused, Err(NotMade::Waits(Wait::Missing(_)))));
+}
+
+/// The members who have a way in use that this recovery key opens.
+fn opened_by(session: &Session, n: u8) -> BTreeSet<Id> {
+    let key = Secret::from_bytes([n; 32]);
+    let members = session.view().members().map(|(who, _)| who);
+    members
+        .filter(|who| session.people.opened(who, &key).is_some())
+        .collect()
+}
+
+/// Whoever has opened the storage: afterwards the old key opens nobody, and the
+/// new one everybody it did.
+#[test]
+fn new_recovery_key_takes_the_place_of_the_old_one_everywhere() {
+    let id = &BASE.storage_id;
+    let (now, new) = (&owners_key(), &recovery_key(7));
+    let ways = NewWays::OfTheOwner { now, new };
+    let replace = |device: &Device, me: &Identity| {
+        let mut session = device.open(id, &Key::Identity(me)).unwrap();
+        let before = opened_by(&session, 1);
+        let marked: BTreeSet<Id> = session.view().marked().collect();
+        let stored = session.act(|people, desk| people.set_ways(desk, ways));
+        let files = match stored {
+            Ok(stored) => hashes(stored),
+            Err(e) => {
+                assert_eq!(opened_by(&session, 1), before);
+                assert!(opened_by(&session, 7).is_empty());
+                return Err(e);
+            }
+        };
+        assert!(opened_by(&session, 1).is_empty());
+        let after = opened_by(&session, 7);
+        assert!(after.is_superset(&before) && after.is_superset(&marked));
+        assert!(after.contains(&BASE.owner.id()) && after.len() == files.len());
+        // The same on a device that has only the folder.
+        let other = Device::new_with(&device.folder);
+        let other = other.open_to_look(id, &Key::Identity(me)).unwrap();
+        assert!(opened_by(&other, 1).is_empty() && opened_by(&other, 7) == after);
+        Ok(files.len())
+    };
+
+    // Their person, the Owner, and somebody else who has the key at hand.
+    for me in [&BASE.daily, &BASE.owner, who(EDITOR)] {
+        assert_eq!(replace(&BASE.device(), me).unwrap(), 2);
+    }
+    // Nothing but a recovery key opens the Owner, and it is the same for both.
+    let device = BASE.device();
+    let mut session = device.open(id, &Key::Identity(&BASE.owner)).unwrap();
+    let password = NewWays::Password {
+        text: "password",
+        key_file: None,
+        cost: COST,
+        old: NobodyElseKnowsIt,
+    };
+    let mut refused = |ways| {
+        session
+            .act(|people, desk| people.set_ways(desk, ways))
+            .err()
+    };
+    assert!(matches!(refused(password), Some(NotMade::NotForTheOwner)));
+    for ways in [NewWays::Recovery(new), NewWays::NoRecovery] {
+        assert!(matches!(refused(ways), Some(NotMade::OneKeyForBoth)));
+    }
+
+    // The Owner gives the mark away on two devices at the same time.
+    let owners = owners_key();
+    let marks = |first: Vec<NewEntry>, second: Vec<NewEntry>| {
+        let device = BASE.device();
+        gets_the_owners_key(&device, ADMIN);
+        let elsewhere = Device::new_with(&device.folder);
+        for (device, mut people) in [(&device, first), (&elsewhere, second)] {
+            people.push(says(&BASE.daily, Role::Admin));
+            let plan = Plan {
+                people,
+                ..Plan::default()
+            };
+            let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+            session.change(By::Owner(&owners), &plan);
+        }
+        send(&elsewhere.folder, &device.folder);
+        device
+    };
+    // Two have it, and the key opens only one of them.
+    let two = || {
+        marks(
+            vec![marked(who(ADMIN), Role::Admin)],
+            vec![marked(who(EDITOR), Role::Editor)],
+        )
+    };
+    for me in [&BASE.daily, &BASE.owner, who(ADMIN)] {
+        let refused = replace(&two(), me);
+        let closed = vec![who(EDITOR).id()];
+        assert!(matches!(refused, Err(NotMade::ClosedTo(who)) if who == closed));
+    }
+    // With the Owner and the one who had it before.
+    assert_eq!(replace(&two(), who(EDITOR)).unwrap(), 4);
+    let device = two();
+    gets_the_owners_key(&device, EDITOR);
+    for me in [&BASE.daily, &BASE.owner, who(ADMIN), who(EDITOR)] {
+        let device = Device::of(&device.folder.files(), &Vec::new());
+        assert_eq!(replace(&device, me).unwrap(), 4);
+    }
+
+    // Nobody has it.
+    let device = marks(
+        vec![
+            marked(who(ADMIN), Role::Admin),
+            says(who(EDITOR), Role::Editor),
+        ],
+        vec![
+            says(who(ADMIN), Role::Admin),
+            marked(who(EDITOR), Role::Editor),
+        ],
+    );
+    let session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    assert_eq!(session.view().marked().count(), 0);
+    drop(session);
+    for me in [&BASE.daily, &BASE.owner] {
+        let device = Device::of(&device.folder.files(), &Vec::new());
+        assert_eq!(replace(&device, me).unwrap(), 3);
+    }
+}
+
+/// They sign in with the recovery key of the Owner too, as every everyday
+/// identity does.
+fn gets_the_owners_key(device: &Device, n: u8) {
+    let ways = [NewWay::Recovery(&recovery_key(1))];
+    let ways = replace_ways(who(n), &BASE.storage_id, &[], |_| false, &ways).unwrap();
+    let folder = Store::new(&device.folder);
+    folder
+        .put_access_file(&ways_file(&ways.hash), &ways.bytes)
+        .unwrap();
+}
+
+/// After an interruption the Owner can have the new key and the everyday
+/// identity the old one. Nobody is told then that the old one is of no use.
+#[test]
+fn half_replaced_recovery_key_is_finished_or_the_identity_replaced() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    let folder = Store::new(&device.folder);
+    let new = Secret::from_bytes([7; 32]);
+    let ways = {
+        let session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+        let ways = session.people.book().ways();
+        let is_recovery = |way: &WayOf| way.kind() == WayKind::Recovery;
+        let new = [NewWay::Recovery(&recovery_key(7))];
+        replace_ways(&BASE.owner, id, ways, is_recovery, &new).unwrap()
+    };
+    folder
+        .put_access_file(&ways_file(&ways.hash), &ways.bytes)
+        .unwrap();
+    let again = |key: &Key| {
+        let device = Device::new_with(&device.folder);
+        let mut session = device.open(id, key).unwrap();
+        let new = &recovery_key(7);
+        let ways = NewWays::OfTheOwner {
+            now: &Secret::from_bytes([7; 32]),
+            new,
+        };
+        let stored = session.act(|people, desk| people.set_ways(desk, ways));
+        stored.map(|stored| (hashes(stored).len(), opened_by(&session, 1).len()))
+    };
+    // Whoever still has the old key, or another way, does the same again.
+    let old = owners_key();
+    for key in [Key::Recovery(&old), Key::Keyfile(&DAILY_FILE)] {
+        assert_eq!(again(&key).unwrap(), (2, 0));
+    }
+    // Whoever has only the new one is not told that it was done, and is not
+    // locked out: the Owner gives the mark to a new identity.
+    let closed = vec![BASE.daily.id()];
+    let refused = again(&Key::Recovery(&new));
+    assert!(matches!(refused, Err(NotMade::ClosedTo(who)) if who == closed));
+    let mut session = device.open(id, &Key::Recovery(&new)).unwrap();
+    assert_eq!(session.people.me(), BASE.owner.id());
+    let plan = Plan {
+        people: vec![
+            says(&BASE.daily, Role::Nobody),
+            marked(who(OTHER), Role::Admin),
+        ],
+        ..adds(OTHER, Role::Admin, id)
+    };
+    session.change(By::Owner(&new), &plan);
+    drop(session);
+    let session = device.open(id, &Key::Keyfile(&[OTHER; 32])).unwrap();
+    session.root().unwrap();
+    assert!(opened_by(&session, 1).is_empty());
 }
 
 /// Changes are cheap to make, and each could keep the device busy.

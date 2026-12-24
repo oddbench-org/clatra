@@ -137,8 +137,16 @@ pub(crate) enum NotMade {
     NotTold(Box<ToTell>),
     Refused(Refusal),
     /// One recovery key opens the Owner and their everyday identity. So for this
-    /// person it takes [`NewWays::OfTheOwner`], and for nobody else.
+    /// person it takes [`NewWays::OfTheOwner`].
     OneKeyForBoth,
+    /// These everyday identities of the Owner do not open with the recovery key
+    /// that opens the Owner, and would keep another one. Whoever has their key or
+    /// password signs in with that and does the same again. Whoever has not can
+    /// still make a change by the Owner that gives mark 1 to a new identity.
+    ClosedTo(Vec<Id>),
+    /// Only a recovery key opens the Owner. A password is for the everyday
+    /// identity, which has to open the storage for that.
+    NotForTheOwner,
     Failed(Error),
 }
 
@@ -196,8 +204,8 @@ pub(crate) enum NewWays<'a> {
     },
     /// In place of every recovery key. Not for the Owner's person.
     Recovery(&'a RecoveryKey),
-    /// The same for the Owner and the everyday identity, which has opened the
-    /// storage. `now` is the one that opens the Owner.
+    /// The same for the Owner and all their other identities, whoever of them has
+    /// opened the storage. `now` is the one that opens the Owner.
     OfTheOwner {
         now: &'a Secret<32>,
         new: &'a RecoveryKey,
@@ -815,8 +823,9 @@ impl<L: Disk> People<L> {
 
     /// Replaces ways to sign in.
     ///
-    /// With [`NewWays::OfTheOwner`] two files are made. If it is only one, both
-    /// keys are needed until the same was done again.
+    /// With [`NewWays::OfTheOwner`] a file is made for each identity that belongs
+    /// to the Owner's person. Unless all are made, both keys are needed until the
+    /// same was done again.
     pub fn set_ways<D: Disk>(
         &mut self,
         desk: &mut Desk<'_, D>,
@@ -826,41 +835,38 @@ impl<L: Disk> People<L> {
         if let Some(wait) = self.book.waits_for(desk.state.notes()) {
             return Err(wait.into());
         }
-        let is_the_owners = self.is_the_owners();
-        let by = match ways {
-            NewWays::OfTheOwner { now, .. } => By::Owner(now),
-            _ => By::Me,
+        let whose = match ways {
+            NewWays::OfTheOwner { now, .. } => self.owners_identities(now)?,
+            NewWays::Password { .. } if is_owner(&self.me.id(), &self.storage_id) => {
+                return Err(NotMade::NotForTheOwner);
+            }
+            NewWays::Recovery(_) | NewWays::NoRecovery if self.is_the_owners() => {
+                return Err(NotMade::OneKeyForBoth);
+            }
+            _ => vec![Arc::clone(&self.me)],
         };
-        let by = self.identity(by)?;
-        let (is_replaced, new, is_for_the_owner) = match ways {
+        let new = match ways {
             NewWays::Password {
                 text,
                 key_file,
                 cost,
                 old: NobodyElseKnowsIt,
-            } => {
-                let new = NewWay::Password {
-                    text,
-                    key_file,
-                    cost,
-                };
-                let is_password = |kind: WayKind| matches!(kind, WayKind::Password(_));
-                (is_password as fn(WayKind) -> bool, Some(new), is_the_owners)
-            }
-            NewWays::Recovery(new) => (is_recovery as _, Some(NewWay::Recovery(new)), false),
-            NewWays::OfTheOwner { new, .. } => {
-                (is_recovery as _, Some(NewWay::Recovery(new)), true)
-            }
-            NewWays::NoRecovery => (is_recovery as _, None, false),
+            } => Some(NewWay::Password {
+                text,
+                key_file,
+                cost,
+            }),
+            NewWays::Recovery(new) | NewWays::OfTheOwner { new, .. } => Some(NewWay::Recovery(new)),
+            NewWays::NoRecovery => None,
         };
-        if is_for_the_owner != is_the_owners {
-            return Err(NotMade::OneKeyForBoth);
-        }
+        let is_password = matches!(ways, NewWays::Password { .. });
+        let is_replaced = |way: &WayOf<'_>| match way.kind() {
+            WayKind::Password(_) => is_password,
+            WayKind::Recovery => !is_password,
+            _ => false,
+        };
         let mut files = Vec::new();
-        let mut whose = vec![&by, &self.me];
-        whose.dedup_by_key(|who| who.id());
-        for who in whose {
-            let is_replaced = |way: &WayOf<'_>| is_replaced(way.kind());
+        for who in &whose {
             let ways = self.book.ways();
             let file = replace_ways(who, &self.storage_id, ways, is_replaced, new.as_slice());
             files.push(file.map_err(Error::Format)?);
@@ -870,8 +876,38 @@ impl<L: Disk> People<L> {
             .map(|file| (ways_file(&file.hash), &*file.bytes))
             .collect();
         let mut stored = self.store(desk, &files)?;
-        self.after(desk, &by, &mut stored);
+        self.after(desk, &whose[0], &mut stored);
         Ok(stored)
+    }
+
+    /// The Owner, whose keys this recovery key opens, and after them every other
+    /// identity of the same person: each member whom it opens too, whether they
+    /// have mark 1 or had it once, and everybody with mark 1. So afterwards the
+    /// old key opens nobody.
+    ///
+    /// There can be nobody with mark 1, or several, if the Owner has made changes
+    /// on two devices at the same time. If one of them is closed to this key and
+    /// has not opened the storage, nothing is done: they would keep another key
+    /// than the Owner, and it can be the old one.
+    fn owners_identities(&self, key: &Secret<32>) -> Result<Vec<Arc<Identity>>, NotMade> {
+        let mut whose = vec![self.identity(By::Owner(key))?];
+        let view = self.book.view().ok_or(Wait::NotComplete)?;
+        let marked: BTreeSet<Id> = view.marked().collect();
+        let others = view.members().filter(|(_, role)| *role < Role::Owner);
+        let mut closed = Vec::new();
+        for (who, _) in others {
+            if marked.contains(&who) && who == self.me.id() {
+                whose.push(Arc::clone(&self.me));
+            } else if let Some(identity) = self.opened(&who, key) {
+                whose.push(Arc::new(identity));
+            } else if marked.contains(&who) {
+                closed.push(who);
+            }
+        }
+        match closed.is_empty() {
+            true => Ok(whose),
+            false => Err(NotMade::ClosedTo(closed)),
+        }
     }
 
     /// Whether the person who has opened the storage is the Owner.
@@ -885,13 +921,17 @@ impl<L: Disk> People<L> {
         let By::Owner(key) = by else {
             return Ok(Arc::clone(&self.me));
         };
-        let ways = self.book.ways().iter();
-        let owner = ways.map(|file| &file.member);
-        let mut owner = owner.filter(|who| is_owner(who, &self.storage_id));
-        let ways = owner.next().map(|who| ways_in_use(self.book.ways(), who));
-        let mut ways = ways.into_iter().flatten().flat_map(WaysFile::ways);
-        let owner = ways.find_map(|way| way.open(&WayKey::Recovery(key), 0).ok());
+        let members = self.book.view().into_iter().flat_map(View::members);
+        let mut owner = members.filter(|(_, role)| *role == Role::Owner);
+        let owner = owner.next().and_then(|(owner, _)| self.opened(&owner, key));
         Ok(Arc::new(owner.ok_or(Error::WrongKey)?))
+    }
+
+    /// The keys of this member, if this recovery key opens them.
+    fn opened(&self, who: &Id, key: &Secret<32>) -> Option<Identity> {
+        let ways = ways_in_use(self.book.ways(), who).into_iter();
+        let mut ways = ways.flat_map(WaysFile::ways);
+        ways.find_map(|way| way.open(&WayKey::Recovery(key), 0).ok())
     }
 
     /// The change that this plan needs, if the person has been told all of it.
@@ -1076,10 +1116,6 @@ impl<L: Disk> People<L> {
         // If this fails, the next look does too.
         let _ = self.refresh(desk);
     }
-}
-
-fn is_recovery(kind: WayKind) -> bool {
-    kind == WayKind::Recovery
 }
 
 /// From the root of the first change. Every device takes the same one.
