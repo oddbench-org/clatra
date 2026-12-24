@@ -714,11 +714,11 @@ pub fn any_change(
     to: &[&Identity],
 ) -> (Vec<u8>, Change) {
     let to = to.iter().map(|one| PublicKeys::of(one)).collect();
-    any_change_to(by, storage_id, people, known, to)
+    any_change_to(by, storage_id, people, known, &[], to)
 }
 
-/// As [`any_change`], but what `closed_to` gets does not open. Nobody else can
-/// see that.
+/// As [`any_change`], but what `closed_to` gets does not open, which nobody else
+/// can see. The others get a wrong root for each change in `older`.
 #[cfg(any(test, feature = "testing"))]
 pub fn change_closed_to(
     closed_to: &Identity,
@@ -726,6 +726,7 @@ pub fn change_closed_to(
     storage_id: &[u8; 16],
     people: Vec<NewEntry>,
     known: &[Id],
+    older: &[Id],
     to: &[&Identity],
 ) -> (Vec<u8>, Change) {
     let mut to: Vec<PublicKeys> = to.iter().map(|one| PublicKeys::of(one)).collect();
@@ -733,7 +734,7 @@ pub fn change_closed_to(
         id: closed_to.id(),
         ..PublicKeys::of(by)
     });
-    any_change_to(by, storage_id, people, known, to)
+    any_change_to(by, storage_id, people, known, older, to)
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -742,13 +743,15 @@ fn any_change_to(
     storage_id: &[u8; 16],
     people: Vec<NewEntry>,
     known: &[Id],
+    older: &[Id],
     to: Vec<PublicKeys>,
 ) -> (Vec<u8>, Change) {
+    let wrong = Secret::from_bytes([0xbb; 32]);
     let new = NewChange {
         storage_id: *storage_id,
         people,
         known: known.iter().copied().collect(),
-        older: BTreeMap::new(),
+        older: older.iter().map(|change| (*change, &wrong)).collect(),
         to: to.into_iter().map(Arc::new).collect(),
         padding: known.is_empty().then_some(true),
     };

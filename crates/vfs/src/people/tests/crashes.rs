@@ -244,7 +244,13 @@ fn after_a_power_loss_nothing_was_done_or_everything() {
                 drop(session);
                 let is_over = disk(&device).resume();
                 device.restart(seed + 3 * n as u64);
-                let mut session = device.open(&BASE.storage_id, &key).unwrap();
+                let mut session = device.open_to_look(&BASE.storage_id, &key).unwrap();
+                // Who writes now names nothing that the folder has not got.
+                if let Ok(root) = session.root() {
+                    let folder = Store::new(&device.folder);
+                    folder.read_access_file(&change_file(&root), 0).unwrap();
+                }
+                session.settle();
                 let done = (step.is_done)(&session);
                 let said = said(&result, done.len());
                 agrees(&said, &mut session, step, &mut tried, &at);

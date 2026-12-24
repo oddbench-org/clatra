@@ -152,18 +152,19 @@ fn new_roots_made_at_the_same_time_need_no_other() {
     let devices = [(); 2].map(|()| Device::new_with(&BASE.device().folder));
     let [mut one, mut other] = [(&devices[0], &BASE.daily), (&devices[1], who(ADMIN))]
         .map(|(device, me)| device.open(id, &Key::Identity(me)).unwrap());
-    let made = [&mut one, &mut other].map(|session| session.change(By::Me, &Plan::default()));
-    send(&devices[0].folder, &devices[1].folder);
-    send(&devices[1].folder, &devices[0].folder);
-    for session in [&mut one, &mut other] {
-        session.people.take_news();
-        session.refresh().unwrap();
-        assert_eq!(new_roots(&session.people.take_news()), 0);
+    for _ in 0..3 {
+        let made = [&mut one, &mut other].map(|session| session.change(By::Me, &Plan::default()));
+        send(&devices[0].folder, &devices[1].folder);
+        send(&devices[1].folder, &devices[0].folder);
+        for session in [&mut one, &mut other] {
+            session.people.take_news();
+            session.refresh().unwrap();
+            assert_eq!(new_roots(&session.people.take_news()), 0);
+        }
+        let root = one.root().unwrap();
+        assert!(made.contains(&root) && other.root() == Ok(root));
+        only_members_open(&one, &root);
     }
-    let root = one.root().unwrap();
-    assert!(made.contains(&root) && other.root() == Ok(root));
-    // Whoever writes under one has the other too.
-    only_members_open(&one, &root);
 }
 
 /// What happens between the last look and the signature.
@@ -285,7 +286,7 @@ fn change_after_the_end_of_an_office_has_no_effect() {
     });
     only_one(stored.unwrap());
     assert_eq!(admin.role(who(EDITOR)), Role::Editor);
-    assert_eq!(admin.root(), Err(Wait::NotAWriter(Role::Nobody)));
+    assert!(admin.root().is_err());
     assert!(matches!(admin.refresh(), Err(Error::Revoked)));
 }
 

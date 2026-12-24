@@ -714,14 +714,14 @@ impl<L: Disk> People<L> {
     /// Who signs a file now, and under which root. Everything that writes a
     /// header needs this, after a [`People::look`] and a [`People::settle`].
     pub fn may_write(&self, notes: &Notes) -> Result<Writer<'_>, Wait> {
+        // First, since what is missing can have made a writer of this person.
+        if let Some(wait) = self.book.waits_for(notes) {
+            return Err(wait);
+        }
         let view = self.book.view().ok_or(Wait::NotComplete)?;
-        // Nobody else needs an answer to the rest.
         let role = view.role(&self.me.id());
         if role < Role::Editor {
             return Err(Wait::NotAWriter(role));
-        }
-        if let Some(wait) = self.book.waits_for(notes) {
-            return Err(wait);
         }
         let unheard = view.unheard().iter();
         let removals = unheard.filter(|one| one.wanted < one.now);

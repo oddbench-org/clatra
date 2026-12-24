@@ -935,49 +935,52 @@ fn who_was_locked_out_is_told_and_an_admin_makes_a_new_root() {
     let device = BASE.device();
     let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
     let old = session.root().unwrap();
+    let first = BASE.first();
+    let mut known: Vec<Id> = session.people.book().changes().keys().copied().collect();
+    // Whoever hands on its root says so in place of this.
+    known.retain(|change| *change != first);
     // Somebody goes, so that the old root is of no use any more.
-    let known: Vec<Id> = session.people.book().changes().keys().copied().collect();
     let gone = NewEntry {
         files: Some(HashList::default()),
         ..says(who(VIEWER), Role::Nobody)
     };
     let close_to = |closed_to: &Identity, others: [&Identity; 3]| {
-        change_closed_to(
-            closed_to,
-            who(ADMIN),
-            id,
-            vec![gone.clone()],
-            &known,
-            &others,
-        )
+        let people = vec![gone.clone()];
+        change_closed_to(closed_to, who(ADMIN), id, people, &known, &[first], &others)
     };
-    let all = [&BASE.owner, &BASE.daily, who(ADMIN), who(EDITOR)];
-    let [owner, daily, admin, editor] = all;
-    let is_locked = |news: &[News]| {
-        news.iter().any(|news| match news {
-            News::Locked(locked) => locked.by == who(ADMIN).id(),
-            _ => false,
-        })
+    let [owner, daily, admin, editor] = [&BASE.owner, &BASE.daily, who(ADMIN), who(EDITOR)];
+    // Whether the own root is closed, and how many older ones are wrong.
+    let locked = |news: &[News]| -> Vec<(bool, usize)> {
+        let locked = news.iter().filter_map(|news| match news {
+            News::Locked(locked) => Some(locked),
+            _ => None,
+        });
+        let locked = locked.filter(|locked| locked.by == admin.id());
+        locked
+            .map(|one| (!one.closed_to.is_empty(), one.wrong_older))
+            .collect()
     };
 
-    // It cannot help itself, and says who can.
+    // An Editor cannot help itself, and says who can.
     let to_editor = close_to(editor, [owner, daily, admin]);
     session.put_change(&to_editor);
     let other = Device::new_with(&device.folder);
     let mut theirs = other.open(id, &Key::Identity(editor)).unwrap();
-    assert!(is_locked(&theirs.people.take_news()));
-    let Err(Wait::NoRoot { mut can_make }) = theirs.root() else {
+    assert_eq!(locked(&theirs.people.take_news()), [(true, 0)]);
+    let Err(Wait::NoRoot { can_make }) = theirs.root() else {
         panic!("{:?}", theirs.root());
     };
-    can_make.sort();
-    let mut admins = vec![daily.id(), admin.id()];
-    admins.sort();
-    assert_eq!(can_make, admins);
+    assert_eq!(
+        BTreeSet::from_iter(can_make),
+        [daily.id(), admin.id()].into()
+    );
     // Told once.
     theirs.refresh().unwrap();
-    assert!(!is_locked(&theirs.people.take_news()));
-    // Somebody else sees nothing of it, and makes a new one if asked.
+    assert!(locked(&theirs.people.take_news()).is_empty());
+    // Somebody else sees only that an older root in it is wrong, and makes a new
+    // one if asked.
     session.refresh().unwrap();
+    assert_eq!(locked(&session.people.take_news()), [(false, 1)]);
     assert_eq!(session.root(), Ok(to_editor.1.hash));
     assert_ne!(to_editor.1.hash, old);
     let made = session.change(By::Me, &Plan::default());
@@ -991,9 +994,78 @@ fn who_was_locked_out_is_told_and_an_admin_makes_a_new_root() {
     session.put_change(&close_to(daily, [owner, admin, editor]));
     session.refresh().unwrap();
     let news = session.people.take_news();
-    assert!(is_locked(&news));
-    assert_eq!(new_roots(&news), 1);
+    assert_eq!((locked(&news), new_roots(&news)), (vec![(true, 0)], 1));
     only_members_open(&session, &session.root().unwrap());
+}
+
+/// Whoever is brought in without the older roots cannot read a name. Another
+/// Admin helps with a new root.
+#[test]
+fn who_gets_no_older_roots_is_told_so() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    let known: Vec<Id> = session.people.book().changes().keys().copied().collect();
+    let editor = says(who(OTHER), Role::Editor);
+    let to = [
+        &BASE.owner,
+        &BASE.daily,
+        who(ADMIN),
+        who(EDITOR),
+        who(VIEWER),
+        who(OTHER),
+    ];
+    session.put_change(&any_change(who(ADMIN), id, vec![editor], &known, &to));
+    let key = Key::Identity(who(OTHER));
+    let opened = device.open_to_look(id, &key).err();
+    assert!(matches!(opened, Some(Error::NamesClosed)), "{opened:?}");
+    session.refresh().unwrap();
+    session.change(By::Me, &Plan::default());
+    let theirs = Device::new_with(&device.folder);
+    theirs.open(id, &key).unwrap().root().unwrap();
+}
+
+/// A header never names a change that is not in the folder.
+#[test]
+fn nothing_is_written_under_a_root_that_the_folder_has_not_got() {
+    let device = BASE.device();
+    let key = Key::Identity(&BASE.daily);
+    let mut session = device.open(&BASE.storage_id, &key).unwrap();
+    let root = session.root().unwrap();
+    let path = change_file(&root).path();
+    device.folder.remove_file(&path).unwrap();
+    device.folder.fail_after(0, Fault::ReadOnly);
+    session.refresh().unwrap();
+    assert_eq!(session.root(), Err(Wait::NotStored));
+    device.folder.resume();
+    session.refresh().unwrap();
+    assert_eq!(session.root(), Ok(root));
+    // The same for one that was just made, whichever root it is about.
+    device.folder.fail_after(0, Fault::ReadOnly);
+    let stored = session
+        .agree(By::Me, &set(who(VIEWER), Role::Editor))
+        .unwrap()
+        .0;
+    assert!(stored.made.len() == 1 && stored.trouble.is_some());
+    session.refresh().unwrap();
+    assert_eq!(session.root(), Err(Wait::NotStored));
+    device.folder.resume();
+    session.refresh().unwrap();
+    assert_eq!(session.root(), Ok(stored.made[0].hash));
+}
+
+/// It says why, and leaves nothing behind.
+#[test]
+fn storage_that_nobody_could_write_to_is_not_made() {
+    for role in [Role::Nobody, Role::Viewer, Role::Owner] {
+        let device = Device::new();
+        let refused = found(&device, None, role).map(drop).err();
+        assert!(
+            matches!(refused, Some(Error::Refused(_))),
+            "{role:?}: {refused:?}"
+        );
+        assert!(device.folder.files().is_empty() && device.local.files().is_empty());
+    }
 }
 
 /// If nobody is an Admin, only the Owner can make a new root.
@@ -1015,7 +1087,7 @@ fn owner_makes_the_new_root_where_nobody_is_an_admin() {
         ..says(who(OTHER), Role::Nobody)
     };
     let known: Vec<Id> = session.people.book().changes().keys().copied().collect();
-    let closed = change_closed_to(&founded.me, &owner, &id, vec![gone], &known, &[&owner]);
+    let closed = change_closed_to(&founded.me, &owner, &id, vec![gone], &known, &[], &[&owner]);
     session.put_change(&closed);
     session.refresh().unwrap();
     let can_make = vec![owner.id()];
