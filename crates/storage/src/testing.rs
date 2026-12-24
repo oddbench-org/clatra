@@ -69,6 +69,7 @@ struct State {
     growth: Option<(String, Vec<u8>)>,
     /// See [`TestDisk::set_readable`].
     unreadable: BTreeSet<String>,
+    irreplaceable: BTreeSet<String>,
     /// See [`TestDisk::bytes_read`].
     bytes_read: usize,
 }
@@ -145,6 +146,7 @@ impl TestDisk {
             late: None,
             growth: None,
             unreadable: BTreeSet::new(),
+            irreplaceable: BTreeSet::new(),
             bytes_read: 0,
         }))
     }
@@ -215,6 +217,16 @@ impl TestDisk {
         match is_readable {
             true => unreadable.remove(path),
             false => unreadable.insert(path.into()),
+        };
+    }
+
+    /// Whether another file can be renamed onto this name. On Windows it cannot
+    /// as long as a program has the file there open.
+    pub fn set_replaceable(&self, path: &str, is_replaceable: bool) {
+        let irreplaceable = &mut self.state().irreplaceable;
+        match is_replaceable {
+            true => irreplaceable.remove(path),
+            false => irreplaceable.insert(path.into()),
         };
     }
 
@@ -696,6 +708,9 @@ impl Disk for TestDisk {
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         self.rename_nodes(|state| {
             let node = state.find(from)?;
+            if state.irreplaceable.contains(to) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
             // Not the node itself under its name in another case.
             if state
                 .find(to)
