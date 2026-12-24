@@ -114,7 +114,9 @@ pub struct Wanted {
     pub signer: Id,
     /// The new role and the mark of each person. Nobody for a new root for all.
     pub people: BTreeMap<Id, (u8, u8)>,
-    /// What the Owner takes back while lowering an Admin.
+    /// What the Owner takes back while lowering an Admin. Nothing about somebody
+    /// else who gets a role below 2 here: which of their files count is clear
+    /// only after it.
     pub taken_back: BTreeSet<Id>,
 }
 
@@ -157,13 +159,18 @@ pub fn make(arrived: &Arrived, wanted: &Wanted) -> Said {
 }
 
 /// "What goes into `files`": every header by this person that is here, counts
-/// at this moment and names a change that is here, and every hash that all
-/// changes in force with a list for this person have in common.
+/// at this moment and names a change that is here. In addition, if this person
+/// is below Editor now, every hash that all changes in force with a list for
+/// them have in common. An Admin could have files listed that nobody has seen,
+/// and bring them out after the lowering.
 fn files_to_list(arrived: &Arrived, who: &Id) -> BTreeSet<Id> {
     let probe = Probe::default();
     let rules = Rules::new(arrived, &probe);
     let counts = |f: &&FileSaid| f.signer == *who && rules.is_here(&f.root) && rules.file_counts(f);
     let headers = arrived.files.iter().filter(counts).map(|file| file.hash);
+    if rules.role(who) >= EDITOR {
+        return headers.collect();
+    }
     let words = rules.in_force(&rules.counting, who);
     let lists = words
         .iter()
@@ -1251,6 +1258,60 @@ mod tests {
         let made = make(&arrived, &wanted(12, O, &[(A, 2)], &[11]));
         assert_eq!(made.older, ids(&[10]));
         assert_eq!(made.to, ids(&[O, A, B, E, V]));
+    }
+
+    /// B had made the Admin A a Viewer, without effect, and had listed 99, which
+    /// nobody has seen.
+    #[test]
+    fn an_admin_who_is_lowered_brings_nothing_out() {
+        let all = [O, A, B, E, V];
+        let lowered = |arrived: &Arrived, who: u8, role: u8| {
+            let wanted = Wanted {
+                hash: id(20),
+                signer: id(O),
+                people: BTreeMap::from([(id(who), (role, 0))]),
+                taken_back: BTreeSet::new(),
+            };
+            make(arrived, &wanted).people[&id(who)].files.clone()
+        };
+        let listing = with_files(change(11, B, &[(A, 1)], &[10], &all), A, &[50, 99]);
+        let mut arrived = Arrived {
+            owner: id(O),
+            changes: vec![first(), listing],
+            files: vec![file(50, A, 10), file(51, A, 10)],
+        };
+        for role in [NOBODY, VIEWER] {
+            assert_eq!(lowered(&arrived, A, role), Some(ids(&[50, 51])));
+        }
+        // As a Viewer A keeps what is listed, also what has not arrived.
+        let again = with_files(change(12, O, &[(A, 1)], &[10, 11], &all), A, &[50, 98]);
+        arrived.changes.push(again);
+        assert_eq!(lowered(&arrived, A, NOBODY), Some(ids(&[50, 98])));
+    }
+
+    /// The second removal keeps what all lists in force have in common.
+    #[test]
+    fn a_second_removal_loses_no_file() {
+        let all = [O, A, B, E, V];
+        let one = with_files(change(11, A, &[(E, 1)], &[10], &all), E, &[50, 51, 99]);
+        let other = with_files(change(12, B, &[(E, 0)], &[10], &all), E, &[50, 98, 99]);
+        let wanted = Wanted {
+            hash: id(13),
+            signer: id(A),
+            people: BTreeMap::from([(id(E), (NOBODY, 0))]),
+            taken_back: BTreeSet::new(),
+        };
+        let listed = |changes: &[&Said]| {
+            let arrived = Arrived {
+                owner: id(O),
+                changes: changes.iter().map(|change| (*change).clone()).collect(),
+                files: vec![file(50, E, 10), file(51, E, 10), file(52, E, 10)],
+            };
+            make(&arrived, &wanted).people[&id(E)].files.clone()
+        };
+        assert_eq!(listed(&[&first()]), Some(ids(&[50, 51, 52])));
+        assert_eq!(listed(&[&first(), &one]), Some(ids(&[50, 51, 99])));
+        assert_eq!(listed(&[&first(), &one, &other]), Some(ids(&[50, 99])));
     }
 
     /// Of two that know as many, that with the smaller hash. One that does not
