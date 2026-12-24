@@ -1295,6 +1295,57 @@ fn changes_of_a_former_admin_are_read_and_not_copied() {
     assert_eq!(device.view(), &at_once(&all, &[]));
 }
 
+/// Whoever is removed could leave thousands of files, so that the removal is
+/// looked at again only after many looks.
+#[test]
+fn what_is_missing_is_read_again_before_other_useless_files() {
+    let first = first();
+    let removal = change(OWNER, vec![says(VIEWER, Role::Nobody)], &[first.hash()]);
+    let names = [&invented(70)[..], &[first.hash(), removal.hash()]].concat();
+    let naming = change(ADMIN, vec![], &names);
+    let folder = folder_with(&[&first]);
+    for n in 0..3000 {
+        let made = with_start_by(STRANGER, n, 100);
+        folder.create(&made.path(), &made.bytes).unwrap();
+    }
+    overwrite(&folder, &removal.path(), &removal.bytes[..100]);
+    let named_by_file = |device: &mut Device| {
+        device.saw(&folder, &[(1, Some(header(1, EDITOR, removal.hash())))]);
+    };
+    let named_by_change = |device: &mut Device| {
+        put(&folder, &[&naming]);
+        device.look(&folder);
+        let all = What::AllNamedBy(naming.hash());
+        assert_eq!(device.missing()[0].what, all);
+    };
+    let ways: [&dyn Fn(&mut Device); 2] = [&named_by_file, &named_by_change];
+    for (n, is_named) in ways.iter().enumerate() {
+        overwrite(&folder, &removal.path(), &removal.bytes[..100]);
+        let mut device = Device::with(&folder);
+        is_named(&mut device);
+        // The turn of the others is anywhere.
+        (0..n + 1).for_each(|_| drop(device.look(&folder)));
+        assert_eq!(device.role(VIEWER), Role::Viewer);
+        overwrite(&folder, &removal.path(), &removal.bytes);
+        device.look(&folder);
+        assert_eq!(device.role(VIEWER), Role::Nobody);
+        // Nor can names keep the others from their turn.
+        let last = device.book().again.get(&(AccessKind::Change, false));
+        assert!(last.is_some());
+    }
+
+    // Also what was here and was lost.
+    let mut device = Device::with(&folder);
+    assert_eq!(device.role(VIEWER), Role::Nobody);
+    device.local.remove_file(&removal.copy_path()).unwrap();
+    overwrite(&folder, &removal.path(), &removal.bytes[..100]);
+    device.look(&folder);
+    assert_eq!(device.role(VIEWER), Role::Viewer);
+    overwrite(&folder, &removal.path(), &removal.bytes);
+    device.look(&folder);
+    assert_eq!(device.role(VIEWER), Role::Nobody);
+}
+
 #[test]
 fn what_follows_from_a_change_that_is_gone_goes_too() {
     let first = first();

@@ -93,8 +93,9 @@ pub(crate) struct Book {
     sources: BTreeMap<AccessFile, Vec<Source>>,
     unused: BTreeMap<AccessFile, (Vec<Source>, Unused)>,
     copied: BTreeMap<AccessFile, Copied>,
-    /// What was read again last, see [`AGAIN`].
-    again: BTreeMap<AccessKind, AccessFile>,
+    /// What was read again last, see [`AGAIN`]. What is missing has a turn of
+    /// its own.
+    again: BTreeMap<(AccessKind, bool), AccessFile>,
     /// Of which file the length was compared last, see [`LENGTHS`].
     compared: Option<AccessFile>,
     /// The same for the whole content, see [`WHOLE`].
@@ -350,11 +351,11 @@ impl Book {
         self.leave_out_what_is_gone();
         let known = self.changes.len();
         self.trust_copies(shelf);
-        self.look_again(&from, AccessKind::Change);
+        self.look_again(&from, shelf.notes, AccessKind::Change);
         self.read_changes(&from, known);
         self.recognise_newer(shelf.notes);
         let are_changes_saved = self.keep_changes(shelf);
-        self.look_again(&from, AccessKind::Ways);
+        self.look_again(&from, shelf.notes, AccessKind::Ways);
         self.read_ways(&from);
         let are_saved = are_changes_saved.and(self.keep_ways(shelf));
         self.compare_places(shelf.store);
@@ -657,19 +658,48 @@ impl Book {
             );
             file.kind == kind && is_unsure
         });
-        let mut files: Vec<AccessFile> = unsure.map(|(file, _)| *file).collect();
-        if let Some(last) = self.again.get(&kind) {
-            let next = files.partition_point(|file| file <= last);
-            files.rotate_left(next);
-        }
-        let until = self.bytes_read + AGAIN;
-        for file in files {
-            if self.bytes_read >= until {
-                return;
+        let unsure: Vec<AccessFile> = unsure.map(|(file, _)| *file).collect();
+        let (named, others) = match kind {
+            AccessKind::Change if !unsure.is_empty() => self.part_by_names(unsure, notes),
+            _ => (Vec::new(), unsure),
+        };
+        for (is_named, mut files) in [(true, named), (false, others)] {
+            let turn = (kind, is_named);
+            if let Some(last) = self.again.get(&turn) {
+                let next = files.partition_point(|file| file <= last);
+                files.rotate_left(next);
             }
-            self.look_at(from, &file);
-            self.again.insert(kind, file);
+            let until = self.bytes_read + AGAIN;
+            for file in files {
+                if self.bytes_read >= until {
+                    break;
+                }
+                self.look_at(from, &file);
+                self.again.insert(turn, file);
+            }
         }
+    }
+
+    /// Those that something names which counts, or that were here before, and
+    /// the others.
+    fn part_by_names(
+        &self,
+        files: Vec<AccessFile>,
+        notes: &Notes,
+    ) -> (Vec<AccessFile>, Vec<AccessFile>) {
+        let mut one_by_one = BTreeSet::new();
+        let mut by = Vec::new();
+        for missing in self.missing(notes) {
+            let is_unread = |trace: &Trace| matches!(trace, Trace::Unread { .. });
+            match missing.what {
+                _ if missing.traces.iter().all(is_unread) => {}
+                What::Change(change) => drop(one_by_one.insert(change)),
+                What::AllNamedBy(change) => by.extend(self.changes.get(&change)),
+            }
+        }
+        files.into_iter().partition(|file| {
+            one_by_one.contains(&file.hash) || by.iter().any(|by| by.knows(&file.hash))
+        })
     }
 
     /// Reads a file wherever it was found, and takes it in or remembers why
