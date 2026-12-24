@@ -605,12 +605,16 @@ impl Book {
     }
 
     /// Of a change of a later version that was read once, the name says enough.
-    /// So it is there also if its file cannot be read or is not downloaded.
+    /// So it is there also if its file cannot be read or is not downloaded, but
+    /// not if something else is in its place.
     fn recognise_newer(&mut self, notes: &Notes) {
         for newer in notes.newer() {
-            let unused = self.unused.get(&change_file(&newer.hash));
-            if matches!(unused, Some((_, Unused::Unread { .. }))) {
-                self.newer.insert(newer.hash, newer.clone());
+            match self.unused.get(&change_file(&newer.hash)) {
+                Some((_, Unused::Unread { .. })) => {
+                    self.newer.insert(newer.hash, newer.clone());
+                }
+                Some(_) => drop(self.newer.remove(&newer.hash)),
+                None => {}
             }
         }
     }

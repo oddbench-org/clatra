@@ -1649,8 +1649,13 @@ fn announcement_that_comes_back_unreadable_is_there_again() {
             };
             assert!(matches!(device.waits(), Some(Wait::Newer(_))));
         }
-        // Gone once more, it is asked about once more.
+        // Another file in its place says nothing.
         folder.set_readable(&made.path(), true);
+        let _ = folder.remove_file(&placeholder);
+        overwrite(&folder, &made.path(), b"cut");
+        device.look(&folder);
+        assert_eq!(device.asks_about(), [change_of(&made)]);
+        // Gone once more, it is asked about once more.
         empty(&folder);
         put(&folder, &[&first]);
         device.look(&folder);
