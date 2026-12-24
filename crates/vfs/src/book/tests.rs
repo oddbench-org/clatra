@@ -252,20 +252,30 @@ impl Device {
         })
     }
 
-    fn saw(&mut self, folder: &TestDisk, seen: &[(u8, Option<FileRef>)]) -> Looked {
+    fn try_saw(
+        &mut self,
+        folder: &TestDisk,
+        seen: &[(u8, Option<FileRef>)],
+    ) -> Result<Looked, Error> {
         let seen: Vec<_> = seen.iter().map(|(n, file)| (place(*n), *file)).collect();
-        let looked = self.act(folder, |book, shelf| {
+        self.act(folder, |book, shelf| {
             book.as_mut().unwrap().saw(shelf, seen)
-        });
-        looked.unwrap()
+        })
+    }
+
+    fn saw(&mut self, folder: &TestDisk, seen: &[(u8, Option<FileRef>)]) -> Looked {
+        self.try_saw(folder, seen).unwrap()
+    }
+
+    fn try_saw_all(&mut self, folder: &TestDisk, files: &[(u8, FileRef)]) -> Result<Looked, Error> {
+        let files: Vec<_> = files.iter().map(|(n, file)| (place(*n), *file)).collect();
+        self.act(folder, |book, shelf| {
+            book.as_mut().unwrap().saw_all(shelf, files)
+        })
     }
 
     fn saw_all(&mut self, folder: &TestDisk, files: &[(u8, FileRef)]) -> Looked {
-        let files: Vec<_> = files.iter().map(|(n, file)| (place(*n), *file)).collect();
-        let looked = self.act(folder, |book, shelf| {
-            book.as_mut().unwrap().saw_all(shelf, files)
-        });
-        looked.unwrap()
+        self.try_saw_all(folder, files).unwrap()
     }
 
     fn roots(&mut self, folder: &TestDisk, n: u8) -> Roots {
@@ -1829,6 +1839,72 @@ fn failed_look_allows_nothing_and_is_told_by_the_next_one() {
         assert_eq!(device.copies(), files_of(&all));
     }
     assert!((10..40).contains(&failed), "{failed}");
+}
+
+/// The notes are saved after a failure too. What they said before must not be
+/// gone from them before everything that can fail is done.
+#[test]
+fn failed_copy_makes_nobody_forget_what_a_file_names() {
+    let first = first();
+    let lowering = change(OWNER, vec![says(ADMIN, Role::Editor)], &[first.hash()]);
+    let late = change(ADMIN, vec![says(OTHER, Role::Editor)], &[first.hash()]);
+    let missing = [0xee; 32];
+    // The second one makes a change kept, and the copy of it fails.
+    let names_missing = header(1, EDITOR, missing);
+    let names_late = header(2, EDITOR, late.hash());
+    let mut failed = [0; 2];
+    for step in 0..12 {
+        for (reads_all, failed) in [true, false].into_iter().zip(&mut failed) {
+            for fault in [Fault::Once, Fault::PowerLoss] {
+                let folder = folder_with(&[&first, &lowering, &late]);
+                let mut device = Device::with(&folder);
+                device.saw(&folder, &[(1, Some(names_missing))]);
+                device.local.settle();
+                device.local.fail_after(step, fault);
+                let result = match reads_all {
+                    true => device.try_saw_all(&folder, &[(1, names_missing), (2, names_late)]),
+                    false => device.try_saw(&folder, &[(2, Some(names_late))]),
+                };
+                device.local.restart(1);
+                device.local.resume();
+                if result.is_ok() {
+                    continue;
+                }
+                *failed += 1;
+                assert_eq!(device.waits(), Some(Wait::NotSaved));
+                // Until the next start the late one is gone from the folder.
+                folder.remove_file(&late.path()).unwrap();
+                device.restart(&folder);
+                let has_copy = device.copies().contains(&late.file);
+                let asked: BTreeSet<What> = device.asks_about().into_iter().collect();
+                let mut wanted = BTreeSet::from([What::Change(missing)]);
+                if !has_copy {
+                    wanted.insert(change_of(&late));
+                }
+                assert_eq!(asked, wanted, "{reads_all} {step}");
+            }
+        }
+    }
+    assert!(failed.iter().all(|count| *count > 8), "{failed:?}");
+}
+
+/// In the same run the next look ends what the failed one could not.
+#[test]
+fn files_that_are_gone_are_forgotten_after_a_failure_too() {
+    let first = first();
+    let lowering = change(OWNER, vec![says(ADMIN, Role::Editor)], &[first.hash()]);
+    let late = change(ADMIN, vec![says(OTHER, Role::Editor)], &[first.hash()]);
+    let folder = folder_with(&[&first, &lowering, &late]);
+    let mut device = Device::with(&folder);
+    device.saw(&folder, &[(1, Some(header(1, EDITOR, [0xee; 32])))]);
+    device.local.fail_after(0, Fault::Once);
+    let files = [(2, header(2, EDITOR, late.hash()))];
+    assert!(device.try_saw_all(&folder, &files).is_err());
+    assert_eq!(device.look(&folder).arrived, [late.hash()]);
+    assert_eq!(device.waits(), None);
+    assert_eq!(device.missing(), []);
+    device.restart(&folder);
+    assert_eq!(device.waits(), None);
 }
 
 /// Whatever is relied on has to be there after a power loss.

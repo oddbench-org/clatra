@@ -1017,11 +1017,7 @@ impl Book {
             }
             notes.saw_newer(*newer);
         }
-        for (at, file) in &self.files {
-            if !view.is_here(&file.root) && view.accepts(&file.signer, &file.hash) {
-                notes.file_names_missing(at, file);
-            }
-        }
+        note_files(&self.files, view, &self.copied, notes);
         // A later change can name the same two million as one that the person
         // has decided about.
         for (by, names) in view.changes_naming_missing() {
@@ -1083,9 +1079,7 @@ impl Book {
             is_other |= before.is_some_and(|before| {
                 !view.counts(&before.root) && view.accepts(&before.signer, &before.hash)
             });
-            let names_missing = file
-                .filter(|file| !view.is_here(&file.root) && view.accepts(&file.signer, &file.hash));
-            match names_missing {
+            match file.filter(|file| names_no_copy(file, view, &self.copied)) {
                 Some(file) => {
                     shelf.notes.file_names_missing(&at, &file);
                     let what = What::Change(file.root);
@@ -1109,7 +1103,13 @@ impl Book {
         files: impl IntoIterator<Item = (Place, FileRef)>,
     ) -> Result<Looked, Error> {
         self.files = files.into_iter().collect();
-        shelf.notes.forget_files();
+        if let Some(view) = &self.view {
+            // One right after the other, before anything that can fail:
+            // otherwise nobody would wait for what a file names after the next
+            // start.
+            shelf.notes.forget_files();
+            note_files(&self.files, view, &self.copied, shelf.notes);
+        }
         self.judge_anew(shelf)
     }
 
@@ -1310,6 +1310,26 @@ impl Book {
             }
         }
         left_out
+    }
+}
+
+/// Whether this file counts and is under a change of which there is no copy. As
+/// long as that is so, the notes have to say it, also if the change is here:
+/// making the copy can fail, and then the change can disappear.
+fn names_no_copy(file: &FileRef, view: &View, copied: &BTreeMap<AccessFile, Copied>) -> bool {
+    !copied.contains_key(&change_file(&file.root)) && view.accepts(&file.signer, &file.hash)
+}
+
+fn note_files(
+    files: &BTreeMap<Place, FileRef>,
+    view: &View,
+    copied: &BTreeMap<AccessFile, Copied>,
+    notes: &mut Notes,
+) {
+    for (at, file) in files {
+        if names_no_copy(file, view, copied) {
+            notes.file_names_missing(at, file);
+        }
     }
 }
 
