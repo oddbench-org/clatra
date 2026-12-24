@@ -67,7 +67,7 @@ pub(crate) struct Shelf<'a, D, L> {
 pub(crate) struct Book {
     storage_id: [u8; 16],
     ring: KeyRing,
-    /// How many changes that are here have made somebody an Admin.
+    /// How many changes that made somebody an Admin were ever added to `ring`.
     raised: BTreeMap<Id, usize>,
     /// How many changes were ever added to `ring`.
     additions: usize,
@@ -147,8 +147,9 @@ pub(crate) enum Unused {
     NotAMember(Id),
     /// Ways to sign in of somebody who has too many such files.
     TooMany,
-    /// The system does not give what is in it.
-    Unread { path: String },
+    /// The system does not give what is in it. If there is another one, it
+    /// starts so, as in `NoSay`.
+    Unread { path: String, starts: Vec<Start> },
     /// It is whole, and no other file can make it valid.
     Never(FormatError),
 }
@@ -543,7 +544,7 @@ impl Book {
             }
             known = self.changes.len();
             let can_be_here = self.unused.iter().filter(|(_, (_, why))| match why {
-                Unused::NoSay(starts) => {
+                Unused::NoSay(starts) | Unused::Unread { starts, .. } => {
                     let mut starts = starts.iter();
                     starts.any(|start| self.ring.can_use(start, &self.storage_id))
                 }
@@ -600,7 +601,6 @@ impl Book {
     /// After a change was taken away: its keys go with it.
     fn make_ring_anew(&mut self) {
         self.ring = KeyRing::default();
-        self.raised.clear();
         self.waiting.append(&mut self.changes);
         self.add_waiting();
     }
@@ -682,14 +682,17 @@ impl Book {
                         self.bad_copies.insert(*file);
                     }
                     Source::Folder(path) | Source::NotDownloaded(path) if is_unread(&e) => {
-                        unread = Some(Unused::Unread { path: path.clone() });
+                        unread = Some(path.clone());
                     }
                     _ => {}
                 },
             }
         }
-        let no_say = (!starts.is_empty()).then_some(Unused::NoSay(starts));
-        let why = why.or(unread).or(no_say).unwrap_or(Unused::Partial);
+        let why = why.unwrap_or(match unread {
+            Some(path) => Unused::Unread { path, starts },
+            None if starts.is_empty() => Unused::Partial,
+            None => Unused::NoSay(starts),
+        });
         self.unused.insert(*file, (sources, why));
     }
 
@@ -881,8 +884,10 @@ impl Book {
                     return Ok(true);
                 }
                 Err(e) if is_unread(&e) => {
-                    let path = file.path();
-                    why = Unused::Unread { path };
+                    why = Unused::Unread {
+                        path: file.path(),
+                        starts: Vec::new(),
+                    };
                 }
                 Err(_) => {}
             }
@@ -1114,7 +1119,7 @@ impl Book {
 
     fn tell_unread(&mut self) {
         for (_, why) in self.unused.values() {
-            if let Unused::Unread { path } = why
+            if let Unused::Unread { path, .. } = why
                 && self.told.insert(path.clone())
             {
                 self.looked.news.push(News::Unread { path: path.clone() });
@@ -1306,7 +1311,7 @@ impl Book {
             }
         }
         for (file, why) in self.unused() {
-            if let (AccessKind::Change, Unused::Unread { path }) = (file.kind, why) {
+            if let (AccessKind::Change, Unused::Unread { path, .. }) = (file.kind, why) {
                 let is_answered = self.is_answered(notes, &file.hash);
                 let trace = Trace::Unread { path: path.clone() };
                 add(What::Change(file.hash), is_answered, trace);

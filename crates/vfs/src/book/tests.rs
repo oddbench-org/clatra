@@ -870,6 +870,24 @@ fn file_that_is_not_downloaded_is_missing_and_put_back() {
     }
 }
 
+/// The keys of its signer come at the same look, in any order of the hashes.
+#[test]
+fn placeholder_does_not_hide_the_whole_file_beside_it() {
+    let first = first();
+    let raised = change(OWNER, vec![says(OTHER, Role::Admin)], &[first.hash()]);
+    for _ in 0..8 {
+        let people = vec![says(VIEWER, Role::Nobody)];
+        let theirs = change(OTHER, people, &[first.hash(), raised.hash()]);
+        let folder = folder_with(&[&first, &raised, &theirs]);
+        let name = theirs.path().replace("config/", "");
+        let placeholder = format!("config/.{name}.icloud");
+        overwrite(&folder, &placeholder, b"placeholder");
+        let device = Device::with(&folder);
+        assert_eq!(device.waits(), None);
+        assert_eq!(device.role(VIEWER), Role::Nobody);
+    }
+}
+
 #[test]
 fn bad_copy_is_made_again_or_told() {
     let all = some_files();
@@ -1202,6 +1220,92 @@ fn what_follows_from_a_change_that_is_gone_goes_too() {
         put(&folder, &[&raised]);
         device.look(&folder);
     }
+}
+
+/// It does not know the change that made its signer an Admin, and it can have
+/// 64 MiB. Nothing that arrives has to do with it.
+#[test]
+fn change_that_is_not_here_is_read_once() {
+    let first = first();
+    let raised = change(OWNER, vec![says(EDITOR, Role::Admin)], &[first.hash()]);
+    let long = NewEntry {
+        files: Some(
+            (0..10_000_u32)
+                .map(|n| Sha256::digest(n.to_be_bytes()).into())
+                .collect(),
+        ),
+        ..says(VIEWER, Role::Nobody)
+    };
+    let theirs = change(EDITOR, vec![long], &[first.hash()]);
+    let folder = folder_with(&[&first, &raised, &theirs]);
+    let mut device = Device::with(&folder);
+    assert_eq!(device.role(VIEWER), Role::Viewer);
+    let before = folder.bytes_read();
+    put(&folder, &[&change(DAILY, vec![], &[first.hash()])]);
+    assert_eq!(device.look(&folder).arrived.len(), 1);
+    assert!(folder.bytes_read() - before < theirs.bytes.len());
+}
+
+/// Anybody can leave such a file, so nobody is told or asked.
+#[test]
+fn file_over_the_limit_is_not_one_that_cannot_be_read() {
+    let first = first();
+    let folder = folder_with(&[&first]);
+    let limits = [
+        (AccessKind::Change, clatra_storage::MAX_CHANGE_LEN),
+        (AccessKind::Ways, clatra_storage::MAX_WAYS_LEN),
+    ];
+    for (kind, limit) in limits {
+        // Of a change more than the start is read, for it is by the Owner.
+        let mut bytes = first.bytes[..Start::LEN].to_vec();
+        bytes.resize(limit as usize + 1, 0);
+        folder
+            .create(&Made::new(kind, b"any".into()).path(), &bytes)
+            .unwrap();
+    }
+    let mut device = Device::new();
+    assert!(device.open(&folder).news.is_empty());
+    assert_eq!(device.waits(), None);
+}
+
+/// Another change has made them an Admin before, and theirs does not know it.
+#[test]
+fn change_is_read_when_the_one_that_made_its_signer_an_admin_arrives() {
+    let first = first();
+    let raised = || change(OWNER, vec![says(EDITOR, Role::Admin)], &[first.hash()]);
+    let (one, two) = (raised(), raised());
+    let known = [first.hash(), two.hash()];
+    let theirs = change(EDITOR, vec![says(VIEWER, Role::Nobody)], &known);
+    let folder = folder_with(&[&first, &one, &theirs]);
+    let mut device = Device::with(&folder);
+    assert_eq!(device.role(VIEWER), Role::Viewer);
+    put(&folder, &[&two]);
+    device.look(&folder);
+    assert_eq!(device.role(VIEWER), Role::Nobody);
+}
+
+/// The first one goes before there is a copy, and the second one comes: as many
+/// as before, and not the same.
+#[test]
+fn another_change_that_makes_an_admin_is_noticed() {
+    let first = first();
+    let raised = |role| {
+        let people = vec![says(EDITOR, Role::Admin), says(OTHER, role)];
+        change(OWNER, people, &[first.hash()])
+    };
+    let (one, two) = (raised(Role::Viewer), raised(Role::Editor));
+    let known = [first.hash(), two.hash()];
+    let theirs = change(EDITOR, vec![says(VIEWER, Role::Nobody)], &known);
+    let folder = folder_with(&[&first]);
+    let mut device = Device::with(&folder);
+    put(&folder, &[&one, &theirs]);
+    device.local.fail_after(0, Fault::ReadOnly);
+    assert!(!is_saved(&device.look(&folder)));
+    device.local.resume();
+    folder.remove_file(&one.path()).unwrap();
+    put(&folder, &[&two]);
+    device.look(&folder);
+    assert_eq!(device.role(VIEWER), Role::Nobody);
 }
 
 // Waiting.
