@@ -168,7 +168,7 @@ impl fmt::Display for Error {
                  not arrived yet"
             }
             Error::WhichMember(_) => {
-                "more than one member can sign in with this, so say which one is meant"
+                "this can be the password or key of more than one member, so say who you are"
             }
             Error::TooManySlots => "too many password slots",
             Error::TooManyStorages => "there are too many storages here, so say which one is meant",
