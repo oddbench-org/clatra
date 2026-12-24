@@ -13,6 +13,7 @@ use data_encoding::HEXLOWER;
 use super::*;
 
 mod crashes;
+mod keys;
 mod several;
 mod told;
 
@@ -355,9 +356,7 @@ static BASE: LazyLock<Base> = LazyLock::new(|| {
     let founded = found(&device, Some(&recovery_key(1)), Role::Admin).unwrap();
     let storage_id = founded.storage_id;
     drop(founded.state);
-    let mut session = device
-        .open(&storage_id, &Key::Identity(&founded.me))
-        .unwrap();
+    let mut session = device.open(&storage_id, &founded.me.key()).unwrap();
     let key = owners_key();
     for (n, role) in [
         (ADMIN, Role::Admin),
@@ -372,7 +371,7 @@ static BASE: LazyLock<Base> = LazyLock::new(|| {
     Base {
         storage_id,
         owner,
-        daily: founded.me,
+        daily: founded.me.0,
         folder: device.folder.files(),
         local: device.local.files(),
     }
@@ -399,6 +398,20 @@ impl Base {
             .into_iter()
             .filter(|(_, change)| change.padding.is_some());
         first.next().unwrap().1.hash
+    }
+}
+
+/// Whom a key offers first, or why it opens nobody in the last storage.
+fn first_offer(
+    folder: &TestDisk,
+    key: &Key<'_>,
+    storage: Option<&[u8; 16]>,
+    member: Option<&[u8; FINGERPRINT_LEN]>,
+) -> Result<Offer, Error> {
+    let mut found = offers(&Store::new(folder), key, storage, member)?;
+    match found.open.is_empty() {
+        true => Err(found.closed.pop().unwrap().1),
+        false => Ok(found.open.swap_remove(0)),
     }
 }
 
@@ -541,7 +554,7 @@ fn new_storage_opens_with_every_way_of_its_owner() {
             let mut session = device.open(&storage_id, &key).unwrap();
             assert_eq!(session.people.me(), me.id());
             assert_eq!(
-                (session.role(&me), session.people.padding()),
+                (session.role(&me.0), session.people.padding()),
                 (role, padding)
             );
             let news = session.take_news();
@@ -551,13 +564,17 @@ fn new_storage_opens_with_every_way_of_its_owner() {
             let owner = session.people.identity(By::Owner(&shown)).unwrap();
             assert!(is_owner(&owner.id(), &storage_id));
             let seed = session.people.seed_to_remember().unwrap();
-            assert_eq!(seed.expose(), me.seed().expose());
+            assert_eq!(seed.expose(), me.0.seed().expose());
 
             let offers = offers(&store, &key, None, None).unwrap();
-            assert_eq!(offers.len(), 1);
-            assert_eq!((offers[0].storage_id, offers[0].role), (storage_id, role));
-            assert_eq!(offers[0].me.id(), me.id());
-            assert_eq!(offers[0].owner, PublicKeys::of(&owner).fingerprint());
+            assert!(offers.closed.is_empty() && !offers.can_be_more);
+            let [offer] = &offers.open[..] else {
+                panic!("one is offered");
+            };
+            assert_eq!((offer.storage_id, offer.role), (storage_id, role));
+            assert_eq!(offer.me.id(), me.id());
+            assert_eq!(offer.me.fingerprint(), PublicKeys::of(&me.0).fingerprint());
+            assert_eq!(offer.owner, PublicKeys::of(&owner).fingerprint());
         }
     }
 }
@@ -694,10 +711,7 @@ fn everybody_signs_in_with_their_own_ways() {
         .open(&BASE.storage_id, &Key::Keyfile(&[EDITOR; 32]))
         .unwrap();
     assert_eq!(other.people.me(), who(EDITOR).id());
-    let wrong = |key: &Key, member| {
-        let store = Store::new(&device.folder);
-        offers(&store, key, None, member).err()
-    };
+    let wrong = |key: &Key, member| first_offer(&device.folder, key, None, member).err();
     assert!(matches!(
         wrong(&Key::Keyfile(&[OTHER; 32]), None),
         Some(Error::WrongKey)
@@ -1106,7 +1120,7 @@ fn owner_makes_the_new_root_where_nobody_is_an_admin() {
     let device = Device::new();
     let founded = found(&device, Some(&recovery_key(1)), Role::Editor).unwrap();
     let id = founded.storage_id;
-    let key = Key::Identity(&founded.me);
+    let key = founded.me.key();
     let owners = owners_key();
     let mut session = device.open(&id, &key).unwrap();
     let mut owner = {
@@ -1119,7 +1133,15 @@ fn owner_makes_the_new_root_where_nobody_is_an_admin() {
         ..says(who(OTHER), Role::Nobody)
     };
     let known: Vec<Id> = session.people.book().changes().keys().copied().collect();
-    let closed = change_closed_to(&founded.me, &owner, &id, vec![gone], &known, &[], &[&owner]);
+    let closed = change_closed_to(
+        &founded.me.0,
+        &owner,
+        &id,
+        vec![gone],
+        &known,
+        &[],
+        &[&owner],
+    );
     session.put_change(&closed);
     session.refresh().unwrap();
     let can_make = vec![owner.id()];
@@ -1153,8 +1175,10 @@ fn password(password: &str) -> Key<'_> {
 fn new_ways_replace_those_of_their_kind_alone() {
     let id = &BASE.storage_id;
     let device = BASE.device();
-    let folder = Store::new(&device.folder);
-    let opens = |key: &Key| offers(&folder, key, Some(id), None).map(|offers| offers[0].me.id());
+    let opens = |key: &Key| {
+        let offer = first_offer(&device.folder, key, Some(id), None);
+        offer.map(|offer| offer.me.id())
+    };
     let is_wrong = |key: &Key| matches!(opens(key), Err(Error::WrongKey));
     let set = |session: &mut Session, ways| {
         let stored = session.act(|people, desk| people.set_ways(desk, ways))?;
@@ -1473,174 +1497,6 @@ fn files_count_as_the_changes_say() {
     assert_eq!(roots.map(|root| root.is_some()), [true, true, false]);
 }
 
-/// If a key opens several, whoever can do more comes first, but the Owner last.
-#[test]
-fn key_that_opens_several_signs_in_as_the_one_for_every_day() {
-    let device = BASE.device();
-    let store = Store::new(&device.folder);
-    let signs_in = |key: &Key| {
-        let offers = offers(&store, key, None, None).unwrap();
-        offers[0].me.id()
-    };
-    let same = [0x77; 32];
-    for (n, first) in [(VIEWER, VIEWER), (ADMIN, ADMIN), (EDITOR, ADMIN)] {
-        let ways = [NewWay::KeyFile(&same)];
-        let ways = replace_ways(who(n), &BASE.storage_id, &[], |_| false, &ways).unwrap();
-        store
-            .put_access_file(&ways_file(&ways.hash), &ways.bytes)
-            .unwrap();
-        assert_eq!(signs_in(&Key::Keyfile(&same)), who(first).id());
-    }
-    // The mark is worth more than a role.
-    let key = owners_key();
-    gets_the_owners_key(&device, ADMIN);
-    let mut session = device
-        .open(&BASE.storage_id, &Key::Identity(&BASE.daily))
-        .unwrap();
-    session.change(
-        By::Owner(&key),
-        &Plan {
-            people: vec![marked(&BASE.daily, Role::Editor)],
-            ..Plan::default()
-        },
-    );
-    assert_eq!(signs_in(&Key::Recovery(&key)), BASE.daily.id());
-}
-
-/// Changes are cheap to make, and each could keep the device busy.
-#[test]
-fn offers_say_what_is_here_and_try_only_so_much() {
-    let key = Key::Keyfile(&DAILY_FILE);
-    let device = BASE.device();
-    let folder = Store::new(&device.folder);
-    let all = |key: &Key, storage| {
-        let offers = offers(&folder, key, storage, None)?;
-        Ok::<_, Error>(
-            offers
-                .iter()
-                .map(|offer| offer.storage_id)
-                .collect::<BTreeSet<_>>(),
-        )
-    };
-
-    // Whoever knows a shared key can leave a storage of their own.
-    let elsewhere = Device::new();
-    let theirs = found(&elsewhere, None, Role::Editor).unwrap().storage_id;
-    send(&elsewhere.folder, &device.folder);
-    let ours = BASE.storage_id;
-    assert_eq!(all(&key, None).unwrap(), [ours, theirs].into());
-    assert_eq!(all(&key, Some(&ours)).unwrap(), [ours].into());
-    let recovery = owners_key();
-    assert_eq!(all(&Key::Recovery(&recovery), None).unwrap(), [ours].into());
-    assert!(matches!(all(&key, Some(&[0; 16])), Err(Error::NoStorage)));
-    let wrong = [0x55; 32];
-    assert!(matches!(
-        all(&Key::Keyfile(&wrong), None),
-        Err(Error::WrongKey)
-    ));
-
-    // Without its first change it is only a part, and nobody can tell what the
-    // key is worth.
-    let first = change_file(&BASE.first()).path();
-    let is_way = |path: &str| path.ends_with(".clw");
-    let parts: [&dyn Fn(&str) -> bool; 3] = [&is_way, &|path| *path != first, &|path| {
-        *path != first && !is_way(path)
-    }];
-    for is_there in parts {
-        let part = BASE.folder.iter().filter(|(path, _)| is_there(path));
-        let part = Device::of(&part.cloned().collect(), &Vec::new());
-        let found = offers(&Store::new(&part.folder), &key, None, None);
-        assert!(matches!(found.err(), Some(Error::NotComplete)));
-    }
-    // The same if only the change is missing that adds this person.
-    let is_later = |path: &str| path.ends_with(".clc") && *path != first;
-    let part = BASE.folder.iter().filter(|(path, _)| !is_later(path));
-    let part = Device::of(&part.cloned().collect(), &Vec::new());
-    let found = |key: &Key| offers(&Store::new(&part.folder), key, None, None).err();
-    let editor = Key::Keyfile(&[EDITOR; 32]);
-    assert!(matches!(found(&editor), Some(Error::NotComplete)));
-    assert!(found(&key).is_none());
-    let empty = TestDisk::new();
-    assert!(matches!(
-        offers(&Store::new(&empty), &key, None, None).err(),
-        Some(Error::NoStorage)
-    ));
-
-    // Whoever was removed is told so, if they can say who they are.
-    let session = device.open(&ours, &key);
-    session
-        .unwrap()
-        .change(By::Me, &set(who(EDITOR), Role::Nobody));
-    let editor = PublicKeys::of(who(EDITOR)).fingerprint();
-    let key_file = Key::Keyfile(&[EDITOR; 32]);
-    let revoked = offers(&folder, &key_file, Some(&ours), Some(&editor));
-    assert!(matches!(revoked.err(), Some(Error::Revoked)));
-    let revoked = offers(&folder, &Key::Identity(who(EDITOR)), Some(&ours), None);
-    assert!(matches!(revoked.err(), Some(Error::Revoked)));
-
-    // With two there, so many more are too many.
-    for n in 0..MOST_STORAGES as u8 - 1 {
-        let owner = Identity::from_seed(&Secret::from_bytes([100 + n; 96]));
-        let id: [u8; 16] = *owner.id().first_chunk().unwrap();
-        let people = vec![says(&owner, Role::Owner), marked(who(OTHER), Role::Editor)];
-        let (bytes, change) = any_change(&owner, &id, people, &[], &[&owner]);
-        folder
-            .put_access_file(&change_file(&change.hash), &bytes)
-            .unwrap();
-        // What is said about the others is less, before it and after it.
-        let revoked = offers(&folder, &key_file, None, Some(&editor));
-        let is_too_many = n == MOST_STORAGES as u8 - 2;
-        assert_eq!(matches!(revoked.err(), Some(Error::Revoked)), !is_too_many);
-        assert_eq!(
-            matches!(all(&key, None), Err(Error::TooManySlots)),
-            is_too_many
-        );
-    }
-    assert_eq!(all(&key, Some(&ours)).unwrap(), [ours].into());
-}
-
-#[test]
-fn expensive_passwords_of_others_do_not_keep_anybody_out() {
-    let id = &BASE.storage_id;
-    let device = BASE.device();
-    let folder = Store::new(&device.folder);
-    let way = |n: u8, text: &str, cost| {
-        let ways = [NewWay::Password {
-            text,
-            key_file: None,
-            cost,
-        }];
-        let ways = replace_ways(who(n), id, &[], |_| false, &ways).unwrap();
-        folder
-            .put_access_file(&ways_file(&ways.hash), &ways.bytes)
-            .unwrap();
-    };
-    let dear = Argon2Cost {
-        m_kib: COST.m_kib + 1,
-        ..COST
-    };
-    way(VIEWER, "mine", COST);
-    // Tried last, though it is the way of an Admin and the other of a Viewer.
-    way(ADMIN, "slow", dear);
-    let with = |text, max_memory_kib, max_attempts| {
-        let key = Key::Password {
-            password: text,
-            keyfile: None,
-            max_memory_kib,
-            max_attempts,
-        };
-        offers(&folder, &key, Some(id), None).map(|offers| offers[0].me.id())
-    };
-    assert_eq!(with("mine", dear.m_kib, 1).unwrap(), who(VIEWER).id());
-    assert!(matches!(
-        with("slow", dear.m_kib, 1),
-        Err(Error::TooManySlots)
-    ));
-    assert_eq!(with("slow", dear.m_kib, 2).unwrap(), who(ADMIN).id());
-    let needed = with("slow", COST.m_kib, 2);
-    assert!(matches!(needed, Err(Error::TooMuchMemory { needed_kib }) if needed_kib == dear.m_kib));
-}
-
 /// Keys made on two devices at the same time are both in use. Whoever has the
 /// one that they want to keep can end the other.
 #[test]
@@ -1673,7 +1529,7 @@ fn two_new_recovery_keys_can_be_made_one_again() {
 fn new_recovery_key_brings_the_root_that_is_due() {
     let device = Device::new();
     let founded = found(&device, Some(&recovery_key(1)), Role::Editor).unwrap();
-    let (id, me) = (&founded.storage_id, &founded.me);
+    let (id, me) = (&founded.storage_id, &founded.me.0);
     let owners = owners_key();
     drop(founded.state);
     let mut session = device.open(id, &Key::Identity(me)).unwrap();
@@ -1697,45 +1553,6 @@ fn new_recovery_key_brings_the_root_that_is_due() {
     let news = session.take_news();
     assert_eq!(new_roots(&news), 1, "{news:?}");
     session.root().unwrap();
-}
-
-/// Nothing else decides it: in the test above who can do more also comes first in
-/// the order of the identifiers.
-#[test]
-fn role_decides_who_signs_in_and_the_owner_comes_last() {
-    let id = &BASE.storage_id;
-    let device = BASE.device();
-    let store = Store::new(&device.folder);
-    let signs_in = |key: &Key| offers(&store, key, None, None).unwrap()[0].me.id();
-    let owners = owners_key();
-    let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
-    let last = [ADMIN, EDITOR, VIEWER]
-        .into_iter()
-        .max_by_key(|n| who(*n).id());
-    let last = last.unwrap();
-    for n in [ADMIN, EDITOR, VIEWER] {
-        let role = if n == last { Role::Admin } else { Role::Viewer };
-        if session.role(who(n)) != role {
-            session.change(By::Owner(&owners), &set(who(n), role));
-        }
-        let ways = [NewWay::KeyFile(&[0x77; 32])];
-        let ways = replace_ways(who(n), id, &[], |_| false, &ways).unwrap();
-        store
-            .put_access_file(&ways_file(&ways.hash), &ways.bytes)
-            .unwrap();
-    }
-    assert_eq!(signs_in(&Key::Keyfile(&[0x77; 32])), who(last).id());
-
-    // Also without mark 1, which can be nobody's after two changes at the same
-    // time.
-    let known: Vec<Id> = session.people.book().changes().keys().copied().collect();
-    let people = vec![says(&BASE.daily, Role::Editor)];
-    let everybody = BASE.everybody();
-    let unmarks = any_change(&BASE.owner, id, people, &known, &everybody);
-    session.put_change(&unmarks);
-    session.refresh().unwrap();
-    assert_eq!(session.view().marked().count(), 0);
-    assert_eq!(signs_in(&Key::Recovery(&owners)), BASE.daily.id());
 }
 
 /// Also what is only read has to be noted: here that a file names a change that is

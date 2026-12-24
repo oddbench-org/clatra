@@ -413,7 +413,7 @@ fn storage_is_made_whole_or_not_at_all() {
                 let traces = Traces::read(&Store::new(&device.folder));
                 let traces = traces.unwrap_or_default();
                 assert!(!traces.has_changes, "{at}");
-                let left = traces.ways.into_keys().collect();
+                let left = traces.ways;
                 let again = found_in_spite_of(&device, None, Role::Editor, &left).unwrap();
                 assert!(again.trouble.is_none(), "{at}");
             }

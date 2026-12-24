@@ -1,6 +1,8 @@
 use std::{collections::BTreeSet, fmt, io};
 
-use clatra_core::{memory::Alarm, people::Refusal, types::FormatError};
+use clatra_core::{
+    fingerprint::FINGERPRINT_LEN, memory::Alarm, people::Refusal, types::FormatError,
+};
 use clatra_storage::layout::AccessFile;
 
 use crate::state;
@@ -23,7 +25,9 @@ pub enum Error {
     /// There are ways to sign in to a storage, and nothing else of it: making it
     /// was interrupted, or the rest is still arriving. These files say so.
     OnlyWays(BTreeSet<AccessFile>),
-    /// Nothing opens, and a part of a storage is not here yet.
+    /// Nothing opens, and a part of a storage is not here yet, or what is left of
+    /// an interrupted creation looks like that. The password can be wrong all the
+    /// same.
     NotComplete,
     /// The first storage cannot be made like this.
     Refused(Refusal),
@@ -32,6 +36,11 @@ pub enum Error {
     NamesClosed,
     /// The password, key or identity opens nothing.
     WrongKey,
+    /// The password or key file opens these members, by their fingerprints, or
+    /// there are ways of others that were not tried. A person has to say which one
+    /// is meant: somebody who knows a shared password can have put it on their own
+    /// identity.
+    WhichMember(Vec<[u8; FINGERPRINT_LEN]>),
     /// Nothing fits, but a password slot that needs this much memory was not
     /// tried. On a new device it can also be somebody else's attempt to make
     /// the limit higher.
@@ -42,6 +51,9 @@ pub enum Error {
     /// added them to keep a new device busy; a higher limit helps if they are
     /// real.
     TooManySlots,
+    /// There are changes of too many storages in this folder to try them all.
+    /// Anybody can leave some, so somebody has to say which one is meant.
+    TooManyStorages,
     /// The configuration this device has accepted is damaged.
     ConfigDamaged,
     /// The configuration this device has accepted is not here: not synced yet,
@@ -132,10 +144,17 @@ impl fmt::Display for Error {
                 "There are ways to sign in to a storage here, but not the storage itself. Either \
                  making it was interrupted, or it is still arriving."
             }
-            Error::NotComplete => "nothing opens, and a part of a storage has not arrived yet",
+            Error::NotComplete => {
+                "nothing opens: the password or key is wrong, or a part of the storage has not \
+                 arrived yet"
+            }
             Error::NamesClosed => "the names of the files cannot be read with your keys",
             Error::WrongKey => "wrong password or key",
+            Error::WhichMember(_) => {
+                "more than one member can sign in with this, so say which one is meant"
+            }
             Error::TooManySlots => "too many password slots",
+            Error::TooManyStorages => "there are too many storages here, so say which one is meant",
             Error::ConfigDamaged => "the configuration is damaged",
             Error::ConfigMissing => "the configuration is not here yet",
             Error::Revoked => "your access to the storage was revoked",

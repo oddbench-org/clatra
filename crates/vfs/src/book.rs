@@ -461,6 +461,26 @@ impl Book {
         self.view.is_none() && self.unused().any(is_waiting)
     }
 
+    /// Something is known to be on its way, or cannot be read, that can make a
+    /// member of somebody or be their way to sign in. Anybody can leave something
+    /// that looks like it.
+    pub fn is_in_part(&self) -> bool {
+        let is_waiting = |(_, why): (_, &Unused)| match why {
+            Unused::Partial | Unused::NotYet { .. } => true,
+            Unused::NoKeys { .. } | Unused::Unread { .. } => true,
+            Unused::NoSay(_) | Unused::NotAMember(_) => false,
+            Unused::TooMany | Unused::Never(_) => false,
+        };
+        // The Owner can have none for good.
+        let has_no_ways = |(who, role): (Id, Role)| {
+            role < Role::Owner && !self.ways.iter().any(|file| file.member == who)
+        };
+        let is_incomplete = |view: &View| {
+            view.changes_naming_missing().next().is_some() || view.members().any(has_no_ways)
+        };
+        self.unused().any(is_waiting) || self.view.as_ref().is_some_and(is_incomplete)
+    }
+
     /// Opens the roots that these identities can get.
     pub fn open_roots<D: Disk, L: Disk>(
         &self,
@@ -1770,13 +1790,18 @@ fn sources<D: Disk, L: Disk>(
 /// What there is of any storage in a folder. Nothing of it is proven.
 #[derive(Debug, Default)]
 pub(crate) struct Traces {
-    /// There are changes that say they are for this storage.
+    /// There are changes that say they are for these storages.
     pub storages: BTreeSet<[u8; 16]>,
+    /// There is something else for these, and no change: the rest is still
+    /// arriving, or making the storage was interrupted.
+    pub parts: BTreeSet<[u8; 16]>,
     /// There are changes, whatever they say and also if they cannot be read.
     pub has_changes: bool,
-    /// The files with ways, and the storages that they say they are for. `None`
-    /// if one cannot be read or says nothing.
-    pub ways: BTreeMap<AccessFile, Option<[u8; 16]>>,
+    /// The files with ways, also those that cannot be read.
+    pub ways: BTreeSet<AccessFile>,
+    /// The system does not give something, or it is not downloaded yet. So there
+    /// can be other storages.
+    pub has_unread: bool,
 }
 
 impl Traces {
@@ -1787,25 +1812,35 @@ impl Traces {
         };
         let mut traces = Traces::default();
         for (file, sources) in sources(&from)? {
-            let paths = sources.iter().filter_map(|source| match source {
-                Source::Folder(path) => Some(path),
-                _ => None,
+            let len = match file.kind {
+                AccessKind::Change => Start::LEN,
+                AccessKind::Ways => WaysFile::START_LEN,
+            };
+            let read = sources.iter().map(|source| match source {
+                Source::Folder(path) => store.start_at(path, len),
+                _ => Err(io::Error::other("not downloaded")),
             });
+            let read: Vec<io::Result<Vec<u8>>> = read.collect();
+            traces.has_unread |= read.iter().all(|read| read.as_ref().is_err_and(is_unread));
+            let mut starts = read.into_iter().flatten();
             match file.kind {
                 AccessKind::Change => {
                     traces.has_changes = true;
-                    let starts = paths.filter_map(|path| store.start_at(path, Start::LEN).ok());
                     let starts = starts.filter_map(|bytes| Start::read(&bytes).ok());
                     traces.storages.extend(starts.map(|one| one.storage_id));
                 }
                 AccessKind::Ways => {
-                    let len = WaysFile::START_LEN;
-                    let mut starts = paths.filter_map(|path| store.start_at(path, len).ok());
                     let storage = starts.find_map(|bytes| WaysFile::storage_in(&bytes));
-                    traces.ways.insert(file, storage);
+                    traces.parts.extend(storage);
+                    traces.ways.insert(file);
                 }
             }
         }
+        match store.directories() {
+            Ok(found) => traces.parts.extend(found.items),
+            Err(_) => traces.has_unread = true,
+        }
+        traces.parts = &traces.parts - &traces.storages;
         Ok(traces)
     }
 }

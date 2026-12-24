@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Error, Key,
-    book::{self, Book, Looked, Missing, Shelf, Traces, Unused, Wait, change_file, ways_file},
+    book::{self, Book, Looked, Missing, Shelf, Traces, Wait, change_file, ways_file},
     notes::{Notes, Place, What},
 };
 
@@ -246,21 +246,53 @@ pub(crate) struct Founding<'a> {
 pub(crate) struct Founded<S> {
     pub storage_id: [u8; 16],
     /// The everyday identity.
-    pub me: Identity,
+    pub me: Opened,
     pub state: S,
     /// The first change is not in the folder yet: [`People::settle`] puts it
     /// there.
     pub trouble: Option<Error>,
 }
 
-/// A storage that opens with a key on a device that does not know it.
+/// The keys of somebody whom a password or another key has opened, or who was just
+/// made. They open the storage, and that is all: who signs files is given out by
+/// [`People::may_write`] alone.
+pub(crate) struct Opened(Identity);
+
+impl Opened {
+    pub fn key(&self) -> Key<'_> {
+        Key::Identity(&self.0)
+    }
+
+    pub fn id(&self) -> Id {
+        self.0.id()
+    }
+
+    /// To be shown.
+    pub fn fingerprint(&self) -> [u8; FINGERPRINT_LEN] {
+        PublicKeys::of(&self.0).fingerprint()
+    }
+}
+
+/// Somebody who can sign in to a storage in this folder with a key.
 pub(crate) struct Offer {
     pub storage_id: [u8; 16],
     /// To be shown: whoever knows a shared password can leave a storage of their
     /// own.
     pub owner: [u8; FINGERPRINT_LEN],
-    pub me: Identity,
+    pub me: Opened,
     pub role: Role,
+}
+
+/// What a key opens in a folder on a device that knows none of its storages.
+pub(crate) struct Offers {
+    /// If there are several, a person chooses, also between two in one storage.
+    pub open: Vec<Offer>,
+    /// The storages in which it opens nobody, each with the reason. They have to
+    /// be shown too: the one that opens can be a stranger's, and theirs not have
+    /// arrived yet. One that is in `open` as well has ways that were not tried.
+    pub closed: Vec<([u8; 16], Error)>,
+    /// Something cannot be read, so there can be others.
+    pub can_be_more: bool,
 }
 
 /// Who signs a file, and the root for it. There is one only while this device may
@@ -303,9 +335,8 @@ pub(crate) fn create<D: Disk, L: Disk, S: Keeper>(
     if traces.has_changes || is_old {
         return Err(Error::StorageExists);
     }
-    let ways: BTreeSet<AccessFile> = traces.ways.into_keys().collect();
-    if !ways.is_subset(founding.in_spite_of) {
-        return Err(Error::OnlyWays(ways));
+    if !traces.ways.is_subset(founding.in_spite_of) {
+        return Err(Error::OnlyWays(traces.ways));
     }
 
     let [owner, me] = [(); 2].map(|()| Identity::generate());
@@ -352,88 +383,129 @@ pub(crate) fn create<D: Disk, L: Disk, S: Keeper>(
     let trouble = finish(&mut desk, &copies).trouble;
     Ok(Founded {
         storage_id,
-        me,
+        me: Opened(me),
         state,
         trouble,
     })
 }
 
-/// The storages in this folder that open with this key. Nothing is written.
+/// Whom this key opens in the storages of this folder. Nothing is written.
 ///
 /// With `storage` only that one is looked at, and with `member` only the ways of
 /// this person are tried: with many members each password takes about a second.
+/// An identity needs `storage`: everybody can see the public keys of the members,
+/// and make a storage in which they are one.
 ///
-/// `NotComplete` if nothing opens and a part of a storage is here.
+/// `NoStorage` or `NotComplete` if there is none that could be named.
 pub(crate) fn offers<D: Disk>(
     store: &Store<D>,
     key: &Key<'_>,
     storage: Option<&[u8; 16]>,
     member: Option<&[u8; FINGERPRINT_LEN]>,
-) -> Result<Vec<Offer>, Error> {
+) -> Result<Offers, Error> {
+    if storage.is_none() && matches!(key, Key::Identity(_)) {
+        return Err(Error::WrongKey);
+    }
     let traces = Traces::read(store)?;
     let is_meant = |id: &[u8; 16]| storage.is_none_or(|storage| storage == id);
     let storages: Vec<_> = traces.storages.into_iter().filter(is_meant).collect();
     if storages.len() > MOST_STORAGES {
-        return Err(Error::TooManySlots);
+        return Err(Error::TooManyStorages);
     }
-    let mut started = traces.ways.values().flatten().filter(|id| is_meant(id));
-    let mut failed = match started.any(|id| !storages.contains(id)) {
-        true => Error::NotComplete,
-        false => Error::NoStorage,
+    let parts = traces.parts.into_iter().filter(is_meant);
+    let mut offers = Offers {
+        open: Vec::new(),
+        closed: parts.map(|id| (id, Error::NotComplete)).collect(),
+        can_be_more: traces.has_unread,
     };
-    let weight = |e: &Error| match e {
-        Error::NoStorage => 0,
-        Error::WrongKey => 1,
-        Error::NotComplete => 2,
-        Error::Revoked => 3,
-        _ => 4,
-    };
-    let mut offers = Vec::new();
-    let mut spent = 0;
-    for storage_id in storages {
-        let book = Book::look_only(store, &storage_id)?;
-        let offer = sign_in(&book, key, member, &mut spent).and_then(|(me, role)| {
-            let owner = book.view().into_iter().flat_map(View::members);
-            let mut owner = owner.filter(|(_, role)| *role == Role::Owner);
-            let owner = owner.next().and_then(|(owner, _)| book.keys_of(&owner));
-            Ok(Offer {
-                storage_id,
-                owner: owner.ok_or(Error::NotComplete)?.fingerprint(),
-                me,
-                role,
-            })
+    if storages.is_empty() && offers.closed.is_empty() {
+        return Err(match offers.can_be_more {
+            true => Error::NotComplete,
+            false => Error::NoStorage,
         });
-        match offer {
-            Ok(offer) => offers.push(offer),
-            Err(e) if weight(&e) > weight(&failed) => failed = e,
-            Err(_) => {}
-        }
     }
-    match offers.is_empty() {
-        true => Err(failed),
-        false => Ok(offers),
+    // Otherwise the passwords in a storage of a stranger could use up all of it.
+    let share = storages.len() as u32;
+    for storage_id in storages {
+        let found = Book::look_only(store, &storage_id).and_then(|book| {
+            let found = sign_in(&book, key, member, share)?;
+            let owner = book.view().and_then(owner_in);
+            let owner = owner.and_then(|owner| book.keys_of(&owner));
+            Ok((owner.ok_or(Error::NotComplete)?.fingerprint(), found))
+        });
+        let failed = match found {
+            Err(e) => Some(e),
+            Ok((owner, found)) => {
+                let open = found.members.into_iter();
+                offers.open.extend(open.map(|(me, role)| Offer {
+                    storage_id,
+                    owner,
+                    me: Opened(me),
+                    role,
+                }));
+                found.not_tried
+            }
+        };
+        offers.closed.extend(failed.map(|e| (storage_id, e)));
+    }
+    Ok(offers)
+}
+
+fn owner_in(view: &View) -> Option<Id> {
+    let mut owner = view.members().filter(|(_, role)| *role == Role::Owner);
+    owner.next().map(|(owner, _)| owner)
+}
+
+/// Whom a key has opened in one storage.
+struct Found {
+    /// At least one. The everyday identity comes first and the Owner last, whose
+    /// keys are needed for few things.
+    members: Vec<(Identity, Role)>,
+    /// Why the key can open others too.
+    not_tried: Option<Error>,
+}
+
+impl Found {
+    /// Nobody signs in as somebody else without knowing it.
+    fn only_one(mut self) -> Result<Identity, Error> {
+        if self.members.len() > 1 || self.not_tried.is_some() {
+            let members = self.members.iter();
+            let fingerprints = members.map(|(me, _)| PublicKeys::of(me).fingerprint());
+            return Err(Error::WhichMember(fingerprints.collect()));
+        }
+        Ok(self.members.swap_remove(0).0)
     }
 }
 
-/// Whose key it is, and their role. If it opens several, the everyday identity
-/// comes first and the Owner last, whose keys are needed for few things.
+/// Whose key it is. A recovery key belongs to one person, who signs in as the
+/// first of those whom it opens. With another key all are given: whoever knows one
+/// that is shared can put it on their own identity.
 ///
 /// `Revoked` if they are nobody any more, `NotComplete` if nothing opens and
-/// there are ways of somebody of whom no change is here yet. `spent` adds up what
-/// the passwords have cost, over several storages.
+/// something is known to be on its way, see [`Book::is_in_part`]. Of what the key
+/// allows its passwords to cost, this one of `share` storages has its part.
 fn sign_in(
     book: &Book,
     key: &Key<'_>,
     member: Option<&[u8; FINGERPRINT_LEN]>,
-    spent: &mut u64,
-) -> Result<(Identity, Role), Error> {
+    share: u32,
+) -> Result<Found, Error> {
     let view = book.view().ok_or(Error::NotComplete)?;
-    let with_role = |me: Identity| match view.role(&me.id()) {
-        Role::Nobody => Err(Error::Revoked),
-        role => Ok((me, role)),
+    let nothing_opens = || match book.is_in_part() {
+        true => Error::NotComplete,
+        false => Error::WrongKey,
     };
     let way_key = match key {
-        Key::Identity(me) => return with_role(Identity::from_seed(&me.seed())),
+        Key::Identity(me) => {
+            return match view.role(&me.id()) {
+                Role::Nobody if book.keys_of(&me.id()).is_none() => Err(nothing_opens()),
+                Role::Nobody => Err(Error::Revoked),
+                role => Ok(Found {
+                    members: vec![(Identity::from_seed(&me.seed()), role)],
+                    not_tried: None,
+                }),
+            };
+        }
         Key::Password {
             password, keyfile, ..
         } => WayKey::Password {
@@ -473,35 +545,56 @@ fn sign_in(
     }
     // Cheap ones first, so that a few expensive ones do not use up the limit.
     attempts.sort_by_key(|(cost, turn, ..)| (*cost, *turn));
-    let mut needed_kib = None;
-    for (cost, _, m_kib, way) in attempts {
-        let mut max_kib = 0;
-        if let Key::Password {
+    let (max_kib, max_attempts) = match key {
+        Key::Password {
             max_memory_kib,
             max_attempts,
             ..
-        } = key
-        {
-            max_kib = *max_memory_kib;
-            if m_kib > max_kib {
-                needed_kib = needed_kib.max(Some(m_kib));
-                continue;
-            }
-            *spent += cost;
-            let one = u64::from(Argon2Params::MIN_T) * u64::from(max_kib);
-            if *spent > one.saturating_mul((*max_attempts).into()) {
-                return Err(Error::TooManySlots);
-            }
+        } => (*max_memory_kib, max_attempts.div_ceil(share)),
+        _ => (0, 0),
+    };
+    let one = u64::from(Argon2Params::MIN_T) * u64::from(max_kib);
+    let limit = one.saturating_mul(max_attempts.into());
+    let mut spent = 0;
+    let mut opened: Vec<(_, Identity)> = Vec::new();
+    // With the memory that it needs if that is too much.
+    let mut not_tried: Vec<(Id, Option<u32>)> = Vec::new();
+    for (cost, turn, m_kib, way) in attempts {
+        let who = way.file().member;
+        if opened.iter().any(|(_, me)| me.id() == who) {
+            continue;
         }
-        if let Ok(me) = way.open(&way_key, max_kib) {
-            return with_role(me);
+        if m_kib > max_kib {
+            not_tried.push((who, Some(m_kib)));
+            continue;
+        }
+        spent += cost;
+        if spent > limit {
+            not_tried.push((who, None));
+        } else if let Ok(me) = way.open(&way_key, max_kib) {
+            opened.push((turn, me));
         }
     }
-    let is_unknown = |(_, why): (_, &Unused)| matches!(why, Unused::NoKeys { .. });
-    Err(match needed_kib {
-        Some(needed_kib) => Error::TooMuchMemory { needed_kib },
-        None if book.unused().any(is_unknown) => Error::NotComplete,
-        None => Error::WrongKey,
+    not_tried.retain(|(who, _)| !opened.iter().any(|(_, me)| me.id() == *who));
+    let needed_kib = not_tried.iter().filter_map(|(_, needed)| *needed).max();
+    let not_tried = match not_tried.iter().any(|(_, needed)| needed.is_none()) {
+        true => Some(Error::TooManySlots),
+        false => needed_kib.map(|needed_kib| Error::TooMuchMemory { needed_kib }),
+    };
+    if opened.is_empty() {
+        return Err(not_tried.unwrap_or_else(nothing_opens));
+    }
+    opened.sort_by_key(|(turn, _)| *turn);
+    if matches!(key, Key::Recovery(_)) {
+        opened.truncate(1);
+    }
+    let members = opened.into_iter().map(|(_, me)| {
+        let role = view.role(&me.id());
+        (me, role)
+    });
+    Ok(Found {
+        members: members.collect(),
+        not_tried,
     })
 }
 
@@ -567,7 +660,8 @@ fn finish<D: Disk, L: Disk>(desk: &mut Desk<'_, D>, copies: &Copies<L>) -> Store
 
 impl<L: Disk> People<L> {
     /// Opens the storage on a device that has a state for it. With `member` only
-    /// the ways of this person are tried.
+    /// the ways of this person are tried, which is quicker, and there is nothing
+    /// to ask: without, `WhichMember` can come out.
     ///
     /// Nothing is written into the folder: whoever does not only want to look
     /// calls [`People::settle`] next.
@@ -584,7 +678,7 @@ impl<L: Disk> People<L> {
             Book::open(shelf, storage_id)
         });
         let (book, looked) = opened?;
-        let (me, _) = sign_in(&book, key, member, &mut 0)?;
+        let me = sign_in(&book, key, member, 1)?.only_one()?;
         let roots = book.open_roots(desk.store, &copies, &[&me]);
         let mut people = People {
             storage_id: *storage_id,
@@ -625,10 +719,12 @@ impl<L: Disk> People<L> {
     /// Reads what is new in the folder, and writes nothing there. To be called
     /// before [`People::may_write`] is asked, once for a group of files.
     ///
-    /// `Revoked` if whoever has opened the storage is nobody any more.
+    /// `Revoked` if whoever has opened the storage is nobody any more,
+    /// `NotComplete` if the first change is lost.
     pub fn look<D: Disk>(&mut self, desk: &mut Desk<'_, D>) -> Result<(), Error> {
         self.refresh(desk)?;
-        match self.role_of(&self.me) {
+        let view = self.book.view().ok_or(Error::NotComplete)?;
+        match view.role(&self.me.id()) {
             Role::Nobody => Err(Error::Revoked),
             _ => Ok(()),
         }
@@ -949,9 +1045,8 @@ impl<L: Disk> People<L> {
         let By::Owner(key) = by else {
             return Ok(Arc::clone(&self.me));
         };
-        let members = self.book.view().into_iter().flat_map(View::members);
-        let mut owner = members.filter(|(_, role)| *role == Role::Owner);
-        let owner = owner.next().and_then(|(owner, _)| self.opened(&owner, key));
+        let owner = self.book.view().and_then(owner_in);
+        let owner = owner.and_then(|owner| self.opened(&owner, key));
         Ok(Arc::new(owner.ok_or(Error::WrongKey)?))
     }
 

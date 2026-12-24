@@ -1,0 +1,414 @@
+//! Whom a key opens, and what is said if it opens nobody, several, or a part of
+//! the storage is not here.
+
+use super::*;
+
+/// A new file with these ways, beside those that this person has.
+fn gives_ways(device: &Device, n: u8, ways: &[NewWay<'_>]) {
+    let ways = replace_ways(who(n), &BASE.storage_id, &[], |_| false, ways).unwrap();
+    let folder = Store::new(&device.folder);
+    let file = ways_file(&ways.hash);
+    folder.put_access_file(&file, &ways.bytes).unwrap();
+}
+
+fn with_password(text: &str, cost: Argon2Cost) -> NewWay<'_> {
+    NewWay::Password {
+        text,
+        key_file: None,
+        cost,
+    }
+}
+
+fn tries(text: &str, max_memory_kib: u32, max_attempts: u32) -> Key<'_> {
+    Key::Password {
+        password: text,
+        keyfile: None,
+        max_memory_kib,
+        max_attempts,
+    }
+}
+
+const DEAR: Argon2Cost = Argon2Cost {
+    m_kib: COST.m_kib + 1,
+    ..COST
+};
+
+fn fingerprint(n: u8) -> [u8; FINGERPRINT_LEN] {
+    PublicKeys::of(who(n)).fingerprint()
+}
+
+/// By the numbers of the members, in the order of the offers.
+fn offered(device: &Device, key: &Key<'_>) -> Vec<Id> {
+    let store = Store::new(&device.folder);
+    let offers = offers(&store, key, Some(&BASE.storage_id), None).unwrap();
+    offers.open.iter().map(|offer| offer.me.id()).collect()
+}
+
+/// Spec, "The ways of a member": an Admin can have given their own identity a
+/// password that others know. So nobody signs in as one of several unasked.
+#[test]
+fn shared_key_opens_everybody_who_has_it_and_a_person_chooses() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    let file = [0x77; 32];
+    let ways = [with_password("shared", COST), NewWay::KeyFile(&file)];
+    let keys = [tries("shared", COST.m_kib, 9), Key::Keyfile(&file)];
+    let ids = |all: &[u8]| all.iter().map(|n| who(*n).id()).collect::<Vec<Id>>();
+    let opens = |key: &Key, member: Option<&_>| {
+        let mut state = State::create(&device.local, id, Notes::default())?;
+        let mut desk = Desk {
+            store: &Store::new(&device.folder),
+            state: &mut state,
+            now_ms: 1,
+        };
+        let people = People::open(&mut desk, &device.local, id, key, member)?;
+        Ok::<_, Error>(people.me())
+    };
+    gives_ways(&device, EDITOR, &ways);
+    for key in &keys {
+        assert_eq!(offered(&device, key), ids(&[EDITOR]));
+        assert_eq!(opens(key, None).unwrap(), who(EDITOR).id());
+    }
+    gives_ways(&device, VIEWER, &ways);
+    gives_ways(&device, ADMIN, &ways);
+    for key in &keys {
+        // Whoever can do most is the first to be shown, and nothing more.
+        assert_eq!(offered(&device, key), ids(&[ADMIN, EDITOR, VIEWER]));
+        let several = opens(key, None).unwrap_err();
+        let Error::WhichMember(members) = several else {
+            panic!("{several:?}");
+        };
+        assert_eq!(members, [ADMIN, EDITOR, VIEWER].map(fingerprint));
+        for (n, member) in [ADMIN, EDITOR, VIEWER].into_iter().zip(&members) {
+            assert_eq!(opens(key, Some(member)).unwrap(), who(n).id());
+        }
+    }
+}
+
+/// Then nobody can tell whether it opens somebody else too.
+#[test]
+fn ways_that_were_not_tried_are_told() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    gives_ways(&device, VIEWER, &[with_password("shared", COST)]);
+    gives_ways(&device, ADMIN, &[with_password("other", COST)]);
+    gives_ways(&device, EDITOR, &[with_password("shared", DEAR)]);
+    let store = Store::new(&device.folder);
+    for (kib, attempts) in [(COST.m_kib, 9), (DEAR.m_kib, 2)] {
+        let key = tries("shared", kib, attempts);
+        let found = offers(&store, &key, None, None).unwrap();
+        let open: Vec<Id> = found.open.iter().map(|one| one.me.id()).collect();
+        assert_eq!(open, [who(VIEWER).id()]);
+        let [(storage_id, why)] = &found.closed[..] else {
+            panic!("they were not named");
+        };
+        assert_eq!(storage_id, id);
+        match why {
+            Error::TooMuchMemory { needed_kib } => {
+                assert_eq!((*needed_kib, attempts), (DEAR.m_kib, 9));
+            }
+            Error::TooManySlots => assert_eq!(attempts, 2),
+            other => panic!("{other:?}"),
+        }
+        let opened = device.open(id, &key).err();
+        let Some(Error::WhichMember(members)) = opened else {
+            panic!("{opened:?}");
+        };
+        assert_eq!(members, [fingerprint(VIEWER)]);
+        // Who says who they are is not asked.
+        let found = offers(&store, &key, None, Some(&fingerprint(VIEWER))).unwrap();
+        assert!(found.open.len() == 1 && found.closed.is_empty());
+    }
+    let key = tries("shared", DEAR.m_kib, 9);
+    assert_eq!(offers(&store, &key, None, None).unwrap().open.len(), 2);
+}
+
+/// A recovery key is of one person. The everyday identity signs in, then whoever
+/// can do more, and the Owner as the last one.
+#[test]
+fn recovery_key_signs_in_as_the_one_for_every_day() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    let owners = owners_key();
+    let key = Key::Recovery(&owners);
+    let all = [ADMIN, EDITOR, VIEWER];
+    let [first, last] = {
+        let mut all = all;
+        all.sort_by_key(|n| who(*n).id());
+        [all[0], all[2]]
+    };
+    for n in all {
+        gives_ways(&device, n, &[NewWay::Recovery(&recovery_key(1))]);
+    }
+    let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    // The mark is worth more than a role.
+    let daily = Plan {
+        people: vec![marked(&BASE.daily, Role::Editor)],
+        ..Plan::default()
+    };
+    session.change(By::Owner(&owners), &daily);
+    assert_eq!(offered(&device, &key), [BASE.daily.id()]);
+
+    // It can be nobody's after two changes at the same time.
+    let known: Vec<Id> = session.people.book().changes().keys().copied().collect();
+    let people = vec![says(&BASE.daily, Role::Editor)];
+    let unmarks = any_change(&BASE.owner, id, people, &known, &BASE.everybody());
+    session.put_change(&unmarks);
+    session.refresh().unwrap();
+    assert_eq!(session.view().marked().count(), 0);
+    // Not by the order of the identifiers.
+    for highest in [first, last] {
+        for n in all {
+            let role = match n == highest {
+                true => Role::Admin,
+                false => Role::Viewer,
+            };
+            if session.role(who(n)) != role {
+                let known: Vec<Id> = session.people.book().changes().keys().copied().collect();
+                let people = vec![NewEntry {
+                    files: (role < Role::Editor).then(HashList::default),
+                    ..says(who(n), role)
+                }];
+                let change = any_change(&BASE.owner, id, people, &known, &BASE.everybody());
+                session.put_change(&change);
+                session.refresh().unwrap();
+            }
+        }
+        assert_eq!(offered(&device, &key), [who(highest).id()]);
+    }
+}
+
+/// Changes are cheap to make, and each could keep the device busy.
+#[test]
+fn only_so_many_storages_and_passwords_are_tried() {
+    let ours = &BASE.storage_id;
+    let device = BASE.device();
+    let folder = Store::new(&device.folder);
+    let way = |n, text, cost| gives_ways(&device, n, &[with_password(text, cost)]);
+    way(VIEWER, "mine", COST);
+    // Tried last, though it is the way of an Admin and the other of a Viewer.
+    way(ADMIN, "slow", DEAR);
+    let with = |text, max_memory_kib, max_attempts| {
+        let key = tries(text, max_memory_kib, max_attempts);
+        first_offer(&device.folder, &key, Some(ours), None).map(|offer| offer.me.id())
+    };
+    assert_eq!(with("mine", DEAR.m_kib, 1).unwrap(), who(VIEWER).id());
+    let slow = with("slow", DEAR.m_kib, 1);
+    assert!(matches!(slow, Err(Error::TooManySlots)));
+    assert_eq!(with("slow", DEAR.m_kib, 2).unwrap(), who(ADMIN).id());
+    let slow = with("slow", COST.m_kib, 2);
+    assert!(matches!(slow, Err(Error::TooMuchMemory { needed_kib }) if needed_kib == DEAR.m_kib));
+
+    // Two strangers leave a storage in which a password takes long, and one of
+    // them comes first. Each storage has its own part of the limit.
+    let mut owners = (100..).map(|n| Identity::from_seed(&Secret::from_bytes([n; 96])));
+    let is_first = |owner: &Identity| owner.id()[..16] < ours[..];
+    let first = owners.by_ref().find(is_first).unwrap();
+    let mine = tries("mine", DEAR.m_kib, 4);
+    for (n, owner) in [first, owners.next().unwrap()].iter().enumerate() {
+        let dear = Argon2Cost {
+            t: 4 * COST.t,
+            ..DEAR
+        };
+        stranger_makes_one(&device, owner, &[with_password("theirs", dear)]);
+        let found = offers(&folder, &mine, None, None).unwrap();
+        assert_eq!(found.open.len(), 1);
+        assert_eq!(found.open[0].storage_id, *ours);
+        assert_eq!(found.closed.len(), n + 1);
+        let mut why = found.closed.iter().map(|(_, why)| why);
+        assert!(why.all(|why| matches!(why, Error::TooManySlots)));
+    }
+    let file = [NewWay::KeyFile(&[0x77; 32])];
+    for (n, owner) in (4..=MOST_STORAGES + 1).zip(owners) {
+        stranger_makes_one(&device, &owner, &file);
+        let found = offers(&folder, &Key::Keyfile(&DAILY_FILE), None, None);
+        match found {
+            Ok(found) => assert_eq!(found.open.len() + found.closed.len(), n),
+            Err(Error::TooManyStorages) => assert_eq!(n, MOST_STORAGES + 1),
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(with("mine", COST.m_kib, 1).unwrap(), who(VIEWER).id());
+}
+
+/// A storage of somebody else in the same folder.
+fn stranger_makes_one(device: &Device, owner: &Identity, ways: &[NewWay<'_>]) {
+    let id: [u8; 16] = *owner.id().first_chunk().unwrap();
+    let everyday = who(STRANGER);
+    let people = vec![says(owner, Role::Owner), marked(everyday, Role::Editor)];
+    let (bytes, change) = any_change(owner, &id, people, &[], &[owner, everyday]);
+    let ways = replace_ways(everyday, &id, &[], |_| false, ways).unwrap();
+    let folder = Store::new(&device.folder);
+    let files = [
+        (change_file(&change.hash), &bytes),
+        (ways_file(&ways.hash), &ways.bytes),
+    ];
+    for (file, bytes) in files {
+        folder.put_access_file(&file, bytes).unwrap();
+    }
+}
+
+/// Whoever sees only a stranger's storage open could take it for their own.
+#[test]
+fn storages_that_do_not_open_are_named_beside_those_that_do() {
+    let ours = BASE.storage_id;
+    let key = Key::Keyfile(&DAILY_FILE);
+    // Whoever knows a shared key can leave a storage of their own.
+    let elsewhere = Device::new();
+    let theirs = found(&elsewhere, None, Role::Editor).unwrap().storage_id;
+    let first = change_file(&BASE.first()).path();
+    let is_way = |path: &str| path.ends_with(".clw");
+    let is_change = |path: &str| path.ends_with(".clc");
+    // Everything, and then what has arrived so far: ways, some changes, or only
+    // the encrypted files.
+    let parts: [&dyn Fn(&str) -> bool; 5] = [
+        &|_| true,
+        &is_way,
+        &|path| *path != first,
+        &|path| is_change(path) && *path != first,
+        &|_| false,
+    ];
+    for (n, is_there) in parts.into_iter().enumerate() {
+        let part = BASE.folder.iter().filter(|(path, _)| is_there(path));
+        let device = Device::of(&part.cloned().collect(), &Vec::new());
+        let folder = Store::new(&device.folder);
+        folder.create_directory(&ours).unwrap();
+        for has_theirs in [false, true] {
+            if has_theirs {
+                send(&elsewhere.folder, &device.folder);
+            }
+            let found = offers(&folder, &key, None, None).unwrap();
+            let open: BTreeSet<_> = found.open.iter().map(|one| one.storage_id).collect();
+            let expected = [(ours, n == 0), (theirs, has_theirs)].into_iter();
+            let expected = expected.filter(|(_, opens)| *opens).map(|(id, _)| id);
+            assert_eq!(open, expected.collect(), "{n}");
+            match &found.closed[..] {
+                [] => assert_eq!(n, 0),
+                [(id, Error::NotComplete)] => assert!(*id == ours && n > 0),
+                other => panic!("{n}: {other:?}"),
+            }
+            assert!(!found.can_be_more);
+            // The other one is not named to whoever has said which one is meant.
+            let only = offers(&folder, &key, Some(&ours), None).unwrap();
+            assert_eq!(only.open.len() + only.closed.len(), 1);
+            let nothing = offers(&folder, &key, Some(&[0; 16]), None).err();
+            assert!(matches!(nothing, Some(Error::NoStorage)));
+        }
+        // Theirs does not open with a key that is only ours, and is named too.
+        if n == 0 {
+            let key = owners_key();
+            let found = offers(&folder, &Key::Recovery(&key), None, None).unwrap();
+            assert_eq!((found.open.len(), found.closed.len()), (1, 1));
+            assert!(matches!(found.closed[0], (id, Error::WrongKey) if id == theirs));
+        }
+        // Nobody knows to which one these belong.
+        let hidden = device.folder.files();
+        let hidden = hidden
+            .iter()
+            .filter(|(path, _)| path.starts_with("config/"));
+        for (path, _) in hidden {
+            device.folder.set_readable(path, false);
+        }
+        let found = offers(&folder, &key, None, None).unwrap();
+        assert!(found.open.is_empty() && found.can_be_more, "{n}");
+    }
+    let empty = TestDisk::new();
+    let nothing = offers(&Store::new(&empty), &key, None, None).err();
+    assert!(matches!(nothing, Some(Error::NoStorage)));
+}
+
+/// Neither is said to somebody whose change or ways have not arrived yet, and
+/// whoever was removed is told so if they can say who they are.
+#[test]
+fn right_key_is_not_called_wrong_or_revoked_while_something_is_on_its_way() {
+    let id = &BASE.storage_id;
+    let first = change_file(&BASE.first()).path();
+    let key_file = Key::Keyfile(&[EDITOR; 32]);
+    let identity = Key::Identity(who(EDITOR));
+    let why = |device: &Device, key: &Key, member| {
+        let offered = first_offer(&device.folder, key, Some(id), member).err();
+        if member.is_none() {
+            let opened = device.open_to_look(id, key).err();
+            assert_eq!(format!("{offered:?}"), format!("{opened:?}"));
+        }
+        offered
+    };
+    let is_part = |why| matches!(why, Some(Error::NotComplete));
+
+    let without = |is_there: &dyn Fn(&str, &[u8]) -> bool| {
+        let part = BASE.folder.iter();
+        let part = part.filter(|(path, bytes)| is_there(path, bytes));
+        Device::of(&part.cloned().collect(), &Vec::new())
+    };
+    let part = without(&|path, _| !path.ends_with(".clc") || *path == first);
+    assert!(is_part(why(&part, &key_file, None)));
+    assert!(is_part(why(&part, &identity, None)));
+
+    let ring = KeyRing::of([who(EDITOR)]);
+    let is_theirs = |path: &str, bytes: &[u8]| {
+        let hash = Sha256::digest(bytes).into();
+        path.ends_with(".clw") && WaysFile::read(bytes, &hash, id, &ring).is_ok()
+    };
+    let theirs = BASE.folder.iter();
+    let mut theirs = theirs.filter(|(path, bytes)| is_theirs(path, bytes));
+    let (path, bytes) = theirs.next().unwrap();
+    let missing = without(&|one, _| one != path);
+    assert!(is_part(why(&missing, &key_file, None)));
+    missing.folder.create(path, &bytes[..1000]).unwrap();
+    assert!(is_part(why(&missing, &key_file, None)));
+    let unread = BASE.device();
+    unread.folder.set_readable(path, false);
+    let unread = Device::new_with(&unread.folder);
+    unread.folder.set_readable(path, false);
+    assert!(is_part(why(&unread, &key_file, None)));
+
+    // When everything is here, it is clear.
+    let device = BASE.device();
+    for key in [Key::Keyfile(&[OTHER; 32]), Key::Identity(who(STRANGER))] {
+        assert!(matches!(why(&device, &key, None), Some(Error::WrongKey)));
+    }
+    let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    session.change(By::Me, &set(who(EDITOR), Role::Nobody));
+    let is_revoked = |why| matches!(why, Some(Error::Revoked));
+    let editor = fingerprint(EDITOR);
+    assert!(is_revoked(why(&device, &key_file, Some(&editor))));
+    assert!(is_revoked(why(&device, &identity, None)));
+}
+
+/// Everybody can see the public keys of the members, and make a storage in which
+/// they are one. An identity does not say to which storage it belongs, as the file
+/// with ways does.
+#[test]
+fn identity_alone_does_not_find_a_storage() {
+    let device = Device::new();
+    let folder = Store::new(&device.folder);
+    let stranger = who(STRANGER);
+    let theirs: [u8; 16] = *stranger.id().first_chunk().unwrap();
+    let to = [stranger, &BASE.daily];
+    let people = vec![
+        says(stranger, Role::Owner),
+        marked(&BASE.daily, Role::Admin),
+    ];
+    let (bytes, change) = any_change(stranger, &theirs, people, &[], &to);
+    let file = change_file(&change.hash);
+    folder.put_access_file(&file, &bytes).unwrap();
+    let key = Key::Identity(&BASE.daily);
+    let found = offers(&folder, &key, None, None).err();
+    assert!(matches!(found, Some(Error::WrongKey)));
+}
+
+/// The copies were lost too. Nobody has revoked anything.
+#[test]
+fn storage_that_has_lost_its_first_change_is_not_called_revoked() {
+    let device = BASE.device();
+    let key = Key::Identity(&BASE.daily);
+    let mut session = device.open(&BASE.storage_id, &key).unwrap();
+    let first = change_file(&BASE.first()).path();
+    for disk in [&device.folder, &device.local] {
+        let files = disk.files().into_iter();
+        let mut first = files.filter(|(path, _)| path.ends_with(&first));
+        disk.remove_file(&first.next().unwrap().0).unwrap();
+    }
+    let looked = session.act(|people, desk| people.look(desk));
+    assert!(matches!(looked, Err(Error::NotComplete)));
+}
