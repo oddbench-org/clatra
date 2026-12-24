@@ -2,7 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use clatra_core::{
     people::{
-        Draft, HashList, Known, Made as MadeChange, NewEntry, NewWay, PublicKeys, Refusal, Wish,
+        Draft, HashList, Made as MadeChange, NewEntry, NewWay, PublicKeys, Refusal, Wish,
         any_change, next_version_change, replace_ways,
     },
     types::Secret,
@@ -333,21 +333,22 @@ impl Device {
         files.into_iter().collect()
     }
 
-    /// Makes a change as a program does. The only place where the tests do.
+    /// Makes a change as a program does, with all the answers there are. The
+    /// only place where the tests do.
     fn make(&mut self, folder: &TestDisk, by: u8, wish: Wish) -> Result<MadeChange, Refusal> {
-        let roots = self.roots(folder, by);
-        let files: Vec<FileRef> = self.book().files().map(|(_, file)| *file).collect();
-        let known = Known {
-            changes: self.book().changes(),
-            files: &files,
-            roots: &roots,
-        };
-        let without = self.book().goes_on_without(&self.notes);
-        let wish = Wish {
-            goes_on_without: &without.changes | &without.all_named_by,
-            ..wish
-        };
-        Draft::new(known, who(by), wish)?.sign()
+        self.act(folder, |book, shelf| {
+            let book = book.as_ref().unwrap();
+            let basis = book.basis(shelf.notes);
+            let known = basis.known(shelf.store, shelf.copies, &[who(by)]).unwrap();
+            assert_eq!(known.view(), book.view().unwrap());
+            let answers = book.wish(shelf.notes);
+            let wish = Wish {
+                goes_on_without: &answers.goes_on_without | &wish.goes_on_without,
+                goes_on_without_all_named_by: answers.goes_on_without_all_named_by,
+                ..wish
+            };
+            Draft::new(&known, who(by), wish)?.sign()
+        })
     }
 }
 
@@ -1214,7 +1215,7 @@ fn announcement_of_a_newer_version_stops_all_writing() {
     for by in [OWNER, DAILY] {
         let folder = folder_with(&all);
         let made = newer_by(by, b"new");
-        let newer = Newer {
+        let newer = NewerChange {
             hash: made.hash(),
             version: 2,
             signer: who(by).id(),
@@ -1227,7 +1228,7 @@ fn announcement_of_a_newer_version_stops_all_writing() {
                     true => device.restart(&folder),
                     false => device.look(&folder),
                 };
-                assert_eq!(device.waits(), Some(Wait::Newer(vec![newer])));
+                assert_eq!(device.waits(), Some(Wait::Newer(vec![newer.clone()])));
                 assert_eq!(device.missing(), []);
                 assert_eq!(device.view(), &at_once(&all, &[]));
                 assert_eq!(device.copies(), files_of(&all));
@@ -1240,6 +1241,7 @@ fn announcement_of_a_newer_version_stops_all_writing() {
                 };
                 assert_eq!(device.asks_about(), [What::Change(made.hash())]);
                 let is_there = false;
+                let newer = newer.clone();
                 let traces = [Trace::Newer { newer, is_there }];
                 assert_eq!(device.missing()[0].traces, traces);
             }
@@ -1310,8 +1312,6 @@ fn newer_version_by_an_admin_is_missing_and_by_others_a_note() {
         assert_eq!(device.asks_about(), [change_of(&by_admin)]);
         let traces = &device.missing()[0].traces;
         assert!(matches!(traces[..], [Trace::Newer { is_there: found, .. }] if found == is_there));
-        let newer = device.book().newer_missing(device.view(), &device.notes);
-        assert_eq!(newer, [by_admin.hash()].into());
         match is_there {
             true => folder.remove_file(&by_admin.path()).unwrap(),
             false => put(&folder, &[&by_admin]),
@@ -1534,16 +1534,16 @@ fn change_that_names_many_missing_ones_stands_for_them() {
     let mut device = Device::with(&folder);
     assert_eq!(device.asks_about().len(), 64);
     device.go_on();
-    let without = device.book().goes_on_without(&device.notes);
-    assert_eq!(without.changes, invented(64).into_iter().collect());
-    assert!(without.all_named_by.is_empty());
+    let wish = device.book().wish(&device.notes);
+    assert_eq!(wish.goes_on_without, invented(64).into_iter().collect());
+    assert!(wish.goes_on_without_all_named_by.is_empty());
     // Who names the same once more asks nothing new.
     let again = naming(64, vec![says(OTHER, Role::Viewer)], &[few.hash()]);
     put(&folder, &[&again]);
     device.look(&folder);
     assert_eq!(device.waits(), None);
-    let without = device.book().goes_on_without(&device.notes);
-    assert!(without.all_named_by.is_empty());
+    let wish = device.book().wish(&device.notes);
+    assert!(wish.goes_on_without_all_named_by.is_empty());
 
     let many = naming(65, vec![says(OTHER, Role::Editor)], &[]);
     let folder = folder_with(&[&first, &many]);
@@ -1553,9 +1553,9 @@ fn change_that_names_many_missing_ones_stands_for_them() {
     assert_eq!(device.missing()[0].traces, [Trace::Change(many.hash())]);
     device.go_on();
     assert!(device.notes.encode().len() < 500);
-    let without = device.book().goes_on_without(&device.notes);
-    assert_eq!(without.all_named_by, [many.hash()].into());
-    assert!(without.changes.is_empty());
+    let wish = device.book().wish(&device.notes);
+    assert_eq!(wish.goes_on_without_all_named_by, [many.hash()].into());
+    assert!(wish.goes_on_without.is_empty());
     device.restart(&folder);
     assert_eq!(device.waits(), None);
     // Nor a file that names one of them, nor a later change with all of them.
@@ -1565,8 +1565,11 @@ fn change_that_names_many_missing_ones_stands_for_them() {
     put(&folder, &[&again]);
     device.look(&folder);
     assert_eq!(device.waits(), None);
-    let without = device.book().goes_on_without(&device.notes);
-    assert_eq!(without.all_named_by, [many.hash(), again.hash()].into());
+    let wish = device.book().wish(&device.notes);
+    assert_eq!(
+        wish.goes_on_without_all_named_by,
+        [many.hash(), again.hash()].into()
+    );
     // One more is asked about.
     let known = [many.hash(), again.hash()];
     let more = naming(66, vec![says(OTHER, Role::Editor)], &known);
@@ -1613,18 +1616,25 @@ fn some_answers_are_only_about_the_change_itself() {
     assert_eq!(asked, [change_of(&made), change_of(&lost)].into());
 }
 
+fn is_refused_for(made: &Result<MadeChange, Refusal>, n: u8) -> bool {
+    let named_by = [who(n).id()].into();
+    let because = Refusal::SomethingMissing { named_by };
+    made.as_ref().is_err_and(|refused| *refused == because)
+}
+
 #[test]
 fn answers_are_what_a_new_change_needs() {
     let [first, second, removal, ..] = some_files();
     let folder = folder_with(&[&first, &removal]);
     let mut device = Device::with(&folder);
+    device.saw_all(&folder, &[]);
     let wish = || Wish {
         people: vec![says(OTHER, Role::Viewer)],
         ..Wish::default()
     };
     assert_eq!(device.asks_about(), [change_of(&second)]);
-    let refused = device.make(&folder, OWNER, wish()).err();
-    assert!(matches!(refused, Some(Refusal::SomethingMissing { .. })));
+    let refused = device.make(&folder, OWNER, wish());
+    assert!(is_refused_for(&refused, OWNER));
     device.go_on();
     let made = device.make(&folder, OWNER, wish()).unwrap();
     assert_eq!(device.book().waits_after(&made.view, &device.notes), None);
@@ -1634,8 +1644,9 @@ fn answers_are_what_a_new_change_needs() {
     let many = change(ADMIN, vec![says(VIEWER, Role::Nobody)], &known);
     let folder = folder_with(&[&first, &many]);
     let mut device = Device::with(&folder);
-    let refused = device.make(&folder, OWNER, wish()).err();
-    assert!(matches!(refused, Some(Refusal::SomethingMissing { .. })));
+    device.saw_all(&folder, &[]);
+    let refused = device.make(&folder, OWNER, wish());
+    assert!(is_refused_for(&refused, ADMIN));
     // A removal of who names them ends it without an answer.
     let removal = Wish {
         people: vec![says(ADMIN, Role::Nobody)],
@@ -1647,6 +1658,206 @@ fn answers_are_what_a_new_change_needs() {
     assert_eq!(device.book().waits_after(&made.view, &device.notes), None);
     device.go_on();
     assert!(device.make(&folder, OWNER, wish()).is_ok());
+    // A file that names one of them is answered too.
+    let file = header(1, EDITOR, invented(70)[7]);
+    device.saw_all(&folder, &[(1, file)]);
+    assert!(device.make(&folder, OWNER, wish()).is_ok());
+}
+
+/// A new root for all is what an old answer would allow at once.
+#[test]
+fn old_answer_about_an_announcement_that_is_there_is_never_handed_on() {
+    let first = first();
+    for by in [OWNER, DAILY] {
+        let made = newer_by(by, b"new");
+        let is_refused = |device: &mut Device, folder: &TestDisk| {
+            assert!(matches!(device.waits(), Some(Wait::Newer(_))));
+            let wish = device.book().wish(&device.notes);
+            let refused = device.make(folder, OWNER, Wish::default());
+            !wish.goes_on_without.contains(&made.hash()) && is_refused_for(&refused, by)
+        };
+        let folder = folder_with(&[&first]);
+        let mut device = Device::with(&folder);
+        for restarts in [false, true] {
+            put(&folder, &[&made]);
+            device.look(&folder);
+            assert!(is_refused(&mut device, &folder));
+            // Gone, it is missing like every other change, and the answer holds.
+            folder.remove_file(&made.path()).unwrap();
+            device.look(&folder);
+            let refused = device.make(&folder, OWNER, Wish::default());
+            assert!(is_refused_for(&refused, by));
+            device.go_on();
+            assert!(device.make(&folder, OWNER, Wish::default()).is_ok());
+            // It is there again.
+            put(&folder, &[&made]);
+            match restarts {
+                true => device.restart(&folder),
+                false => device.look(&folder),
+            };
+            assert!(is_refused(&mut device, &folder));
+        }
+        // An answer that came too late to be ended by a look.
+        device.notes.go_on_without(change_of(&made));
+        assert!(is_refused(&mut device, &folder));
+
+        // One about all that somebody names, and this among them.
+        let named = [&invented(70)[..], &[first.hash(), made.hash()]].concat();
+        let many = change(ADMIN, vec![says(VIEWER, Role::Nobody)], &named);
+        let folder = folder_with(&[&first, &many]);
+        let mut device = Device::with(&folder);
+        device.go_on();
+        assert!(device.make(&folder, OWNER, Wish::default()).is_ok());
+        put(&folder, &[&made]);
+        device.look(&folder);
+        assert!(is_refused(&mut device, &folder));
+        // Also if few are named, and each has its own answer.
+        let few = change(ADMIN, vec![says(OTHER, Role::Editor)], &[made.hash()]);
+        put(&folder, &[&few]);
+        device.look(&folder);
+        assert!(is_refused(&mut device, &folder));
+    }
+}
+
+/// The one thing that can still be done.
+#[test]
+fn change_that_takes_the_mark_from_who_announced_a_version_can_be_made() {
+    let first = first();
+    let made = newer_by(DAILY, b"new");
+    let folder = folder_with(&[&first, &made]);
+    let mut device = Device::with(&folder);
+    device.saw_all(&folder, &[]);
+    let moves = |role, answered: &[Id]| Wish {
+        people: vec![with_mark(ADMIN, Role::Admin), says(DAILY, role)],
+        goes_on_without: answered.iter().copied().collect(),
+        and_what_it_ends: true,
+        ..Wish::default()
+    };
+    let to_editor = device.make(&folder, OWNER, moves(Role::Editor, &[]));
+    let view = to_editor.unwrap().view;
+    assert_eq!(device.book().waits_after(&view, &device.notes), None);
+    // By an Admin it can be a removal, and that takes an answer of its own.
+    let refused = device.make(&folder, OWNER, moves(Role::Admin, &[]));
+    assert!(is_refused_for(&refused, DAILY));
+    let to_admin = device.make(&folder, OWNER, moves(Role::Admin, &[made.hash()]));
+    let view = to_admin.unwrap().view;
+    let waits = device.book().waits_after(&view, &device.notes);
+    assert!(matches!(waits, Some(Wait::Missing(_))));
+}
+
+#[test]
+fn newer_version_by_an_admin_keeps_others_from_making_a_change() {
+    let first = first();
+    let by_admin = newer_by(ADMIN, b"new");
+    let folder = folder_with(&[&first, &by_admin]);
+    let mut device = Device::with(&folder);
+    // There, and gone, also after a restart.
+    for _ in 0..2 {
+        let refused = device.make(&folder, OWNER, Wish::default());
+        assert!(is_refused_for(&refused, ADMIN));
+        let _ = folder.remove_file(&by_admin.path());
+        device.restart(&folder);
+    }
+    device.go_on();
+    for is_there in [false, true] {
+        if is_there {
+            put(&folder, &[&by_admin]);
+        }
+        device.restart(&folder);
+        assert!(device.make(&folder, OWNER, Wish::default()).is_ok());
+    }
+    // By a former Admin it is a note. Whoever gives them the office back is
+    // told before what follows, unless they have answered that already.
+    let lowering = change(OWNER, vec![says(ADMIN, Role::Editor)], &[first.hash()]);
+    put(&folder, &[&lowering]);
+    let raises = |and_what_it_ends| Wish {
+        people: vec![says(ADMIN, Role::Admin)],
+        and_what_it_ends,
+        ..Wish::default()
+    };
+    device.look(&folder);
+    let mut new = Device::with(&folder);
+    for (device, has_answered) in [(&mut device, true), (&mut new, false)] {
+        device.saw_all(&folder, &[]);
+        assert_eq!(device.missing(), []);
+        let made = device.make(&folder, OWNER, raises(false)).unwrap();
+        let waits = device.book().waits_after(&made.view, &device.notes);
+        assert_eq!(waits.is_none(), has_answered);
+        let made = device.make(&folder, OWNER, raises(true));
+        assert_eq!(made.is_ok(), has_answered);
+        assert_eq!(is_refused_for(&made, ADMIN), !has_answered);
+    }
+}
+
+#[test]
+fn nobody_is_added_or_removed_before_all_headers_are_read() {
+    let folder = folder_with(&[&first()]);
+    let mut device = Device::with(&folder);
+    let file = header(1, EDITOR, first().hash());
+    device.saw(&folder, &[(1, Some(file))]);
+    // Which files stay valid is worked out from the headers.
+    let entry = NewEntry {
+        files: None,
+        ..says(EDITOR, Role::Nobody)
+    };
+    let removal = || Wish {
+        people: vec![entry.clone()],
+        ..Wish::default()
+    };
+    let is_refused = |device: &mut Device| {
+        let made = device.make(&folder, OWNER, removal());
+        made.is_err_and(|refused| refused == Refusal::HeadersNotRead)
+    };
+    assert!(is_refused(&mut device));
+    assert!(device.make(&folder, OWNER, Wish::default()).is_ok());
+    device.saw_all(&folder, &[(1, file)]);
+    let made = device.make(&folder, OWNER, removal()).unwrap();
+    assert!(made.view.accepts(&who(EDITOR).id(), &file.hash));
+    // Others can have arrived by the time of another look.
+    device.look(&folder);
+    assert!(is_refused(&mut device));
+
+    // Nor if what they say could not be saved.
+    let raised = change(OWNER, vec![says(OTHER, Role::Editor)], &[first().hash()]);
+    let mut device = Device::with(&folder);
+    device.saw_all(&folder, &[]);
+    put(&folder, &[&raised]);
+    device.local.fail_after(0, Fault::ReadOnly);
+    assert!(device.try_look(&folder).is_err());
+    assert!(device.try_saw_all(&folder, &[]).is_err());
+    assert!(is_refused(&mut device));
+}
+
+/// What a program does with a change of its own.
+#[test]
+fn change_of_ones_own_is_like_every_other() {
+    let folder = folder_with(&[&first()]);
+    let mut device = Device::with(&folder);
+    device.saw_all(&folder, &[]);
+    let wish = Wish {
+        people: vec![says(VIEWER, Role::Nobody)],
+        ..Wish::default()
+    };
+    let made = device.make(&folder, OWNER, wish).unwrap();
+    let bytes = made.file.bytes();
+    let file = Made::new(AccessKind::Change, bytes.to_vec());
+    device.act(&folder, |_, shelf| {
+        shelf.copies.put(&file.file, bytes).unwrap();
+        shelf.store.put_access_file(&file.file, bytes).unwrap();
+    });
+    let looked = device.look(&folder);
+    assert_eq!(looked.arrived, [file.hash()]);
+    assert!(looked.are_others_kept);
+    assert_eq!(device.view(), &made.view);
+    assert_eq!(device.waits(), None);
+    device.act(&folder, |book, shelf| {
+        let basis = book.as_ref().unwrap().basis(shelf.notes);
+        let known = basis.known(shelf.store, shelf.copies, &[who(ADMIN)]);
+        let known = known.unwrap();
+        assert!(known.roots().is_open(&file.hash()));
+        let is_open = |change: &Id| known.roots().is_open(change);
+        assert!(!known.view().needs_new_root(is_open));
+    });
 }
 
 #[test]

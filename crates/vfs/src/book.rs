@@ -18,8 +18,8 @@ use std::{
 use clatra_core::{
     identity::Identity,
     people::{
-        Change, ChangeFile, Checked, Facts, FileRef, Id, KeyRing, Role, Roots, Start, View,
-        WaysFile, is_owner, open_roots, ways_in_use,
+        Change, ChangeFile, Checked, Facts, FileRef, Headers, Id, KeyRing, Known, NewerChange,
+        Role, Roots, Start, View, WaysFile, Wish, is_owner, open_roots, ways_in_use,
     },
     types::FormatError,
 };
@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Error,
-    notes::{MOST_ONE_BY_ONE, Newer, Notes, Place, What},
+    notes::{MOST_ONE_BY_ONE, Notes, Place, What},
 };
 
 /// How much is read again at one look of files that were looked at before and
@@ -76,12 +76,14 @@ pub(crate) struct Book {
     /// here.
     waiting: BTreeMap<Id, Change>,
     /// Those of a later version that are there now, whoever has signed them.
-    newer: BTreeMap<Id, Newer>,
+    newer: BTreeMap<Id, NewerChange>,
     /// Of members only.
     ways: Vec<WaysFile>,
     /// `None` until the first change is here.
     view: Option<View>,
     files: BTreeMap<Place, FileRef>,
+    /// `files` are all that there were when the folder was last looked at.
+    were_all_read: bool,
     /// Where each file was found at the last look.
     sources: BTreeMap<AccessFile, Vec<Source>>,
     unused: BTreeMap<AccessFile, (Vec<Source>, Unused)>,
@@ -193,7 +195,7 @@ pub(crate) enum Wait {
     NotSaved,
     /// These say that a later version of the program is needed. A change by
     /// the Owner that takes mark 1 from their signer can still be made.
-    Newer(Vec<Newer>),
+    Newer(Vec<NewerChange>),
     /// A person has to decide whether to go on without these, see
     /// [`Notes::go_on_without`]. If one is a removal, the person removed can
     /// read what is written.
@@ -210,13 +212,17 @@ pub(crate) struct Missing {
     pub traces: Vec<Trace>,
 }
 
-/// The two kinds of answers. What a missing change names itself is in neither:
-/// that is asked about when it arrives.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct GoesOnWithout {
-    pub changes: BTreeSet<Id>,
-    /// Without anything that these name.
-    pub all_named_by: BTreeSet<Id>,
+/// Everything that a new change is worked out from, as the book has it at one
+/// time. Another look, or a change of one's own, needs a new one.
+pub(crate) struct Basis<'a> {
+    book: &'a Book,
+    files: Vec<FileRef>,
+    /// Whoever has signed them, those that are gone too.
+    newer: Vec<NewerChange>,
+    /// Every header was read after the last look, see [`Book::saw_all`]. If
+    /// some cannot be read, and the person was told how many and goes on, the
+    /// caller sets it.
+    pub were_all_read: bool,
 }
 
 /// How this device knows that a change is missing.
@@ -230,7 +236,7 @@ pub(crate) enum Trace {
     Files { by: Id },
     /// It is of a later version. If it is there, it is by an Admin and can be a
     /// removal.
-    Newer { newer: Newer, is_there: bool },
+    Newer { newer: NewerChange, is_there: bool },
     /// It is there, and the system does not give what is in it.
     Unread { path: String },
     /// This device had it. The copy is gone or damaged.
@@ -256,6 +262,7 @@ impl Book {
             ways: Vec::new(),
             view: None,
             files: BTreeMap::new(),
+            were_all_read: false,
             sources: BTreeMap::new(),
             unused: BTreeMap::new(),
             copied: BTreeMap::new(),
@@ -320,6 +327,7 @@ impl Book {
         shelf: &mut Shelf<'_, D, L>,
     ) -> Result<Looked, Error> {
         self.is_saved = false;
+        self.were_all_read = false;
         let from = shelf.reader();
         self.sources = sources(&from)?;
         self.leave_out_what_is_gone();
@@ -365,7 +373,7 @@ impl Book {
 
     /// The changes of a later version that are there. Those by people who have no
     /// say about versions stop nothing, but a check should name them.
-    pub fn newer(&self) -> impl Iterator<Item = &Newer> {
+    pub fn newer(&self) -> impl Iterator<Item = &NewerChange> {
         self.newer.values()
     }
 
@@ -396,19 +404,40 @@ impl Book {
         let Some(view) = &self.view else {
             return Roots::default();
         };
+        let read = |change: &Id| self.file_of(store, copies, change);
+        open_roots(view, &self.changes, me, read)
+    }
+
+    /// What a new change is worked out from. Whoever makes one asks
+    /// [`Book::waits_for`] before: that a change is missing because this device
+    /// has lost it, or cannot read it, is not in here.
+    pub fn basis(&self, notes: &Notes) -> Basis<'_> {
+        Basis {
+            book: self,
+            files: self.files.values().copied().collect(),
+            newer: self.ever_newer(notes).cloned().collect(),
+            were_all_read: self.were_all_read,
+        }
+    }
+
+    /// The file of a change with room in front of it, if it is what its name
+    /// says.
+    fn file_of<D: Disk, L: Disk>(
+        &self,
+        store: &Store<D>,
+        copies: &Copies<L>,
+        change: &Id,
+    ) -> Option<Vec<u8>> {
         let from = Reader {
             store,
             copies: Some(copies),
         };
-        let read = |hash: &Id| {
-            let file = change_file(hash);
-            let sources = self.sources.get(&file).into_iter().flatten();
-            // One that has just been copied is not among them yet.
-            let mut sources = [&Source::Copy].into_iter().chain(sources);
-            let room = ChangeFile::ROOM_IN_FRONT;
-            sources.find_map(|source| from.whole(source, &file, room).ok())
-        };
-        open_roots(view, &self.changes, me, read)
+        let file = change_file(change);
+        let sources = self.sources.get(&file).into_iter().flatten();
+        // One that has just been copied is not among them yet.
+        let mut sources = [&Source::Copy].into_iter().chain(sources);
+        let room = ChangeFile::ROOM_IN_FRONT;
+        sources.find_map(|source| from.whole(source, &file, room).ok())
     }
 
     // Reading.
@@ -677,7 +706,7 @@ impl Book {
                 }
             }
             Ok(Checked::Newer(newer)) => {
-                self.newer.insert(file.hash, Newer::from(&newer));
+                self.newer.insert(file.hash, newer);
                 return Ok(None);
             }
             Err(FormatError::UnknownSigner) => return not_yet,
@@ -1029,7 +1058,7 @@ impl Book {
             } else if view.role(&newer.signer) != Role::Admin {
                 continue;
             }
-            notes.saw_newer(*newer);
+            notes.saw_newer(newer);
         }
         note_files(&self.files, view, &self.copied, notes);
         // A later change can name the same two million as one that the person
@@ -1110,7 +1139,8 @@ impl Book {
     }
 
     /// Every header in the storage, after all were read. What was seen before
-    /// and is not among them is gone.
+    /// and is not among them is gone. So this must not be called if one could
+    /// not be read: what it names would be forgotten.
     pub fn saw_all<D: Disk, L: Disk>(
         &mut self,
         shelf: &mut Shelf<'_, D, L>,
@@ -1124,7 +1154,9 @@ impl Book {
             shelf.notes.forget_files();
             note_files(&self.files, view, &self.copied, shelf.notes);
         }
-        self.judge_anew(shelf)
+        let looked = self.judge_anew(shelf)?;
+        self.were_all_read = true;
+        Ok(looked)
     }
 
     /// The names under which a header was seen in this directory. Those that
@@ -1166,11 +1198,10 @@ impl Book {
     }
 
     /// The same for the view with a change that is to be made: a removal can go
-    /// on without what nothing names any more after it.
+    /// on without what nothing names any more after it. Files by somebody who
+    /// has a say only after it are not read before.
     pub fn waits_after(&self, view: &View, notes: &Notes) -> Option<Wait> {
-        let there = self.newer.values();
-        let announced = there.filter(|newer| announces(view, &self.storage_id, &newer.signer));
-        let announced: Vec<Newer> = announced.copied().collect();
+        let announced: Vec<NewerChange> = self.announced(view).cloned().collect();
         if !announced.is_empty() {
             return Some(Wait::Newer(announced));
         }
@@ -1229,7 +1260,7 @@ impl Book {
                 add(What::Change(*change), is_answered, trace);
             }
         }
-        for newer in notes.newer() {
+        for newer in self.ever_newer(notes) {
             let is_there = self.newer.contains_key(&newer.hash);
             let is_announced = announces(view, &self.storage_id, &newer.signer);
             let is_named = match is_announced {
@@ -1243,7 +1274,7 @@ impl Book {
                 let is_answered = notes.goes_on_without(&What::Change(newer.hash))
                     || !is_announced && self.is_answered(notes, &newer.hash);
                 let trace = Trace::Newer {
-                    newer: *newer,
+                    newer: newer.clone(),
                     is_there,
                 };
                 add(What::Change(newer.hash), is_answered, trace);
@@ -1280,31 +1311,42 @@ impl Book {
             })
     }
 
-    /// What the person goes on without, for whoever makes a change.
-    pub fn goes_on_without(&self, notes: &Notes) -> GoesOnWithout {
-        let mut without = GoesOnWithout::default();
+    /// A wish for a new change with nothing in it yet but what the person goes
+    /// on without. What a missing change names itself is not in it: that is
+    /// asked about when it arrives.
+    ///
+    /// No answer helps against an announcement that is there. If its signer
+    /// stays an Admin after the change that takes mark 1 from them, it only
+    /// counts as missing then, and the caller asks about that and adds it.
+    pub fn wish(&self, notes: &Notes) -> Wish {
+        let mut wish = Wish::default();
         let missing = self.view.iter().flat_map(|view| self.missing(view, notes));
         let answered = missing.filter(|missing| missing.is_answered);
         let answered = answered.map(|missing| missing.what);
         for what in answered.chain(notes.without().copied()) {
             match what {
-                What::Change(change) => without.changes.insert(change),
-                What::AllNamedBy(by) => without.all_named_by.insert(by),
+                What::Change(change) => wish.goes_on_without.insert(change),
+                What::AllNamedBy(by) => wish.goes_on_without_all_named_by.insert(by),
             };
         }
-        without
+        for announced in self.view.iter().flat_map(|view| self.announced(view)) {
+            wish.goes_on_without.remove(&announced.hash);
+        }
+        wish
     }
 
-    /// The changes of a later version that count as missing. Whoever makes a
-    /// change cannot tell this from the others.
-    pub fn newer_missing(&self, view: &View, notes: &Notes) -> BTreeSet<Id> {
-        let is_newer = |trace: &Trace| match trace {
-            Trace::Newer { newer, .. } => Some(newer.hash),
-            _ => None,
-        };
-        let missing = self.missing(view, notes);
-        let traces = missing.iter().flat_map(|missing| &missing.traces);
-        traces.filter_map(is_newer).collect()
+    /// All of a later version that are there, whoever has signed them, and those
+    /// that are gone and were by somebody who had a say.
+    fn ever_newer<'a>(&'a self, notes: &'a Notes) -> impl Iterator<Item = &'a NewerChange> {
+        let gone = notes.newer();
+        let gone = gone.filter(|newer| !self.newer.contains_key(&newer.hash));
+        gone.chain(self.newer.values())
+    }
+
+    /// Those that are there and say that a later version is needed.
+    fn announced(&self, view: &View) -> impl Iterator<Item = &NewerChange> {
+        let there = self.newer.values();
+        there.filter(|newer| announces(view, &self.storage_id, &newer.signer))
     }
 
     /// The members who have not got the root of a change that knows a missing
@@ -1324,6 +1366,23 @@ impl Book {
             }
         }
         left_out
+    }
+}
+
+impl Basis<'_> {
+    /// `None` until the first change is here. `me` as in [`Book::open_roots`].
+    pub fn known<D: Disk, L: Disk>(
+        &self,
+        store: &Store<D>,
+        copies: &Copies<L>,
+        me: &[&Identity],
+    ) -> Option<Known<'_>> {
+        let files = match self.were_all_read {
+            true => Headers::All(&self.files),
+            false => Headers::NotAll(&self.files),
+        };
+        let read = |change: &Id| self.book.file_of(store, copies, change);
+        Known::new(&self.book.changes, files, &self.newer, me, read)
     }
 }
 

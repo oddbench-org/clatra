@@ -37,25 +37,6 @@ pub(crate) struct Place {
     pub name: String,
 }
 
-/// A change of a version that this program does not know, by somebody who had
-/// a say when it was seen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Newer {
-    pub hash: Id,
-    pub version: u16,
-    pub signer: Id,
-}
-
-impl From<&NewerChange> for Newer {
-    fn from(change: &NewerChange) -> Newer {
-        Newer {
-            hash: change.hash,
-            version: change.version,
-            signer: change.signer,
-        }
-    }
-}
-
 /// The files by one person that name one missing change.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Naming {
@@ -76,7 +57,7 @@ pub(crate) struct Notes {
     naming: BTreeMap<Id, BTreeMap<Id, Naming>>,
     /// The missing change and the signer of each file in `naming`.
     places: BTreeMap<Place, (Id, Id)>,
-    newer: BTreeMap<Id, Newer>,
+    newer: BTreeMap<Id, NewerChange>,
     unsaved: Vec<u8>,
 }
 
@@ -129,7 +110,7 @@ impl Notes {
             }
         }
         for newer in self.newer.values() {
-            write(Event::Newer(*newer));
+            write(Event::Newer(newer.clone()));
         }
         out
     }
@@ -333,14 +314,14 @@ impl Notes {
     // Later versions.
 
     /// It is there, and its signer has a say.
-    pub fn saw_newer(&mut self, newer: Newer) {
+    pub fn saw_newer(&mut self, newer: &NewerChange) {
         if !self.newer.contains_key(&newer.hash) {
-            self.record(Event::Newer(newer));
+            self.record(Event::Newer(newer.clone()));
         }
     }
 
     /// All that were ever there, by whoever had a say then.
-    pub fn newer(&self) -> impl Iterator<Item = &Newer> {
+    pub fn newer(&self) -> impl Iterator<Item = &NewerChange> {
         self.newer.values()
     }
 }
@@ -360,7 +341,7 @@ enum Event {
     /// This change is named by more files of this person than are remembered.
     MoreName(Id, Id),
     FilesForgotten,
-    Newer(Newer),
+    Newer(NewerChange),
 }
 
 impl Event {
@@ -422,7 +403,7 @@ impl Event {
             7 => Event::NamesNoMore(fields.place()?),
             8 => Event::MoreName(fields.take()?, fields.take()?),
             9 => Event::FilesForgotten,
-            10 => Event::Newer(Newer {
+            10 => Event::Newer(NewerChange {
                 hash: fields.take()?,
                 version: u16::from_be_bytes(fields.take()?),
                 signer: fields.take()?,
@@ -489,8 +470,8 @@ mod tests {
         }
     }
 
-    fn newer(n: u8) -> Newer {
-        Newer {
+    fn newer(n: u8) -> NewerChange {
+        NewerChange {
             hash: id(n),
             version: 2,
             signer: id(9),
@@ -516,7 +497,7 @@ mod tests {
             |notes| (0..6).for_each(|n| notes.file_names_missing(&at(n), &file(n, 7, 2))),
             |notes| notes.file_names_missing(&at(9), &file(9, 7, 3)),
             |notes| notes.nothing_missing_at(&at(1)),
-            |notes| notes.saw_newer(newer(4)),
+            |notes| notes.saw_newer(&newer(4)),
             |notes| notes.ask_again(&id(2)),
             |notes| notes.set_missing(&[What::Change(id(3))].into(), 300),
             |notes| notes.arrive(&id(3), 400),
@@ -558,7 +539,7 @@ mod tests {
             }
             notes.nothing_missing_at(&at(8));
             notes.ask_again(&id(2));
-            notes.saw_newer(newer(4));
+            notes.saw_newer(&newer(4));
             notes.set_missing(&missing, now_ms);
         };
         look(&mut notes, 1);
@@ -584,12 +565,12 @@ mod tests {
         notes.is_missing(What::Change(id(2)), 1);
         notes.go_on_without(What::Change(id(2)));
         notes.file_names_missing(&at(1), &file(1, 7, 2));
-        notes.saw_newer(newer(2));
+        notes.saw_newer(&newer(2));
         // Of another one everything stays.
         notes.is_missing(What::Change(id(3)), 1);
         notes.go_on_without(What::Change(id(3)));
         notes.file_names_missing(&at(3), &file(3, 7, 3));
-        notes.saw_newer(newer(3));
+        notes.saw_newer(&newer(3));
 
         notes.arrive(&id(2), 2);
         assert_eq!(notes.missing_since(&What::Change(id(2))), None);
@@ -619,7 +600,7 @@ mod tests {
             |notes| notes.is_missing(What::Change(id(2)), 1),
             |notes| notes.go_on_without(What::Change(id(2))),
             |notes| notes.file_names_missing(&at(1), &file(1, 7, 2)),
-            |notes| notes.saw_newer(newer(2)),
+            |notes| notes.saw_newer(&newer(2)),
         ];
         for way in ways {
             let mut notes = arrived.clone();
