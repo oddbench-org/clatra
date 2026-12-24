@@ -39,7 +39,7 @@ use crate::{
 /// How much is read again at one look of files that were looked at before and
 /// are of no use: something else can stand in them by now. Each has its turn,
 /// but somebody can leave thousands, and a look comes before every write.
-const AGAIN: usize = 4 << 20;
+const AGAIN: usize = if cfg!(test) { 400 << 10 } else { 4 << 20 };
 /// To open a file takes as long as to read so much.
 const OPENING: usize = 4 << 10;
 

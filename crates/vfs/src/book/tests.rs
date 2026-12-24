@@ -1357,7 +1357,7 @@ fn content_that_arrives_under_a_name_that_was_there_is_found() {
     for made in &late {
         overwrite(&folder, &made.path(), b"cut");
     }
-    for n in 0..5000 {
+    for n in 0..500 {
         let made = with_start_by(STRANGER, n, 100);
         folder.create(&made.path(), &made.bytes).unwrap();
     }
@@ -1369,7 +1369,7 @@ fn content_that_arrives_under_a_name_that_was_there_is_found() {
         let before = folder.bytes_read();
         device.look(&folder);
         let read = folder.bytes_read() - before;
-        assert!(read < 200_000 + WHOLE as usize, "{read}");
+        assert!(read < 100_000 + WHOLE as usize, "{read}");
         late.iter().all(|made| device.view().is_here(&made.hash()))
     });
     // At once it would take long before each write.
@@ -1385,7 +1385,7 @@ fn what_is_missing_is_read_again_before_other_useless_files() {
     let names = [&invented(70)[..], &[first.hash(), removal.hash()]].concat();
     let naming = change(ADMIN, vec![], &names);
     let folder = folder_with(&[&first]);
-    for n in 0..3000 {
+    for n in 0..500 {
         let made = with_start_by(STRANGER, n, 100);
         folder.create(&made.path(), &made.bytes).unwrap();
     }
@@ -1410,9 +1410,6 @@ fn what_is_missing_is_read_again_before_other_useless_files() {
         overwrite(&folder, &removal.path(), &removal.bytes);
         device.look(&folder);
         assert_eq!(device.role(VIEWER), Role::Nobody);
-        // Nor can names keep the others from their turn.
-        let last = device.book().again.get(&(AccessKind::Change, false));
-        assert!(last.is_some());
     }
 
     // Also what was here and was lost.
@@ -1423,6 +1420,26 @@ fn what_is_missing_is_read_again_before_other_useless_files() {
     device.look(&folder);
     assert_eq!(device.role(VIEWER), Role::Viewer);
     overwrite(&folder, &removal.path(), &removal.bytes);
+    device.look(&folder);
+    assert_eq!(device.role(VIEWER), Role::Nobody);
+}
+
+/// An Admin can name as many as they like.
+#[test]
+fn names_do_not_keep_other_files_from_their_turn() {
+    let first = first();
+    let useless: Vec<Made> = (0..300).map(|n| with_start_by(STRANGER, n, 100)).collect();
+    let names = useless.iter().chain([&first]).map(|made| made.hash());
+    let naming = change(ADMIN, vec![], &names.collect::<Vec<_>>());
+    let folder = folder_with(&[&first, &naming]);
+    for made in &useless {
+        folder.create(&made.path(), &made.bytes).unwrap();
+    }
+    let late = change(OWNER, vec![says(VIEWER, Role::Nobody)], &[first.hash()]);
+    overwrite(&folder, &late.path(), b"cut");
+    let mut device = Device::with(&folder);
+    device.look(&folder);
+    overwrite(&folder, &late.path(), &late.bytes);
     device.look(&folder);
     assert_eq!(device.role(VIEWER), Role::Nobody);
 }
