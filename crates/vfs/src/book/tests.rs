@@ -2021,6 +2021,8 @@ fn putting_back_survives_a_crash_at_every_step() {
                 folder.fail_after(step, Fault::PowerLoss);
                 let news = device.put_back(&folder);
                 let is_done = matches!(news[..], [News::PutBack(3)]);
+                let is_told = |news: &News| matches!(news, News::NotPutBack { .. });
+                assert!(is_done || news.iter().any(is_told), "{step} {news:?}");
                 is_through &= is_done;
                 crashes += usize::from(!is_done);
                 folder.restart(seed);

@@ -118,6 +118,16 @@ struct Copied {
     is_in_place: bool,
 }
 
+impl Copied {
+    /// Whether it is in place is asked at the next look.
+    fn new(content: &[u8]) -> Copied {
+        Copied {
+            len: content.len() as u64,
+            is_in_place: false,
+        }
+    }
+}
+
 /// Why a file in the folder is not used.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Unused {
@@ -450,11 +460,7 @@ impl Book {
             };
             // One of a later version goes the way of all others.
             if let Ok(change) = whole.trust_own_copy(&self.ring) {
-                let copied = Copied {
-                    len: whole.bytes().len() as u64,
-                    is_in_place: false,
-                };
-                self.copied.insert(file, copied);
+                self.copied.insert(file, Copied::new(whole.bytes()));
                 self.waiting.insert(file.hash, change);
             }
         }
@@ -678,11 +684,7 @@ impl Book {
             Err(e) => return Ok(Some(Unused::Never(e))),
         }
         if *source == Source::Copy {
-            let copied = Copied {
-                len: whole.bytes().len() as u64,
-                is_in_place: false,
-            };
-            self.copied.insert(*file, copied);
+            self.copied.insert(*file, Copied::new(whole.bytes()));
         }
         Ok(None)
     }
@@ -736,11 +738,7 @@ impl Book {
         }
         self.ways.push(ways);
         if *source == Source::Copy {
-            let copied = Copied {
-                len: bytes.len() as u64,
-                is_in_place: false,
-            };
-            self.copied.insert(*file, copied);
+            self.copied.insert(*file, Copied::new(&bytes));
         }
         Ok(None)
     }
@@ -825,11 +823,7 @@ impl Book {
             match from.whole(source, file, 0) {
                 Ok(bytes) => {
                     shelf.copies.put(file, &bytes)?;
-                    let copied = Copied {
-                        len: bytes.len() as u64,
-                        is_in_place: *source == Source::Folder(file.path()),
-                    };
-                    self.copied.insert(*file, copied);
+                    self.copied.insert(*file, Copied::new(&bytes));
                     self.bad_copies.remove(file);
                     if file.kind == AccessKind::Change {
                         shelf.notes.arrive(&file.hash, shelf.now_ms);
