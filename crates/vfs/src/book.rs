@@ -424,9 +424,22 @@ impl Book {
     /// [`Book::waits_for`] before: that a change is missing because this device
     /// has lost it, or cannot read it, is not in here.
     pub fn basis(&self, notes: &Notes) -> Basis<'_> {
+        let is_here = |change: &Id| self.view.as_ref().is_some_and(|view| view.is_here(change));
+        let naming = notes.naming().filter(|(change, ..)| !is_here(change));
+        // After an answer a file that is gone must not get into a list.
+        let naming = naming.filter(|(change, ..)| !self.is_answered(notes, change));
+        let gone = naming.flat_map(|(change, signer, naming)| {
+            let files = naming.files.iter();
+            files.map(|(_, hash)| FileRef {
+                hash: *hash,
+                signer: *signer,
+                root: *change,
+            })
+        });
         Basis {
             book: self,
-            files: self.files.values().copied().collect(),
+            // Also those that are gone or replaced and name what is missing.
+            files: self.files.values().copied().chain(gone).collect(),
             newer: self.newer.values().cloned().collect(),
             newer_and_gone: self.newer_and_gone(notes).cloned().collect(),
             were_all_read: self.were_all_read,
@@ -1171,13 +1184,10 @@ impl Book {
             is_other |= before.is_some_and(|before| {
                 !view.counts(&before.root) && view.accepts(&before.signer, &before.hash)
             });
-            match file.filter(|file| names_missing(file, view)) {
-                Some(file) => {
-                    shelf.notes.file_names_missing(&at, &file);
-                    let what = What::Change(file.root);
-                    shelf.notes.is_missing(what, shelf.now_ms);
-                }
-                None => shelf.notes.nothing_missing_at(&at),
+            if let Some(file) = file.filter(|file| names_missing(file, view)) {
+                shelf.notes.file_names_missing(&at, &file);
+                let what = What::Change(file.root);
+                shelf.notes.is_missing(what, shelf.now_ms);
             }
             is_other |= file.is_some_and(|file| view.add_file(&file));
         }
@@ -1189,7 +1199,7 @@ impl Book {
 
     /// Every header in the storage, after all were read. What was seen before
     /// and is not among them is gone. So this must not be called if one could
-    /// not be read: what it names would be forgotten.
+    /// not be read: a change that takes a role away would leave its file out.
     pub fn saw_all<D: Disk, L: Disk>(
         &mut self,
         shelf: &mut Shelf<'_, D, L>,
@@ -1197,11 +1207,17 @@ impl Book {
     ) -> Looked {
         self.files = files.into_iter().collect();
         if let Some(view) = &self.view {
-            shelf.notes.forget_files();
             note_files(&self.files, view, shelf.notes);
         }
         let looked = self.judge_anew(shelf);
         self.were_all_read = self.is_saved;
+        // As long as a change is missing it is not certain whose files count.
+        let mut missing = self.missing(shelf.notes).into_iter();
+        if let Some(view) = &self.view
+            && missing.all(|missing| missing.is_answered)
+        {
+            forget_what_does_not_count(view, shelf.notes);
+        }
         looked
     }
 
@@ -1266,8 +1282,8 @@ impl Book {
         (!missing.is_empty()).then_some(Wait::Missing(missing))
     }
 
-    /// All changes that are missing, also those that the person goes on
-    /// without.
+    /// All changes that are missing, also those that the person goes on without
+    /// if a change names them.
     pub fn missing(&self, notes: &Notes) -> Vec<Missing> {
         let view = self.view.iter();
         view.flat_map(|view| self.missing_in(view, notes)).collect()
@@ -1453,6 +1469,20 @@ fn note_files(files: &BTreeMap<Place, FileRef>, view: &View, notes: &mut Notes) 
         if names_missing(file, view) {
             notes.file_names_missing(at, file);
         }
+    }
+}
+
+/// The files of somebody who was removed name nothing any more, unless they are
+/// in the list. Otherwise the names that they have invented would stay for good.
+fn forget_what_does_not_count(view: &View, notes: &mut Notes) {
+    let over = notes.naming().filter(|(_, signer, naming)| {
+        let mut files = naming.files.iter();
+        let counts = naming.and_more && view.accepts_some(signer);
+        !counts && !files.any(|(_, hash)| view.accepts(signer, hash))
+    });
+    let over: Vec<(Id, Id)> = over.map(|(change, signer, _)| (*change, *signer)).collect();
+    for (change, signer) in over {
+        notes.names_no_more(&change, &signer);
     }
 }
 

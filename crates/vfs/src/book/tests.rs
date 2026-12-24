@@ -328,7 +328,10 @@ impl Device {
             let book = book.as_ref().unwrap();
             let basis = book.basis(shelf.notes);
             let known = basis.known(shelf.store, shelf.copies, &[who(by)]).unwrap();
-            assert_eq!(known.view(), book.view().unwrap());
+            // Otherwise it also has what files have named that are gone.
+            if shelf.notes.naming().next().is_none() {
+                assert_eq!(known.view(), book.view().unwrap());
+            }
             let answers = book.wish(shelf.notes);
             let wish = Wish {
                 goes_on_without: &answers.goes_on_without | &wish.goes_on_without,
@@ -1547,8 +1550,10 @@ fn missing_change_is_remembered_until_it_arrives() {
     );
 }
 
+/// Whoever was removed can delete the file that says so, or write another one
+/// in its place.
 #[test]
-fn missing_change_ends_with_the_file_that_named_it() {
+fn missing_change_does_not_end_with_the_file_that_named_it() {
     let good = header(2, EDITOR, first().hash());
     type End = fn(&mut Device, &TestDisk, FileRef);
     let ends: [End; 4] = [
@@ -1559,15 +1564,19 @@ fn missing_change_ends_with_the_file_that_named_it() {
     ];
     for end in ends {
         for restarts in [false, true] {
-            let (folder, mut device, _) = with_a_file_that_names_a_missing_change(EDITOR);
+            let (folder, mut device, removal) = with_a_file_that_names_a_missing_change(EDITOR);
             if restarts {
                 device.restart(&folder);
             }
             assert!(device.waits().is_some());
             end(&mut device, &folder, good);
-            assert_eq!(device.waits(), None);
-            assert_eq!(device.missing(), []);
+            assert_eq!(device.asks_about(), [change_of(&removal)]);
             device.look(&folder);
+            device.restart(&folder);
+            assert_eq!(device.asks_about(), [change_of(&removal)]);
+            // An answer ends it.
+            device.go_on();
+            assert_eq!(device.missing(), []);
             device.restart(&folder);
             assert_eq!(device.waits(), None);
         }
@@ -1593,6 +1602,20 @@ fn missing_change_ends_when_its_signer_is_removed() {
     );
     device.look(&folder);
     assert_eq!(device.asks_about(), [change_of(&removal)]);
+
+    // What somebody has named who was removed does not stay for good. But as
+    // long as something else is missing, they can be a member after all.
+    let (folder, mut device, _) = with_a_file_that_names_a_missing_change(EDITOR);
+    put(&folder, &[&removed]);
+    device.saw(&folder, &[(2, Some(header(2, ADMIN, [0xee; 32])))]);
+    device.look(&folder);
+    device.saw_all(&folder, &[]);
+    assert_eq!(device.asks_about(), [What::Change([0xee; 32])]);
+    assert_eq!(device.notes.naming().count(), 2);
+    device.go_on();
+    assert_eq!(device.notes.naming().count(), 1);
+    device.saw_all(&folder, &[]);
+    assert_eq!(device.notes.naming().count(), 0);
 
     // Of others nothing is remembered.
     for by in [VIEWER, STRANGER] {
@@ -1663,22 +1686,6 @@ fn many_files_that_name_a_missing_change_are_one_question() {
         &[&change(ADMIN, vec![says(EDITOR, Role::Nobody)], &known)],
     );
     device.look(&folder);
-    assert_eq!(device.missing(), []);
-
-    // As long as it is not known which files there were besides the few that
-    // are remembered, it goes on.
-    let folder = folder_with(&[&first, &second]);
-    let mut device = Device::with(&folder);
-    let six: Vec<_> = (0..6)
-        .map(|n| (n, Some(header(n, EDITOR, invented))))
-        .collect();
-    device.saw(&folder, &six);
-    device.restart(&folder);
-    let gone: Vec<_> = (0..6).map(|n| (n, None)).collect();
-    device.saw(&folder, &gone);
-    let by = who(EDITOR).id();
-    assert_eq!(device.missing()[0].traces, [Trace::Files { by }]);
-    device.saw_all(&folder, &[]);
     assert_eq!(device.missing(), []);
 }
 
@@ -2002,6 +2009,23 @@ fn what_headers_name_that_count_only_after_a_change_is_told_before_it() {
         // The change is not made yet.
         assert_eq!(device.waits(), None);
     }
+}
+
+#[test]
+fn change_takes_an_answer_about_what_a_file_has_named_that_is_gone() {
+    let (folder, mut device, _) = with_a_file_that_names_a_missing_change(EDITOR);
+    device.saw_all(&folder, &[]);
+    let removal = || Wish {
+        people: vec![says(EDITOR, Role::Nobody)],
+        ..Wish::default()
+    };
+    let refused = device.make(&folder, OWNER, removal());
+    assert!(is_refused_for(&refused, EDITOR));
+    device.go_on();
+    let made = device.make(&folder, OWNER, removal()).unwrap();
+    // It is not taken for one that is there.
+    let gone = header(1, EDITOR, [0; 32]).hash;
+    assert!(!made.view.accepts(&who(EDITOR).id(), &gone));
 }
 
 #[test]
@@ -2441,25 +2465,6 @@ fn failed_copy_makes_nobody_forget_what_a_file_names() {
     assert!(failed.iter().all(|count| *count > 8), "{failed:?}");
 }
 
-/// In the same run the next look ends what the failed one could not.
-#[test]
-fn files_that_are_gone_are_forgotten_after_a_failure_too() {
-    let first = first();
-    let lowering = change(OWNER, vec![says(ADMIN, Role::Editor)], &[first.hash()]);
-    let late = change(ADMIN, vec![says(OTHER, Role::Editor)], &[first.hash()]);
-    let folder = folder_with(&[&first, &lowering, &late]);
-    let mut device = Device::with(&folder);
-    device.saw(&folder, &[(1, Some(header(1, EDITOR, [0xee; 32])))]);
-    device.local.fail_after(0, Fault::Once);
-    let files = [(2, header(2, EDITOR, late.hash()))];
-    assert!(!is_saved(&device.saw_all(&folder, &files)));
-    assert_eq!(device.look(&folder).arrived, [late.hash()]);
-    assert_eq!(device.waits(), None);
-    assert_eq!(device.missing(), []);
-    device.restart(&folder);
-    assert_eq!(device.waits(), None);
-}
-
 /// Whatever is relied on has to be there after a power loss.
 #[test]
 fn copies_survive_a_crash_at_every_step() {
@@ -2732,19 +2737,20 @@ fn any_order_of_arrival_leads_to_the_same() {
                 8 => drop(folder.rename(&path, &upper)),
                 9 => drop(folder.rename(&path, &aside)),
                 10 => {
-                    let named = |device: &Device| {
-                        let view = device.book().view().map(agreed);
-                        view.map(|view| view.named_by_files)
+                    let missing = |device: &Device| -> BTreeSet<What> {
+                        device.missing().iter().map(|one| one.what).collect()
                     };
                     device.look(&folder);
-                    let before = named(&device);
+                    let before = missing(&device);
                     device.restart(&folder);
-                    assert_eq!(named(&device), before, "{seed}");
+                    assert_eq!(missing(&device), before, "{seed}");
                     // Of the others nothing is known until they are read again.
-                    let known: Vec<FileRef> =
-                        device.book().files().map(|(_, file)| *file).collect();
-                    headers.retain(|_, file| known.contains(file));
-                    assert_eq!(headers.len(), known.len());
+                    let files = device.book().files();
+                    let known = files.map(|(at, file)| {
+                        let n = (0..6).find(|n| place(*n) == *at);
+                        (n.expect("one of them"), *file)
+                    });
+                    headers = known.collect();
                 }
                 11 => {
                     let n = random.below(6) as u8;
@@ -2796,7 +2802,11 @@ fn any_order_of_arrival_leads_to_the_same() {
         assert_eq!(device.view(), &at_once(&all_here, &files), "{seed}");
         device.saw_all(&folder, &[]);
         assert_eq!(device.view(), &last, "{seed}");
-        assert_eq!(device.asks_about(), [What::Change([0xaa; 32])]);
+        // Of what files have named only that is left which never counts.
+        let asked = device.asks_about();
+        assert!(asked.contains(&What::Change([0xaa; 32])), "{seed}");
+        let mut kept = all_here.iter().map(|made| change_of(made));
+        assert!(!kept.any(|what| asked.contains(&what)), "{seed}");
         assert!(
             device
                 .put_back(&folder)
@@ -2815,7 +2825,10 @@ fn any_order_of_arrival_leads_to_the_same() {
         let book = Book::look_only(&Store::new(&folder), &storage()).unwrap();
         assert_eq!(book.view(), Some(&last));
         device.restart(&folder);
-        assert_eq!(device.view(), &last);
+        // But for what files have named that are gone.
+        let mut ours = agreed(device.view());
+        ours.named_by_files.clear();
+        assert_eq!(ours, agreed(&last));
         let new = Device::with(&folder);
         assert_eq!(new.view(), &last);
         assert!(new.copies().is_subset(&copies));

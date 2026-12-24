@@ -8,7 +8,7 @@
 //! it shows anything to the person, and before it does what an answer allows.
 //! Nothing of it is secret.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet};
 
 use clatra_core::people::{FileRef, Id, NewerChange};
 use clatra_storage::layout::{AccessFile, AccessKind};
@@ -38,13 +38,14 @@ pub(crate) struct Place {
     pub name: String,
 }
 
-/// The files by one person that name one missing change.
+/// The files by one person that name one missing change, also those that are
+/// gone or were replaced: whoever is removed can do that to the only file that
+/// says so.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Naming {
-    /// The hash of the header at each place.
-    pub files: BTreeMap<Place, Id>,
-    /// There were more. As nobody knows where, they are taken for still there
-    /// until all headers have been read, see [`Notes::forget_files`].
+    /// Where they were seen, and the hash of the header there.
+    pub files: BTreeSet<(Place, Id)>,
+    /// There were more.
     pub and_more: bool,
 }
 
@@ -59,8 +60,6 @@ pub(crate) struct Notes {
     without: BTreeSet<What>,
     /// By the missing change and the one who signed the files.
     naming: BTreeMap<Id, BTreeMap<Id, Naming>>,
-    /// The missing change and the signer of each file in `naming`.
-    places: BTreeMap<Place, (Id, Id)>,
     newer: BTreeMap<Id, NewerChange>,
     unsaved: Vec<u8>,
 }
@@ -144,11 +143,7 @@ impl Notes {
                 self.missing.remove(&What::Change(change));
                 self.without.remove(&What::Change(change));
                 self.newer.remove(&change);
-                for naming in self.naming.remove(&change).unwrap_or_default().values() {
-                    for at in naming.files.keys() {
-                        self.places.remove(at);
-                    }
-                }
+                self.naming.remove(&change);
             }
             Event::Copied(file) => {
                 self.copied.insert(file);
@@ -164,47 +159,33 @@ impl Notes {
             }
             Event::GoesOnWithout(what) => {
                 self.without.insert(what);
+                if let What::Change(change) = what {
+                    self.naming.remove(&change);
+                }
             }
             Event::AsksAgain(change) => {
                 self.without.remove(&What::Change(change));
             }
             Event::Names(at, file) => {
-                self.take_away(&at);
                 let by_signer = self.naming.entry(file.root).or_default();
                 let naming = by_signer.entry(file.signer).or_default();
-                naming.files.insert(at.clone(), file.hash);
-                self.places.insert(at, (file.root, file.signer));
+                naming.files.insert((at, file.hash));
             }
-            Event::NamesNoMore(at) => self.take_away(&at),
             Event::MoreName(change, signer) => {
                 let by_signer = self.naming.entry(change).or_default();
                 by_signer.entry(signer).or_default().and_more = true;
             }
-            Event::FilesForgotten => {
-                self.naming.clear();
-                self.places.clear();
+            Event::NamesNoMore(change, signer) => {
+                if let Some(by_signer) = self.naming.get_mut(&change) {
+                    by_signer.remove(&signer);
+                    if by_signer.is_empty() {
+                        self.naming.remove(&change);
+                    }
+                }
             }
             Event::Newer(newer) => {
                 self.newer.insert(newer.hash, newer);
             }
-        }
-    }
-
-    fn take_away(&mut self, at: &Place) {
-        let Some((change, signer)) = self.places.remove(at) else {
-            return;
-        };
-        let Entry::Occupied(mut by_signer) = self.naming.entry(change) else {
-            return;
-        };
-        if let Entry::Occupied(mut naming) = by_signer.get_mut().entry(signer) {
-            naming.get_mut().files.remove(at);
-            if naming.get().files.is_empty() && !naming.get().and_more {
-                naming.remove();
-            }
-        }
-        if by_signer.get().is_empty() {
-            by_signer.remove();
         }
     }
 
@@ -304,17 +285,15 @@ impl Notes {
     // so without this the device would forget what it waits for.
 
     /// The file with this header counts, and the change that it names is not
-    /// here.
+    /// here. If the person goes on without that, nothing has to be remembered.
     pub fn file_names_missing(&mut self, at: &Place, file: &FileRef) {
-        let by_signer = self.naming.get(&file.root);
-        let known = by_signer.and_then(|by_signer| by_signer.get(&file.signer));
-        if known.is_some_and(|known| known.files.get(at) == Some(&file.hash)) {
+        if self.goes_on_without(&What::Change(file.root)) {
             return;
         }
-        self.nothing_missing_at(at);
         let by_signer = self.naming.get(&file.root);
         let known = by_signer.and_then(|by_signer| by_signer.get(&file.signer));
         match known {
+            Some(known) if known.files.contains(&(at.clone(), file.hash)) => {}
             Some(known) if known.files.len() >= MOST_PLACES => {
                 if !known.and_more {
                     self.record(Event::MoreName(file.root, file.signer));
@@ -324,18 +303,11 @@ impl Notes {
         }
     }
 
-    /// The entry at this place is gone, or it is another one that names nothing
-    /// missing.
-    pub fn nothing_missing_at(&mut self, at: &Place) {
-        if self.places.contains_key(at) {
-            self.record(Event::NamesNoMore(at.clone()));
-        }
-    }
-
-    /// All headers have been read, and what they name is told anew.
-    pub fn forget_files(&mut self) {
-        if !self.naming.is_empty() {
-            self.record(Event::FilesForgotten);
+    /// None of the files by this person that name this change counts any more.
+    pub fn names_no_more(&mut self, change: &Id, signer: &Id) {
+        let by_signer = self.naming.get(change);
+        if by_signer.is_some_and(|by_signer| by_signer.contains_key(signer)) {
+            self.record(Event::NamesNoMore(*change, *signer));
         }
     }
 
@@ -379,10 +351,9 @@ enum Event {
     AsksAgain(Id),
     /// The file at this place names a change that is not here.
     Names(Place, FileRef),
-    NamesNoMore(Place),
     /// This change is named by more files of this person than are remembered.
     MoreName(Id, Id),
-    FilesForgotten,
+    NamesNoMore(Id, Id),
     Newer(NewerChange),
 }
 
@@ -419,13 +390,10 @@ impl Event {
                 put(&[&[8], &at.dir_id, &len(&at.name), at.name.as_bytes()]);
                 put(&[&file.hash, &file.signer, &file.root]);
             }
-            Event::NamesNoMore(at) => {
-                put(&[&[9], &at.dir_id, &len(&at.name), at.name.as_bytes()]);
-            }
-            Event::MoreName(change, signer) => put(&[&[10], change, signer]),
-            Event::FilesForgotten => put(&[&[11]]),
+            Event::MoreName(change, signer) => put(&[&[9], change, signer]),
+            Event::NamesNoMore(change, signer) => put(&[&[10], change, signer]),
             Event::Newer(newer) => {
-                put(&[&[12], &newer.hash, &newer.version.to_be_bytes()]);
+                put(&[&[11], &newer.hash, &newer.version.to_be_bytes()]);
                 put(&[&newer.signer]);
             }
         }
@@ -450,10 +418,9 @@ impl Event {
                 };
                 Event::Names(at, file)
             }
-            9 => Event::NamesNoMore(fields.place()?),
-            10 => Event::MoreName(fields.take()?, fields.take()?),
-            11 => Event::FilesForgotten,
-            12 => Event::Newer(NewerChange {
+            9 => Event::MoreName(fields.take()?, fields.take()?),
+            10 => Event::NamesNoMore(fields.take()?, fields.take()?),
+            11 => Event::Newer(NewerChange {
                 hash: fields.take()?,
                 version: u16::from_be_bytes(fields.take()?),
                 signer: fields.take()?,
@@ -559,11 +526,13 @@ mod tests {
                 let missing = [What::Change(id(2)), What::AllNamedBy(id(1))];
                 notes.set_missing(&missing.into(), 200);
             },
-            |notes| notes.go_on_without(What::Change(id(2))),
-            |notes| notes.go_on_without(What::AllNamedBy(id(1))),
             |notes| (0..6).for_each(|n| notes.file_names_missing(&at(n), &file(n, 7, 2))),
             |notes| notes.file_names_missing(&at(9), &file(9, 7, 3)),
-            |notes| notes.nothing_missing_at(&at(1)),
+            |notes| notes.file_names_missing(&at(9), &file(9, 7, 5)),
+            |notes| notes.file_names_missing(&at(9), &file(9, 8, 5)),
+            |notes| notes.names_no_more(&id(5), &id(7)),
+            |notes| notes.go_on_without(What::Change(id(2))),
+            |notes| notes.go_on_without(What::AllNamedBy(id(1))),
             |notes| notes.saw_newer(&newer(4)),
             |notes| notes.ask_again(&id(2)),
             |notes| notes.set_missing(&[What::Change(id(3))].into(), 300),
@@ -576,7 +545,7 @@ mod tests {
                     .for_each(|one| notes.copy_is_made(one))
             },
             |notes| notes.copy_is_gone(&copy(1)),
-            |notes| notes.forget_files(),
+            |notes| notes.names_no_more(&id(5), &id(8)),
         ]
     }
 
@@ -613,7 +582,8 @@ mod tests {
             for n in 0..6 {
                 notes.file_names_missing(&at(n), &file(n, 7, 2));
             }
-            notes.nothing_missing_at(&at(8));
+            notes.names_no_more(&id(3), &id(7));
+            notes.names_no_more(&id(2), &id(8));
             notes.ask_again(&id(2));
             notes.saw_newer(&newer(4));
             notes.set_missing(&missing, now_ms);
@@ -629,9 +599,9 @@ mod tests {
         notes.mark_saved();
         notes.go_on_without(What::Change(id(2)));
         assert_eq!(notes.changes(), None);
-        notes.forget_files();
-        notes.mark_saved();
-        notes.forget_files();
+        // What files name is no question any more.
+        assert_eq!(notes.naming().count(), 0);
+        notes.file_names_missing(&at(1), &file(1, 7, 2));
         assert_eq!(notes.changes(), None);
     }
 
@@ -639,12 +609,11 @@ mod tests {
     fn everything_about_a_change_ends_when_it_arrives() {
         let mut notes = Notes::default();
         notes.is_missing(What::Change(id(2)), 1);
-        notes.go_on_without(What::Change(id(2)));
         notes.file_names_missing(&at(1), &file(1, 7, 2));
         notes.saw_newer(&newer(2));
         // Of another one everything stays.
         notes.is_missing(What::Change(id(3)), 1);
-        notes.go_on_without(What::Change(id(3)));
+        notes.go_on_without(What::AllNamedBy(id(3)));
         notes.file_names_missing(&at(3), &file(3, 7, 3));
         notes.saw_newer(&newer(3));
 
@@ -652,7 +621,7 @@ mod tests {
         assert_eq!(notes.missing_since(&What::Change(id(2))), None);
         assert_eq!(notes.missing_since(&What::Change(id(3))), Some(1));
         let without: Vec<_> = notes.without().copied().collect();
-        assert_eq!(without, [What::Change(id(3))]);
+        assert_eq!(without, [What::AllNamedBy(id(3))]);
         let naming: Vec<_> = notes.naming().map(|(change, ..)| *change).collect();
         assert_eq!(naming, [id(3)]);
         assert_eq!(notes.newer().collect::<Vec<_>>(), [&newer(3)]);
@@ -708,39 +677,26 @@ mod tests {
             (1, false)
         );
         assert!(notes.encode().len() < 1000);
-
-        // All that are known are gone, and nobody can tell about the others.
-        (0..100).for_each(|n| notes.nothing_missing_at(&at(n)));
-        notes.nothing_missing_at(&at(200));
-        assert_eq!(
-            (of(&notes, 7).files.len(), of(&notes, 7).and_more),
-            (0, true)
-        );
-        assert_eq!(notes.naming().count(), 1);
-        notes.forget_files();
-        assert_eq!(notes.naming().count(), 0);
     }
 
+    /// Whoever was removed can write another file over the one that says so.
     #[test]
-    fn another_file_at_a_place_ends_what_the_first_one_named() {
+    fn another_file_at_a_place_does_not_end_what_the_first_one_named() {
         let mut notes = Notes::default();
+        let naming = |notes: &Notes| -> Vec<(Id, Id, usize)> {
+            let all = notes.naming();
+            all.map(|(what, by, naming)| (*what, *by, naming.files.len()))
+                .collect()
+        };
         notes.file_names_missing(&at(1), &file(1, 7, 2));
         notes.file_names_missing(&at(1), &file(2, 8, 3));
-        let naming: Vec<_> = notes.naming().map(|(what, by, _)| (*what, *by)).collect();
-        assert_eq!(naming, [(id(3), id(8))]);
-        // Changed by the same person, it names the same.
+        // One of two versions can be the one that counts.
         notes.file_names_missing(&at(1), &file(3, 8, 3));
-        let (_, _, naming) = notes.naming().next().unwrap();
-        assert_eq!(naming.files, [(at(1), id(3))].into());
-        notes.nothing_missing_at(&at(1));
-        assert_eq!(notes.naming().count(), 0);
-
-        // Also if it is one more than are remembered of that change.
-        (2..6).for_each(|n| notes.file_names_missing(&at(n), &file(n, 7, 3)));
-        notes.file_names_missing(&at(1), &file(1, 7, 2));
-        notes.file_names_missing(&at(1), &file(7, 7, 3));
-        let naming: Vec<_> = notes.naming().map(|(what, ..)| *what).collect();
-        assert_eq!(naming, [id(3)]);
+        assert_eq!(naming(&notes), [(id(2), id(7), 1), (id(3), id(8), 2)]);
+        notes.file_names_missing(&at(1), &file(4, 7, 3));
+        notes.names_no_more(&id(3), &id(8));
+        notes.names_no_more(&id(2), &id(7));
+        assert_eq!(naming(&notes), [(id(3), id(7), 1)]);
     }
 
     #[test]
@@ -763,10 +719,10 @@ mod tests {
             assert_eq!(result.is_ok(), ends.contains(&len), "{len}");
         }
         // Of a later program, a kind of missing, a name that is no text.
-        let mut name = vec![9];
+        let mut name = vec![8];
         name.extend([&[0; 16][..], &[0, 0, 0, 1, 0xff]].concat());
         let kind = |number| [&[number, 2], &[0; 32][..]].concat();
-        for wrong in [vec![0], vec![13], vec![255], name, kind(2), kind(5)] {
+        for wrong in [vec![0], vec![12], vec![255], name, kind(2), kind(5)] {
             let result = Notes::restore([&*whole, &wrong]);
             assert_eq!(result.unwrap_err(), Damaged, "{wrong:?}");
         }
