@@ -861,7 +861,25 @@ fn said_by(
         let view = view.as_ref();
         view.is_some_and(|view| view.accepts(&file.signer, &file.hash))
     });
+    let unheard = view
+        .map(View::unheard)
+        .unwrap_or_default()
+        .iter()
+        .map(|asked| {
+            let mut one = json!({
+                "by": person(&asked.admin),
+                "who": person(&asked.who),
+                "role": asked.wanted as u64,
+                "now": asked.now as u64,
+                "changes": asked.changes.iter().map(&hash).collect::<Value>(),
+            });
+            if let Some(files) = &asked.files {
+                one["files"] = files.iter().map(&hash).collect();
+            }
+            one
+        });
     json!({
+        "unheard": unheard.collect::<Value>(),
         "here": hashes(here.clone()),
         "counts": hashes(those(View::counts)),
         "kept": hashes(those(View::is_kept)),
@@ -1003,7 +1021,11 @@ fn signed_sets() {
         let identities: Vec<Identity> = list(&i["identities"]).iter().map(identity).collect();
         // What really opens, and to the right root.
         let opens = |view: &View, me: &Id| {
-            let me = identities.iter().find(|one| one.id() == *me).unwrap();
+            let Some(me) = identities.iter().find(|one| one.id() == *me) else {
+                // Nobody has keys for an identifier that only begins like the Owner's.
+                assert!(me[..16] == storage_id && view.role(me) == Role::Nobody);
+                return BTreeSet::new();
+            };
             let mut open: BTreeMap<Id, Secret<32>> = BTreeMap::new();
             for change in view.kept() {
                 let (file, change) = &here[change];
@@ -1029,7 +1051,16 @@ fn signed_sets() {
             .map(|(_, change)| Facts::from(change))
             .collect();
         let hex = |id: &Id| Value::from(HEXLOWER.encode(id));
-        let said = said_by(Some(&view), &facts, &files, opens, hex, hex);
+        let mut said = said_by(Some(&view), &facts, &files, opens, hex, hex);
+        // What an identifier without keys can open cannot be tried.
+        let has_keys = |who: &Value| identities.iter().any(|one| hex(&one.id()) == *who);
+        for people in [&mut said["people"], &mut expected["people"]] {
+            for one in people.as_array_mut().unwrap() {
+                if !has_keys(&one["who"]) {
+                    one.as_object_mut().unwrap().remove("opens");
+                }
+            }
+        }
         assert_eq!(said, expected, "{name}");
     }
 }

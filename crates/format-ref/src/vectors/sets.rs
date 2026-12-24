@@ -761,6 +761,16 @@ fn unheard() -> Vec<(String, Tale)> {
     };
     let once_more = then_lowered(&one(&[(M, NOBODY), (X, EDITOR)]), &lower_b);
     let admin_again = once_more.clone().then(O, &[(B, ADMIN)]);
+    // E has written under the removal, so it is kept. B knows it when they are an
+    // Admin again and decide anew.
+    let answered_by_themselves = {
+        let removing = start.change(B, &[(M, NOBODY)]);
+        let lowering = numbered(start.change(O, &lower_b), 3);
+        let raising = start.clone().with([lowering]).then(O, &[(B, ADMIN)]);
+        let mut tale = raising.with([removing]).with_files(1);
+        tale.0.files[0].root = id(2);
+        tale.then(B, &[(M, EDITOR)])
+    };
 
     // Two devices of B, neither of which has heard of the other.
     let at_once = |other: u8| {
@@ -830,6 +840,10 @@ fn unheard() -> Vec<(String, Tale)> {
         ("one-of-two-last-words-is-answered", one_answered),
         ("about-somebody-who-is-an-admin-now", admin_now),
         ("by-an-admin-who-is-one-again", admin_again),
+        (
+            "last-word-is-answered-by-themselves",
+            answered_by_themselves,
+        ),
         ("two-last-words-at-once", at_once(NOBODY)),
         ("two-last-words-with-two-roles", at_once(VIEWER)),
         ("two-last-words-and-one-list", one_without_a_list),

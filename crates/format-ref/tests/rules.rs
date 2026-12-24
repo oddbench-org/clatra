@@ -515,6 +515,7 @@ fn sets_of_what_the_lowering_did_not_know() {
             "by-an-admin-who-is-one-again",
             &[(B, M, 0, 2, &[2], Some(none)), (B, X, 2, 0, &[2], None)],
         ),
+        ("last-word-is-answered-by-themselves", &[]),
         (
             "two-last-words-at-once",
             &[(B, E, 0, 2, &[2, 3], Some(&[2]))],
