@@ -420,21 +420,26 @@ mod tests {
         storage.spoil(3, BTreeMap::new(), false);
         assert_eq!(open_but(&storage, &[], 2), [0, 2]);
 
-        // One of them is exchanged, first one that is needed, then one that has
-        // a wrapping as well.
+        // Some of them are exchanged, first one that is needed, then one that
+        // has a wrapping as well, then both.
         let other = Secret::random();
-        for (exchanged, expected) in [(1, &[0, 2][..]), (0, &[0, 1, 2])] {
+        for (exchanged, expected) in [
+            (&[1][..], &[0, 2][..]),
+            (&[0], &[0, 1, 2]),
+            (&[0, 1], &[0, 2]),
+        ] {
             let mut storage = Storage::new();
             let first = storage.made[0];
             storage.add(2, &[first], &[], &[2, 3]);
-            let exchanged = storage.made[exchanged];
             let made = {
                 let mut new = storage.new_root(&[], &storage.made, &ALL);
-                new.older.insert(exchanged, &other);
+                for at in exchanged {
+                    new.older.insert(storage.made[*at], &other);
+                }
                 new.sign(&identity(3)).unwrap()
             };
             storage.take(made);
-            assert_eq!(open_but(&storage, &[], 1), expected);
+            assert_eq!(open_but(&storage, &[], exchanged.len()), expected);
         }
     }
 
@@ -504,18 +509,27 @@ mod tests {
         assert!(storage.open(&[]).1.is_empty());
 
         // If the wrapping for one is wrong, that for the other still opens.
-        storage.add(3, &[first], &[], &[1, 2]);
-        let wrong = seal_root(&identity(1).kem.public_key(), &Secret::random());
-        let change = storage.spoil(3, [(identity(1).id(), wrong)].into(), true);
-        let (roots, open, _) = storage.open(&[1, 2]);
-        assert_eq!(open, [0, 1, 2, 3, 4]);
-        let locked = Locked {
-            change,
-            by: identity(3).id(),
-            closed_to: vec![identity(1).id()],
-            wrong_older: 0,
+        let wrong = |who: u8| {
+            let to = identity(who);
+            (to.id(), seal_root(&to.kem.public_key(), &Secret::random()))
         };
-        assert_eq!(roots.locked(), [locked]);
+        for (closed_to, expected) in [
+            (&[1][..], &[0, 1, 2, 3, 4][..]),
+            (&[2, 1], &[0, 1, 2, 3, 4]),
+        ] {
+            storage.add(3, &[first], &[], &[1, 2]);
+            let wraps = closed_to.iter().map(|who| wrong(*who)).collect();
+            let change = storage.spoil(3, wraps, true);
+            let (roots, open, _) = storage.open(&[2, 1]);
+            assert_eq!(open, expected);
+            let locked = Locked {
+                change,
+                by: identity(3).id(),
+                closed_to: closed_to.iter().map(|who| identity(*who).id()).collect(),
+                wrong_older: 0,
+            };
+            assert!(roots.locked().contains(&locked));
+        }
     }
 
     #[test]
