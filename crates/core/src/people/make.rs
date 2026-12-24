@@ -232,6 +232,8 @@ pub struct Effect {
     pub come_in: HashList,
     /// Their files that counted until now and are refused from now on.
     pub go: HashList,
+    /// The same for those that name a change which is not here.
+    pub go_with_missing: HashList,
     /// Their files that were refused only by what is taken back. Nobody can tell
     /// whether they were signed after that, so they stay out, unless they are in
     /// the `files` of the wish.
@@ -254,16 +256,36 @@ pub enum Reason {
 
 impl Effects {
     /// Whether the person has seen all of this in `told`. Then there can have
-    /// been more.
+    /// been more, and of the files that somebody loses there can be more by now.
     pub fn are_among(&self, told: &Effects) -> bool {
         let mut people = self.people.iter();
         let mut roots = self.get_roots.iter();
-        people.all(|(who, effect)| told.people.get(who) == Some(effect))
-            && self.announce.is_subset(&told.announce)
+        people.all(|(who, effect)| {
+            let told = told.people.get(who);
+            told.is_some_and(|told| effect.is_in(told))
+        }) && self.announce.is_subset(&told.announce)
             && roots.all(|(change, who)| {
                 let told = told.get_roots.get(change);
                 told.is_some_and(|told| who.is_subset(told))
             })
+    }
+}
+
+impl Effect {
+    /// Whether the person has seen this in `told`, see [`Effects::are_among`].
+    ///
+    /// Files that begin to count give something away, so each of them has to be
+    /// told. Files only go or stay out if their writer may write no more after
+    /// the change, and until then the writer can leave one more each time: of
+    /// those it is enough that some were told, or the change could be put off for
+    /// ever. Each kind is told by itself.
+    fn is_in(&self, told: &Effect) -> bool {
+        let is_told = |now: &HashList, told: &HashList| now.is_empty() || !told.is_empty();
+        (self.before, self.after, self.reason) == (told.before, told.after, told.reason)
+            && self.come_in.iter().all(|file| told.come_in.contains(file))
+            && is_told(&self.go, &told.go)
+            && is_told(&self.go_with_missing, &told.go_with_missing)
+            && is_told(&self.could_stay, &told.could_stay)
     }
 }
 
@@ -547,10 +569,15 @@ impl<'a> Draft<'a> {
         let named: BTreeSet<&Id> = self.new.people.iter().map(|one| one.keys.id()).collect();
         let effect = |who: &Id| {
             let only_in = |one: &View, other: &View| {
-                let theirs = files.of(who).iter().map(|file| file.hash);
-                let theirs = theirs.filter(|file| one.accepts(who, file));
-                theirs.filter(|file| !other.accepts(who, file)).collect()
+                let theirs = files.of(who).iter().copied();
+                let theirs = theirs.filter(|file| one.accepts(who, &file.hash));
+                let theirs = theirs.filter(|file| !other.accepts(who, &file.hash));
+                theirs.collect::<Vec<&FileRef>>()
             };
+            let hashes = |files: Vec<&FileRef>| files.iter().map(|file| file.hash).collect();
+            let is_here = |file: &&FileRef| before.is_here(&file.root);
+            let go = only_in(before, after).into_iter();
+            let (go, go_with_missing) = go.partition(is_here);
             let effect = Effect {
                 before: before.role(who),
                 after: after.role(who),
@@ -559,12 +586,18 @@ impl<'a> Draft<'a> {
                     (false, true) => Reason::ToStayOut,
                     (false, false) => Reason::NotNamed,
                 },
-                come_in: only_in(after, before),
-                go: only_in(before, after),
+                come_in: hashes(only_in(after, before)),
+                go: hashes(go),
+                go_with_missing: hashes(go_with_missing),
                 could_stay: could_stay.remove(who).unwrap_or_default(),
             };
             let was_gone = effect.before == Role::Nobody && before.speaks_of(who);
-            let files = [&effect.come_in, &effect.go, &effect.could_stay];
+            let files = [
+                &effect.come_in,
+                &effect.go,
+                &effect.go_with_missing,
+                &effect.could_stay,
+            ];
             let is_more_than_wished = files.iter().any(|files| !files.is_empty())
                 || match effect.reason {
                     Reason::Wished => was_gone && effect.after > Role::Nobody,
@@ -1966,6 +1999,7 @@ mod tests {
             reason: Reason::NotNamed,
             come_in: come_in.iter().copied().map(header).collect(),
             go: HashList::default(),
+            go_with_missing: HashList::default(),
             could_stay: HashList::default(),
         };
 
@@ -2142,9 +2176,35 @@ mod tests {
         assert_eq!(less(&gets_none), not_told);
         let as_viewer = |told: &mut Effects| about_w(told, &|one| one.after = Viewer);
         assert_eq!(less(&as_viewer), not_told);
-        let other_files = || [header(9)].into_iter().collect();
-        let other_file = |told: &mut Effects| about_w(told, &|one| one.come_in = other_files());
-        assert_eq!(less(&other_file), not_told);
+        // Each file that comes in is told. Of those that go or stay out it is told
+        // that there are some, for each kind.
+        let files = |files: &[u8]| files.iter().copied().map(header).collect();
+        let with = |come_in: &[u8], out: [&[u8]; 3]| {
+            let [go, go_with_missing, could_stay] = out.map(files);
+            let effect = Effect {
+                before: Editor,
+                after: Nobody,
+                reason: Reason::Wished,
+                come_in: files(come_in),
+                go,
+                go_with_missing,
+                could_stay,
+            };
+            Effects {
+                people: [(id(W), effect)].into(),
+                ..all.clone()
+            }
+        };
+        let told = with(&[1], [&[2], &[3], &[4]]);
+        assert!(with(&[], [&[], &[], &[]]).are_among(&told));
+        assert!(with(&[1], [&[2, 5], &[6], &[4, 7]]).are_among(&told));
+        assert!(!with(&[1, 5], [&[2], &[3], &[4]]).are_among(&told));
+        for at in 0..3 {
+            let mut others: [&[u8]; 3] = [&[2]; 3];
+            others[at] = &[];
+            let told = with(&[1], others);
+            assert!(!with(&[1], [&[2]; 3]).are_among(&told), "{at}");
+        }
 
         // Who agreed to more has agreed to this.
         assert_eq!(less(&|told| _ = told.announce.insert(id(C))), None);

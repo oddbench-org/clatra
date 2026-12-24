@@ -14,6 +14,7 @@ use super::*;
 
 mod crashes;
 mod several;
+mod told;
 
 // Who is who. The Owner and the everyday identity are made with the storage.
 const ADMIN: u8 = 3;
