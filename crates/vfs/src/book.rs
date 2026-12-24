@@ -94,8 +94,7 @@ pub(crate) struct Book {
     /// Of which file the length was compared last, see [`LENGTHS`].
     compared: Option<AccessFile>,
     bytes_read: usize,
-    /// What was kept when the caller was last told, and what was found since
-    /// then by looks that have failed.
+    /// What was kept when the caller was last told, and what has to be told now.
     kept: BTreeSet<Id>,
     looked: Looked,
     /// Everything that is kept is in the copies.
@@ -183,6 +182,9 @@ pub(crate) enum News {
     Unread { path: String },
     /// The copy on this device is damaged.
     BadCopy(AccessFile),
+    /// No copy could be made of what was found, and it can still be lost. So
+    /// this device only reads. This is told each time.
+    NotSaved(io::Error),
 }
 
 /// Why this device may not write.
@@ -241,7 +243,8 @@ pub(crate) enum Trace {
     Newer { newer: NewerChange, is_there: bool },
     /// It is there, and the system does not give what is in it.
     Unread { path: String },
-    /// This device had it. The copy is gone or damaged.
+    /// This device had it. The copy is gone or damaged, or the one of a change
+    /// without which it is not here.
     Lost,
 }
 
@@ -283,7 +286,8 @@ impl Book {
     /// the state has to be held.
     ///
     /// `NoStorage` if there is nothing of a storage in the folder: it is not
-    /// synced yet, or the drive is not there.
+    /// synced yet, or the drive is not there. If nothing can be saved, for
+    /// example because the disk is full, it opens for reading.
     pub fn open<D: Disk, L: Disk>(
         shelf: &mut Shelf<'_, D, L>,
         storage_id: &[u8; 16],
@@ -322,8 +326,8 @@ impl Book {
     /// Looks at the names in the folder, and reads what is new. To be called
     /// before every write.
     ///
-    /// After an error [`Book::waits_for`] keeps the device from writing until
-    /// another look succeeds.
+    /// After an error, and after [`News::NotSaved`], [`Book::waits_for`] keeps
+    /// the device from writing until another look succeeds.
     pub fn refresh<D: Disk, L: Disk>(
         &mut self,
         shelf: &mut Shelf<'_, D, L>,
@@ -337,19 +341,23 @@ impl Book {
         self.trust_copies(shelf);
         self.look_again(&from, AccessKind::Change);
         self.read_changes(&from, known);
-        self.keep_changes(shelf)?;
+        let are_changes_saved = self.keep_changes(shelf);
         self.look_again(&from, AccessKind::Ways);
         self.read_ways(&from);
-        self.keep_ways(shelf)?;
+        let are_saved = are_changes_saved.and(self.keep_ways(shelf));
         self.compare_places(shelf.store);
         self.note(shelf);
         self.tell_unread();
-        self.is_saved = true;
-        Ok(self.take_looked())
+        Ok(self.take_looked(are_saved))
     }
 
-    /// What the caller has not been told yet.
-    fn take_looked(&mut self) -> Looked {
+    /// What the caller has not been told yet. What is not saved can be read all
+    /// the same.
+    fn take_looked(&mut self, are_saved: io::Result<()>) -> Looked {
+        self.is_saved = are_saved.is_ok();
+        if let Err(e) = are_saved {
+            self.looked.news.push(News::NotSaved(e));
+        }
         let kept = self.view.iter().flat_map(View::kept).copied().collect();
         let mut looked = mem::take(&mut self.looked);
         looked.are_others_kept = self.kept != kept;
@@ -480,7 +488,7 @@ impl Book {
                 && !self.unused.contains_key(file)
                 // Otherwise the state was started anew, and what was there
                 // before is checked like a file by anybody.
-                && shelf.notes.has_arrived(&file.hash)
+                && shelf.notes.has_copy(file)
         });
         let new: Vec<AccessFile> = new.map(|(file, _)| *file).collect();
         for file in new {
@@ -778,44 +786,55 @@ impl Book {
     // Copies.
 
     /// Works out what all changes say, and makes copies of those that are kept
-    /// now. When it returns, each copy is flushed.
-    fn keep_changes<D: Disk, L: Disk>(&mut self, shelf: &mut Shelf<'_, D, L>) -> Result<(), Error> {
+    /// now. When it succeeds, each copy is flushed.
+    fn keep_changes<D: Disk, L: Disk>(&mut self, shelf: &mut Shelf<'_, D, L>) -> io::Result<()> {
         loop {
             self.view = self.view_of_all();
+            // Before anything that can fail: what is gone when a copy of it is
+            // made at last was here once, and is missing.
+            self.note_seen(shelf);
             let kept = self.view.iter().flat_map(View::kept);
             let due = kept.map(change_file);
-            let due: Vec<_> = due.filter(|file| !self.copied.contains_key(file)).collect();
+            let due: Vec<_> = due
+                .filter(|file| !self.is_copied(file, shelf.notes))
+                .collect();
             let mut are_there = true;
+            let mut failed = Ok(());
             for file in due {
-                if self.copy(shelf, &file)? {
-                    self.looked.arrived.push(file.hash);
-                } else {
-                    // As if it had never been here.
-                    self.changes.remove(&file.hash);
-                    are_there = false;
+                match self.copy(shelf, &file) {
+                    Ok(true) => self.looked.arrived.push(file.hash),
+                    Ok(false) => {
+                        self.changes.remove(&file.hash);
+                        are_there = false;
+                    }
+                    Err(e) => {
+                        failed = Err(e);
+                        break;
+                    }
                 }
             }
             if are_there {
-                break;
+                return failed;
             }
             self.make_ring_anew();
         }
-        // Those that were here before the state was started anew.
-        for file in self.copied.keys() {
-            if file.kind == AccessKind::Change && !shelf.notes.has_arrived(&file.hash) {
-                shelf.notes.arrive(&file.hash, shelf.now_ms);
-                self.looked.arrived.push(file.hash);
-            }
-        }
-        Ok(())
+    }
+
+    /// Whether there is a copy that will be there after a power loss too. If the
+    /// notes do not say so, whoever made it can have been interrupted before it
+    /// was flushed, and it is made again.
+    fn is_copied(&self, file: &AccessFile, notes: &Notes) -> bool {
+        self.copied.contains_key(file) && notes.has_copy(file)
     }
 
     /// Makes copies of the ways to sign in that members use, and then removes
     /// those that others have replaced.
-    fn keep_ways<D: Disk, L: Disk>(&mut self, shelf: &mut Shelf<'_, D, L>) -> Result<(), Error> {
+    fn keep_ways<D: Disk, L: Disk>(&mut self, shelf: &mut Shelf<'_, D, L>) -> io::Result<()> {
         let in_use = loop {
             let in_use = self.ways_in_use();
-            let mut due = in_use.iter().filter(|file| !self.copied.contains_key(file));
+            let mut due = in_use
+                .iter()
+                .filter(|file| !self.is_copied(file, shelf.notes));
             let Some(file) = due.next().copied() else {
                 break in_use;
             };
@@ -828,6 +847,7 @@ impl Book {
             if self.copied.contains_key(&file) && !in_use.contains(&file) {
                 shelf.copies.remove_ways(&ways.hash)?;
                 self.copied.remove(&file);
+                shelf.notes.copy_is_gone(&file);
             }
         }
         Ok(())
@@ -847,7 +867,7 @@ impl Book {
         &mut self,
         shelf: &mut Shelf<'_, D, L>,
         file: &AccessFile,
-    ) -> Result<bool, Error> {
+    ) -> io::Result<bool> {
         let from = shelf.reader();
         let sources = self.sources.get(file).cloned().unwrap_or_default();
         let mut why = Unused::Partial;
@@ -857,9 +877,7 @@ impl Book {
                     shelf.copies.put(file, &bytes)?;
                     self.copied.insert(*file, Copied::new(&bytes));
                     self.bad_copies.remove(file);
-                    if file.kind == AccessKind::Change {
-                        shelf.notes.arrive(&file.hash, shelf.now_ms);
-                    }
+                    shelf.notes.copy_is_made(file);
                     return Ok(true);
                 }
                 Err(e) if is_unread(&e) => {
@@ -1049,21 +1067,32 @@ impl Book {
 
     // What is remembered.
 
+    /// The changes that are kept, and those of a later version by whoever has a
+    /// say. If one of them is gone later, it is missing.
+    fn note_seen<D, L>(&self, shelf: &mut Shelf<'_, D, L>) {
+        let Some(view) = &self.view else {
+            return;
+        };
+        for change in view.kept() {
+            shelf.notes.arrive(change, shelf.now_ms);
+        }
+        for newer in self.newer.values() {
+            if announces(view, &self.storage_id, &newer.signer) {
+                shelf.notes.ask_again(&newer.hash);
+            } else if view.role(&newer.signer) != Role::Admin {
+                continue;
+            }
+            shelf.notes.saw_newer(newer);
+        }
+    }
+
     /// Brings the notes in line with what is here.
     fn note<D, L>(&mut self, shelf: &mut Shelf<'_, D, L>) {
         let Some(view) = &self.view else {
             return;
         };
         let notes = &mut *shelf.notes;
-        for newer in self.newer.values() {
-            if announces(view, &self.storage_id, &newer.signer) {
-                notes.ask_again(&newer.hash);
-            } else if view.role(&newer.signer) != Role::Admin {
-                continue;
-            }
-            notes.saw_newer(newer);
-        }
-        note_files(&self.files, view, &self.copied, notes);
+        note_files(&self.files, view, notes);
         // A later change can name the same two million as one that the person
         // has decided about.
         for (by, names) in view.changes_naming_missing() {
@@ -1110,7 +1139,7 @@ impl Book {
         &mut self,
         shelf: &mut Shelf<'_, D, L>,
         seen: impl IntoIterator<Item = (Place, Option<FileRef>)>,
-    ) -> Result<Looked, Error> {
+    ) -> Looked {
         let mut is_other = false;
         for (at, file) in seen {
             let before = match file {
@@ -1125,7 +1154,7 @@ impl Book {
             is_other |= before.is_some_and(|before| {
                 !view.counts(&before.root) && view.accepts(&before.signer, &before.hash)
             });
-            match file.filter(|file| names_no_copy(file, view, &self.copied)) {
+            match file.filter(|file| names_missing(file, view)) {
                 Some(file) => {
                     shelf.notes.file_names_missing(&at, &file);
                     let what = What::Change(file.root);
@@ -1137,7 +1166,7 @@ impl Book {
         }
         match is_other {
             true => self.judge_anew(shelf),
-            false => Ok(Looked::default()),
+            false => Looked::default(),
         }
     }
 
@@ -1148,18 +1177,15 @@ impl Book {
         &mut self,
         shelf: &mut Shelf<'_, D, L>,
         files: impl IntoIterator<Item = (Place, FileRef)>,
-    ) -> Result<Looked, Error> {
+    ) -> Looked {
         self.files = files.into_iter().collect();
         if let Some(view) = &self.view {
-            // One right after the other, before anything that can fail:
-            // otherwise nobody would wait for what a file names after the next
-            // start.
             shelf.notes.forget_files();
-            note_files(&self.files, view, &self.copied, shelf.notes);
+            note_files(&self.files, view, shelf.notes);
         }
-        let looked = self.judge_anew(shelf)?;
-        self.were_all_read = true;
-        Ok(looked)
+        let looked = self.judge_anew(shelf);
+        self.were_all_read = self.is_saved;
+        looked
     }
 
     /// The names under which a header was seen in this directory. Those that
@@ -1175,15 +1201,13 @@ impl Book {
     }
 
     /// After other headers were seen. A copy is made of what is kept by them.
-    fn judge_anew<D: Disk, L: Disk>(
-        &mut self,
-        shelf: &mut Shelf<'_, D, L>,
-    ) -> Result<Looked, Error> {
-        let was_saved = mem::replace(&mut self.is_saved, false);
-        self.keep_changes(shelf)?;
+    fn judge_anew<D: Disk, L: Disk>(&mut self, shelf: &mut Shelf<'_, D, L>) -> Looked {
+        let was_saved = self.is_saved;
+        let are_saved = self.keep_changes(shelf);
         self.note(shelf);
-        self.is_saved = was_saved;
-        Ok(self.take_looked())
+        let looked = self.take_looked(are_saved);
+        self.is_saved &= was_saved;
+        looked
     }
 
     // Waiting.
@@ -1191,12 +1215,10 @@ impl Book {
     /// What keeps this device from writing. Whether its person may write at
     /// all, and has a root for it, the caller has to look at after that.
     pub fn waits_for(&self, notes: &Notes) -> Option<Wait> {
-        if !self.is_saved {
-            return Some(Wait::NotSaved);
-        }
         match &self.view {
             Some(view) => self.waits_after(view, notes),
-            None => Some(Wait::NotComplete),
+            None if self.is_saved => Some(Wait::NotComplete),
+            None => Some(Wait::NotSaved),
         }
     }
 
@@ -1204,6 +1226,9 @@ impl Book {
     /// on without what nothing names any more after it. Files by somebody who
     /// has a say only after it are not read before.
     pub fn waits_after(&self, view: &View, notes: &Notes) -> Option<Wait> {
+        if !self.is_saved {
+            return Some(Wait::NotSaved);
+        }
         let announced: Vec<NewerChange> = self.announced(view).cloned().collect();
         if !announced.is_empty() {
             return Some(Wait::Newer(announced));
@@ -1288,7 +1313,7 @@ impl Book {
             }
         }
         for (change, _) in notes.arrived() {
-            if !self.is_known(&change_file(change)) {
+            if !self.changes.contains_key(change) && !self.newer.contains_key(change) {
                 let what = What::Change(*change);
                 // Only the person can have meant this one: it was here when
                 // they decided about what others name.
@@ -1385,21 +1410,14 @@ impl Basis<'_> {
     }
 }
 
-/// Whether this file counts and is under a change of which there is no copy. As
-/// long as that is so, the notes have to say it, also if the change is here:
-/// making the copy can fail, and then the change can disappear.
-fn names_no_copy(file: &FileRef, view: &View, copied: &BTreeMap<AccessFile, Copied>) -> bool {
-    !copied.contains_key(&change_file(&file.root)) && view.accepts(&file.signer, &file.hash)
+/// Whether this file counts and is under a change that is not here.
+fn names_missing(file: &FileRef, view: &View) -> bool {
+    !view.is_here(&file.root) && view.accepts(&file.signer, &file.hash)
 }
 
-fn note_files(
-    files: &BTreeMap<Place, FileRef>,
-    view: &View,
-    copied: &BTreeMap<AccessFile, Copied>,
-    notes: &mut Notes,
-) {
+fn note_files(files: &BTreeMap<Place, FileRef>, view: &View, notes: &mut Notes) {
     for (at, file) in files {
-        if names_no_copy(file, view, copied) {
+        if names_missing(file, view) {
             notes.file_names_missing(at, file);
         }
     }

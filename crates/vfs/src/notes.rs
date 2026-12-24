@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use clatra_core::people::{FileRef, Id, NewerChange};
+use clatra_storage::layout::{AccessFile, AccessKind};
 
 /// A change that names more missing ones than this stands for all of them. It
 /// can name two million, and what it names never alters.
@@ -49,8 +50,11 @@ pub(crate) struct Naming {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Notes {
-    /// Every change of which this device has made a copy, and when.
+    /// Every change that was ever kept here, and when it arrived.
     arrived: BTreeMap<Id, i64>,
+    /// The copies that were flushed. A copy that is not among them is there,
+    /// and can be gone after a power loss.
+    copied: BTreeSet<AccessFile>,
     missing: BTreeMap<What, i64>,
     without: BTreeSet<What>,
     /// By the missing change and the one who signed the files.
@@ -87,6 +91,9 @@ impl Notes {
         let mut write = |event: Event| event.write(&mut out);
         for (change, at_ms) in &self.arrived {
             write(Event::Arrived(*change, *at_ms));
+        }
+        for file in &self.copied {
+            write(Event::Copied(*file));
         }
         for (what, since_ms) in &self.missing {
             write(Event::Missing(*what, *since_ms));
@@ -143,6 +150,12 @@ impl Notes {
                     }
                 }
             }
+            Event::Copied(file) => {
+                self.copied.insert(file);
+            }
+            Event::NoCopy(file) => {
+                self.copied.remove(&file);
+            }
             Event::Missing(what, since_ms) => {
                 self.missing.insert(what, since_ms);
             }
@@ -197,7 +210,8 @@ impl Notes {
 
     // Changes.
 
-    /// There is a copy of this change now, flushed.
+    /// This change is here and is kept. To be called before a copy of it is
+    /// made: if that fails, and the change is gone after that, it is missing.
     pub fn arrive(&mut self, change: &Id, now_ms: i64) {
         let is_new = !self.arrived.contains_key(change)
             || self.missing.contains_key(&What::Change(*change))
@@ -209,12 +223,25 @@ impl Notes {
         }
     }
 
-    pub fn has_arrived(&self, change: &Id) -> bool {
-        self.arrived.contains_key(change)
-    }
-
     pub fn arrived(&self) -> impl Iterator<Item = (&Id, i64)> {
         self.arrived.iter().map(|(change, at_ms)| (change, *at_ms))
+    }
+
+    /// There is a copy, and it was flushed.
+    pub fn copy_is_made(&mut self, file: &AccessFile) {
+        if !self.copied.contains(file) {
+            self.record(Event::Copied(*file));
+        }
+    }
+
+    pub fn copy_is_gone(&mut self, file: &AccessFile) {
+        if self.copied.contains(file) {
+            self.record(Event::NoCopy(*file));
+        }
+    }
+
+    pub fn has_copy(&self, file: &AccessFile) -> bool {
+        self.copied.contains(file)
     }
 
     // What is missing.
@@ -344,6 +371,8 @@ impl Notes {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Event {
     Arrived(Id, i64),
+    Copied(AccessFile),
+    NoCopy(AccessFile),
     Missing(What, i64),
     NotMissing(What),
     GoesOnWithout(What),
@@ -364,33 +393,39 @@ impl Event {
             What::Change(change) => (0, *change),
             What::AllNamedBy(change) => (1, *change),
         };
+        let kind = |file: &AccessFile| match file.kind {
+            AccessKind::Change => 0,
+            AccessKind::Ways => 1,
+        };
         let len = |name: &str| u32::try_from(name.len()).expect("a name").to_be_bytes();
         match self {
             Event::Arrived(change, at_ms) => put(&[&[1], change, &at_ms.to_be_bytes()]),
+            Event::Copied(file) => put(&[&[2, kind(file)], &file.hash]),
+            Event::NoCopy(file) => put(&[&[3, kind(file)], &file.hash]),
             Event::Missing(missing, since_ms) => {
                 let (kind, change) = what(missing);
-                put(&[&[2, kind], &change, &since_ms.to_be_bytes()]);
+                put(&[&[4, kind], &change, &since_ms.to_be_bytes()]);
             }
             Event::NotMissing(missing) => {
                 let (kind, change) = what(missing);
-                put(&[&[3, kind], &change]);
+                put(&[&[5, kind], &change]);
             }
             Event::GoesOnWithout(missing) => {
                 let (kind, change) = what(missing);
-                put(&[&[4, kind], &change]);
+                put(&[&[6, kind], &change]);
             }
-            Event::AsksAgain(change) => put(&[&[5], change]),
+            Event::AsksAgain(change) => put(&[&[7], change]),
             Event::Names(at, file) => {
-                put(&[&[6], &at.dir_id, &len(&at.name), at.name.as_bytes()]);
+                put(&[&[8], &at.dir_id, &len(&at.name), at.name.as_bytes()]);
                 put(&[&file.hash, &file.signer, &file.root]);
             }
             Event::NamesNoMore(at) => {
-                put(&[&[7], &at.dir_id, &len(&at.name), at.name.as_bytes()]);
+                put(&[&[9], &at.dir_id, &len(&at.name), at.name.as_bytes()]);
             }
-            Event::MoreName(change, signer) => put(&[&[8], change, signer]),
-            Event::FilesForgotten => put(&[&[9]]),
+            Event::MoreName(change, signer) => put(&[&[10], change, signer]),
+            Event::FilesForgotten => put(&[&[11]]),
             Event::Newer(newer) => {
-                put(&[&[10], &newer.hash, &newer.version.to_be_bytes()]);
+                put(&[&[12], &newer.hash, &newer.version.to_be_bytes()]);
                 put(&[&newer.signer]);
             }
         }
@@ -400,11 +435,13 @@ impl Event {
         let [number] = fields.take()?;
         Some(match number {
             1 => Event::Arrived(fields.take()?, i64::from_be_bytes(fields.take()?)),
-            2 => Event::Missing(fields.what()?, i64::from_be_bytes(fields.take()?)),
-            3 => Event::NotMissing(fields.what()?),
-            4 => Event::GoesOnWithout(fields.what()?),
-            5 => Event::AsksAgain(fields.take()?),
-            6 => {
+            2 => Event::Copied(fields.file()?),
+            3 => Event::NoCopy(fields.file()?),
+            4 => Event::Missing(fields.what()?, i64::from_be_bytes(fields.take()?)),
+            5 => Event::NotMissing(fields.what()?),
+            6 => Event::GoesOnWithout(fields.what()?),
+            7 => Event::AsksAgain(fields.take()?),
+            8 => {
                 let at = fields.place()?;
                 let file = FileRef {
                     hash: fields.take()?,
@@ -413,10 +450,10 @@ impl Event {
                 };
                 Event::Names(at, file)
             }
-            7 => Event::NamesNoMore(fields.place()?),
-            8 => Event::MoreName(fields.take()?, fields.take()?),
-            9 => Event::FilesForgotten,
-            10 => Event::Newer(NewerChange {
+            9 => Event::NamesNoMore(fields.place()?),
+            10 => Event::MoreName(fields.take()?, fields.take()?),
+            11 => Event::FilesForgotten,
+            12 => Event::Newer(NewerChange {
                 hash: fields.take()?,
                 version: u16::from_be_bytes(fields.take()?),
                 signer: fields.take()?,
@@ -434,6 +471,16 @@ impl Fields<'_> {
         let (first, rest) = self.0.split_first_chunk()?;
         self.0 = rest;
         Some(*first)
+    }
+
+    fn file(&mut self) -> Option<AccessFile> {
+        let kind = match self.take()? {
+            [0] => AccessKind::Change,
+            [1] => AccessKind::Ways,
+            _ => return None,
+        };
+        let hash = self.take()?;
+        Some(AccessFile { kind, hash })
     }
 
     fn what(&mut self) -> Option<What> {
@@ -483,6 +530,13 @@ mod tests {
         }
     }
 
+    fn copy(n: u8) -> AccessFile {
+        AccessFile {
+            kind: [AccessKind::Change, AccessKind::Ways][usize::from(n) % 2],
+            hash: id(n),
+        }
+    }
+
     fn newer(n: u8) -> NewerChange {
         NewerChange {
             hash: id(n),
@@ -515,6 +569,13 @@ mod tests {
             |notes| notes.set_missing(&[What::Change(id(3))].into(), 300),
             |notes| notes.arrive(&id(3), 400),
             |notes| notes.arrive(&id(4), 500),
+            |notes| {
+                [0, 1]
+                    .map(copy)
+                    .iter()
+                    .for_each(|one| notes.copy_is_made(one))
+            },
+            |notes| notes.copy_is_gone(&copy(1)),
             |notes| notes.forget_files(),
         ]
     }
@@ -547,6 +608,8 @@ mod tests {
         let missing = [What::Change(id(2))].into();
         let look = |notes: &mut Notes, now_ms| {
             notes.arrive(&id(1), now_ms);
+            notes.copy_is_made(&copy(1));
+            notes.copy_is_gone(&copy(2));
             for n in 0..6 {
                 notes.file_names_missing(&at(n), &file(n, 7, 2));
             }
@@ -683,7 +746,7 @@ mod tests {
     #[test]
     fn damaged_notes_are_refused() {
         let mut notes = Notes::default();
-        steps()[..10].iter().for_each(|step| step(&mut notes));
+        steps()[..14].iter().for_each(|step| step(&mut notes));
         let whole = notes.encode();
         // Cut between two events it is right in itself; the log sees to that.
         let ends: Vec<usize> = {
@@ -700,11 +763,10 @@ mod tests {
             assert_eq!(result.is_ok(), ends.contains(&len), "{len}");
         }
         // Of a later program, a kind of missing, a name that is no text.
-        let mut name = vec![7];
+        let mut name = vec![9];
         name.extend([&[0; 16][..], &[0, 0, 0, 1, 0xff]].concat());
-        let mut kind = vec![3, 2];
-        kind.extend([0; 32]);
-        for wrong in [vec![0], vec![11], vec![255], name, kind] {
+        let kind = |number| [&[number, 2], &[0; 32][..]].concat();
+        for wrong in [vec![0], vec![13], vec![255], name, kind(2), kind(5)] {
             let result = Notes::restore([&*whole, &wrong]);
             assert_eq!(result.unwrap_err(), Damaged, "{wrong:?}");
         }

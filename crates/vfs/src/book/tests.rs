@@ -252,30 +252,18 @@ impl Device {
         })
     }
 
-    fn try_saw(
-        &mut self,
-        folder: &TestDisk,
-        seen: &[(u8, Option<FileRef>)],
-    ) -> Result<Looked, Error> {
+    fn saw(&mut self, folder: &TestDisk, seen: &[(u8, Option<FileRef>)]) -> Looked {
         let seen: Vec<_> = seen.iter().map(|(n, file)| (place(*n), *file)).collect();
         self.act(folder, |book, shelf| {
             book.as_mut().unwrap().saw(shelf, seen)
         })
     }
 
-    fn saw(&mut self, folder: &TestDisk, seen: &[(u8, Option<FileRef>)]) -> Looked {
-        self.try_saw(folder, seen).unwrap()
-    }
-
-    fn try_saw_all(&mut self, folder: &TestDisk, files: &[(u8, FileRef)]) -> Result<Looked, Error> {
+    fn saw_all(&mut self, folder: &TestDisk, files: &[(u8, FileRef)]) -> Looked {
         let files: Vec<_> = files.iter().map(|(n, file)| (place(*n), *file)).collect();
         self.act(folder, |book, shelf| {
             book.as_mut().unwrap().saw_all(shelf, files)
         })
-    }
-
-    fn saw_all(&mut self, folder: &TestDisk, files: &[(u8, FileRef)]) -> Looked {
-        self.try_saw_all(folder, files).unwrap()
     }
 
     fn roots(&mut self, folder: &TestDisk, n: u8) -> Roots {
@@ -350,6 +338,11 @@ impl Device {
             Draft::new(&known, who(by), wish)?.sign()
         })
     }
+}
+
+fn is_saved(looked: &Looked) -> bool {
+    let failed = |news: &News| matches!(news, News::NotSaved(_));
+    !looked.news.iter().any(failed)
 }
 
 fn files_of(all: &[&Made]) -> BTreeSet<AccessFile> {
@@ -1197,9 +1190,15 @@ fn what_follows_from_a_change_that_is_gone_goes_too() {
         device.look(&folder);
         assert_eq!(device.view(), &at_once(&[&first], &[]));
         assert!(device.book().changes().keys().eq([&first.hash()]));
-        assert_eq!(device.asks_about(), [change_of(&raised)]);
+        // Going on without the first ends the removal too, so both are named.
+        let mut both = [change_of(&raised), change_of(&theirs)];
+        both.sort();
+        assert_eq!(device.asks_about(), both);
         device.restart(&folder);
         assert_eq!(device.view(), &at_once(&[&first], &[]));
+        assert_eq!(device.asks_about(), both);
+        // The answers end when they are here again.
+        device.go_on();
         put(&folder, &[&raised]);
         device.look(&folder);
     }
@@ -1478,7 +1477,7 @@ fn many_files_that_name_a_missing_change_are_one_question() {
     });
     let seen: Vec<_> = seen.collect();
     device.act(&folder, |book, shelf| {
-        let _ = book.as_mut().unwrap().saw(shelf, seen).unwrap();
+        let _ = book.as_mut().unwrap().saw(shelf, seen);
     });
     assert_eq!(device.asks_about(), [What::Change(invented)]);
     assert!(device.notes.encode().len() < 2000);
@@ -1601,7 +1600,9 @@ fn some_answers_are_only_about_the_change_itself() {
     let lost = change(ADMIN, vec![says(OTHER, Role::Editor)], &[first.hash()]);
     let named = [&invented(70)[..], &[first.hash(), made.hash(), lost.hash()]].concat();
     let many = change(ADMIN, vec![says(VIEWER, Role::Nobody)], &named);
-    let folder = folder_with(&[&first, &many]);
+    // Of what this one names, the answer about the other one says enough.
+    let few = change(ADMIN, vec![], &[first.hash(), lost.hash()]);
+    let folder = folder_with(&[&first, &many, &few]);
     let mut device = Device::with(&folder);
     device.go_on();
     put(&folder, &[&made, &lost]);
@@ -1834,8 +1835,8 @@ fn nobody_is_added_or_removed_before_all_headers_are_read() {
     device.saw_all(&folder, &[]);
     put(&folder, &[&raised]);
     device.local.fail_after(0, Fault::ReadOnly);
-    assert!(device.try_look(&folder).is_err());
-    assert!(device.try_saw_all(&folder, &[]).is_err());
+    assert!(!is_saved(&device.look(&folder)));
+    assert!(!is_saved(&device.saw_all(&folder, &[])));
     assert!(is_refused(&mut device));
 }
 
@@ -2055,8 +2056,10 @@ fn change_that_vanishes_before_it_is_copied_is_not_here() {
 
 // Interruptions.
 
+/// What was found is told and can be read, but nothing may be written until it
+/// is saved.
 #[test]
-fn failed_look_allows_nothing_and_is_told_by_the_next_one() {
+fn failed_look_allows_nothing_but_reading() {
     let all = some_files();
     let all: Vec<&Made> = all.iter().collect();
     let mut failed = 0;
@@ -2065,32 +2068,127 @@ fn failed_look_allows_nothing_and_is_told_by_the_next_one() {
         let mut device = Device::with(&folder);
         put(&folder, &all);
         device.local.fail_after(step, Fault::Once);
-        let result = device.try_look(&folder);
+        let looked = device.look(&folder);
         device.local.resume();
-        let mut arrived = Vec::new();
-        match result {
-            Ok(looked) => arrived.extend(looked.arrived),
-            Err(_) => {
-                failed += 1;
-                assert_eq!(device.waits(), Some(Wait::NotSaved));
-                // Headers that are read in the meantime do not end this.
-                let root = all[0].hash();
-                let files = [(1, header(1, EDITOR, root))];
-                let mut looked = device.saw_all(&folder, &files);
-                arrived.append(&mut looked.arrived);
-                assert_eq!(device.waits(), Some(Wait::NotSaved));
-                let is_told = looked.are_others_kept;
-                let looked = device.look(&folder);
-                // One of the two has told it.
-                assert!(is_told != looked.are_others_kept);
-                arrived.extend(looked.arrived);
-            }
+        assert!(looked.are_others_kept);
+        assert_eq!(device.view(), &at_once(&all, &[]));
+        assert_eq!(device.book().ways().len(), 2);
+        let mut arrived = looked.arrived.clone();
+        if !is_saved(&looked) {
+            failed += 1;
+            assert_eq!(device.waits(), Some(Wait::NotSaved));
+            // Headers that are read in the meantime do not end this.
+            let files = [(1, header(1, EDITOR, all[0].hash()))];
+            let looked = device.saw_all(&folder, &files);
+            assert!(!looked.are_others_kept);
+            arrived.extend(looked.arrived);
+            assert_eq!(device.waits(), Some(Wait::NotSaved));
+            arrived.extend(device.look(&folder).arrived);
         }
         assert_eq!(arrived.len(), 2);
         assert_eq!(device.waits(), None);
         assert_eq!(device.copies(), files_of(&all));
     }
     assert!((10..40).contains(&failed), "{failed}");
+}
+
+#[test]
+fn storage_opens_for_reading_when_nothing_can_be_saved() {
+    let all = some_files();
+    let all: Vec<&Made> = all.iter().collect();
+    let folder = folder_with(&all);
+    let mut device = Device::new();
+    device.local.fail_after(0, Fault::ReadOnly);
+    for restarts in [false, true] {
+        let looked = match restarts {
+            true => device.restart(&folder),
+            false => device.open(&folder),
+        };
+        let [News::NotSaved(e)] = &looked.news[..] else {
+            panic!("{looked:?}");
+        };
+        assert_eq!(e.kind(), ErrorKind::ReadOnlyFilesystem);
+        assert_eq!(device.view(), &at_once(&all, &[]));
+        assert_eq!(device.book().ways().len(), 2);
+        assert!(device.roots(&folder, EDITOR).is_open(&all[0].hash()));
+        assert_eq!(device.waits(), Some(Wait::NotSaved));
+        // Until it can be, this is told each time.
+        assert!(!is_saved(&device.look(&folder)));
+    }
+    device.local.resume();
+    assert!(is_saved(&device.look(&folder)));
+    assert_eq!(device.waits(), None);
+    assert_eq!(device.copies(), files_of(&all));
+}
+
+/// The disk of the device is full, and what was seen is gone before the next
+/// look.
+#[test]
+fn what_a_failed_look_has_seen_is_not_forgotten() {
+    let first = first();
+    let removal = change(OWNER, vec![says(VIEWER, Role::Nobody)], &[first.hash()]);
+    let newer = newer_by(ADMIN, b"new");
+    for gone in [&removal, &newer] {
+        let folder = folder_with(&[&first]);
+        let mut device = Device::with(&folder);
+        put(&folder, &[&removal, &newer]);
+        device.local.fail_after(0, Fault::ReadOnly);
+        assert!(!is_saved(&device.look(&folder)));
+        let after = device.book().waits_after(device.view(), &device.notes);
+        assert_eq!(after, Some(Wait::NotSaved));
+        device.local.resume();
+        folder.remove_file(&gone.path()).unwrap();
+        for restarts in [false, true] {
+            match restarts {
+                true => device.restart(&folder),
+                false => device.look(&folder),
+            };
+            assert!(device.asks_about().contains(&change_of(gone)));
+        }
+    }
+}
+
+/// The name of a copy is there, and it was not flushed: that has failed, or the
+/// program was ended before. The next look has to know, for the power can go.
+#[test]
+fn copy_that_was_not_flushed_is_made_again() {
+    let [first, _, removal, ..] = some_files();
+    let second = change(ADMIN, vec![says(OTHER, Role::Editor)], &[first.hash()]);
+    let ways = ways_of(DAILY, &[]);
+    let new = [&second, &removal, &ways];
+    for (fault, restarts, are_notes_saved) in [
+        (Fault::Once, false, true),
+        (Fault::Once, true, true),
+        (Fault::PowerLoss, true, false),
+    ] {
+        let mut failed = 0;
+        for step in 0..16 {
+            for seed in 0..3 {
+                let folder = folder_with(&[&first]);
+                let mut device = Device::with(&folder);
+                device.local.settle();
+                let before = device.notes.clone();
+                put(&folder, &new);
+                device.local.fail_after(step, fault);
+                failed += usize::from(!device.try_look(&folder).is_ok_and(|one| is_saved(&one)));
+                device.local.resume();
+                if !are_notes_saved {
+                    device.notes = before;
+                }
+                match restarts {
+                    true => device.restart(&folder),
+                    false => device.look(&folder),
+                };
+                // It says that all is saved. Now the power goes.
+                assert_ne!(device.waits(), Some(Wait::NotSaved));
+                let copies = device.copies();
+                device.local.restart(seed);
+                assert_eq!(device.copies(), copies, "{fault:?} {step} {seed}");
+                assert!(copies.is_superset(&files_of(&[&second, &ways])));
+            }
+        }
+        assert!(failed > 30, "{failed}");
+    }
 }
 
 /// The notes are saved after a failure too. What they said before must not be
@@ -2113,13 +2211,13 @@ fn failed_copy_makes_nobody_forget_what_a_file_names() {
                 device.saw(&folder, &[(1, Some(names_missing))]);
                 device.local.settle();
                 device.local.fail_after(step, fault);
-                let result = match reads_all {
-                    true => device.try_saw_all(&folder, &[(1, names_missing), (2, names_late)]),
-                    false => device.try_saw(&folder, &[(2, Some(names_late))]),
+                let looked = match reads_all {
+                    true => device.saw_all(&folder, &[(1, names_missing), (2, names_late)]),
+                    false => device.saw(&folder, &[(2, Some(names_late))]),
                 };
                 device.local.restart(1);
                 device.local.resume();
-                if result.is_ok() {
+                if is_saved(&looked) {
                     continue;
                 }
                 *failed += 1;
@@ -2151,7 +2249,7 @@ fn files_that_are_gone_are_forgotten_after_a_failure_too() {
     device.saw(&folder, &[(1, Some(header(1, EDITOR, [0xee; 32])))]);
     device.local.fail_after(0, Fault::Once);
     let files = [(2, header(2, EDITOR, late.hash()))];
-    assert!(device.try_saw_all(&folder, &files).is_err());
+    assert!(!is_saved(&device.saw_all(&folder, &files)));
     assert_eq!(device.look(&folder).arrived, [late.hash()]);
     assert_eq!(device.waits(), None);
     assert_eq!(device.missing(), []);
@@ -2178,7 +2276,7 @@ fn copies_survive_a_crash_at_every_step() {
             let saved = device.notes.encode();
             put(&folder, &all);
             device.local.fail_after(step, Fault::PowerLoss);
-            let is_done = device.try_look(&folder).is_ok();
+            let is_done = device.try_look(&folder).is_ok_and(|one| is_saved(&one));
             is_through &= is_done;
             crashes += usize::from(!is_done);
             device.local.restart(seed);
@@ -2619,7 +2717,7 @@ fn time_for_a_thousand_changes() {
     });
     let files: Vec<_> = files.collect();
     time("100 000 headers", &mut || {
-        assert!(book.saw_all(&mut shelf, files.clone()).is_ok());
+        assert!(is_saved(&book.saw_all(&mut shelf, files.clone())));
     });
     time("before a write after that", &mut || {
         assert!(book.refresh(&mut shelf).is_ok());
