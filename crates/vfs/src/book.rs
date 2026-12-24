@@ -457,8 +457,6 @@ impl Book {
     pub fn basis(&self, notes: &Notes) -> Basis<'_> {
         let is_here = |change: &Id| self.view.as_ref().is_some_and(|view| view.is_here(change));
         let naming = notes.naming().filter(|(change, ..)| !is_here(change));
-        // After an answer a file that is gone must not get into a list.
-        let naming = naming.filter(|(change, ..)| !self.is_answered(notes, change));
         let gone = naming.flat_map(|(change, signer, naming)| {
             let files = naming.files.iter();
             files.map(|(_, hash)| FileRef {

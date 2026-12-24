@@ -607,6 +607,9 @@ fn damage_that_leaves_the_length_as_it_was_is_found_by_every_device_with_a_copy(
                 let news = device.put_back(&folder);
                 assert!(matches!(news[..], [News::PutBack(1)]), "{news:?}");
                 assert!(has_just(&folder, &all));
+                let before = folder.bytes_read();
+                assert!(device.put_back(&folder).is_empty());
+                assert_eq!(folder.bytes_read(), before);
             }
         }
     }
@@ -631,7 +634,8 @@ fn every_file_has_its_turn_to_be_compared_whole() {
     let folder = folder_with(&all);
     let mut device = Device::with(&folder);
     all.iter().for_each(|made| damage(&folder, made, 1000));
-    for _ in 0..length / most + 2 {
+    let looks = length / most + 1;
+    for _ in 0..looks {
         let before = folder.bytes_read();
         device.look(&folder);
         let read = folder.bytes_read() - before;
@@ -639,12 +643,11 @@ fn every_file_has_its_turn_to_be_compared_whole() {
         assert!(read > most / 2 && read < most + 20_000, "{read}");
     }
     // One that was found is not forgotten if nothing could be put back then.
-    device.look(&folder);
     let news = device.put_back(&folder);
     let [News::PutBack(count)] = news[..] else {
         panic!("{news:?}");
     };
-    assert!(count > all.len() / 2, "{count}");
+    assert!(count >= all.len() - looks, "{count}");
 
     // Most programs look once and end.
     all.iter().for_each(|made| damage(&folder, made, 1000));
@@ -749,6 +752,13 @@ fn name_that_cannot_be_given_back_is_told_once_and_then_left_alone() {
             }
             assert_eq!(folder.syncs(), syncs);
         }
+        // With one name more it is tried again, and nobody is told again.
+        let name = made.path().replace("config/", "");
+        let placeholder = format!("config/.{name}.icloud");
+        folder.create(&placeholder, b"").unwrap();
+        device.look(&folder);
+        assert!(device.put_back(&folder).is_empty());
+        folder.remove_file(&placeholder).unwrap();
         // What is damaged there is still found and replaced.
         for wrong in [&[&made.bytes[1..], b"x"].concat(), &made.bytes[1..]] {
             overwrite(&folder, &upper, wrong);
@@ -760,9 +770,14 @@ fn name_that_cannot_be_given_back_is_told_once_and_then_left_alone() {
         let news = device.put_back(&folder);
         assert!(matches!(&news[..], [News::InTheWay { .. }]), "{news:?}");
         overwrite(&folder, &upper, &made.bytes[1..]);
-        for _ in 0..2 {
+        for _ in 0..3 {
             device.look(&folder);
-            device.put_back(&folder);
+            let news = device.put_back(&folder);
+            assert!(
+                !news
+                    .iter()
+                    .any(|news| matches!(news, News::InTheWay { .. }))
+            );
         }
         assert_eq!(folder.read(&made.path(), 1 << 20).unwrap(), made.bytes);
 
@@ -773,6 +788,22 @@ fn name_that_cannot_be_given_back_is_told_once_and_then_left_alone() {
         assert!(matches!(news[..], [News::PutBack(1)]), "{news:?}");
         assert!(has_just(&folder, &all));
     }
+}
+
+/// By the time that a damaged file is to be put back, another device has done it.
+#[test]
+fn file_that_is_there_again_beside_another_one_needs_nobody() {
+    let all = some_files();
+    let all: Vec<&Made> = all.iter().collect();
+    let folder = folder_with(&all);
+    let mut device = Device::with(&folder);
+    let [upper, _] = wrong_names(&all[1].path());
+    folder.create(&upper, &all[1].bytes).unwrap();
+    damage(&folder, all[1], 9);
+    device.look(&folder);
+    put(&folder, &all);
+    let news = device.put_back(&folder);
+    assert!(news.is_empty(), "{news:?}");
 }
 
 #[test]
@@ -1389,6 +1420,14 @@ fn what_is_missing_is_read_again_before_other_useless_files() {
         let made = with_start_by(STRANGER, n, 100);
         folder.create(&made.path(), &made.bytes).unwrap();
     }
+    // Each of these counts as missing by itself, but nothing names it.
+    for n in 0..300_u32 {
+        let made = with_start_by(STRANGER, 1000 + n, 100);
+        let name = made.path().replace("config/", "");
+        folder
+            .create(&format!("config/.{name}.icloud"), b"")
+            .unwrap();
+    }
     overwrite(&folder, &removal.path(), &removal.bytes[..100]);
     let named_by_file = |device: &mut Device| {
         device.saw(&folder, &[(1, Some(header(1, EDITOR, removal.hash())))]);
@@ -1397,7 +1436,7 @@ fn what_is_missing_is_read_again_before_other_useless_files() {
         put(&folder, &[&naming]);
         device.look(&folder);
         let all = What::AllNamedBy(naming.hash());
-        assert_eq!(device.missing()[0].what, all);
+        assert!(device.missing().iter().any(|missing| missing.what == all));
     };
     let ways: [&dyn Fn(&mut Device); 2] = [&named_by_file, &named_by_change];
     for (n, is_named) in ways.iter().enumerate() {
@@ -1429,19 +1468,35 @@ fn what_is_missing_is_read_again_before_other_useless_files() {
 fn names_do_not_keep_other_files_from_their_turn() {
     let first = first();
     let useless: Vec<Made> = (0..300).map(|n| with_start_by(STRANGER, n, 100)).collect();
-    let names = useless.iter().chain([&first]).map(|made| made.hash());
-    let naming = change(ADMIN, vec![], &names.collect::<Vec<_>>());
+    let known = [first.hash()];
+    let named: Vec<Made> = (0..8).map(|_| change(DAILY, vec![], &known)).collect();
+    let names = useless.iter().chain(&named).chain([&first]);
+    let naming = change(
+        ADMIN,
+        vec![],
+        &names.map(|made| made.hash()).collect::<Vec<_>>(),
+    );
     let folder = folder_with(&[&first, &naming]);
     for made in &useless {
         folder.create(&made.path(), &made.bytes).unwrap();
     }
-    let late = change(OWNER, vec![says(VIEWER, Role::Nobody)], &[first.hash()]);
-    overwrite(&folder, &late.path(), b"cut");
+    let not_named = with_start_by(VIEWER, 0, 100);
+    folder.create(&not_named.path(), &not_named.bytes).unwrap();
+    let late = change(OWNER, vec![says(VIEWER, Role::Nobody)], &known);
+    let late: Vec<&Made> = named.iter().chain([&late]).collect();
+    for made in &late {
+        overwrite(&folder, &made.path(), b"cut");
+    }
     let mut device = Device::with(&folder);
     device.look(&folder);
-    overwrite(&folder, &late.path(), &late.bytes);
+    for made in &late {
+        overwrite(&folder, &made.path(), &made.bytes);
+    }
     device.look(&folder);
     assert_eq!(device.role(VIEWER), Role::Nobody);
+    // Nor do the others keep any that is named from its turn.
+    (0..4).for_each(|_| drop(device.look(&folder)));
+    assert!(late.iter().all(|made| device.view().is_here(&made.hash())));
 }
 
 #[test]
@@ -1898,6 +1953,7 @@ fn missing_change_ends_when_its_signer_is_removed() {
     assert_eq!(device.asks_about(), [What::Change([0xee; 32])]);
     assert_eq!(device.notes.naming().count(), 2);
     device.go_on();
+    device.saw_all_but(&folder, &[], &[place(3)]);
     assert_eq!(device.notes.naming().count(), 1);
     device.saw_all(&folder, &[]);
     assert_eq!(device.notes.naming().count(), 0);
@@ -1912,24 +1968,43 @@ fn missing_change_ends_when_its_signer_is_removed() {
     }
 }
 
-/// Somebody was removed and eight files of theirs stay. The four that are
-/// remembered are replaced after the next start.
+/// An Editor has written eight files and was removed after that. The four that
+/// stay are not those that are remembered.
 #[test]
 fn files_that_stay_are_waited_for_also_if_there_are_many() {
     let first = first();
     let missing = [0xee; 32];
     let files = [0, 1, 2, 3, 4, 5, 6, 7].map(|n| header(n, EDITOR, missing));
     let removed = NewEntry {
-        files: Some(files.iter().map(|file| file.hash).collect()),
+        files: Some(files[4..].iter().map(|file| file.hash).collect()),
         ..says(EDITOR, Role::Nobody)
     };
-    let folder = folder_with(&[&first, &change(OWNER, vec![removed], &[first.hash()])]);
+    let folder = folder_with(&[&first]);
     let mut device = Device::with(&folder);
     device.saw(&folder, &files.map(|file| (file.hash[0], Some(file))));
+    put(&folder, &[&change(OWNER, vec![removed], &[first.hash()])]);
     device.restart(&folder);
     let others = [0, 1, 2, 3].map(|n| (n, Some(header(100 + n, ADMIN, first.hash()))));
     device.saw(&folder, &others);
     assert_eq!(device.asks_about(), [What::Change(missing)]);
+
+    // They are not forgotten either while an answer about something else is
+    // enough.
+    let named = [&invented(70)[..], &[first.hash(), missing]].concat();
+    let many = change(ADMIN, vec![], &named);
+    put(&folder, &[&many]);
+    device.look(&folder);
+    device.go_on_without(What::AllNamedBy(many.hash()));
+    assert_eq!(device.waits(), None);
+    let stay: Vec<_> = files[4..]
+        .iter()
+        .map(|file| (file.hash[0], *file))
+        .collect();
+    device.saw_all(&folder, &stay);
+    folder.remove_file(&many.path()).unwrap();
+    device.local.remove_file(&many.copy_path()).unwrap();
+    device.restart(&folder);
+    assert!(device.asks_about().contains(&What::Change(missing)));
 }
 
 /// An Editor names an invented change ten thousand times.
@@ -2351,10 +2426,11 @@ fn nobody_is_added_or_removed_before_all_headers_are_read() {
         people: vec![entry.clone()],
         ..Wish::default()
     };
-    let is_refused = |device: &mut Device| {
-        let made = device.make(&folder, OWNER, removal());
+    let is_refused_in = |device: &mut Device, folder: &TestDisk| {
+        let made = device.make(folder, OWNER, removal());
         made.is_err_and(|refused| refused == Refusal::HeadersNotRead)
     };
+    let is_refused = |device: &mut Device| is_refused_in(device, &folder);
     assert!(is_refused(&mut device));
     assert!(device.make(&folder, OWNER, Wish::default()).is_ok());
     device.saw_all(&folder, &[(1, file)]);
@@ -2393,6 +2469,11 @@ fn nobody_is_added_or_removed_before_all_headers_are_read() {
         device.go_on_without_unread(&told);
         let made = device.make(&folder, OWNER, removal()).unwrap();
         assert!(made.view.accepts(&who(EDITOR).id(), &file.hash));
+        // What was read anew counts more than what was there.
+        let newer = header(3, EDITOR, file.root);
+        device.saw_all_but(&folder, &[(1, newer)], slice::from_ref(&unread));
+        assert_eq!(device.book().files().next(), Some((&place(1), &newer)));
+        device.saw_all_but(&folder, &[(1, file)], slice::from_ref(&unread));
         // It is a decision about what there was then.
         device.saw_all_but(&folder, &[], &[unread]);
         assert!(is_refused(&mut device));
@@ -2403,6 +2484,19 @@ fn nobody_is_added_or_removed_before_all_headers_are_read() {
         assert!(is_refused(&mut device));
         assert_eq!(device.book().unread(), None);
     }
+
+    // Nor if a header that is read after them makes a change kept, and there is
+    // no copy of it.
+    let lowering = change(OWNER, vec![says(ADMIN, Role::Editor)], &[first().hash()]);
+    let late = change(ADMIN, vec![says(OTHER, Role::Editor)], &[first().hash()]);
+    let other = folder_with(&[&first(), &lowering, &late]);
+    let mut device = Device::with(&other);
+    device.saw_all(&other, &[]);
+    assert!(device.make(&other, OWNER, removal()).is_ok());
+    device.local.fail_after(0, Fault::Once);
+    let looked = device.saw(&other, &[(1, Some(header(1, EDITOR, late.hash())))]);
+    assert!(!is_saved(&looked));
+    assert!(is_refused_in(&mut device, &other));
 
     // Nor if what they say could not be saved.
     let raised = change(OWNER, vec![says(OTHER, Role::Editor)], &[first().hash()]);
@@ -2665,6 +2759,31 @@ fn failed_look_allows_nothing_but_reading() {
         assert_eq!(device.copies(), files_of(&all));
     }
     assert!((10..40).contains(&failed), "{failed}");
+}
+
+/// A header makes two changes kept. One has been damaged since it was read, and
+/// of the other one no copy can be made.
+#[test]
+fn change_that_is_gone_is_not_used_if_the_copy_of_another_one_fails() {
+    let first = first();
+    let known = [first.hash()];
+    let lowering = change(OWNER, vec![says(ADMIN, Role::Editor)], &known);
+    let other = change(ADMIN, vec![says(OTHER, Role::Editor)], &known);
+    // It is copied before the ones that it names.
+    let names = [first.hash(), other.hash()];
+    let gone = change(ADMIN, vec![says(7, Role::Editor)], &names);
+    let folder = folder_with(&[&first, &lowering, &other, &gone]);
+    let mut device = Device::with(&folder);
+    damage(&folder, &gone, 1000);
+    device.local.fail_after(0, Fault::ReadOnly);
+    let seen = [&other, &gone].map(|made| header(1, EDITOR, made.hash()));
+    let seen = [(1, Some(seen[0])), (2, Some(seen[1]))];
+    assert!(!is_saved(&device.saw(&folder, &seen)));
+    assert!(!device.view().is_here(&gone.hash()));
+    assert_eq!(device.waits(), Some(Wait::NotSaved));
+    device.local.resume();
+    device.look(&folder);
+    assert_eq!(device.asks_about(), [change_of(&gone)]);
 }
 
 #[test]
