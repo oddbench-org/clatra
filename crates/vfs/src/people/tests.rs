@@ -182,16 +182,19 @@ impl Device {
             None => State::create(&self.local, storage_id, Notes::default())?,
         };
         let store = Store::new(&self.folder);
+        let mut news = Vec::new();
         let mut desk = Desk {
             store: &store,
             state: &mut state,
             now_ms: 1,
+            tell: &mut |one| news.push(one),
         };
         let people = People::open(&mut desk, &self.local, storage_id, key, None)?;
         Ok(Session {
             store,
             state,
             people,
+            news,
             now_ms: 1,
             headers: Vec::new(),
             unread: BTreeSet::new(),
@@ -204,6 +207,7 @@ struct Session<'a> {
     store: Store<&'a TestDisk>,
     state: State<'a>,
     people: People<&'a TestDisk>,
+    news: Vec<News>,
     now_ms: i64,
     /// All that there are, and those that cannot be read.
     headers: Vec<(Place, FileRef)>,
@@ -220,6 +224,7 @@ impl<'a> Session<'a> {
             store: &self.store,
             state: &mut self.state,
             now_ms: self.now_ms,
+            tell: &mut |one| self.news.push(one),
         };
         act(&mut self.people, &mut desk)
     }
@@ -275,8 +280,9 @@ impl<'a> Session<'a> {
         answered.unwrap();
     }
 
+    /// What was told since the last call.
     fn take_news(&mut self) -> Vec<News> {
-        self.people.take_news()
+        std::mem::take(&mut self.news)
     }
 
     /// The person looks at every removal that has no effect.
@@ -1716,6 +1722,36 @@ fn who_only_reads_is_told_that_nothing_can_be_noted() {
     session.take_news();
     assert!(matches!(session.root(), Err(Wait::Missing(_))));
     assert!(session.state.notes.changes().is_none());
+}
+
+/// Its copy was made before anybody has signed in, so with the right key it is not
+/// new any more.
+#[test]
+fn what_has_arrived_is_told_although_the_key_opens_nobody() {
+    let (device, elsewhere) = (BASE.device(), BASE.device());
+    let mut session = elsewhere
+        .open(&BASE.storage_id, &Key::Identity(&BASE.daily))
+        .unwrap();
+    let made = session.change(By::Me, &set(who(EDITOR), Role::Viewer));
+    send(&elsewhere.folder, &device.folder);
+
+    let mut state = State::open(&device.local, &BASE.storage_id)
+        .unwrap()
+        .unwrap();
+    let mut news = Vec::new();
+    let mut desk = Desk {
+        store: &Store::new(&device.folder),
+        state: &mut state,
+        now_ms: 1,
+        tell: &mut |one| news.push(one),
+    };
+    let key = Key::Keyfile(&[0; 32]);
+    let opened = People::open(&mut desk, &device.local, &BASE.storage_id, &key, None);
+    assert!(matches!(opened, Err(Error::WrongKey)));
+    let [News::Arrived(arrived)] = &news[..] else {
+        panic!("{news:?}");
+    };
+    assert_eq!(arrived[..], [made]);
 }
 
 /// If the file of the everyday identity cannot be made, that of the Owner is not

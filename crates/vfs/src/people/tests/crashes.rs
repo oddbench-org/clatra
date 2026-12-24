@@ -318,7 +318,7 @@ fn after_failures(steps: &[Step], fails: &[Fails]) {
                 assert!(!is_fine || is_done.iter().all(|is_done| *is_done), "{at}");
                 session.refresh().unwrap();
                 // It was told with the error.
-                assert!(result.is_ok() || finished(&session.people.news).is_empty());
+                assert!(result.is_ok() || finished(&session.news).is_empty());
                 agrees(&said, &mut session, step, &mut tried, &at);
                 let done = (step.is_done)(&session);
                 drop(session);
@@ -641,6 +641,7 @@ fn copy_that_was_never_flushed_is_made_again() {
             store: &store,
             state: &mut state,
             now_ms: 1,
+            tell: &mut |_| {},
         };
         let copies = Copies::new(&device.local, &BASE.storage_id);
         assert_eq!(finish(&mut desk, &copies).made, [file]);

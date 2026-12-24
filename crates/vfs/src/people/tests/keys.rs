@@ -61,6 +61,7 @@ fn shared_key_opens_everybody_who_has_it_and_a_person_chooses() {
             store: &Store::new(&device.folder),
             state: &mut state,
             now_ms: 1,
+            tell: &mut |_| {},
         };
         let people = People::open(&mut desk, &device.local, id, key, member)?;
         Ok::<_, Error>(people.me())

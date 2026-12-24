@@ -16,7 +16,6 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     io::{self, ErrorKind},
-    mem,
     sync::Arc,
 };
 
@@ -64,6 +63,9 @@ pub(crate) struct Desk<'a, D> {
     pub state: &'a mut dyn Keeper,
     /// Only to be shown.
     pub now_ms: i64,
+    /// Gets everything that a person should know as soon as it is known, also from
+    /// an operation that fails. So nobody has to think of asking for it.
+    pub tell: &'a mut dyn FnMut(News),
 }
 
 /// Who has access to an open storage, and the keys of the one who has opened it.
@@ -76,7 +78,6 @@ pub(crate) struct People<L> {
     roots: Roots,
     name_key: Secret<64>,
     padding: bool,
-    news: Vec<News>,
     /// The changes with a closed root that the person was told about.
     told_locked: BTreeSet<Id>,
 }
@@ -406,6 +407,8 @@ pub(crate) fn create<D: Disk, L: Disk, S: Keeper>(
         store,
         state: &mut state,
         now_ms: 0,
+        // What there is to say is what comes back.
+        tell: &mut |_| {},
     };
     let copy = copies.put(&first, made.file.bytes());
     if copy.is_ok() {
@@ -664,7 +667,6 @@ fn sign_in(
 fn reading<D, L, T>(
     desk: &mut Desk<'_, D>,
     copies: &Copies<L>,
-    news: &mut Vec<News>,
     act: impl FnOnce(&mut Shelf<'_, D, L>) -> T,
 ) -> T {
     let result = act(&mut Shelf {
@@ -674,9 +676,19 @@ fn reading<D, L, T>(
         now_ms: desk.now_ms,
     });
     if let Err(e) = desk.state.save() {
-        news.push(News::Book(book::News::NotSaved(e)));
+        (desk.tell)(News::Book(book::News::NotSaved(e)));
     }
     result
+}
+
+/// Tells what the book has found, and gives [`Looked::are_others_kept`].
+fn tell<D>(desk: &mut Desk<'_, D>, looked: Looked) -> bool {
+    let news = looked.news.into_iter().map(News::Book);
+    news.for_each(&mut *desk.tell);
+    if !looked.arrived.is_empty() {
+        (desk.tell)(News::Arrived(looked.arrived));
+    }
+    looked.are_others_kept
 }
 
 /// Brings every file that this device has begun to make to its end, in the order
@@ -763,11 +775,10 @@ impl<L: Disk> People<L> {
         member: Option<&[u8; FINGERPRINT_LEN]>,
     ) -> Result<People<L>, Error> {
         let copies = Copies::new(local, storage_id);
-        let mut news = Vec::new();
-        let opened = reading(desk, &copies, &mut news, |shelf| {
-            Book::open(shelf, storage_id)
-        });
+        let opened = reading(desk, &copies, |shelf| Book::open(shelf, storage_id));
         let (book, looked) = opened?;
+        // Also if the key opens nobody: next time it is not new any more.
+        tell(desk, looked);
         let me = sign_in(&book, key, member, 1)?.only_one()?;
         let roots = book.open_roots(desk.store, &copies, &[&me]);
         let mut people = People {
@@ -778,10 +789,9 @@ impl<L: Disk> People<L> {
             me: Arc::new(me),
             roots,
             padding: false,
-            news,
             told_locked: BTreeSet::new(),
         };
-        people.take(desk.store, looked);
+        people.take(desk, false);
         Ok(people)
     }
 
@@ -791,11 +801,6 @@ impl<L: Disk> People<L> {
 
     pub fn me(&self) -> Id {
         self.me.id()
-    }
-
-    /// What was found since the last call.
-    pub fn take_news(&mut self) -> Vec<News> {
-        mem::take(&mut self.news)
     }
 
     /// The keys of whoever has opened the storage, to be remembered on this
@@ -828,7 +833,7 @@ impl<L: Disk> People<L> {
         // What has gone wrong is told when the file is put back.
         drop(self.finish(desk, &[]));
         let news = self.book.put_back(desk.store, &self.copies);
-        self.news.extend(news.into_iter().map(News::Book));
+        news.into_iter().map(News::Book).for_each(&mut *desk.tell);
         let me = Arc::clone(&self.me);
         self.renew(desk, &me);
     }
@@ -839,37 +844,32 @@ impl<L: Disk> People<L> {
         desk: &mut Desk<'_, D>,
         seen: impl IntoIterator<Item = (Place, Option<FileRef>)>,
     ) {
-        let looked = reading(desk, &self.copies, &mut self.news, |shelf| {
-            self.book.saw(shelf, seen)
-        });
-        self.take(desk.store, looked);
+        let looked = reading(desk, &self.copies, |shelf| self.book.saw(shelf, seen));
+        let are_others_kept = tell(desk, looked);
+        self.take(desk, are_others_kept);
     }
 
     /// See [`Book::saw_all`].
     pub fn saw_all<D: Disk>(&mut self, desk: &mut Desk<'_, D>, all: AllHeaders) {
-        let looked = reading(desk, &self.copies, &mut self.news, |shelf| {
+        let looked = reading(desk, &self.copies, |shelf| {
             self.book.saw_all(shelf, all.files, all.unread)
         });
-        self.take(desk.store, looked);
+        let are_others_kept = tell(desk, looked);
+        self.take(desk, are_others_kept);
     }
 
     fn refresh<D: Disk>(&mut self, desk: &mut Desk<'_, D>) -> Result<(), Error> {
-        let looked = reading(desk, &self.copies, &mut self.news, |shelf| {
-            self.book.refresh(shelf)
-        });
-        self.take(desk.store, looked?);
+        let looked = reading(desk, &self.copies, |shelf| self.book.refresh(shelf));
+        let are_others_kept = tell(desk, looked?);
+        self.take(desk, are_others_kept);
         Ok(())
     }
 
     /// Opens the roots again if other changes are kept than before, or if a file
     /// could not be read the last time.
-    fn take<D: Disk>(&mut self, store: &Store<D>, looked: Looked) {
-        self.news.extend(looked.news.into_iter().map(News::Book));
-        if !looked.arrived.is_empty() {
-            self.news.push(News::Arrived(looked.arrived));
-        }
-        if looked.are_others_kept || !self.roots.unread().is_empty() {
-            self.roots = self.book.open_roots(store, &self.copies, &[&self.me]);
+    fn take<D: Disk>(&mut self, desk: &mut Desk<'_, D>, are_others_kept: bool) {
+        if are_others_kept || !self.roots.unread().is_empty() {
+            self.roots = self.book.open_roots(desk.store, &self.copies, &[&self.me]);
         }
         if let Some(name_key) = name_key(&self.book, &self.roots) {
             self.name_key = name_key;
@@ -878,7 +878,7 @@ impl<L: Disk> People<L> {
         self.padding = padding.any(|padding| padding);
         for locked in self.roots.locked() {
             if self.told_locked.insert(locked.change) {
-                self.news.push(News::Locked(locked.clone()));
+                (desk.tell)(News::Locked(locked.clone()));
             }
         }
     }
@@ -1319,8 +1319,8 @@ impl<L: Disk> People<L> {
         for (all, is_made) in [(&mut stored.made, true), (&mut stored.not_made, false)] {
             let others = all.extract_if(.., |file| !files.contains(file));
             let others = others.filter(|file| !making.contains(file));
-            self.news
-                .extend(others.map(|file| News::Finished { file, is_made }));
+            let news = others.map(|file| News::Finished { file, is_made });
+            news.for_each(&mut *desk.tell);
         }
         stored
     }
@@ -1361,7 +1361,7 @@ impl<L: Disk> People<L> {
                 }
             },
         };
-        self.news.push(news);
+        (desk.tell)(news);
         // If this fails, the next look does too.
         let _ = self.refresh(desk);
     }

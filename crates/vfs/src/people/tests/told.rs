@@ -313,6 +313,7 @@ fn file_whose_copy_vanishes_is_not_called_made() {
             store: &session.store,
             state: &mut state,
             now_ms: 9,
+            tell: &mut |one| session.news.push(one),
         };
         let people = &mut session.people;
         let is_told = match is_due {
