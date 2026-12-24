@@ -495,6 +495,22 @@ impl View {
     }
 }
 
+/// Which of these changes about `who` are in force among them. They count, and
+/// are in the order of their hashes.
+pub(super) fn in_force_about<'a>(who: &Id, changes: impl Iterator<Item = Facts<'a>>) -> Vec<Id> {
+    let (changes, about): (Vec<Facts>, Vec<&About>) = changes
+        .filter_map(|facts| {
+            let about = facts.people.iter().find(|about| about.who == *who)?;
+            Some((facts, about))
+        })
+        .unzip();
+    let said = about.into_iter().enumerate();
+    let said = said.map(|(change, about)| Said { change, about });
+    let in_force = Links::of(&changes).in_force(said.collect());
+    let hashes = in_force.iter().map(|said| changes[said.change].hash);
+    hashes.collect()
+}
+
 impl Said<'_> {
     /// Said by the Owner about somebody whom they ever made an Admin, this is
     /// a lowering.
