@@ -27,6 +27,7 @@ use crate::{
 #[cfg(test)]
 mod as_files;
 mod form;
+mod make;
 mod request;
 mod ring;
 mod roots;
@@ -38,6 +39,7 @@ pub use form::{
     About, Change, ChangeFile, Checked, MAX_CHANGE_LEN, NewChange, NewEntry, NewerChange,
     OlderRoot, Start,
 };
+pub use make::{Draft, Known, MAX_MEMBERS, Made, Refusal, Wish, first_change};
 pub use request::{MAX_REQUEST_LEN, MAX_REQUEST_NAME_LEN, Request};
 pub use ring::KeyRing;
 pub use roots::{Lock, Locked, Roots, open_roots};

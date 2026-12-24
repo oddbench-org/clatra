@@ -12,7 +12,7 @@ use super::{
 use crate::identity::SealedRoot;
 use crate::{
     aead::{open, seal, sealed_len},
-    cbor::{Reader, Writer},
+    cbor::{Reader, Writer, head_len},
     header::{SIGNATURE_LEN, VERIFYING_KEY_LEN},
     identity::{Identity, KEM_CT_LEN, KEM_PUBLIC_LEN, id_of_encoded, open_root, seal_root},
     keys::{LABEL_OLDER_ROOTS, check_of, fits, older_roots_key},
@@ -615,6 +615,27 @@ impl NewChange<'_> {
         Ok((file, change, root))
     }
 
+    /// The length that the file will have.
+    pub(super) fn file_len(&self) -> usize {
+        let list = |hashes: usize| string_len(size_of::<Id>() * hashes);
+        let entries = self.people.iter().map(|entry| {
+            let files = entry.files.as_ref().map_or(1, |files| list(files.len()));
+            // The head, the role and the mark take a byte each.
+            3 + string_len(VERIFYING_KEY_LEN) + string_len(KEM_PUBLIC_LEN) + files
+        });
+        let sealed = match self.older.len() {
+            0 => 1,
+            older => string_len(sealed_len(32 * older)),
+        };
+        let wrap = 1 + string_len(32) + string_len(KEM_CT_LEN) + string_len(sealed_len(32));
+        let body = (1 + head_len(self.people.len()) + entries.sum::<usize>())
+            + list(self.known.len())
+            + (1 + string_len(32) + list(self.older.len()) + sealed)
+            + (head_len(self.to.len()) + wrap * self.to.len())
+            + 1;
+        2 + string_len(16) + string_len(32) + string_len(body) + string_len(SIGNATURE_LEN)
+    }
+
     /// The body, and the new root in it.
     fn body(&mut self) -> (Vec<u8>, Secret<32>) {
         self.people.sort_by_key(|entry| *entry.keys.id());
@@ -652,6 +673,11 @@ impl NewChange<'_> {
     }
 }
 
+/// Of a string with its head.
+fn string_len(len: usize) -> usize {
+    head_len(len) + len
+}
+
 /// What is signed: the label and all fields but the signature.
 fn labelled(by: &Identity, storage_id: &[u8; 16], version: u16, body: &[u8]) -> Vec<u8> {
     Writer::after(LABEL_SIGN_CONFIG)
@@ -671,6 +697,15 @@ impl NewEntry {
             kem_public: &self.keys.kem,
             role: self.role,
             files: self.files.as_deref(),
+            mark: self.mark,
+        }
+    }
+
+    pub(super) fn about(&self) -> About {
+        About {
+            who: *self.keys.id(),
+            role: self.role,
+            files: self.files.clone(),
             mark: self.mark,
         }
     }
