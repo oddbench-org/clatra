@@ -687,6 +687,59 @@ fn misnamed_files_are_read_and_get_their_names_back() {
     });
 }
 
+/// Where case is ignored, the content is found under the right name and nobody
+/// lacks it. Only a person can take the other file away.
+#[test]
+fn name_that_cannot_be_given_back_is_told_once_and_then_left_alone() {
+    let all = some_files();
+    let all: Vec<&Made> = all.iter().collect();
+    let made = all[2];
+    let [upper, aside] = wrong_names(&made.path());
+    for beside in [&b""[..], &made.bytes] {
+        let folder = TestDisk::ignoring_case();
+        put(&folder, &all);
+        let mut device = Device::with(&folder);
+        folder.rename(&made.path(), &upper).unwrap();
+        folder.create(&aside, beside).unwrap();
+        for round in 0..3 {
+            device.look(&folder);
+            let (before, syncs) = (folder.bytes_read(), folder.syncs());
+            let news = device.put_back(&folder);
+            if round == 0 {
+                let is_told = matches!(&news[..], [News::InTheWay { path }] if *path == aside);
+                assert!(is_told, "{news:?}");
+            } else {
+                assert!(news.is_empty(), "{news:?}");
+                assert_eq!(folder.bytes_read(), before);
+            }
+            assert_eq!(folder.syncs(), syncs);
+        }
+        // What is damaged there is still found and replaced.
+        for wrong in [&[&made.bytes[1..], b"x"].concat(), &made.bytes[1..]] {
+            overwrite(&folder, &upper, wrong);
+            device.restart(&folder);
+            assert!(matches!(device.put_back(&folder)[..], [News::PutBack(1)]));
+            assert_eq!(folder.read(&made.path(), 1 << 20).unwrap(), made.bytes);
+        }
+        device.look(&folder);
+        let news = device.put_back(&folder);
+        assert!(matches!(&news[..], [News::InTheWay { .. }]), "{news:?}");
+        overwrite(&folder, &upper, &made.bytes[1..]);
+        for _ in 0..2 {
+            device.look(&folder);
+            device.put_back(&folder);
+        }
+        assert_eq!(folder.read(&made.path(), 1 << 20).unwrap(), made.bytes);
+
+        // As soon as that file is gone the name is given back.
+        folder.remove_file(&aside).unwrap();
+        device.look(&folder);
+        let news = device.put_back(&folder);
+        assert!(matches!(news[..], [News::PutBack(1)]), "{news:?}");
+        assert!(has_just(&folder, &all));
+    }
+}
+
 #[test]
 fn damaged_file_with_a_wrong_name_is_replaced_and_renamed() {
     let all = some_files();
@@ -894,6 +947,30 @@ fn disk_that_takes_nothing_is_told_once_and_one_failure_stops_nothing() {
         }
     }
     assert!(failed > 10, "{failed}");
+}
+
+#[test]
+fn file_that_may_not_be_replaced_does_not_stop_the_rest() {
+    let all = some_files();
+    let all: Vec<&Made> = all.iter().collect();
+    for refused in &all {
+        let folder = folder_with(&all);
+        let mut device = Device::with(&folder);
+        empty(&folder);
+        folder.set_replaceable(&refused.path(), false);
+        device.look(&folder);
+        let news = device.put_back(&folder);
+        let is_right = matches!(
+            &news[..],
+            [News::NotPutBack { files: 1, error }, News::PutBack(4)]
+                if error.kind() == ErrorKind::PermissionDenied
+        );
+        assert!(is_right, "{news:?}");
+        folder.set_replaceable(&refused.path(), true);
+        device.look(&folder);
+        assert!(matches!(device.put_back(&folder)[..], [News::PutBack(1)]));
+        assert!(has_just(&folder, &all));
+    }
 }
 
 #[test]
@@ -1264,37 +1341,6 @@ fn content_that_arrives_under_a_name_that_was_there_is_found() {
     assert!(looks > Some(1), "{looks:?}");
 }
 
-#[test]
-fn changes_of_a_former_admin_are_read_and_not_copied() {
-    let first = first();
-    let lowering = change(OWNER, vec![says(ADMIN, Role::Editor)], &[first.hash()]);
-    let late = change(ADMIN, vec![says(OTHER, Role::Editor)], &[first.hash()]);
-    let all = [&first, &lowering, &late];
-    let folder = folder_with(&all);
-    let mut device = Device::with(&folder);
-    assert_eq!(device.view(), &at_once(&all, &[]));
-    assert!(device.view().is_here(&late.hash()));
-    assert_eq!(device.copies(), files_of(&all[..2]));
-    // It can disappear at any time, and nobody asks for it.
-    folder.remove_file(&late.path()).unwrap();
-    device.look(&folder);
-    assert!(device.put_back(&folder).is_empty());
-    assert_eq!(device.view(), &at_once(&all[..2], &[]));
-    assert_eq!(device.waits(), None);
-
-    // One that was kept once stays among the copies.
-    let folder = folder_with(&[&first, &late]);
-    let mut device = Device::with(&folder);
-    put(&folder, &[&lowering]);
-    assert_eq!(device.look(&folder).arrived, [lowering.hash()]);
-    assert_eq!(device.view(), &at_once(&all, &[]));
-    assert_eq!(device.copies(), files_of(&all));
-    folder.remove_file(&late.path()).unwrap();
-    device.restart(&folder);
-    assert!(matches!(device.put_back(&folder)[..], [News::PutBack(1)]));
-    assert_eq!(device.view(), &at_once(&all, &[]));
-}
-
 /// Whoever is removed could leave thousands of files, so that the removal is
 /// looked at again only after many looks.
 #[test]
@@ -1344,6 +1390,37 @@ fn what_is_missing_is_read_again_before_other_useless_files() {
     overwrite(&folder, &removal.path(), &removal.bytes);
     device.look(&folder);
     assert_eq!(device.role(VIEWER), Role::Nobody);
+}
+
+#[test]
+fn changes_of_a_former_admin_are_read_and_not_copied() {
+    let first = first();
+    let lowering = change(OWNER, vec![says(ADMIN, Role::Editor)], &[first.hash()]);
+    let late = change(ADMIN, vec![says(OTHER, Role::Editor)], &[first.hash()]);
+    let all = [&first, &lowering, &late];
+    let folder = folder_with(&all);
+    let mut device = Device::with(&folder);
+    assert_eq!(device.view(), &at_once(&all, &[]));
+    assert!(device.view().is_here(&late.hash()));
+    assert_eq!(device.copies(), files_of(&all[..2]));
+    // It can disappear at any time, and nobody asks for it.
+    folder.remove_file(&late.path()).unwrap();
+    device.look(&folder);
+    assert!(device.put_back(&folder).is_empty());
+    assert_eq!(device.view(), &at_once(&all[..2], &[]));
+    assert_eq!(device.waits(), None);
+
+    // One that was kept once stays among the copies.
+    let folder = folder_with(&[&first, &late]);
+    let mut device = Device::with(&folder);
+    put(&folder, &[&lowering]);
+    assert_eq!(device.look(&folder).arrived, [lowering.hash()]);
+    assert_eq!(device.view(), &at_once(&all, &[]));
+    assert_eq!(device.copies(), files_of(&all));
+    folder.remove_file(&late.path()).unwrap();
+    device.restart(&folder);
+    assert!(matches!(device.put_back(&folder)[..], [News::PutBack(1)]));
+    assert_eq!(device.view(), &at_once(&all, &[]));
 }
 
 #[test]

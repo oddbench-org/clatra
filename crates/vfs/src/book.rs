@@ -127,6 +127,9 @@ struct Copied {
     is_in_place: bool,
     /// But with another content, as was found when it was read last.
     is_damaged: bool,
+    /// Where it was found when it could not get its own name back, though it is
+    /// whole. As long as this is the same nothing is tried again.
+    stuck: Vec<Source>,
 }
 
 impl Copied {
@@ -136,8 +139,21 @@ impl Copied {
             len: content.len() as u64,
             is_in_place: false,
             is_damaged: false,
+            stuck: Vec::new(),
         }
     }
+}
+
+/// What came of putting back a file.
+enum Outcome {
+    /// By now it was there.
+    WasThere,
+    Done,
+    /// It is there under a name in another case, and this other file has the
+    /// name that it needs on the way to its own.
+    Stuck {
+        path: String,
+    },
 }
 
 /// Why a file in the folder is not used.
@@ -185,8 +201,9 @@ pub(crate) enum News {
     /// So many files are missing in the folder, and this device may not write
     /// there, or the disk is full.
     NotPutBack { files: usize, error: io::Error },
-    /// Under the name of a file that is missing there is a folder, a link or
-    /// something else, and only a person can take it away.
+    /// This has the name of a file that is missing, for example a folder or a
+    /// link, or keeps one from getting its name back. Only a person can take it
+    /// away.
     InTheWay { path: String },
     /// The system does not give what is in this file. If it is a change, it
     /// counts as missing.
@@ -649,8 +666,14 @@ impl Book {
     }
 
     /// Looks once more at some files that were of no use: by now they can have
-    /// arrived.
-    fn look_again<D: Disk, L: Disk>(&mut self, from: &Reader<'_, D, L>, kind: AccessKind) {
+    /// arrived. First at changes that are missing, so that nobody can hide one
+    /// of them behind thousands of others.
+    fn look_again<D: Disk, L: Disk>(
+        &mut self,
+        from: &Reader<'_, D, L>,
+        notes: &Notes,
+        kind: AccessKind,
+    ) {
         let unsure = self.unused.iter().filter(|(file, (_, why))| {
             let is_unsure = matches!(
                 why,
@@ -979,18 +1002,14 @@ impl Book {
             copied.is_in_place = false;
         }
         for (file, copied) in &mut self.copied {
-            let sources = self.sources.get(file).into_iter().flatten();
-            let path = file.path();
-            let mut paths = sources.filter_map(|source| match source {
-                Source::Folder(path) => Some(path),
-                _ => None,
-            });
+            let sources = self.sources.get(file).map_or(&[][..], Vec::as_slice);
+            let is_stuck = !copied.stuck.is_empty() && copied.stuck == sources;
+            let has_its_name = is_stuck || sources.contains(&Source::Folder(file.path()));
             let has_its_length = || {
                 let len = store.access_file_len(file);
                 len.is_ok_and(|len| len == copied.len)
             };
-            copied.is_in_place =
-                paths.any(|at| *at == path) && (copied.is_in_place || has_its_length());
+            copied.is_in_place = has_its_name && (copied.is_in_place || has_its_length());
         }
     }
 
@@ -1089,11 +1108,17 @@ impl Book {
         let mut failed: Option<(usize, io::Error)> = None;
         for (done, file) in absent.iter().enumerate() {
             match self.put_back_one(store, copies, file) {
-                Ok(is_other) => {
+                Ok(outcome) => {
                     let copied = self.copied.get_mut(file).expect("it is absent");
                     copied.is_in_place = true;
                     copied.is_damaged = false;
-                    count += usize::from(is_other);
+                    count += usize::from(matches!(outcome, Outcome::Done));
+                    if let Outcome::Stuck { path } = outcome {
+                        copied.stuck = self.sources.get(file).cloned().unwrap_or_default();
+                        if self.told.insert(path.clone()) {
+                            news.push(News::InTheWay { path });
+                        }
+                    }
                 }
                 Err(e) if is_in_the_way(&e) => {
                     let path = file.path();
@@ -1120,18 +1145,18 @@ impl Book {
         news
     }
 
-    /// Whether there was something to do: by now the file can be there.
     fn put_back_one<D: Disk, L: Disk>(
         &self,
         store: &Store<D>,
         copies: &Copies<L>,
         file: &AccessFile,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Outcome> {
         let from = Reader {
             store,
             copies: Some(copies),
         };
         let right = file.path();
+        let mut has_its_name = false;
         // A folder would refuse the file only after all of it was written.
         match store.access_file_len(file) {
             Err(e) if is_in_the_way(&e) => return Err(e),
@@ -1141,6 +1166,7 @@ impl Book {
         for source in self.sources.get(file).into_iter().flatten() {
             match source {
                 Source::Folder(path) if *path != right => others.push(path),
+                Source::Folder(_) => has_its_name = true,
                 _ => {}
             }
         }
@@ -1149,8 +1175,12 @@ impl Book {
             let source = Source::Folder(path.to_string());
             from.whole(&source, file, 0).is_ok()
         };
-        let mut is_there = fits(&right);
-        let mut is_other = !is_there;
+        let was_there = fits(&right);
+        let mut is_there = was_there;
+        let mut outcome = match was_there {
+            true => Outcome::WasThere,
+            false => Outcome::Done,
+        };
         if !is_there
             && let Some(found) = others.iter().find(|path| fits(path))
             && store.restore_name(found, &right).is_ok()
@@ -1164,13 +1194,26 @@ impl Book {
         // What was replaced can have kept its name in another case.
         for found in others {
             match store.restore_name(found, &right) {
-                Ok(()) => is_other = true,
+                Ok(()) => {
+                    outcome = Outcome::Done;
+                    has_its_name = true;
+                }
                 // It is a second file, and both stay, or it has its name now.
-                Err(e) if is_in_the_way(&e) || e.kind() == ErrorKind::NotFound => {}
+                Err(e) if is_in_the_way(&e) || e.kind() == ErrorKind::NotFound => {
+                    if was_there
+                        && !has_its_name
+                        && *found != layout::renaming_path(&right)
+                        && let Some(name) = store.in_the_way(found, &right)?
+                    {
+                        let path = format!("{}/{name}", layout::CONFIGS);
+                        outcome = Outcome::Stuck { path };
+                        break;
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
-        Ok(is_other)
+        Ok(outcome)
     }
 
     // What is remembered.
