@@ -240,7 +240,7 @@ impl View {
     pub fn after<'a, 'f>(
         storage_id: &[u8; 16],
         changes: impl IntoIterator<Item = Facts<'a>>,
-        files: impl IntoIterator<Item = &'f FileRef> + Clone,
+        files: impl IntoIterator<Item = &'f FileRef>,
         by: Id,
         people: &[About],
         knowledge: &Knowledge,
@@ -262,8 +262,8 @@ impl View {
             to: &nobody,
         };
         changes.push(new);
-        // Who is a member does not depend on who has which root.
-        let view = View::new(storage_id, changes.iter().copied(), files.clone());
+        // Who is a member depends neither on files nor on who has which root.
+        let view = View::new(storage_id, changes.iter().copied(), []);
         let view = view.filter(|view| view.counts(&hash));
         let view = view.ok_or(FormatError::NotAMember)?;
         let to = view.members().map(|(who, _)| who).collect();
