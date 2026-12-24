@@ -5,10 +5,14 @@
 //! Anybody who can write to the folder can leave such a file. So nothing of
 //! one is given out before everything is checked that one file and the keys
 //! of its signer can show. Whether a change is there with what makes its
-//! signer an Admin, [`KeyRing::add`] tells. What takes all changes together is
-//! not in this module: which of them count, and who has which role.
+//! signer an Admin, [`KeyRing::add`] tells. What takes all changes together,
+//! which of them count and who has which role, is in [`View`].
 
-use std::{fmt, ops::Deref, sync::OnceLock};
+use std::{
+    fmt,
+    ops::Deref,
+    sync::{Arc, OnceLock},
+};
 
 use data_encoding::HEXLOWER;
 
@@ -23,6 +27,8 @@ use crate::{
 mod form;
 mod request;
 mod ring;
+mod rules;
+mod sets;
 pub(crate) mod ways;
 
 pub use form::{
@@ -31,6 +37,7 @@ pub use form::{
 };
 pub use request::{MAX_REQUEST_LEN, MAX_REQUEST_NAME_LEN, Request};
 pub use ring::KeyRing;
+pub use rules::{Facts, FileRef, Knowledge, Unheard, View};
 pub use ways::{
     MAX_WAYS, MAX_WAYS_LEN, MIN_KEY_FILE_LEN, NewFile, NewWay, WayKey, WayKind, WayOf, WaysFile,
     replace_ways, ways_in_use,
@@ -68,9 +75,10 @@ impl TryFrom<u64> for Role {
     }
 }
 
-/// Hashes or ids in ascending order, none twice.
+/// Hashes or ids in ascending order, none twice. There can be two million of
+/// them, so a clone shares them.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct HashList(Box<[Id]>);
+pub struct HashList(Arc<[Id]>);
 
 impl HashList {
     pub fn contains(&self, hash: &Id) -> bool {
@@ -96,7 +104,7 @@ impl FromIterator<Id> for HashList {
     }
 }
 
-/// There can be two million of them.
+/// Without them: there can be too many.
 impl fmt::Debug for HashList {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "HashList({} hashes)", self.0.len())
@@ -233,7 +241,7 @@ fn verify_array(
 
 #[cfg(test)]
 mod testing {
-    use std::{collections::BTreeMap, sync::Arc};
+    use std::collections::BTreeMap;
 
     use data_encoding::HEXLOWER;
     use serde_json::Value;

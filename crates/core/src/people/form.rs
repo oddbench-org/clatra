@@ -461,8 +461,8 @@ pub struct Change {
     pub known: HashList,
     /// The changes whose roots are in this one.
     pub older: HashList,
-    /// Who has a wrapping of the root, in ascending order.
-    pub to: Vec<Id>,
+    /// Who has a wrapping of the root.
+    pub to: HashList,
     /// See [`crate::keys::check_of`].
     pub check: [u8; 32],
     /// Whether sizes are padded. `Some` if there is an entry of the Owner.

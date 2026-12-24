@@ -1,9 +1,9 @@
 //! Who has which role, worked out from a set of changes.
 //!
 //! Written from the specification, sentence by sentence, to check the core
-//! against: "What counts", "Who has the root of a change", and R1 to R4.
-//! Everything is a plain set that is searched from one end to the other. That
-//! is slow and stays close to the text.
+//! against: "What counts", "Who has the root of a change", R1 to R4, and "What
+//! the lowering did not know". Everything is a plain set that is searched from
+//! one end to the other. That is slow and stays close to the text.
 //!
 //! There are no bytes and no keys here. A change comes in as what it says, and
 //! whoever hands it over has checked its form and its signature.
@@ -246,6 +246,15 @@ questions! {
     AMemberLacksARoot,
     // Mark 1.
     OwnerAlwaysMarksThem,
+    // "What the lowering did not know."
+    IsAboutThemselves,
+    AnsweredByTheSamePerson,
+    AnsweredByOneThatCounts,
+    IsAnAdminNow,
+    RoleWouldBeTheSame,
+    IsARemoval,
+    InEveryListOfTheirs,
+    InEveryListInForce,
 }
 
 /// Remembers which answers were given, and can give a wrong one to a question,
@@ -313,6 +322,25 @@ pub struct View {
     /// Whose device has to make a new root for all, by R4. While something is
     /// missing this is what holds once the person has gone on.
     pub makes_a_root: BTreeSet<Id>,
+    /// What people are asked about, by whose word it is and then by whom it is
+    /// about.
+    pub unheard: Vec<Unheard>,
+}
+
+/// What a former Admin, or one who is an Admin again, had decided about somebody
+/// and what has no effect because a lowering does not know it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unheard {
+    pub by: Id,
+    pub who: Id,
+    /// The role that this word gives them, and the one that they have now.
+    pub role: u8,
+    pub now: u8,
+    /// The last word: more than one if none of them knows the others.
+    pub changes: BTreeSet<Id>,
+    /// Only for a removal, which is every lower role: the `files` of the change
+    /// that confirms it.
+    pub files: Option<BTreeSet<Id>>,
 }
 
 impl View {
@@ -470,7 +498,6 @@ impl<'a> Rules<'a> {
 
     /// Rules 2 and 4.
     fn role(&self, who: &Id) -> u8 {
-        use Question::*;
         // Without a first change nothing is here, and not even the Owner has a
         // role.
         if self.here.is_empty() {
@@ -482,7 +509,13 @@ impl<'a> Rules<'a> {
         if self.is_admin(who) {
             return ADMIN;
         }
-        let words = self.in_force(&self.counting, who);
+        self.lowest_role(&self.counting, who)
+    }
+
+    /// Rule 4, if these were the changes that count.
+    fn lowest_role(&self, counting: &[&'a Said], who: &Id) -> u8 {
+        use Question::*;
+        let words = self.in_force(counting, who);
         let given = words.iter().filter_map(|word| word.gives(who));
         let lowest = given
             .map(|role| {
@@ -601,6 +634,79 @@ impl<'a> Rules<'a> {
         }
     }
 
+    /// "What the lowering did not know." Whoever made a change that does not
+    /// count has been lowered, and may be an Admin again.
+    fn unheard(&self) -> Vec<Unheard> {
+        let without_effect = |change: &&&Said| !self.counting.iter().any(|c| c.hash == change.hash);
+        let unheard: Vec<_> = (self.here.iter().filter(without_effect).copied()).collect();
+        let signers: BTreeSet<Id> = unheard.iter().map(|change| change.signer).collect();
+        let mut out = Vec::new();
+        for by in &signers {
+            let of_them: Vec<_> = (unheard.iter().filter(|c| c.signer == *by).copied()).collect();
+            let about: BTreeSet<Id> = of_them
+                .iter()
+                .flat_map(|c| c.people.keys())
+                .copied()
+                .collect();
+            // "What B gave to B is left out."
+            let others = |who: &&Id| !self.probe.ask(Question::IsAboutThemselves, *who == by);
+            for who in about.iter().filter(others) {
+                out.extend(self.last_word(by, who, &of_them));
+            }
+        }
+        out
+    }
+
+    /// "B's changes about them that do not count, and that neither another one
+    /// by B nor one that counts answers, the lowest role."
+    fn last_word(&self, by: &Id, who: &Id, unheard: &[&'a Said]) -> Option<Unheard> {
+        use Question::*;
+        let is_left = |word: &&&Said| {
+            let mut by_them = self.here.iter().filter(|c| c.signer == *by);
+            let by_them = by_them.any(|c| c.answers(word, who));
+            let by_one_that_counts = self.counting.iter().any(|c| c.answers(word, who));
+            !self.probe.ask(AnsweredByTheSamePerson, by_them)
+                && !self.probe.ask(AnsweredByOneThatCounts, by_one_that_counts)
+        };
+        let words = unheard.iter().filter(|c| c.gives(who).is_some());
+        let words: Vec<_> = words.filter(is_left).collect();
+        // "Nothing is asked if no such change is left, if the person is an Admin
+        // now, or if they would have the same role if everything by B counted."
+        let role = words.iter().filter_map(|word| word.gives(who)).min()?;
+        let now = self.role(who);
+        let with_theirs = [&self.counting, unheard].concat();
+        if self.probe.ask(IsAnAdminNow, now >= ADMIN)
+            || (self.probe).ask(
+                RoleWouldBeTheSame,
+                self.lowest_role(&with_theirs, who) == now,
+            )
+        {
+            return None;
+        }
+        // "The hashes that the lists in B's last words about W have in common and,
+        // if W is below Editor now, that all lists in force hold too, whether the
+        // header is here or not." About an Editor no list is in force.
+        let list = |word: &&'a Said| word.people[who].files.as_ref();
+        let theirs: Vec<_> = words.iter().copied().filter_map(list).collect();
+        let in_force = self.in_force(&self.counting, who);
+        let in_force: Vec<_> = in_force.iter().filter_map(list).collect();
+        let stays = |file: &&Id| {
+            let in_theirs = theirs.iter().all(|list| list.contains(*file));
+            let in_all = in_force.iter().all(|list| list.contains(*file));
+            self.probe.ask(InEveryListOfTheirs, in_theirs)
+                && self.probe.ask(InEveryListInForce, in_all)
+        };
+        let files = || theirs.iter().copied().flatten().filter(stays).copied();
+        Some(Unheard {
+            by: *by,
+            who: *who,
+            role,
+            now,
+            changes: words.iter().map(|word| word.hash).collect(),
+            files: (self.probe.ask(IsARemoval, role < now)).then(|| files().collect()),
+        })
+    }
+
     fn view(&self, files: &[FileSaid]) -> View {
         use Question::*;
         let people: BTreeSet<Id> = (self.here.iter())
@@ -703,6 +809,7 @@ impl<'a> Rules<'a> {
             missing,
             root_to_write,
             makes_a_root,
+            unheard: self.unheard(),
             counts,
             kept,
             holders,
