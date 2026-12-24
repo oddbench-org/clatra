@@ -26,9 +26,9 @@ use clatra_core::{
     identity::{Argon2Cost, Argon2Params, Identity},
     keys::name_key_of,
     people::{
-        Change, Draft, Effects, FileRef, Id, Locked, Made, NewEntry, NewFile, NewWay, PublicKeys,
-        RecoveryKey, Refusal, Role, Roots, Unheard, View, WayKey, WayKind, WayOf, WaysFile, Wish,
-        first_change, is_owner, replace_ways, ways_in_use,
+        Change, Draft, Effects, FileRef, Id, KeyRing, Locked, Made, NewEntry, NewFile, NewWay,
+        PublicKeys, RecoveryKey, Refusal, Role, Roots, Unheard, View, WayKey, WayKind, WayOf,
+        WaysFile, Wish, first_change, is_owner, replace_ways, ways_in_use,
     },
     types::Secret,
 };
@@ -101,7 +101,8 @@ pub(crate) struct Plan {
     pub take_back: BTreeSet<Id>,
     /// As in [`Wish::hand_on`].
     pub hand_on: BTreeSet<Id>,
-    /// The files with the ways in which those who are added sign in.
+    /// The files with the ways in which those sign in who are nobody yet and get
+    /// a role, see [`NotMade::NotNew`].
     pub ways: Vec<NewFile>,
 }
 
@@ -142,6 +143,10 @@ pub(crate) enum NotMade {
     /// with this is what they have agreed to.
     NotTold(Box<ToTell>),
     Refused(Refusal),
+    /// This file in [`Plan::ways`] is not by anybody whom the plan adds. Perhaps
+    /// somebody else has just added them: then it has to be left out, and whoever
+    /// has a role already sets their ways themselves.
+    NotNew(AccessFile),
     /// One recovery key opens the Owner and their everyday identity. So for this
     /// person it takes [`NewWays::OfTheOwner`].
     OneKeyForBoth,
@@ -984,6 +989,7 @@ impl<L: Disk> People<L> {
         let by = self.identity(by)?;
         let all = all_headers(self)?;
         self.saw_all(desk, all);
+        self.are_ways_of_new_ones(plan)?;
         let made = self.sign(desk, &by, plan, Some(told))?;
         // Whoever is added can sign in as soon as the change is there. Ways of
         // somebody who is no member do nothing.
@@ -997,6 +1003,20 @@ impl<L: Disk> People<L> {
         let has_none = |view: &View| view.is_here(&file.hash) && !view.counts(&file.hash);
         stored.has_no_effect = self.book.view().is_some_and(has_none);
         Ok(stored)
+    }
+
+    /// See [`NotMade::NotNew`].
+    fn are_ways_of_new_ones(&self, plan: &Plan) -> Result<(), NotMade> {
+        let view = self.book.view();
+        let is_nobody = |who| view.is_none_or(|view| view.role(who) == Role::Nobody);
+        let added = plan.people.iter().filter(|new| is_nobody(new.keys.id()));
+        let ring = KeyRing::of_new(added);
+        for ways in &plan.ways {
+            if WaysFile::read(&ways.bytes, &ways.hash, &self.storage_id, &ring).is_err() {
+                return Err(NotMade::NotNew(ways_file(&ways.hash)));
+            }
+        }
+        Ok(())
     }
 
     /// Replaces ways to sign in. The old file stays in the folder, so whoever has

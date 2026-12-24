@@ -31,7 +31,7 @@ fn who(n: u8) -> &'static Identity {
 }
 
 fn recovery_key(n: u8) -> RecoveryKey {
-    RecoveryKey::entered(Secret::from_bytes([n; 32]))
+    RecoveryKey::fixed([n; 32])
 }
 
 /// The one of the storage that all tests begin with.
@@ -594,7 +594,8 @@ fn storage_is_not_made_beside_files_of_another() {
         file_id: [7; 16],
         sealed_len: 100,
     };
-    let leaves: [&dyn Fn(&Store<&TestDisk>); 3] = [
+    type Leaves<'a> = &'a dyn Fn(&Store<&TestDisk>);
+    let leaves: [Leaves; 3] = [
         &|store| {
             let name = "A".repeat(40);
             store.create_directory(id).unwrap();
@@ -871,6 +872,59 @@ fn everybody_signs_in_with_their_own_ways() {
         wrong(&editor, Some(&viewers)),
         Some(Error::WrongKey)
     ));
+}
+
+/// Otherwise a request could bring in ways for somebody whom nobody has asked
+/// about, or for a member, whose own they would replace.
+#[test]
+fn ways_of_nobody_who_is_added_are_not_stored() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    let plan = |entry: NewEntry, ways_of: &Identity| {
+        let key = recovery_key(7);
+        let ways = replace_ways(ways_of, id, &[], |_| false, &[NewWay::Recovery(&key)]);
+        Plan {
+            people: vec![entry],
+            ways: vec![ways.unwrap()],
+            ..Plan::default()
+        }
+    };
+    let [admin, viewer, other, stranger] = [ADMIN, VIEWER, OTHER, STRANGER].map(who);
+    let before = (device.folder.files(), device.local.files());
+    for plan in [
+        plan(says(other, Role::Viewer), stranger),
+        plan(says(other, Role::Viewer), admin),
+        plan(says(other, Role::Viewer), &BASE.owner),
+        plan(says(viewer, Role::Editor), viewer),
+        plan(says(viewer, Role::Nobody), viewer),
+        plan(says(other, Role::Nobody), other),
+    ] {
+        let refused = session.agree(By::Me, &plan);
+        let Err(NotMade::NotNew(file)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(file, ways_file(&plan.ways[0].hash));
+        assert_eq!((device.folder.files(), device.local.files()), before);
+    }
+
+    // Another Admin was quicker, and has not got their ways.
+    let elsewhere = BASE.device();
+    let mut theirs = elsewhere.open(id, &Key::Identity(admin)).unwrap();
+    theirs.change(By::Me, &set(other, Role::Viewer));
+    send(&elsewhere.folder, &device.folder);
+    let mut plan = adds(OTHER, Role::Editor, id);
+    let refused = session.agree(By::Me, &plan);
+    assert!(matches!(refused, Err(NotMade::NotNew(_))), "{refused:?}");
+    plan.ways.clear();
+    session.change(By::Me, &plan);
+    assert_eq!(session.role(other), Role::Editor);
+    // Whoever has gone and comes back brings new ones.
+    session.change(By::Me, &set(other, Role::Nobody));
+    session.change(By::Me, &adds(OTHER, Role::Viewer, id));
+    drop(session);
+    let key_file = [OTHER; 32];
+    device.open(id, &Key::Keyfile(&key_file)).unwrap();
 }
 
 /// Brings what is new in one folder into the other.
@@ -1550,10 +1604,12 @@ fn half_replaced_recovery_key_is_finished_or_the_identity_replaced() {
     let again = |key: &Key| {
         let device = Device::new_with(&device.folder);
         let mut session = device.open(id, key).unwrap();
-        let new = &recovery_key(7);
+        // The person enters it again.
+        let entered = Secret::from_bytes([7; 32]);
+        let new = RecoveryKey::in_use(entered, session.people.book().ways());
         let ways = NewWays::OfTheOwner {
             now: &Secret::from_bytes([7; 32]),
-            new,
+            new: &new.unwrap(),
         };
         let stored = session.act(|people, desk| people.set_ways(desk, ways));
         stored.map(|stored| (hashes(stored).len(), opened_by(&session, 1).len()))

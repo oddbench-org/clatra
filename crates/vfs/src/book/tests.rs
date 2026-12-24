@@ -129,7 +129,7 @@ fn ways_of(n: u8, before: &[&Made]) -> Made {
     let read = |made: &&Made| WaysFile::read(&made.bytes, &made.hash(), &storage(), &ring);
     let before: Vec<_> = before.iter().map(read).collect::<Result<_, _>>().unwrap();
     let key_file = [n; 32];
-    let recovery_key = RecoveryKey::entered(Secret::from_bytes([n; 32]));
+    let recovery_key = RecoveryKey::fixed([n; 32]);
     let new = match n {
         OWNER => NewWay::Recovery(&recovery_key),
         _ => NewWay::KeyFile(&key_file),

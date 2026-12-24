@@ -217,7 +217,8 @@ pub struct Effects {
     /// only reads.
     pub announce: BTreeSet<Id>,
     /// Of each change in [`Wish::hand_on`] who gets its root. The missing change
-    /// that it names can have removed them.
+    /// that it names can have removed them. With the root of a change come all
+    /// older ones that it has, so whoever is here gets those too.
     pub get_roots: BTreeMap<Id, BTreeSet<Id>>,
 }
 

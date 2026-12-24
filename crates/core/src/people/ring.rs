@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{Change, Id, PublicKeys, Role, Start, form::VERSION, is_owner};
+use super::{Change, Id, NewEntry, PublicKeys, Role, Start, form::VERSION, is_owner};
 use crate::identity::Identity;
 
 /// The keys that the changes of one storage give, each decoded once.
@@ -29,6 +29,16 @@ impl KeyRing {
         let mut ring = KeyRing::default();
         for identity in identities {
             ring.insert(Arc::new(PublicKeys::of(identity)));
+        }
+        ring
+    }
+
+    /// The keys of those who get a role by these entries, to read the ways that
+    /// they have made for themselves.
+    pub fn of_new<'a>(people: impl IntoIterator<Item = &'a NewEntry>) -> KeyRing {
+        let mut ring = KeyRing::default();
+        for new in people.into_iter().filter(|new| new.role > Role::Nobody) {
+            ring.insert(Arc::clone(&new.keys));
         }
         ring
     }

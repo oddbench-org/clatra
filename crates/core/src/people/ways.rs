@@ -79,9 +79,19 @@ pub enum NewWay<'a> {
 pub struct RecoveryKey(Secret<32>);
 
 impl RecoveryKey {
-    /// One that was used before, as the person has entered it.
-    pub fn entered(key: Secret<32>) -> RecoveryKey {
-        RecoveryKey(key)
+    /// One that a person has entered and that opens somebody by these files
+    /// already, for example to go on after an interruption. Any other can only be
+    /// a [`NewRecoveryKey`], or nobody might have written it down.
+    pub fn in_use(entered: Secret<32>, files: &[WaysFile]) -> Option<RecoveryKey> {
+        let mut ways = files.iter().flat_map(WaysFile::ways);
+        let is_in_use = ways.any(|way| way.open(&WayKey::Recovery(&entered), 0).is_ok());
+        is_in_use.then_some(RecoveryKey(entered))
+    }
+
+    /// One that is always the same, for tests of other crates.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fixed(key: [u8; 32]) -> RecoveryKey {
+        RecoveryKey(Secret::from_bytes(key))
     }
 
     pub fn secret(&self) -> &Secret<32> {
@@ -813,6 +823,23 @@ mod tests {
         }
         let typed = key.typed_back(&Secret::from_bytes(shown));
         assert_eq!(*typed.ok().unwrap().secret().expose(), shown);
+    }
+
+    /// Any other has to be handed over first, also if somebody has made it up.
+    #[test]
+    fn recovery_key_that_is_entered_has_to_open_somebody() {
+        let me = identity(1);
+        let key = RecoveryKey(Secret::random());
+        let new = [new_password("pw"), NewWay::Recovery(&key)];
+        let made = replace_ways(&me, &STORAGE, &[], |_| false, &new).unwrap();
+        let files = [read(&made.bytes, &STORAGE, &me).unwrap()];
+        let shown = *key.secret().expose();
+        let enter = |bytes, files| RecoveryKey::in_use(Secret::from_bytes(bytes), files);
+        assert_eq!(*enter(shown, &files).unwrap().secret().expose(), shown);
+        let mut other = shown;
+        other[31] ^= 1;
+        assert!(enter(other, &files).is_none());
+        assert!(enter(shown, &[]).is_none());
     }
 
     #[test]
