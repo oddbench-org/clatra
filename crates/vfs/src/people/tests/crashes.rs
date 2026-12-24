@@ -562,6 +562,35 @@ fn change_that_was_made_is_never_lost() {
     assert!(made > 3);
 }
 
+/// A copy that was interrupted before its last flush can be read, and still be
+/// gone after the next power loss.
+#[test]
+fn copy_that_was_never_flushed_is_made_again() {
+    let bytes = b"any change";
+    let file = change_file(&Sha256::digest(bytes).into());
+    let dir = format!("{}/config", HEXLOWER.encode(&BASE.storage_id));
+    for seed in 0..8 {
+        let device = BASE.device();
+        let mut state = State::open(&device.local, &BASE.storage_id)
+            .unwrap()
+            .unwrap();
+        state.notes.makes(&file);
+        let copy = format!("{dir}/{}", file.path().split_once('/').unwrap().1);
+        device.local.create_private(&copy, bytes).unwrap();
+        device.folder.fail_after(0, Fault::ReadOnly);
+        let store = Store::new(&device.folder);
+        let mut desk = Desk {
+            store: &store,
+            state: &mut state,
+            now_ms: 1,
+        };
+        let copies = Copies::new(&device.local, &BASE.storage_id);
+        assert_eq!(finish(&mut desk, &copies).made, [file]);
+        device.restart(seed);
+        assert_eq!(copies.read(&file, 0).unwrap(), bytes);
+    }
+}
+
 /// A root whose change could not be read is opened as soon as it can be.
 #[test]
 fn roots_that_could_not_be_read_are_opened_at_the_next_look() {

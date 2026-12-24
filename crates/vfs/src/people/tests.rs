@@ -1045,10 +1045,10 @@ fn nothing_is_written_under_a_root_that_the_folder_has_not_got() {
     let mut session = device.open(&BASE.storage_id, &key).unwrap();
     let root = session.root().unwrap();
     let path = change_file(&root).path();
-    for content in [None, Some(b"damaged")] {
-        device.folder.remove_file(&path).unwrap();
-        if let Some(content) = content {
-            device.folder.create(&path, content).unwrap();
+    for is_there in [false, true] {
+        match is_there {
+            true => device.folder.write_at(&path, 100, b"damaged").unwrap(),
+            false => device.folder.remove_file(&path).unwrap(),
         }
         device.folder.fail_after(0, Fault::ReadOnly);
         session.refresh().unwrap();

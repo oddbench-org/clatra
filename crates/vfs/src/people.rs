@@ -263,7 +263,7 @@ pub(crate) struct Offer {
 }
 
 /// Who signs a file, and the root for it. There is one only while this device may
-/// write, and nothing else gives out the identity.
+/// write, and an open storage gives out the identity in no other way.
 pub(crate) struct Writer<'a> {
     me: &'a Identity,
     root: &'a RootKeys,
@@ -524,47 +524,25 @@ fn reading<D, L, T>(
     result
 }
 
-/// The content of a file that this device has begun to make, `None` if it was
-/// never made.
-fn read_made<D: Disk, L: Disk>(
-    store: &Store<D>,
-    copies: &Copies<L>,
-    file: &AccessFile,
-) -> io::Result<Option<Vec<u8>>> {
-    let copy = copies.read(file, 0);
-    let is_whole = |bytes: &Vec<u8>| Sha256::digest(bytes)[..] == file.hash;
-    let copy = copy.map(|bytes| Some(bytes).filter(is_whole));
-    let found = match copy {
-        Ok(Some(copy)) => return Ok(Some(copy)),
-        _ => store.read_access_file(file, 0),
-    };
-    let found = found.map(|bytes| Some(bytes).filter(is_whole));
-    let is_gone = |e: &io::Error| e.kind() == ErrorKind::NotFound;
-    match (found, copy) {
-        (Ok(Some(found)), _) => Ok(Some(found)),
-        (Err(e), _) | (_, Err(e)) if !is_gone(&e) => Err(e),
-        _ => Ok(None),
-    }
-}
-
 /// Brings every file that this device has begun to make to its end. It holds as
-/// soon as there is a copy of it, or if it got into the folder, and without
-/// either it was never made.
+/// soon as there is a copy of it, and without one it was never made. If the copy
+/// is gone and the folder has the file, the look before this has made another.
 fn finish<D: Disk, L: Disk>(desk: &mut Desk<'_, D>, copies: &Copies<L>) -> Stored {
     let mut stored = Stored::default();
     let making: Vec<AccessFile> = desk.state.notes().making().copied().collect();
     for file in making {
-        let bytes = match read_made(desk.store, copies, &file) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                desk.state.notes().makes_no_more(&file);
-                stored.not_made.push(file);
-                continue;
-            }
-            Err(e) => {
+        let copy = match copies.read(&file, 0) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
                 stored.trouble.get_or_insert(e.into());
                 continue;
             }
+            copy => copy.ok(),
+        };
+        let is_whole = |bytes: &Vec<u8>| Sha256::digest(bytes)[..] == file.hash;
+        let Some(bytes) = copy.filter(is_whole) else {
+            desk.state.notes().makes_no_more(&file);
+            stored.not_made.push(file);
+            continue;
         };
         // One that is there can have failed to be flushed.
         if !desk.state.notes().has_copy(&file) {
