@@ -598,6 +598,17 @@ fn change_waits_until_the_one_before_it_is_in_the_folder() {
     assert_eq!(session.root(), Ok(made[1].hash));
 }
 
+/// When ways are replaced that are only on this device.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Replaces {
+    /// While the folder works again.
+    Now,
+    /// While it still refuses everything.
+    Before,
+    /// The same, and it has failed after the first of two copies.
+    OnlyFirst,
+}
+
 /// Whoever replaces ways to sign in that have never been in the folder can have a
 /// reason: a password was mistyped, or others know it. So these are not put there
 /// any more. All the same the ones that are there do not stay in use on another
@@ -607,10 +618,14 @@ fn ways_that_were_given_up_never_get_into_the_folder() {
     let id = &BASE.storage_id;
     let mut outcomes = BTreeSet::new();
     let whose = [vec![who(EDITOR)], vec![&BASE.daily, &BASE.owner]];
+    let whens = [Replaces::Now, Replaces::Before, Replaces::OnlyFirst];
     let cases = whose
         .iter()
-        .flat_map(|whose| [(whose, false), (whose, true)]);
-    for (whose, is_refused_again) in cases {
+        .flat_map(|whose| whens.map(|when| (whose, when)));
+    for (whose, when) in cases {
+        if when == Replaces::OnlyFirst && whose.len() == 1 {
+            continue;
+        }
         let me = Key::Identity(whose[0]);
         let sets_key = |session: &mut Session, now: u8, new: u8| {
             let (now, new) = (&Secret::from_bytes([now; 32]), &recovery_key(new));
@@ -650,31 +665,46 @@ fn ways_that_were_given_up_never_get_into_the_folder() {
         let given_up = sets_key(&mut session, 1, 5).unwrap().made;
         assert_eq!(given_up.len(), whose.len());
         session.take_news();
-        if is_refused_again {
-            let stored = sets_key(&mut session, 5, 7).unwrap();
-            assert_eq!(stored.made.len(), whose.len());
-            // In the order in which they were begun, and only now.
-            let news = session.take_news();
-            let replaced = news.iter().filter_map(|news| match news {
-                News::Replaced(file) => Some(*file),
-                _ => None,
-            });
-            assert_eq!(replaced.collect::<Vec<_>>(), given_up);
-        }
-        base.folder.resume();
         drop(session);
+        let (folder, mut local) = (base.folder.files(), base.local.files());
+        let expected = match when {
+            Replaces::Now => 0,
+            Replaces::Before => whose.len(),
+            Replaces::OnlyFirst => 1,
+        };
+        for n in 0.. {
+            let device = Device::of(&folder, &local);
+            let mut session = device.open_to_look(id, &me).unwrap();
+            device.folder.fail_after(0, Fault::ReadOnly);
+            match when {
+                Replaces::Now => break,
+                Replaces::Before => {}
+                Replaces::OnlyFirst => device.local.fail_after(n, Fault::Once),
+            }
+            let made = sets_key(&mut session, 5, 7).map_or(0, |stored| stored.made.len());
+            if made == expected {
+                // In the order in which they were begun, and only now.
+                let news = session.take_news();
+                let replaced = news.iter().filter_map(|news| match news {
+                    News::Replaced(file) => Some(*file),
+                    _ => None,
+                });
+                assert_eq!(replaced.collect::<Vec<_>>(), given_up[..made]);
+                local = device.local.files();
+                break;
+            }
+        }
         assert!(opening(&base).iter().all(|key| *key == 1));
-        let (folder, local) = (base.folder.files(), base.local.files());
 
         for ((name, disk), seed) in DISKS.iter().flat_map(|disk| (0..3).map(move |n| (disk, n))) {
             for n in 0.. {
-                let at = format!("{name} {n}, seed {seed}, {is_refused_again}");
+                let at = format!("{name} {n}, seed {seed}, {when:?}");
                 let device = Device::of(&folder, &local);
                 let mut session = device.open_to_look(id, &me).unwrap();
                 disk(&device).fail_after(n, Fault::PowerLoss);
-                match is_refused_again {
-                    true => session.settle(),
-                    false => drop(sets_key(&mut session, 5, 7)),
+                match when {
+                    Replaces::Now => drop(sets_key(&mut session, 5, 7)),
+                    _ => session.settle(),
                 }
                 let mut news = session.take_news();
                 drop(session);
@@ -697,7 +727,7 @@ fn ways_that_were_given_up_never_get_into_the_folder() {
                         (is_there, *key),
                         if is_there { (true, 5) } else { (false, 7) }
                     );
-                    let is_due = !is_there && !is_refused_again;
+                    let is_due = !is_there && when == Replaces::Now;
                     assert_eq!(news.iter().any(is_told), is_due, "{at}");
                     assert!(!finished(&news).contains(&(*file, false)), "{at}");
                 }

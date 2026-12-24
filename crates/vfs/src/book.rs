@@ -468,8 +468,9 @@ impl Book {
         let is_waiting = |(_, why): (_, &Unused)| match why {
             Unused::Partial | Unused::NotYet { .. } => true,
             Unused::NoKeys { .. } | Unused::Unread { .. } => true,
-            Unused::NoSay(_) | Unused::NotAMember(_) => false,
-            Unused::TooMany | Unused::Never(_) => false,
+            // The change that makes its signer an Admin can be missing.
+            Unused::NoSay(starts) => starts.iter().any(|one| one.storage_id == self.storage_id),
+            Unused::NotAMember(_) | Unused::TooMany | Unused::Never(_) => false,
         };
         // The Owner can have none for good.
         let has_no_ways = |(who, role): (Id, Role)| {

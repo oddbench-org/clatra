@@ -309,7 +309,11 @@ fn storages_that_do_not_open_are_named_beside_those_that_do() {
         let part = BASE.folder.iter().filter(|(path, _)| is_there(path));
         let device = Device::of(&part.cloned().collect(), &Vec::new());
         let folder = Store::new(&device.folder);
-        folder.create_directory(&ours).unwrap();
+        // Not every sync client brings an empty directory, and ways say for which
+        // storage they are.
+        if n != 1 {
+            folder.create_directory(&ours).unwrap();
+        }
         for has_theirs in [false, true] {
             if has_theirs {
                 send(&elsewhere.folder, &device.folder);
@@ -346,8 +350,11 @@ fn storages_that_do_not_open_are_named_beside_those_that_do() {
         for (path, _) in hidden {
             device.folder.set_readable(path, false);
         }
-        let found = offers(&folder, &key, None, None).unwrap();
-        assert!(found.open.is_empty() && found.can_be_more, "{n}");
+        match offers(&folder, &key, None, None) {
+            Ok(found) => assert!(found.open.is_empty() && found.can_be_more, "{n}"),
+            // Only the ways have said that there is one.
+            Err(e) => assert!(matches!(e, Error::NotComplete) && n == 1, "{n}: {e:?}"),
+        }
     }
     let empty = TestDisk::new();
     let nothing = offers(&Store::new(&empty), &key, None, None).err();
@@ -399,11 +406,60 @@ fn right_key_is_not_called_wrong_or_revoked_while_something_is_on_its_way() {
     unread.folder.set_readable(path, false);
     assert!(is_part(why(&unread, &key_file, None)));
 
-    // The file of a new key is only half there, beside the old one.
-    let half = BASE.device();
-    let new = ways_file(&[9; 32]).path();
-    half.folder.create(&new, &bytes[..1000]).unwrap();
-    assert!(is_part(why(&half, &Key::Keyfile(&[OTHER; 32]), None)));
+    // The file of a new key is only half there, beside the old one, or cannot be
+    // read.
+    for is_readable in [true, false] {
+        let half = BASE.device();
+        let new = ways_file(&[9; 32]).path();
+        half.folder.create(&new, &bytes[..1000]).unwrap();
+        half.folder.set_readable(&new, is_readable);
+        assert!(is_part(why(&half, &Key::Keyfile(&[OTHER; 32]), None)));
+    }
+
+    // Somebody was added, and that change is still missing, or the one that lets
+    // its signer add anybody.
+    let other = Key::Identity(who(OTHER));
+    let whole = BASE.device();
+    let mut session = whole.open(id, &Key::Identity(who(ADMIN))).unwrap();
+    let added = session.change(By::Me, &set(who(OTHER), Role::Viewer));
+    session.change(By::Me, &Plan::default());
+    assert!(why(&whole, &other, None).is_none());
+    let all = whole.folder.files();
+    let part = |is_there: &dyn Fn(&str, &[u8]) -> bool| {
+        let part = all.iter().filter(|(path, bytes)| is_there(path, bytes));
+        Device::of(&part.cloned().collect(), &Vec::new())
+    };
+    let added = change_file(&added).path();
+    assert!(is_part(why(&part(&|path, _| *path != added), &other, None)));
+    let founders = KeyRing::of([&BASE.owner, &BASE.daily]);
+    let no_say = part(&|path, bytes| {
+        let hash = Sha256::digest(bytes).into();
+        *path == first || *path == added || WaysFile::read(bytes, &hash, id, &founders).is_ok()
+    });
+    assert!(is_part(why(&no_say, &other, None)));
+
+    // The Owner has made somebody an Admin twice, without the one change knowing of
+    // the other. The Admin knows only the one that is missing.
+    let raises = || {
+        let people = vec![says(who(OTHER), Role::Admin)];
+        any_change(&BASE.owner, id, people, &[BASE.first()], &BASE.everybody())
+    };
+    let (missing, here) = (raises(), raises());
+    let people = vec![says(who(STRANGER), Role::Editor)];
+    let known = [BASE.first(), missing.1.hash];
+    let adds_one = any_change(who(OTHER), id, people, &known, &BASE.everybody());
+    let device = BASE.device();
+    let folder = Store::new(&device.folder);
+    for (bytes, change) in [&here, &adds_one] {
+        let file = change_file(&change.hash);
+        folder.put_access_file(&file, bytes).unwrap();
+    }
+    gives_ways(&device, OTHER, &[NewWay::KeyFile(&[OTHER; 32])]);
+    let stranger = Key::Identity(who(STRANGER));
+    assert!(is_part(why(&device, &stranger, None)));
+    let missing_file = change_file(&missing.1.hash);
+    folder.put_access_file(&missing_file, &missing.0).unwrap();
+    assert!(first_offer(&device.folder, &stranger, Some(id), None).is_ok());
 
     // When everything is here, it is clear.
     let device = BASE.device();
@@ -520,6 +576,60 @@ fn new_recovery_key_opens_the_owner_last_in_the_folder_too() {
         }
     }
     assert_eq!(seen.len(), 3);
+}
+
+/// Somebody has deleted both from the folder, and one cannot be put back at once.
+#[test]
+fn ways_of_the_owner_are_put_back_last() {
+    let id = &BASE.storage_id;
+    let key = Key::Identity(&BASE.daily);
+    let (base, made) = loop {
+        let base = BASE.device();
+        let mut session = base.open(id, &key).unwrap();
+        let (now, new) = (&owners_key(), &recovery_key(7));
+        let made = hashes(sets(&mut session, NewWays::OfTheOwner { now, new }).unwrap());
+        drop(session);
+        // The Owner's would come first by its name.
+        if made[1] < made[0] {
+            break (base, [0, 1].map(|n| ways_file(&made[n]).path()));
+        }
+    };
+    for path in &made {
+        base.folder.remove_file(path).unwrap();
+    }
+    let (folder, local) = (base.folder.files(), base.local.files());
+    let are_there = |device: &Device| {
+        let files = device.folder.files();
+        let is_there = |path: &String| files.iter().any(|(one, _)| one == path);
+        [&made[0], &made[1]].map(is_there)
+    };
+    for n in 0.. {
+        let device = Device::of(&folder, &local);
+        let mut session = device.open_to_look(id, &key).unwrap();
+        device.folder.fail_after(n, Fault::Once);
+        session.settle();
+        let is_over = device.folder.resume();
+        let left = are_there(&device).iter().filter(|there| !**there).count();
+        assert_ne!(are_there(&device), [false, true]);
+        let told = session.take_news().into_iter().find_map(|news| match news {
+            News::Book(book::News::NotPutBack { files, .. }) => Some(files),
+            _ => None,
+        });
+        // What was written can be there although the disk could not say so.
+        assert!(told.unwrap_or(0) >= left && told.is_none() == is_over);
+        session.refresh().unwrap();
+        assert_eq!(are_there(&device), [true, true]);
+        if is_over {
+            break;
+        }
+    }
+    // Only ways are waited for.
+    let device = Device::of(&folder, &local);
+    let first = change_file(&BASE.first()).path();
+    device.folder.remove_file(&first).unwrap();
+    device.folder.create_dir(&first).unwrap();
+    device.open(id, &key).unwrap();
+    assert_eq!(are_there(&device), [true, true]);
 }
 
 /// A file with ways that cannot be read is not replaced: what is in it goes on
