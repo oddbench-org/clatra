@@ -6,9 +6,9 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     collections::BTreeMap,
-    slice,
+    ptr, slice,
     sync::Arc,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
 use clatra_core::{
@@ -17,17 +17,19 @@ use clatra_core::{
         Change, ChangeFile, Draft, Id, Known, NewEntry, PublicKeys, Role, View, Wish, first_change,
         open_roots,
     },
+    types::Secret,
 };
 
-struct Looking;
+struct Keeping;
 
-/// How each of the secrets begins. Zero for none. A map with so many begins to
-/// move them from one block of memory to another.
-static SECRETS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
-static FOUND: AtomicUsize = AtomicUsize::new(0);
+/// Blocks that were given back, with their lengths, and still as they were: a
+/// root that is new is known only when its change is there.
+static KEPT: [(AtomicUsize, AtomicUsize); 1 << 14] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 1 << 14];
+static COUNT: AtomicUsize = AtomicUsize::new(0);
 
-// SAFETY: everything is passed on to the allocator of the system.
-unsafe impl GlobalAlloc for Looking {
+// SAFETY: everything is passed on to the allocator of the system, in the end.
+unsafe impl GlobalAlloc for Keeping {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // Zeroed, so that all of it can be read in the end.
         // SAFETY: the caller keeps the rules of `alloc`.
@@ -35,22 +37,30 @@ unsafe impl GlobalAlloc for Looking {
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        let secrets = SECRETS.each_ref().map(|secret| secret.load(Relaxed));
-        if secrets != [0; SECRETS.len()] {
-            // SAFETY: the block is still there, and nobody else uses it.
-            let block = unsafe { slice::from_raw_parts(pointer, layout.size()) };
-            let starts = block.windows(8);
-            let starts = starts.map(|start| u64::from_ne_bytes(start.try_into().unwrap()));
-            let found = starts.filter(|start| *start != 0 && secrets.contains(start));
-            FOUND.fetch_add(found.count(), Relaxed);
+        // Never given back to the system: the test is short.
+        if let Some((place, len)) = KEPT.get(COUNT.fetch_add(1, Relaxed)) {
+            place.store(pointer.expose_provenance(), Relaxed);
+            len.store(layout.size(), Relaxed);
         }
-        // SAFETY: the pointer came from `alloc` above.
-        unsafe { System.dealloc(pointer, layout) }
     }
 }
 
 #[global_allocator]
-static ALLOCATOR: Looking = Looking;
+static ALLOCATOR: Keeping = Keeping;
+
+/// How often the start of one of these is in what was given back.
+fn left(secrets: &[u64]) -> usize {
+    let count = COUNT.load(Relaxed);
+    assert!(count < KEPT.len(), "{count}");
+    let blocks = KEPT[..count].iter().map(|(place, len)| {
+        let place = ptr::with_exposed_provenance(place.load(Relaxed));
+        // SAFETY: the block is still there, and nobody else uses it.
+        unsafe { slice::from_raw_parts::<u8>(place, len.load(Relaxed)) }
+    });
+    let starts = blocks.flat_map(|block| block.windows(8));
+    let starts = starts.map(|start| u64::from_ne_bytes(start.try_into().unwrap()));
+    starts.filter(|start| secrets.contains(start)).count()
+}
 
 fn entry(who: &Identity, role: Role, mark: bool) -> NewEntry {
     NewEntry {
@@ -78,15 +88,11 @@ fn no_root_is_left_in_memory() {
     let open = |view: &View, changes: &BTreeMap<Id, Change>, files: &BTreeMap<Id, Vec<u8>>| {
         open_roots(view, changes, &[&me], |change| files.get(change).cloned())
     };
-    // The newest change hands on all others. It is made and opened while its
-    // older roots are looked for.
-    for number in 0..SECRETS.len() {
+    let start_of = |root: &Secret<32>| u64::from_ne_bytes(*root.expose().first_chunk().unwrap());
+    // The newest change hands on all others. A map with so many begins to move
+    // them from one block of memory to another.
+    for _ in 0..14 {
         let roots = open(&view, &changes, &files);
-        assert_eq!(roots.changes().count(), number + 1);
-        for (secret, change) in SECRETS.iter().zip(roots.changes()) {
-            let start = roots.root(change).unwrap().expose().first_chunk().unwrap();
-            secret.store(u64::from_ne_bytes(*start), Relaxed);
-        }
         let known = Known {
             changes: &changes,
             files: &[],
@@ -94,23 +100,19 @@ fn no_root_is_left_in_memory() {
         };
         let made = Draft::new(known, &me, Wish::default()).and_then(Draft::sign);
         let made = made.unwrap();
-        drop(roots);
         view = made.view;
         files = take(made.file, made.change, &mut changes);
     }
-    drop(open(&view, &changes, &files));
-    assert_eq!(FOUND.load(Relaxed), 0);
-
-    // It would have been noticed.
     let roots = open(&view, &changes, &files);
-    let not_wiped = SECRETS.iter().filter_map(|secret| {
-        let is_it = |change: &&Id| {
-            let start = roots.root(change).unwrap().expose().first_chunk().unwrap();
-            u64::from_ne_bytes(*start) == secret.load(Relaxed)
-        };
-        let change = roots.changes().find(is_it)?;
-        Some(roots.root(change).unwrap().expose().to_vec())
-    });
-    drop(not_wiped.collect::<Vec<_>>());
-    assert_eq!(FOUND.load(Relaxed), SECRETS.len());
+    let all = roots.changes().map(|change| roots.root(change).unwrap());
+    let secrets: Vec<u64> = all.map(start_of).collect();
+    assert_eq!(secrets.len(), 15);
+    drop(roots);
+    assert_eq!(left(&secrets), 0);
+
+    // It would have been noticed, of the newest one too.
+    let roots = open(&view, &changes, &files);
+    let newest = view.kept().next().unwrap();
+    drop(roots.root(newest).unwrap().expose().to_vec());
+    assert_eq!(left(&secrets), 1);
 }
