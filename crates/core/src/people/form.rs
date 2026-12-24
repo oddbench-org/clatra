@@ -604,11 +604,10 @@ impl NewChange<'_> {
     pub fn sign(mut self, by: &Identity) -> Result<(ChangeFile, Change, Secret<32>), FormatError> {
         let (body, root) = self.body();
         let storage_id = &self.storage_id;
-        let buffer = sign_array(
-            by,
-            LABEL_SIGN_CONFIG,
-            labelled(by, storage_id, VERSION, &body),
-        );
+        let unsigned = labelled(by, storage_id, VERSION, &body);
+        // It can have 64 MiB.
+        drop(body);
+        let buffer = sign_array(by, LABEL_SIGN_CONFIG, unsigned);
         let hash = Sha256::digest(&buffer[ChangeFile::ROOM_IN_FRONT..]).into();
         let mut file = ChangeFile::read(buffer, &hash, storage_id)?;
         let change = file.check_known_version(&KeyRing::of([by]))?;
