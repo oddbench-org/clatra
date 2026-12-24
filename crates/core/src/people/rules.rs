@@ -116,10 +116,9 @@ pub struct Unheard {
     /// The changes with their last word about this person: more than one if none
     /// of them knows the others. Then `wanted` is the lowest role in them.
     pub changes: Vec<Id>,
-    /// If they had taken something away: the files of this person that all of
-    /// these changes let stay, without those that do not count now. The headers
-    /// need not be here.
-    pub files: Option<HashList>,
+    /// If they had taken something away: what the lists in these changes have in
+    /// common. See [`View::files_that_stay_by`] for what counts of that.
+    let_stay: Option<HashList>,
 }
 
 /// What a change says that its maker knew.
@@ -179,7 +178,7 @@ impl View {
                 stay: files_in_all_lists(&in_force),
             };
             if role < Role::Admin {
-                unheard.extend(links.unheard(&here, counts, *who, &person, said));
+                unheard.extend(links.unheard(&here, counts, *who, role, said));
             }
             people.insert(*who, person);
         }
@@ -488,6 +487,20 @@ impl View {
         read.map(|file| &file.hash).chain(listed).copied().collect()
     }
 
+    /// The list of a change that confirms what somebody had taken away: a file
+    /// that they did not list does not stay, and none comes in that would not
+    /// stay without them. `None` if they had given something. As in
+    /// [`View::files_that_stay`] all headers have to be read before.
+    pub fn files_that_stay_by<'a>(
+        &self,
+        unheard: &Unheard,
+        files: impl IntoIterator<Item = &'a FileRef>,
+    ) -> Option<HashList> {
+        let let_stay = unheard.let_stay.as_ref()?;
+        let stay = self.files_that_stay(&unheard.who, files);
+        Some(in_both(let_stay, &stay))
+    }
+
     /// What has no effect because a lowering does not know it, and would have
     /// one otherwise. It is about every person at most once for each Admin.
     pub fn unheard(&self) -> &[Unheard] {
@@ -727,7 +740,7 @@ impl Links {
         here: &[Facts],
         counts: &[bool],
         who: Id,
-        person: &Person,
+        now: Role,
         said: &[Said],
     ) -> Vec<Unheard> {
         let (counting, others): (Vec<Said>, Vec<Said>) =
@@ -737,7 +750,6 @@ impl Links {
             let admin = here[said.change].signer;
             by_admin.entry(admin).or_default().push(said);
         }
-        let now = person.role;
         let mut unheard = Vec::new();
         for (admin, others) in by_admin {
             let mut last = self.in_force([&counting[..], &others].concat());
@@ -751,20 +763,14 @@ impl Links {
             if last.is_empty() || admin == who {
                 continue;
             }
-            // A file that does not count now must not come back by an answer.
-            // Of an Editor all count, and there is no list in force.
-            let files = files_in_all_lists(&last).filter(|_| wanted < now);
-            let files = files.map(|files| match &person.stay {
-                Some(stay) => in_both(&files, stay),
-                None => files,
-            });
+            let let_stay = files_in_all_lists(&last).filter(|_| wanted < now);
             unheard.push(Unheard {
                 admin,
                 who,
                 wanted,
                 now,
                 changes: last.iter().map(|said| here[said.change].hash).collect(),
-                files,
+                let_stay,
             });
         }
         unheard

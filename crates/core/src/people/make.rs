@@ -180,9 +180,9 @@ impl<'a> Known<'a> {
 pub struct Wish {
     /// Whose role, keys or mark become others. If `files` is left out for
     /// somebody who may not write from now on, all their files that count now
-    /// stay valid, as far as they are known. If it is given, those do that are
-    /// in it and count now. It can name files that are not here, as the answer
-    /// to what somebody else has said can, but not of an Admin.
+    /// stay valid, as far as they are known. If it is given, only those of them
+    /// do that are in it, as in the answer to what somebody else has said, see
+    /// [`View::files_that_stay_by`].
     pub people: Vec<NewEntry>,
     /// Changes by an Admin whom this change lowers, or lowers once more. They
     /// lose their effect, because it does not know them. Whoever they say
@@ -402,14 +402,9 @@ impl<'a> Draft<'a> {
         for one in &mut people {
             let files = one.files.take();
             if one.role < Role::Editor {
-                let who = one.keys.id();
-                let stay = before.files_that_stay(who, known.files);
-                let may_stay = |file: &&Id| match before.role(who) {
-                    Role::Owner | Role::Admin => stay.contains(file),
-                    // None that does not count now comes back by a list.
-                    _ => before.accepts(who, file),
-                };
-                let files = files.map(|files| files.iter().filter(may_stay).copied().collect());
+                let stay = before.files_that_stay(one.keys.id(), known.files);
+                let stays = |file: &&Id| stay.contains(file);
+                let files = files.map(|files| files.iter().filter(stays).copied().collect());
                 one.files = Some(files.unwrap_or(stay));
             }
         }
@@ -795,6 +790,15 @@ mod tests {
                 signer: id(by),
                 root,
             });
+        }
+
+        fn write_many(&mut self, by: u8, files: usize) {
+            let (signer, root) = (id(by), *self.changes.keys().next().unwrap());
+            self.files.extend((0..files as u64).map(|n| {
+                let mut hash = [0; 32];
+                hash[..8].copy_from_slice(&n.to_be_bytes());
+                FileRef { hash, signer, root }
+            }));
         }
 
         fn needs_new_root(&self, me: u8) -> bool {
@@ -1191,37 +1195,28 @@ mod tests {
             }
         }
         // Heads of every length, and more than 23 people.
-        for files in [0, 7, 8, 2047, 2048] {
-            let list = (0..files as u32).map(|n| {
-                let mut hash = [0; 32];
-                hash[..4].copy_from_slice(&n.to_be_bytes());
-                hash
-            });
-            let mut wish = people(crowd(files % 30));
-            wish.people.push(NewEntry {
-                files: Some(list.collect()),
-                ..wanted(W, Nobody)
-            });
+        for (files, more) in [(0, 0), (7, 7), (8, 24), (2047, 8), (2048, 30)] {
+            device.files.clear();
+            device.write_many(W, files);
+            let mut wish = people(crowd(more));
+            wish.people.push(wanted(W, Nobody));
             lens(&device, B, wish).unwrap();
         }
     }
 
     #[test]
     fn change_over_the_limit_says_by_how_much() {
-        let device = Device::new();
+        let most = MAX_CHANGE_LEN / 32;
+        let mut device = Device::new();
+        device.write_many(W, most);
         let with = |files: usize| {
-            let list = (0..files as u64).map(|n| {
-                let mut hash = [0; 32];
-                hash[..8].copy_from_slice(&n.to_be_bytes());
-                hash
-            });
+            let list = device.files[..files].iter().map(|file| file.hash);
             let one = NewEntry {
                 files: Some(list.collect()),
                 ..wanted(W, Nobody)
             };
             people([one])
         };
-        let most = MAX_CHANGE_LEN / 32;
         let Some(Refusal::TooLarge { hashes_too_many }) = device.refusal(B, with(most)) else {
             panic!("it is over the limit");
         };
@@ -1232,7 +1227,7 @@ mod tests {
         let made = device.signed(B, with(fit));
         let len = made.file.bytes().len();
         assert!(len <= MAX_CHANGE_LEN && len + 32 > MAX_CHANGE_LEN, "{len}");
-        assert!(made.view.accepts(&id(W), &[0; 32]));
+        assert!(made.view.accepts(&id(W), &device.files[0].hash));
     }
 
     #[test]
@@ -1764,6 +1759,45 @@ mod tests {
             device.make(OWNER, back);
             let gone = device.make(OWNER, people([gone(None)]));
             assert_eq!(device.list(gone, B), Some(vec![1]));
+        }
+    }
+
+    /// An Editor could do the same together with a former Admin, if a person
+    /// agrees to a removal that did not count.
+    #[test]
+    fn answer_to_a_removal_brings_in_no_files() {
+        let mut device = Device::new();
+        let first = *device.changes.keys().next().unwrap();
+        let mut at_b = device.clone();
+        let removal = NewChange {
+            known: [first].into_iter().collect(),
+            people: vec![NewEntry {
+                files: Some([1, 9].map(header).into_iter().collect()),
+                ..wanted(W, Nobody)
+            }],
+            ..nothing_new(storage_of(&identity(OWNER)), &identity(B))
+        };
+        let removal = at_b.take_unsigned(removal, B);
+        device.write(W, 1, first);
+        device.make(OWNER, set(Editor, B));
+        device.get(removal, &at_b);
+        let view = device.view();
+        let [unheard] = view.unheard() else {
+            panic!("one removal did not count");
+        };
+        let here: HashList = [header(1)].into_iter().collect();
+        let files = view.files_that_stay_by(unheard, &device.files);
+        assert_eq!(files, Some(here.clone()));
+        // Nor does the list itself.
+        let all = device.changes[&removal].people[0].files.clone();
+        assert_eq!(all.as_ref().map(|files| files.len()), Some(2));
+        for files in [files, all] {
+            let yes = NewEntry {
+                files,
+                ..wanted(W, Nobody)
+            };
+            let yes = device.signed(C, people([yes])).change;
+            assert_eq!(yes.people[0].files, Some(here.clone()));
         }
     }
 

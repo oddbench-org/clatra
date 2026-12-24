@@ -873,7 +873,8 @@ fn said_by(
                 "now": asked.now as u64,
                 "changes": asked.changes.iter().map(&hash).collect::<Value>(),
             });
-            if let Some(files) = &asked.files {
+            let view = view.expect("somebody is asked");
+            if let Some(files) = view.files_that_stay_by(asked, files) {
                 one["files"] = files.iter().map(&hash).collect();
             }
             one
@@ -903,7 +904,10 @@ fn sets() {
     let mut wrong = Vec::new();
     for v in of_set("next", "sets") {
         let (i, mut expected, name) = (&v["inputs"], v["expected"].clone(), &v["name"]);
-        expected.as_object_mut().unwrap().remove("digest");
+        let fields = expected.as_object_mut().unwrap();
+        fields.remove("digest");
+        // Needs a change that takes something back, see the tests of `make`.
+        fields.remove("next_files_without");
         let storage_id = numbered_person(&i["owner"])[..16].try_into().unwrap();
         let changes: Vec<_> = list(&i["changes"]).iter().map(GivenChange::read).collect();
         let facts: Vec<Facts> = changes.iter().map(GivenChange::facts).collect();
