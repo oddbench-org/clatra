@@ -1324,8 +1324,8 @@ fn gets_the_owners_key(device: &Device, n: u8) {
         .unwrap();
 }
 
-/// After an interruption the Owner can have the new key and the everyday
-/// identity the old one. Nobody is told then that the old one is of no use.
+/// The file of the Owner can arrive on another device before that of the everyday
+/// identity, or without it. Nobody is told then that the old key is of no use.
 #[test]
 fn half_replaced_recovery_key_is_finished_or_the_identity_replaced() {
     let id = &BASE.storage_id;
@@ -1356,8 +1356,37 @@ fn half_replaced_recovery_key_is_finished_or_the_identity_replaced() {
     // Whoever still has the old key, or another way, does the same again.
     let old = owners_key();
     for key in [Key::Recovery(&old), Key::Keyfile(&DAILY_FILE)] {
-        assert_eq!(again(&key).unwrap(), (2, 0));
+        assert_eq!(again(&key).unwrap(), (1, 0));
     }
+    // An identity that had the mark once and has the old key is named, for the
+    // new one does not open it. With the old one it is replaced as well.
+    let other = Device::new_with(&device.folder);
+    gets_the_owners_key(&other, ADMIN);
+    let mut session = other.open(id, &Key::Recovery(&old)).unwrap();
+    for [to, from] in [[who(ADMIN), &BASE.daily], [&BASE.daily, who(ADMIN)]] {
+        let plan = Plan {
+            people: vec![marked(to, Role::Admin), says(from, Role::Admin)],
+            ..Plan::default()
+        };
+        session.change(By::Owner(&new), &plan);
+    }
+    drop(session);
+    for (me, left) in [
+        (BASE.daily.id(), vec![who(ADMIN).id()]),
+        (who(ADMIN).id(), vec![]),
+    ] {
+        let mut session = other.open(id, &Key::Recovery(&old)).unwrap();
+        assert_eq!(session.people.me(), me);
+        let ways = NewWays::OfTheOwner {
+            now: &new,
+            new: &recovery_key(7),
+        };
+        let stored = session.act(|people, desk| people.set_ways(desk, ways));
+        let stored = stored.unwrap();
+        assert_eq!((stored.made.len(), &stored.older_key), (1, &left));
+        assert_eq!(opened_by(&session, 1), left.into_iter().collect());
+    }
+
     // Whoever has only the new one is not told that it was done, and is not
     // locked out: the Owner gives the mark to a new identity.
     let closed = vec![BASE.daily.id()];

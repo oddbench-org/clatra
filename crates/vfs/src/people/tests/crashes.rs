@@ -480,6 +480,124 @@ fn power_can_go_again_while_the_program_finishes() {
     });
 }
 
+/// The new recovery key is stored for three identities of the Owner's person: the
+/// Owner, the everyday identity, and one that was it before. Wherever that was
+/// interrupted, a person who tries again is not told that an old key is of no use
+/// while it opens somebody.
+#[test]
+fn interrupted_recovery_key_is_never_taken_for_replaced() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    gets_the_owners_key(&device, ADMIN);
+    // Another person, whose key is nobody else's business.
+    let theirs = [NewWay::Recovery(&recovery_key(8))];
+    let theirs = replace_ways(who(EDITOR), id, &[], |_| false, &theirs).unwrap();
+    let store = Store::new(&device.folder);
+    store
+        .put_access_file(&ways_file(&theirs.hash), &theirs.bytes)
+        .unwrap();
+    let key = Key::Identity(&BASE.daily);
+    let mut session = device.open(id, &key).unwrap();
+    let owners = owners_key();
+    for [to, from] in [[who(ADMIN), &BASE.daily], [&BASE.daily, who(ADMIN)]] {
+        let plan = Plan {
+            people: vec![marked(to, Role::Admin), says(from, Role::Admin)],
+            ..Plan::default()
+        };
+        session.change(By::Owner(&owners), &plan);
+    }
+    drop(session);
+    let (folder, local) = (device.folder.files(), device.local.files());
+    let set = |session: &mut Session, now: u8, new: u8| {
+        let (now, new) = (&Secret::from_bytes([now; 32]), &recovery_key(new));
+        sets(session, NewWays::OfTheOwner { now, new })
+    };
+    let owner = BASE.owner.id();
+    let all: BTreeSet<Id> = [owner, BASE.daily.id(), who(ADMIN).id()].into();
+
+    // Who has the new key when it is tried again, and what comes of it.
+    let mut seen: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
+    let mut tried = BTreeSet::new();
+    for ((_, disk), seed) in DISKS.iter().flat_map(|disk| (0..3).map(move |n| (disk, n))) {
+        for n in 0.. {
+            let device = Device::of(&folder, &local);
+            let mut session = device.open(id, &key).unwrap();
+            disk(&device).fail_after(n, Fault::PowerLoss);
+            let stored = set(&mut session, 1, 7);
+            drop(session);
+            let is_over = disk(&device).resume();
+            device.restart(seed + 3 * n as u64);
+            drop(device.open(id, &key).unwrap());
+            let (folder, local) = (device.folder.files(), device.local.files());
+
+            // What comes of a retry depends on nothing else.
+            let session = device.open_to_look(id, &key).unwrap();
+            let retries = match tried.insert([1, 7].map(|n| opened_by(&session, n))) {
+                true => &[(1, 7), (7, 7), (1, 9), (7, 9)][..],
+                false => &[],
+            };
+            drop(session);
+            for &(now, new) in retries {
+                for me in [&BASE.daily, &BASE.owner, who(ADMIN)] {
+                    let device = Device::of(&folder, &local);
+                    let mut session = device.open(id, &Key::Identity(me)).unwrap();
+                    let before = [1, 7].map(|n| opened_by(&session, n));
+                    // The Owner is the last one.
+                    assert!(before[0].contains(&owner) || before[0].is_empty());
+                    assert_eq!(&before[0] | &before[1], all);
+                    let stored = set(&mut session, now, new);
+                    let after = [1, 7].map(|n| opened_by(&session, n));
+                    let outcome = match stored {
+                        Ok(stored) => {
+                            assert!(stored.trouble.is_none() && stored.not_made.is_empty());
+                            let named = stored.older_key.into_iter().collect();
+                            // Everybody else has the new one alone.
+                            assert_eq!(opened_by(&session, new), &all - &named);
+                            assert!(!named.contains(&owner) && !named.contains(&BASE.daily.id()));
+                            for (_, opens) in
+                                [1, 7].into_iter().zip(&after).filter(|(n, _)| *n != new)
+                            {
+                                assert!(opens.is_subset(&named), "{opens:?}");
+                            }
+                            assert!(after[0].is_empty());
+                            if named.is_empty() { "done" } else { "named" }
+                        }
+                        Err(NotMade::ClosedTo(closed)) => {
+                            assert_eq!(closed, [BASE.daily.id()]);
+                            assert_eq!(after, before);
+                            "closed"
+                        }
+                        Err(NotMade::Failed(Error::WrongKey)) => {
+                            assert_eq!(after, before);
+                            let opens = if now == 1 { &before[0] } else { &before[1] };
+                            assert!(!opens.contains(&owner));
+                            "wrong"
+                        }
+                        Err(other) => panic!("{other:?}"),
+                    };
+                    // With the old key as long as it opens the Owner.
+                    let is_open = before[0].contains(&owner);
+                    if (now, new) == (1, 7) {
+                        assert_eq!(outcome, if is_open { "done" } else { "wrong" });
+                    }
+                    seen.entry(before[1].len()).or_default().insert(outcome);
+                    let theirs = opened_by(&session, 8);
+                    assert_eq!(theirs, [who(EDITOR).id()].into());
+                }
+            }
+            if is_over {
+                assert_eq!(stored.unwrap().made.len(), 3);
+                break;
+            }
+        }
+    }
+    let half = [(0, vec!["done", "wrong"]), (3, vec!["done", "wrong"])];
+    for (count, outcomes) in half {
+        assert_eq!(seen[&count], outcomes.into_iter().collect());
+    }
+    assert!(seen.contains_key(&1) && seen.contains_key(&2), "{seen:?}");
+}
+
 /// Two Admins have removed somebody at the same time, so nobody has a root that
 /// both do not know.
 #[test]

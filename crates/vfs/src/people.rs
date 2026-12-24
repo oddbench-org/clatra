@@ -165,6 +165,11 @@ pub(crate) struct Stored {
     /// the folder until [`People::settle`] succeeds, and nothing is written under
     /// its root before.
     pub trouble: Option<Error>,
+    /// After [`NewWays::OfTheOwner`]: who had mark 1 once and has a recovery key
+    /// that is neither the one that was given nor the new one. The person has to
+    /// be told, for it can be an older one of theirs that was given away. If they
+    /// sign in with that one and do the same again, it is replaced too.
+    pub older_key: Vec<Id>,
 }
 
 /// Something that a person should know. What has happened is told once, and what
@@ -824,8 +829,10 @@ impl<L: Disk> People<L> {
     /// Replaces ways to sign in.
     ///
     /// With [`NewWays::OfTheOwner`] a file is made for each identity that belongs
-    /// to the Owner's person. Unless all are made, both keys are needed until the
-    /// same was done again.
+    /// to the Owner's person, and the Owner's is the last. So after an
+    /// interruption the old key still opens the Owner, and the same again with it
+    /// finds everybody whom it opens. Until all are made the person has to keep
+    /// both keys: nothing but the old one opens the Owner.
     pub fn set_ways<D: Disk>(
         &mut self,
         desk: &mut Desk<'_, D>,
@@ -835,15 +842,19 @@ impl<L: Disk> People<L> {
         if let Some(wait) = self.book.waits_for(desk.state.notes()) {
             return Err(wait.into());
         }
+        let me = Arc::clone(&self.me);
+        let mut older_key = Vec::new();
         let whose = match ways {
-            NewWays::OfTheOwner { now, .. } => self.owners_identities(now)?,
+            NewWays::OfTheOwner { now, new } => {
+                self.owners_identities(now, new.secret(), &mut older_key)?
+            }
             NewWays::Password { .. } if is_owner(&self.me.id(), &self.storage_id) => {
                 return Err(NotMade::NotForTheOwner);
             }
             NewWays::Recovery(_) | NewWays::NoRecovery if self.is_the_owners() => {
                 return Err(NotMade::OneKeyForBoth);
             }
-            _ => vec![Arc::clone(&self.me)],
+            _ => vec![Arc::clone(&me)],
         };
         let new = match ways {
             NewWays::Password {
@@ -876,38 +887,73 @@ impl<L: Disk> People<L> {
             .map(|file| (ways_file(&file.hash), &*file.bytes))
             .collect();
         let mut stored = self.store(desk, &files)?;
-        self.after(desk, &whose[0], &mut stored);
+        stored.older_key = older_key;
+        self.after(desk, whose.last().unwrap_or(&me), &mut stored);
         Ok(stored)
     }
 
-    /// The Owner, whose keys this recovery key opens, and after them every other
-    /// identity of the same person: each member whom it opens too, whether they
-    /// have mark 1 or had it once, and everybody with mark 1. So afterwards the
-    /// old key opens nobody.
+    /// Every identity of the Owner's person that has another recovery key than
+    /// `new`, with the Owner as the last one; nobody if all was done before: whoever `now` opens, whether
+    /// they have mark 1 or not, and everybody with mark 1. So afterwards `now`
+    /// opens nobody.
     ///
     /// There can be nobody with mark 1, or several, if the Owner has made changes
-    /// on two devices at the same time. If one of them is closed to this key and
-    /// has not opened the storage, nothing is done: they would keep another key
-    /// than the Owner, and it can be the old one.
-    fn owners_identities(&self, key: &Secret<32>) -> Result<Vec<Arc<Identity>>, NotMade> {
-        let mut whose = vec![self.identity(By::Owner(key))?];
+    /// on two devices at the same time. If one of them is closed to both keys and
+    /// has not opened the storage, nothing is done. Somebody else who is closed
+    /// can be another person with a key of their own. Only if they had mark 1
+    /// once they are put into `older_key`.
+    fn owners_identities(
+        &self,
+        now: &Secret<32>,
+        new: &Secret<32>,
+        older_key: &mut Vec<Id>,
+    ) -> Result<Vec<Arc<Identity>>, NotMade> {
+        let owner = self.identity(By::Owner(now))?;
         let view = self.book.view().ok_or(Wait::NotComplete)?;
         let marked: BTreeSet<Id> = view.marked().collect();
-        let others = view.members().filter(|(_, role)| *role < Role::Owner);
-        let mut closed = Vec::new();
-        for (who, _) in others {
-            if marked.contains(&who) && who == self.me.id() {
-                whose.push(Arc::clone(&self.me));
-            } else if let Some(identity) = self.opened(&who, key) {
-                whose.push(Arc::new(identity));
-            } else if marked.contains(&who) {
-                closed.push(who);
+        let said = self.book.changes().values().flat_map(|one| &one.people);
+        let once: BTreeSet<Id> = said.filter(|one| one.mark).map(|one| one.who).collect();
+        // Whether they have a recovery key, and whether it is the new one alone.
+        let keys_of = |who: &Id| {
+            let ways = ways_in_use(self.book.ways(), who).into_iter();
+            let ways = ways.flat_map(WaysFile::ways);
+            let mut ways = ways
+                .filter(|way| way.kind() == WayKind::Recovery)
+                .peekable();
+            let has_one = ways.peek().is_some();
+            let is_new = ways.all(|way| way.open(&WayKey::Recovery(new), 0).is_ok());
+            (has_one, has_one && is_new)
+        };
+        let (mut whose, mut closed) = (Vec::new(), Vec::new());
+        for (who, _) in view.members().filter(|(_, role)| *role < Role::Owner) {
+            let (has_one, is_done) = keys_of(&who);
+            if is_done {
+                continue;
+            }
+            let has_mark = marked.contains(&who);
+            let had_mark = has_one && once.contains(&who);
+            let identity = match who == self.me.id() && (has_mark || had_mark) {
+                true => Some(Arc::clone(&self.me)),
+                false => {
+                    let opened = self.opened(&who, now).or_else(|| self.opened(&who, new));
+                    opened.map(Arc::new)
+                }
+            };
+            match identity {
+                Some(identity) => whose.push(identity),
+                None if has_mark => closed.push(who),
+                None if had_mark => older_key.push(who),
+                None => {}
             }
         }
-        match closed.is_empty() {
-            true => Ok(whose),
-            false => Err(NotMade::ClosedTo(closed)),
+        if !closed.is_empty() {
+            return Err(NotMade::ClosedTo(closed));
         }
+        let (_, is_done) = keys_of(&owner.id());
+        if !is_done {
+            whose.push(owner);
+        }
+        Ok(whose)
     }
 
     /// Whether the person who has opened the storage is the Owner.
