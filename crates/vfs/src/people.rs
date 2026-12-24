@@ -872,15 +872,15 @@ impl<L: Disk> People<L> {
     }
 
     /// Every identity of the Owner's person that has another recovery key than
-    /// `new`, with the Owner as the last one; nobody if all was done before: whoever `now` opens, whether
-    /// they have mark 1 or not, and everybody with mark 1. So afterwards `now`
-    /// opens nobody.
+    /// `new`, with the Owner as the last one; nobody if all was done before. These
+    /// are everybody whom `now` opens, whether they have mark 1 or not, and
+    /// everybody with mark 1. So afterwards `now` opens nobody.
     ///
     /// There can be nobody with mark 1, or several, if the Owner has made changes
     /// on two devices at the same time. If one of them is closed to `now` and has
-    /// not opened the storage, nothing is done. Somebody else who is closed
-    /// can be another person with a key of their own. Only if they had mark 1
-    /// once they are put into `older_key`.
+    /// not opened the storage, nothing is done. Somebody else who is closed can be
+    /// another person with a key of their own. Only if they had mark 1 once they
+    /// are put into `older_key`.
     fn owners_identities(
         &self,
         now: &Secret<32>,
