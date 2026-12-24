@@ -25,6 +25,11 @@ pub enum Error {
     /// There are ways to sign in to a storage, and nothing else of it: making it
     /// was interrupted, or the rest is still arriving. These files say so.
     OnlyWays(BTreeSet<AccessFile>),
+    /// This device has begun to make this storage, and it is there or can be there
+    /// once the disk works again. Whoever opens it with one of the keys finishes
+    /// it, so nobody may throw away the recovery key. If nothing opens, it was not
+    /// made.
+    Unfinished([u8; 16]),
     /// Nothing opens, and a part of a storage is not here yet, or what is left of
     /// an interrupted creation looks like that. The password can be wrong all the
     /// same.
@@ -143,6 +148,11 @@ impl fmt::Display for Error {
             Error::OnlyWays(_) => {
                 "There are ways to sign in to a storage here, but not the storage itself. Either \
                  making it was interrupted, or it is still arriving."
+            }
+            Error::Unfinished(_) => {
+                "This device has begun to make a storage here, and perhaps it is there. Keep the \
+                 recovery key and open it: then it is finished, or it turns out that it was not \
+                 made."
             }
             Error::NotComplete => {
                 "nothing opens: the password or key is wrong, or a part of the storage has not \

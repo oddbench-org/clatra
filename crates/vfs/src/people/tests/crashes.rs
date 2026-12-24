@@ -373,57 +373,114 @@ fn states(device: &Device) -> Vec<[u8; 16]> {
 }
 
 /// Either there is a storage, and a state that leads to it, or it can be made
-/// again in the same place.
+/// again in the same place. What `create` has said is true, and never are there
+/// two that could both be finished.
 #[test]
 fn storage_is_made_whole_or_not_at_all() {
-    let key = owners_key();
-    let faults = [Fault::Once, Fault::ReadOnly].map(|fault| (fault, 0));
-    let faults = faults
-        .into_iter()
-        .chain((0..3).map(|seed| (Fault::PowerLoss, seed)));
-    for ((name, disk), (fault, seed)) in
-        faults.flat_map(|fault| DISKS.iter().map(move |disk| (disk, fault)))
-    {
-        let mut outcomes = BTreeSet::new();
+    let owners = owners_key();
+    let key = Key::Recovery(&owners);
+    let faults = [Fault::Once, Fault::Elsewhere, Fault::ReadOnly].map(|fault| (Some(fault), 0));
+    let power = (0..3).map(|seed| (Some(Fault::PowerLoss), seed));
+    let faults = faults.into_iter().chain(power).chain([(None, 0)]);
+    let cases = faults.flat_map(|fault| DISKS.iter().map(move |disk| (disk, fault)));
+    let mut said = BTreeSet::new();
+    for ((name, disk), (fault, seed)) in cases {
         for n in 0.. {
             let at = format!("{name} {n}, {fault:?}, seed {seed}");
             let device = Device::new();
-            disk(&device).fail_after(n, fault);
-            let founded = found(&device, Some(&recovery_key(1)), Role::Editor);
-            let is_fine = matches!(&founded, Ok(founded) if founded.trouble.is_none());
-            let id = founded.map(|founded| founded.storage_id);
-            let is_over = disk(&device).resume() && (fault != Fault::ReadOnly || is_fine);
-            device.restart(seed + 3 * n as u64);
-            let states = states(&device);
-            assert!(
-                states.len() < 2 && id.iter().all(|id| states.contains(id)),
-                "{at}"
-            );
-            outcomes.insert(!states.is_empty());
-            if let [id] = states[..] {
-                let mut session = device.open(&id, &Key::Recovery(&key)).unwrap();
-                let finished = finished(&session.take_news());
-                assert!(finished.iter().all(|(_, is_made)| *is_made), "{at}");
-                session.root().unwrap();
-                session.change(By::Owner(&key), &set(who(OTHER), Role::Admin));
-                session.root().unwrap();
-            } else {
+            match fault {
+                Some(fault) => disk(&device).fail_after(n, fault),
+                None => disk(&device).fail_read_after(n),
+            }
+            let found = |in_spite_of: &BTreeSet<AccessFile>| {
+                let key = recovery_key(1);
+                let founded = found_in_spite_of(&device, Some(&key), Role::Editor, in_spite_of);
+                founded.map(|one| (one.storage_id, one.trouble))
+            };
+            let founded = found(&BTreeSet::new());
+            let is_over = disk(&device).resume();
+            let is_fine = matches!(founded, Ok((_, None)));
+            // Half of them try again before the power goes, too.
+            let left = || Traces::read(&Store::new(&device.folder)).map_or_default(|one| one.ways);
+            let again = (n % 2 == 0).then(|| found(&left()));
+            let again = again.map(|again| again.map(|(id, _)| id));
+            if fault == Some(Fault::PowerLoss) || n % 3 == 0 {
+                device.restart(seed + 3 * n as u64);
+            }
+
+            let there: Vec<[u8; 16]> = states(&device);
+            let opens = |id: &[u8; 16]| match device.open(id, &key) {
+                Ok(mut session) => {
+                    let finished = finished(&session.take_news());
+                    assert!(finished.iter().all(|(_, is_made)| *is_made), "{at}");
+                    session.root().unwrap();
+                    session.change(By::Owner(&owners), &set(who(OTHER), Role::Admin));
+                    session.root().unwrap();
+                    true
+                }
+                Err(Error::NoStorage | Error::NotComplete) => false,
+                Err(other) => panic!("{at}: {other:?}"),
+            };
+            let open: Vec<[u8; 16]> = there.into_iter().filter(opens).collect();
+            assert!(open.len() < 2, "{at}: two were finished");
+            let mut only = open.first().copied();
+            let what = match &founded {
+                Ok((id, trouble)) => {
+                    assert_eq!(only, Some(*id), "{at}");
+                    if trouble.is_some() {
+                        "made, trouble"
+                    } else {
+                        "made"
+                    }
+                }
+                Err(Error::Unfinished(id)) => {
+                    assert!(
+                        only.is_none_or(|only| only == *id || again.is_some()),
+                        "{at}"
+                    );
+                    if only.is_some() {
+                        "unfinished, made"
+                    } else {
+                        "unfinished, not made"
+                    }
+                }
+                Err(_) => {
+                    assert!(only.is_none() || again.is_some(), "{at}");
+                    "not made"
+                }
+            };
+            said.insert(what);
+            match again {
+                Some(Ok(id)) => assert_eq!(only, Some(id), "{at}"),
+                Some(Err(Error::Unfinished(id))) => {
+                    let (Ok((one, Some(_))) | Err(Error::Unfinished(one))) = &founded else {
+                        panic!("{at}: {founded:?}");
+                    };
+                    assert_eq!(*one, id, "{at}");
+                }
+                Some(Err(Error::StorageExists)) => assert!(founded.is_ok(), "{at}"),
+                Some(Err(other)) => panic!("{at}: {other:?}"),
+                None => {}
+            }
+            if only.is_none() {
                 // Not even a part of a change, so nobody else can take it for a
                 // storage.
                 let traces = Traces::read(&Store::new(&device.folder));
-                let traces = traces.unwrap_or_default();
-                assert!(!traces.has_changes, "{at}");
-                let left = traces.ways;
-                let again = found_in_spite_of(&device, None, Role::Editor, &left).unwrap();
-                assert!(again.trouble.is_none(), "{at}");
+                assert!(!traces.unwrap_or_default().has_changes, "{at}");
+                let (id, trouble) = found(&left()).unwrap();
+                assert!(trouble.is_none(), "{at}");
+                only = Some(id);
             }
-            if is_over {
-                assert!(is_fine, "{at}");
+            let traces = Traces::read(&Store::new(&device.folder)).unwrap();
+            assert_eq!(traces.storages, only.into_iter().collect(), "{at}");
+            if is_over && is_fine || fault == Some(Fault::ReadOnly) && is_fine {
                 break;
             }
+            assert!(n < 80, "{at}");
         }
-        assert!(*name == "folder" || outcomes.len() == 2, "{outcomes:?}");
     }
+    let all = ["made", "made, trouble", "not made", "unfinished, made"];
+    assert!(all.iter().all(|what| said.contains(what)), "{said:?}");
 }
 
 /// Goes through `settle` with a power loss at every operation. `check` gets the

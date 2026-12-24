@@ -33,7 +33,11 @@ use clatra_core::{
     },
     types::Secret,
 };
-use clatra_storage::{Copies, Store, disk::Disk, layout::AccessFile};
+use clatra_storage::{
+    Copies, Store,
+    disk::Disk,
+    layout::{AccessFile, AccessKind},
+};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -313,14 +317,20 @@ impl Writer<'_> {
 }
 
 /// Makes a storage in an empty folder. `state` makes the state on this device
-/// from these notes, and only after that there is a storage.
+/// from these notes.
 ///
-/// - `StorageExists`: there is something of one here, perhaps only a part.
+/// There is a storage as soon as this device has a copy of the first change, and
+/// it is made after the state. If the power fails after that, the next
+/// [`People::settle`] finishes it. A state without the copy opens nothing.
+///
+/// - `StorageExists`: there is something of one here, perhaps only a part, or
+///   only files that were stored in one.
 /// - `OnlyWays`: ways to sign in are here, see [`Founding::in_spite_of`].
+/// - `Unfinished`: the disk does not say whether there is one now, or this device
+///   has begun one here before. Then no other is made, or both could be finished.
 ///
-/// After an error there is no storage, though files with ways to sign in can be
-/// left, which open nothing. If the power fails after the state was saved, the
-/// next [`People::settle`] finishes it.
+/// After any other error there is no storage, though files with ways to sign in
+/// can be left, which open nothing.
 pub(crate) fn create<D: Disk, L: Disk, S: Keeper>(
     store: &Store<D>,
     local: L,
@@ -332,8 +342,13 @@ pub(crate) fn create<D: Disk, L: Disk, S: Keeper>(
         traces => traces?,
     };
     let is_old = store.configs().is_ok_and(|found| !found.items.is_empty());
-    if traces.has_changes || is_old {
+    if traces.has_changes || is_old || has_files(store)? {
         return Err(Error::StorageExists);
+    }
+    for storage_id in traces.parts {
+        if has_a_change(&Copies::new(&local, &storage_id))? {
+            return Err(Error::Unfinished(storage_id));
+        }
     }
     if !traces.ways.is_subset(founding.in_spite_of) {
         return Err(Error::OnlyWays(traces.ways));
@@ -365,28 +380,61 @@ pub(crate) fn create<D: Disk, L: Disk, S: Keeper>(
     for (file, bytes) in &files {
         store.put_access_file(file, bytes)?;
     }
-    let first = change_file(&made.change.hash);
-    files.push((first, made.file.bytes().to_vec()));
     let copies = Copies::new(local, &storage_id);
     let mut notes = Notes::default();
-    notes.makes(&first);
     for (file, bytes) in &files {
         copies.put(file, bytes)?;
         notes.copy_is_made(file);
     }
+    let first = change_file(&made.change.hash);
+    notes.makes(&first);
     let mut state = state(&storage_id, notes)?;
     let mut desk = Desk {
         store,
         state: &mut state,
         now_ms: 0,
     };
-    let trouble = finish(&mut desk, &copies).trouble;
+    let copy = copies.put(&first, made.file.bytes());
+    if copy.is_ok() {
+        desk.state.notes().copy_is_made(&first);
+    }
+    let stored = finish(&mut desk, &copies);
+    if stored.not_made.contains(&first) {
+        let e = copy.err().unwrap_or(ErrorKind::NotFound.into());
+        return Err(e.into());
+    }
+    if !stored.made.contains(&first) {
+        return Err(Error::Unfinished(storage_id));
+    }
     Ok(Founded {
         storage_id,
         me: Opened(me),
         state,
-        trouble,
+        trouble: stored.trouble,
     })
+}
+
+/// Whether anything encrypted is here. Empty directories can be left where making
+/// a storage was interrupted.
+fn has_files<D: Disk>(store: &Store<D>) -> Result<bool, Error> {
+    for directory in store.directories()?.items {
+        if !store.entries(&directory)?.items.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(!store.block_files()?.items.is_empty())
+}
+
+/// Whether this device has a whole copy of any change. Whoever opens the storage
+/// with it puts it into the folder.
+fn has_a_change<L: Disk>(copies: &Copies<L>) -> io::Result<bool> {
+    for file in copies.files()?.items {
+        let is_whole = |bytes: Vec<u8>| Sha256::digest(bytes)[..] == file.hash;
+        if file.kind == AccessKind::Change && is_whole(copies.read(&file, 0)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whom this key opens in the storages of this folder. Nothing is written.

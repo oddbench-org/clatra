@@ -5,7 +5,7 @@ use clatra_core::people::{
     next_version_change,
 };
 use clatra_storage::{
-    Log,
+    BlockFile, Log,
     testing::{Fault, TestDisk},
 };
 use data_encoding::HEXLOWER;
@@ -577,6 +577,140 @@ fn new_storage_opens_with_every_way_of_its_owner() {
             assert_eq!(offer.owner, PublicKeys::of(&owner).fingerprint());
         }
     }
+}
+
+/// Spec, "The first change": "In one that holds headers but no first change it
+/// makes none." Whoever made them has only not synced the rest yet.
+#[test]
+fn storage_is_not_made_beside_files_of_another() {
+    let id = &BASE.storage_id;
+    let blocks = BlockFile {
+        file_id: [7; 16],
+        sealed_len: 100,
+    };
+    let leaves: [&dyn Fn(&Store<&TestDisk>); 3] = [
+        &|store| {
+            let name = "A".repeat(40);
+            store.create_directory(id).unwrap();
+            store.put_entry(id, &name, b"a header").unwrap();
+        },
+        &|store| store.create_blocks(&blocks).unwrap(),
+        // Left where making one was interrupted.
+        &|store| store.create_directory(id).unwrap(),
+    ];
+    for (n, leave) in leaves.into_iter().enumerate() {
+        let device = Device::new();
+        leave(&Store::new(&device.folder));
+        let before = device.folder.files();
+        let made = found(&device, None, Role::Editor).map(drop);
+        match n {
+            2 => made.unwrap(),
+            _ => {
+                assert!(matches!(made, Err(Error::StorageExists)), "{n}");
+                assert!(device.folder.files() == before && device.local.files().is_empty());
+            }
+        }
+    }
+}
+
+/// The program that keeps the state can save it and fail all the same. Then there
+/// is no storage, also not later.
+#[test]
+fn state_that_was_saved_and_has_failed_makes_no_storage() {
+    let device = Device::new();
+    let store = Store::new(&device.folder);
+    let owners = owners_key();
+    let recovery_key = recovery_key(1);
+    let nothing = BTreeSet::new();
+    let mut founding = Founding {
+        recovery_key: Some(&recovery_key),
+        ways: &[],
+        role: Role::Editor,
+        padding: true,
+        in_spite_of: &nothing,
+    };
+    let mut saved = None;
+    let made = create(&store, &device.local, &founding, |storage_id, notes| {
+        saved = Some(*storage_id);
+        State::create(&device.local, storage_id, notes)?;
+        Err::<State, _>(Error::Io(io::Error::other("no")))
+    });
+    assert!(matches!(made.err(), Some(Error::Io(_))));
+    let saved = saved.unwrap();
+    let key = Key::Recovery(&owners);
+    assert!(matches!(
+        device.open(&saved, &key).err(),
+        Some(Error::NotComplete)
+    ));
+
+    let Some(Error::OnlyWays(left)) = found(&device, None, Role::Editor).err() else {
+        panic!("what is left was not named");
+    };
+    founding.in_spite_of = &left;
+    let made = create(&store, &device.local, &founding, |storage_id, notes| {
+        State::create(&device.local, storage_id, notes)
+    });
+    let id = made.unwrap().storage_id;
+    assert!(matches!(
+        device.open(&saved, &key).err(),
+        Some(Error::NotComplete)
+    ));
+    device.open(&id, &key).unwrap().root().unwrap();
+    // To a new device both are named, and what is left does not hide a wrong key.
+    let offers = |key| offers(&store, key, None, None).unwrap();
+    let found = offers(&key);
+    assert_eq!((found.open.len(), found.open[0].storage_id), (1, id));
+    assert!(matches!(found.closed[..], [(one, Error::NotComplete)] if one == saved));
+    let wrong = offers(&Key::Keyfile(&[0x55; 32])).closed;
+    let is_wrong = |(one, why): &([u8; 16], Error)| match why {
+        Error::WrongKey => *one == id,
+        Error::NotComplete => *one == saved,
+        _ => false,
+    };
+    assert!(wrong.len() == 2 && wrong.iter().all(is_wrong), "{wrong:?}");
+}
+
+/// Files of a person, of another program and what is left of other storages.
+#[test]
+fn making_a_storage_changes_no_file_that_was_there() {
+    let hex = "ab".repeat(32);
+    let id = HEXLOWER.encode(&BASE.storage_id);
+    let theirs = [
+        "notes.txt".to_string(),
+        "config/settings.yml".into(),
+        "config/0123456789abcdef.tmp".into(),
+        format!("config/{hex}.clw"),
+        "config/1.cl".into(),
+        "d/readme.md".into(),
+        format!("d/{id}/letter.pdf"),
+        "data/photo.jpg".into(),
+        "b/ab/x.bin".into(),
+        "requests/x.txt".into(),
+    ];
+    let theirs = theirs.map(|path| (path.clone(), path.into_bytes()));
+    let mut made = 0;
+    for seed in 0..60 {
+        let mut random = several::Random(seed + 1);
+        let there = theirs.iter().filter(|_| random.below(3) == 0);
+        let there: Files = there.cloned().collect();
+        let device = Device::of(&there, &Vec::new());
+        let fault = [Fault::PowerLoss, Fault::Once, Fault::ReadOnly][random.below(3)];
+        let disk = [&device.folder, &device.local][random.below(2)];
+        disk.fail_after(random.below(45), fault);
+        let ways = Traces::read(&Store::new(&device.folder)).map_or_default(|one| one.ways);
+        let founded = found_in_spite_of(&device, None, Role::Admin, &ways);
+        made += usize::from(founded.is_ok());
+        for restarts in [false, true] {
+            if restarts {
+                device.restart(seed);
+            }
+            let now: BTreeMap<String, Vec<u8>> = device.folder.files().into_iter().collect();
+            for (path, bytes) in &there {
+                assert_eq!(now.get(path), Some(bytes), "seed {seed}: {path}");
+            }
+        }
+    }
+    assert!((10..60).contains(&made), "{made}");
 }
 
 /// Nobody has the keys of the Owner then, and this storage can never have an
