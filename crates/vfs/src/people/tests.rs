@@ -13,6 +13,7 @@ use data_encoding::HEXLOWER;
 use super::*;
 
 mod crashes;
+mod histories;
 mod keys;
 mod several;
 mod told;
