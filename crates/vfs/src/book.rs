@@ -1,0 +1,1446 @@
+//! Who has access, as this device knows it: everything that is read from
+//! `config/`, the copies outside the synced folder, and what the device waits
+//! for.
+//!
+//! Anybody who can write to the folder can put files there, change them and
+//! take them away, and a sync client brings them in any order, in part or
+//! twice. So a file is used only after [`clatra_core::people`] has checked it,
+//! only what every device keeps gets into the copies, and what is in them is
+//! put back where it is missing. Nothing here deletes a file in the folder.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, ErrorKind},
+    mem,
+};
+
+use clatra_core::{
+    identity::Identity,
+    people::{
+        Change, ChangeFile, Checked, Facts, FileRef, Id, KeyRing, Role, Roots, Start, View,
+        WaysFile, is_owner, open_roots, ways_in_use,
+    },
+    types::FormatError,
+};
+use clatra_storage::{
+    Copies, Listing, Store,
+    disk::{Disk, NodeKind},
+    layout::{self, AccessFile, AccessKind},
+};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    Error,
+    notes::{MOST_ONE_BY_ONE, Newer, Notes, Place, What},
+};
+
+/// How much is read again at one look of files that were looked at before and
+/// are of no use: something else can stand in them by now. Each has its turn,
+/// but somebody can leave thousands, and a look comes before every write.
+const AGAIN: usize = 4 << 20;
+/// To open a file takes as long as to read so much.
+const OPENING: usize = 4 << 10;
+
+/// More files with ways to sign in are not read for one person. No program
+/// deletes any, so there are as many as they have changed their password, but
+/// all are in memory.
+const MOST_WAYS_FILES: usize = if cfg!(test) { 20 } else { 1000 };
+
+/// Where a [`Book`] is read from and what it is kept in.
+pub(crate) struct Shelf<'a, D, L> {
+    pub store: &'a Store<D>,
+    pub copies: &'a Copies<L>,
+    /// The caller saves them after every call, also after one that has failed.
+    pub notes: &'a mut Notes,
+    /// Only to be shown: nothing depends on the clock of the device.
+    pub now_ms: i64,
+}
+
+/// Who has access, from all files that are here, and the headers that were
+/// read so far.
+pub(crate) struct Book {
+    storage_id: [u8; 16],
+    ring: KeyRing,
+    /// How many changes that are here have made somebody an Admin.
+    raised: BTreeMap<Id, usize>,
+    /// How many changes were ever added to `ring`.
+    additions: usize,
+    /// All that are here.
+    changes: BTreeMap<Id, Change>,
+    /// These were checked before, and what made their signer an Admin is not
+    /// here.
+    waiting: BTreeMap<Id, Change>,
+    /// Those of a later version that are there now, whoever has signed them.
+    newer: BTreeMap<Id, Newer>,
+    /// Of members only.
+    ways: Vec<WaysFile>,
+    /// `None` until the first change is here.
+    view: Option<View>,
+    files: BTreeMap<Place, FileRef>,
+    /// Where each file was found at the last look.
+    sources: BTreeMap<AccessFile, Vec<Source>>,
+    unused: BTreeMap<AccessFile, (Vec<Source>, Unused)>,
+    copied: BTreeMap<AccessFile, Copied>,
+    /// What was read again last, see [`AGAIN`].
+    again: BTreeMap<AccessKind, AccessFile>,
+    bytes_read: usize,
+    /// What was kept when the caller was last told, and what was found since
+    /// then by looks that have failed.
+    kept: BTreeSet<Id>,
+    looked: Looked,
+    /// Everything that is kept is in the copies.
+    is_saved: bool,
+    bad_copies: BTreeSet<AccessFile>,
+    /// Paths and copies that the person was told about.
+    told: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Source {
+    Copy,
+    /// This path in the folder, mostly the one that the file should have.
+    Folder(String),
+    /// A sync client has put this in its place and has not downloaded it.
+    NotDownloaded(String),
+}
+
+/// A file of which this device has a copy, whole and flushed.
+struct Copied {
+    len: u64,
+    /// It is in the folder under its own name, in the same length.
+    is_in_place: bool,
+}
+
+/// Why a file in the folder is not used.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Unused {
+    /// The content does not fit the name: it is damaged or still arriving.
+    Partial,
+    /// A change by somebody who cannot have a say, or of another storage, as
+    /// its first bytes say. More of it was not read.
+    NoSay(Vec<Start>),
+    /// A change by somebody whom the changes that are here and that it knows
+    /// have not made an Admin.
+    NotYet { by: Id, seen: (bool, usize) },
+    /// Ways to sign in of somebody of whom no change that is here has the keys.
+    NoKeys { additions: usize },
+    /// Ways to sign in of somebody who is no member.
+    NotAMember(Id),
+    /// Ways to sign in of somebody who has too many such files.
+    TooMany,
+    /// The system does not give what is in it.
+    Unread { path: String },
+    /// It is whole, and no other file can make it valid.
+    Never(FormatError),
+}
+
+/// What a look has found that was not so before.
+#[derive(Debug, Default)]
+#[cfg_attr(not(test), must_use)]
+pub(crate) struct Looked {
+    /// The changes of which there is a copy now.
+    pub arrived: Vec<Id>,
+    /// Other changes are kept than before. So the roots have to be opened
+    /// anew, see [`Book::open_roots`].
+    pub are_others_kept: bool,
+    pub news: Vec<News>,
+}
+
+/// Something about the files that a person should know. Each is told once as
+/// long as the storage is open.
+#[derive(Debug)]
+pub(crate) enum News {
+    /// So many files were missing in the folder, or damaged.
+    PutBack(usize),
+    /// So many files are missing in the folder, and this device may not write
+    /// there, or the disk is full.
+    NotPutBack { files: usize, error: io::Error },
+    /// Under the name of a file that is missing there is a folder, a link or
+    /// something else, and only a person can take it away.
+    InTheWay { path: String },
+    /// The system does not give what is in this file. If it is a change, it
+    /// counts as missing.
+    Unread { path: String },
+    /// The copy on this device is damaged.
+    BadCopy(AccessFile),
+}
+
+/// Why this device may not write.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Wait {
+    /// There is no first change, so nobody has access. It is still on its way,
+    /// or somebody was interrupted while making the storage.
+    NotComplete,
+    /// The last look has failed. What it found can still be lost, and nothing
+    /// may be written that depends on it.
+    NotSaved,
+    /// These say that a later version of the program is needed. A change by
+    /// the Owner that takes mark 1 from their signer can still be made.
+    Newer(Vec<Newer>),
+    /// A person has to decide whether to go on without these, see
+    /// [`Notes::go_on_without`]. If one is a removal, the person removed can
+    /// read what is written.
+    Missing(Vec<Missing>),
+}
+
+/// A change that is not here, or several.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Missing {
+    pub what: What,
+    pub since_ms: Option<i64>,
+    /// The person goes on without it.
+    pub is_answered: bool,
+    pub traces: Vec<Trace>,
+}
+
+/// The two kinds of answers. What a missing change names itself is in neither:
+/// that is asked about when it arrives.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GoesOnWithout {
+    pub changes: BTreeSet<Id>,
+    /// Without anything that these name.
+    pub all_named_by: BTreeSet<Id>,
+}
+
+/// How this device knows that a change is missing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Trace {
+    /// This change names it.
+    Change(Id),
+    /// The file at this place names it.
+    File { at: Place, by: Id },
+    /// Files by this person name it, and nobody knows any more which.
+    Files { by: Id },
+    /// It is of a later version. If it is there, it is by an Admin and can be a
+    /// removal.
+    Newer { newer: Newer, is_there: bool },
+    /// It is there, and the system does not give what is in it.
+    Unread { path: String },
+    /// This device had it. The copy is gone or damaged.
+    Lost,
+}
+
+/// What files are read from.
+struct Reader<'a, D, L> {
+    store: &'a Store<D>,
+    copies: Option<&'a Copies<L>>,
+}
+
+impl Book {
+    fn new(storage_id: &[u8; 16]) -> Book {
+        Book {
+            storage_id: *storage_id,
+            ring: KeyRing::default(),
+            raised: BTreeMap::new(),
+            additions: 0,
+            changes: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+            newer: BTreeMap::new(),
+            ways: Vec::new(),
+            view: None,
+            files: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            unused: BTreeMap::new(),
+            copied: BTreeMap::new(),
+            again: BTreeMap::new(),
+            bytes_read: 0,
+            kept: BTreeSet::new(),
+            looked: Looked::default(),
+            is_saved: false,
+            bad_copies: BTreeSet::new(),
+            told: BTreeSet::new(),
+        }
+    }
+
+    /// Reads the copies, and of the folder what is not among them. The lock of
+    /// the state has to be held.
+    ///
+    /// `NoStorage` if there is nothing of a storage in the folder: it is not
+    /// synced yet, or the drive is not there.
+    pub fn open<D: Disk, L: Disk>(
+        shelf: &mut Shelf<'_, D, L>,
+        storage_id: &[u8; 16],
+    ) -> Result<(Book, Looked), Error> {
+        shelf.copies.remove_leftovers()?;
+        let mut book = Book::new(storage_id);
+        for (change, signer, naming) in shelf.notes.naming() {
+            for (at, hash) in &naming.files {
+                let file = FileRef {
+                    hash: *hash,
+                    signer: *signer,
+                    root: *change,
+                };
+                book.files.insert(at.clone(), file);
+            }
+        }
+        let looked = book.refresh(shelf)?;
+        Ok((book, looked))
+    }
+
+    /// What is in the folder about this storage, without a state and without
+    /// writing anything anywhere. For a device that does not know it yet.
+    pub fn look_only<D: Disk>(store: &Store<D>, storage_id: &[u8; 16]) -> Result<Book, Error> {
+        let mut book = Book::new(storage_id);
+        let from: Reader<D, D> = Reader {
+            store,
+            copies: None,
+        };
+        book.sources = sources(&from)?;
+        book.read_changes(&from, 0);
+        book.view = book.view_of_all();
+        book.read_ways(&from);
+        Ok(book)
+    }
+
+    /// Looks at the names in the folder, and reads what is new. To be called
+    /// before every write.
+    ///
+    /// After an error [`Book::waits_for`] keeps the device from writing until
+    /// another look succeeds.
+    pub fn refresh<D: Disk, L: Disk>(
+        &mut self,
+        shelf: &mut Shelf<'_, D, L>,
+    ) -> Result<Looked, Error> {
+        self.is_saved = false;
+        let from = shelf.reader();
+        self.sources = sources(&from)?;
+        self.leave_out_what_is_gone();
+        let known = self.changes.len();
+        self.trust_copies(shelf);
+        self.look_again(&from, AccessKind::Change);
+        self.read_changes(&from, known);
+        self.keep_changes(shelf)?;
+        self.look_again(&from, AccessKind::Ways);
+        self.read_ways(&from);
+        self.keep_ways(shelf)?;
+        self.compare_places(shelf.store);
+        self.note(shelf);
+        self.tell_unread();
+        self.is_saved = true;
+        Ok(self.take_looked())
+    }
+
+    /// What the caller has not been told yet.
+    fn take_looked(&mut self) -> Looked {
+        let kept = self.view.iter().flat_map(View::kept).copied().collect();
+        let mut looked = mem::take(&mut self.looked);
+        looked.are_others_kept = self.kept != kept;
+        self.kept = kept;
+        looked
+    }
+
+    // What is known.
+
+    /// `None` until the first change is here.
+    pub fn view(&self) -> Option<&View> {
+        self.view.as_ref()
+    }
+
+    pub fn changes(&self) -> &BTreeMap<Id, Change> {
+        &self.changes
+    }
+
+    /// Those of members, also the ones that others replace.
+    pub fn ways(&self) -> &[WaysFile] {
+        &self.ways
+    }
+
+    /// The changes of a later version that are there. Those by people who have no
+    /// say about versions stop nothing, but a check should name them.
+    pub fn newer(&self) -> impl Iterator<Item = &Newer> {
+        self.newer.values()
+    }
+
+    /// The headers that were seen and are still there, as far as is known.
+    pub fn files(&self) -> impl Iterator<Item = (&Place, &FileRef)> {
+        self.files.iter()
+    }
+
+    /// The files of `config/` that are of no use, and why.
+    pub fn unused(&self) -> impl Iterator<Item = (&AccessFile, &Unused)> {
+        self.unused.iter().map(|(file, (_, why))| (file, why))
+    }
+
+    /// There are ways to sign in to this storage, but no first change: making
+    /// it was interrupted, or the rest is still arriving.
+    pub fn is_only_started(&self) -> bool {
+        let is_waiting = |(_, why): (_, &Unused)| matches!(why, Unused::NoKeys { .. });
+        self.view.is_none() && self.unused().any(is_waiting)
+    }
+
+    /// Opens the roots that these identities can get.
+    pub fn open_roots<D: Disk, L: Disk>(
+        &self,
+        store: &Store<D>,
+        copies: &Copies<L>,
+        me: &[&Identity],
+    ) -> Roots {
+        let Some(view) = &self.view else {
+            return Roots::default();
+        };
+        let from = Reader {
+            store,
+            copies: Some(copies),
+        };
+        let read = |hash: &Id| {
+            let file = change_file(hash);
+            let sources = self.sources.get(&file).into_iter().flatten();
+            // One that has just been copied is not among them yet.
+            let mut sources = [&Source::Copy].into_iter().chain(sources);
+            let room = ChangeFile::ROOM_IN_FRONT;
+            sources.find_map(|source| from.whole(source, &file, room).ok())
+        };
+        open_roots(view, &self.changes, me, read)
+    }
+
+    // Reading.
+
+    fn leave_out_what_is_gone(&mut self) {
+        let is_there =
+            |kind, hash: &Id| self.sources.contains_key(&AccessFile { kind, hash: *hash });
+        self.unused
+            .retain(|file, _| self.sources.contains_key(file));
+        self.newer
+            .retain(|hash, _| is_there(AccessKind::Change, hash));
+        self.ways
+            .retain(|file| is_there(AccessKind::Ways, &file.hash));
+        self.waiting
+            .retain(|hash, _| is_there(AccessKind::Change, hash));
+        self.copied.retain(|file, _| {
+            let sources = self.sources.get(file);
+            sources.is_some_and(|sources| sources.contains(&Source::Copy))
+        });
+        // What is not kept can disappear at any time.
+        let before = self.changes.len();
+        self.changes
+            .retain(|hash, _| is_there(AccessKind::Change, hash));
+        if self.changes.len() < before {
+            self.make_ring_anew();
+        }
+    }
+
+    /// Takes in the copies that this device has made. Nobody else can write
+    /// there, so their signatures are not checked again.
+    fn trust_copies<D, L: Disk>(&mut self, shelf: &Shelf<'_, D, L>) {
+        let new = self.sources.iter().filter(|(file, sources)| {
+            file.kind == AccessKind::Change
+                && sources.contains(&Source::Copy)
+                && !self.is_known(file)
+                // One that does not fit is not read at every look.
+                && !self.unused.contains_key(file)
+                // Otherwise the state was started anew, and what was there
+                // before is checked like a file by anybody.
+                && shelf.notes.has_arrived(&file.hash)
+        });
+        let new: Vec<AccessFile> = new.map(|(file, _)| *file).collect();
+        for file in new {
+            let buffer = shelf.copies.read(&file, ChangeFile::ROOM_IN_FRONT);
+            let whole = buffer.map(|buffer| ChangeFile::read(buffer, &file.hash, &self.storage_id));
+            // One that does not fit is told when it is looked at like a file.
+            let Ok(Ok(whole)) = whole else {
+                continue;
+            };
+            // One of a later version goes the way of all others.
+            if let Ok(change) = whole.trust_own_copy(&self.ring) {
+                let copied = Copied {
+                    len: whole.bytes().len() as u64,
+                    is_in_place: false,
+                };
+                self.copied.insert(file, copied);
+                self.waiting.insert(file.hash, change);
+            }
+        }
+    }
+
+    fn is_known(&self, file: &AccessFile) -> bool {
+        let hash = &file.hash;
+        match file.kind {
+            AccessKind::Change => {
+                self.changes.contains_key(hash)
+                    || self.waiting.contains_key(hash)
+                    || self.newer.contains_key(hash)
+            }
+            AccessKind::Ways => self.ways.iter().any(|file| file.hash == *hash),
+        }
+    }
+
+    /// Those that were not looked at where they are now.
+    fn new_files(&self, kind: AccessKind) -> Vec<AccessFile> {
+        let new = self.sources.iter().filter(|(file, sources)| {
+            let looked_at = self.unused.get(file).map(|(sources, _)| sources);
+            file.kind == kind && !self.is_known(file) && looked_at != Some(sources)
+        });
+        new.map(|(file, _)| *file).collect()
+    }
+
+    /// Reads all changes that are new. One that is here can make another one
+    /// so, in any order, and this goes on until nothing more follows. `known`
+    /// is how many were here before something was added.
+    fn read_changes<D: Disk, L: Disk>(&mut self, from: &Reader<'_, D, L>, mut known: usize) {
+        self.add_waiting();
+        let mut to_read = self.new_files(AccessKind::Change);
+        loop {
+            for file in to_read {
+                self.look_at(from, &file);
+            }
+            self.add_waiting();
+            if self.changes.len() == known {
+                return;
+            }
+            known = self.changes.len();
+            let can_be_here = self.unused.iter().filter(|(_, (_, why))| match why {
+                Unused::NoSay(starts) => {
+                    let mut starts = starts.iter();
+                    starts.any(|start| self.ring.can_use(start, &self.storage_id))
+                }
+                Unused::NotYet { by, seen } => self.seen_of(by) != *seen,
+                _ => false,
+            });
+            to_read = can_be_here.map(|(file, _)| *file).collect();
+        }
+    }
+
+    /// Whether the keys of a signer are here, and by how many changes they were
+    /// made an Admin. As long as nothing of it is different, a change by them
+    /// that was not here still is not, and it can have 64 MiB.
+    fn seen_of(&self, signer: &Id) -> (bool, usize) {
+        let raised = self.raised.get(signer).copied().unwrap_or_default();
+        (self.ring.get(signer).is_some(), raised)
+    }
+
+    fn add_waiting(&mut self) {
+        loop {
+            let before = self.changes.len();
+            for (hash, change) in mem::take(&mut self.waiting) {
+                if let Some(change) = self.add(change) {
+                    self.waiting.insert(hash, change);
+                }
+            }
+            if self.changes.len() == before {
+                return;
+            }
+        }
+    }
+
+    /// Takes a change in if it is here in the sense of the format, and gives it
+    /// back otherwise.
+    fn add(&mut self, change: Change) -> Option<Change> {
+        let signer = &change.signer;
+        // The ring takes whatever says that it is by the Owner. That has to be
+        // proven by an entry, also for a copy of this device.
+        let has_keys = self.ring.get(signer).is_some()
+            || change.people.iter().any(|about| about.who == *signer);
+        if !has_keys || !self.ring.add(&change) {
+            return Some(change);
+        }
+        for about in &change.people {
+            if about.role == Role::Admin {
+                *self.raised.entry(about.who).or_default() += 1;
+            }
+        }
+        self.additions += 1;
+        self.changes.insert(change.hash, change);
+        None
+    }
+
+    /// After a change was taken away: its keys go with it.
+    fn make_ring_anew(&mut self) {
+        self.ring = KeyRing::default();
+        self.raised.clear();
+        self.waiting.append(&mut self.changes);
+        self.add_waiting();
+    }
+
+    fn view_of_all(&self) -> Option<View> {
+        let changes = self.changes.values().map(Facts::from);
+        View::new(&self.storage_id, changes, self.files.values())
+    }
+
+    /// Looks once more at some files that were of no use: by now they can have
+    /// arrived.
+    fn look_again<D: Disk, L: Disk>(&mut self, from: &Reader<'_, D, L>, kind: AccessKind) {
+        let unsure = self.unused.iter().filter(|(file, (_, why))| {
+            let is_unsure = matches!(
+                why,
+                Unused::Partial | Unused::NoSay(_) | Unused::Unread { .. }
+            );
+            file.kind == kind && is_unsure
+        });
+        let mut files: Vec<AccessFile> = unsure.map(|(file, _)| *file).collect();
+        if let Some(last) = self.again.get(&kind) {
+            let next = files.partition_point(|file| file <= last);
+            files.rotate_left(next);
+        }
+        let until = self.bytes_read + AGAIN;
+        for file in files {
+            if self.bytes_read >= until {
+                return;
+            }
+            self.look_at(from, &file);
+            self.again.insert(kind, file);
+        }
+    }
+
+    /// Reads a file wherever it was found, and takes it in or remembers why
+    /// not.
+    fn look_at<D: Disk, L: Disk>(&mut self, from: &Reader<'_, D, L>, file: &AccessFile) {
+        let sources = self.sources.get(file).cloned().unwrap_or_default();
+        let mut starts = Vec::new();
+        let mut unread = None;
+        let mut why = None;
+        for source in &sources {
+            self.bytes_read += OPENING;
+            let result = match (file.kind, source) {
+                (AccessKind::Change, Source::Folder(path)) => {
+                    let start = from.store.start_at(path, Start::LEN);
+                    match start.map(|bytes| Start::read(&bytes)) {
+                        Ok(Ok(start)) if self.ring.can_use(&start, &self.storage_id) => {
+                            self.read_change(from, source, file)
+                        }
+                        Ok(Ok(start)) => {
+                            starts.push(start);
+                            continue;
+                        }
+                        Ok(Err(_)) => Ok(Some(Unused::Partial)),
+                        Err(e) => Err(e),
+                    }
+                }
+                (AccessKind::Change, _) => self.read_change(from, source, file),
+                (AccessKind::Ways, _) => self.read_ways_file(from, source, file),
+            };
+            match result {
+                // The same content is the same everywhere.
+                Ok(None) => {
+                    self.unused.remove(file);
+                    return;
+                }
+                Ok(Some(Unused::Partial)) => {
+                    if *source == Source::Copy {
+                        self.bad_copies.insert(*file);
+                    }
+                }
+                Ok(Some(reason)) => {
+                    why = Some(reason);
+                    break;
+                }
+                Err(e) => match source {
+                    Source::Copy => {
+                        self.bad_copies.insert(*file);
+                    }
+                    Source::Folder(path) | Source::NotDownloaded(path) if is_unread(&e) => {
+                        unread = Some(Unused::Unread { path: path.clone() });
+                    }
+                    _ => {}
+                },
+            }
+        }
+        let no_say = (!starts.is_empty()).then_some(Unused::NoSay(starts));
+        let why = why.or(unread).or(no_say).unwrap_or(Unused::Partial);
+        self.unused.insert(*file, (sources, why));
+    }
+
+    /// `None` if the change is here now, or is one of a later version.
+    fn read_change<D: Disk, L: Disk>(
+        &mut self,
+        from: &Reader<'_, D, L>,
+        source: &Source,
+        file: &AccessFile,
+    ) -> io::Result<Option<Unused>> {
+        let buffer = from.read(source, file, ChangeFile::ROOM_IN_FRONT)?;
+        self.bytes_read += buffer.len();
+        let mut whole = match ChangeFile::read(buffer, &file.hash, &self.storage_id) {
+            Ok(whole) => whole,
+            Err(e @ FormatError::AuthFailed) => return Ok(Some(Unused::Never(e))),
+            Err(_) => return Ok(Some(Unused::Partial)),
+        };
+        let by = whole.start().signer;
+        let seen = self.seen_of(&by);
+        let not_yet = Ok(Some(Unused::NotYet { by, seen }));
+        match whole.check(&self.ring) {
+            Ok(Checked::Change(change)) => {
+                if self.add(change).is_some() {
+                    return not_yet;
+                }
+            }
+            Ok(Checked::Newer(newer)) => {
+                self.newer.insert(file.hash, Newer::from(&newer));
+                return Ok(None);
+            }
+            Err(FormatError::UnknownSigner) => return not_yet,
+            Err(e) => return Ok(Some(Unused::Never(e))),
+        }
+        if *source == Source::Copy {
+            let copied = Copied {
+                len: whole.bytes().len() as u64,
+                is_in_place: false,
+            };
+            self.copied.insert(*file, copied);
+        }
+        Ok(None)
+    }
+
+    /// Reads all files with ways to sign in that are new, or that are of
+    /// somebody who may have become a member.
+    fn read_ways<D: Disk, L: Disk>(&mut self, from: &Reader<'_, D, L>) {
+        let view = self.view.as_ref();
+        let is_member = |who: &Id| view.is_some_and(|view| view.role(who) > Role::Nobody);
+        self.ways.retain(|file| is_member(&file.member));
+        let mut to_read = self.new_files(AccessKind::Ways);
+        let can_be_used = self.unused.iter().filter(|(_, (_, why))| match why {
+            Unused::NoKeys { additions } => *additions != self.additions,
+            Unused::NotAMember(who) => is_member(who),
+            _ => false,
+        });
+        to_read.extend(can_be_used.map(|(file, _)| *file));
+        for file in to_read {
+            self.look_at(from, &file);
+        }
+    }
+
+    /// `None` if the ways in it are those of a member.
+    fn read_ways_file<D: Disk, L: Disk>(
+        &mut self,
+        from: &Reader<'_, D, L>,
+        source: &Source,
+        file: &AccessFile,
+    ) -> io::Result<Option<Unused>> {
+        let bytes = from.read(source, file, 0)?;
+        self.bytes_read += bytes.len();
+        let ways = match WaysFile::read(&bytes, &file.hash, &self.storage_id, &self.ring) {
+            Ok(ways) => ways,
+            Err(FormatError::Malformed | FormatError::TooLarge) => {
+                return Ok(Some(Unused::Partial));
+            }
+            Err(FormatError::UnknownSigner) => {
+                let additions = self.additions;
+                return Ok(Some(Unused::NoKeys { additions }));
+            }
+            Err(e) => return Ok(Some(Unused::Never(e))),
+        };
+        let member = ways.member;
+        let role = self.view.as_ref().map(|view| view.role(&member));
+        if role.is_none_or(|role| role == Role::Nobody) {
+            return Ok(Some(Unused::NotAMember(member)));
+        }
+        let theirs = self.ways.iter().filter(|file| file.member == member);
+        if theirs.count() >= MOST_WAYS_FILES && *source != Source::Copy {
+            return Ok(Some(Unused::TooMany));
+        }
+        self.ways.push(ways);
+        if *source == Source::Copy {
+            let copied = Copied {
+                len: bytes.len() as u64,
+                is_in_place: false,
+            };
+            self.copied.insert(*file, copied);
+        }
+        Ok(None)
+    }
+
+    // Copies.
+
+    /// Works out what all changes say, and makes copies of those that are kept
+    /// now. When it returns, each copy is flushed.
+    fn keep_changes<D: Disk, L: Disk>(&mut self, shelf: &mut Shelf<'_, D, L>) -> Result<(), Error> {
+        loop {
+            self.view = self.view_of_all();
+            let kept = self.view.iter().flat_map(View::kept);
+            let due = kept.map(change_file);
+            let due: Vec<_> = due.filter(|file| !self.copied.contains_key(file)).collect();
+            let mut are_there = true;
+            for file in due {
+                if self.copy(shelf, &file)? {
+                    self.looked.arrived.push(file.hash);
+                } else {
+                    // As if it had never been here.
+                    self.changes.remove(&file.hash);
+                    are_there = false;
+                }
+            }
+            if are_there {
+                break;
+            }
+            self.make_ring_anew();
+        }
+        // Those that were here before the state was started anew.
+        for file in self.copied.keys() {
+            if file.kind == AccessKind::Change && !shelf.notes.has_arrived(&file.hash) {
+                shelf.notes.arrive(&file.hash, shelf.now_ms);
+                self.looked.arrived.push(file.hash);
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes copies of the ways to sign in that members use, and then removes
+    /// those that others have replaced.
+    fn keep_ways<D: Disk, L: Disk>(&mut self, shelf: &mut Shelf<'_, D, L>) -> Result<(), Error> {
+        let in_use = loop {
+            let in_use = self.ways_in_use();
+            let mut due = in_use.iter().filter(|file| !self.copied.contains_key(file));
+            let Some(file) = due.next().copied() else {
+                break in_use;
+            };
+            if !self.copy(shelf, &file)? {
+                self.ways.retain(|ways| ways.hash != file.hash);
+            }
+        };
+        for ways in &self.ways {
+            let file = ways_file(&ways.hash);
+            if self.copied.contains_key(&file) && !in_use.contains(&file) {
+                shelf.copies.remove_ways(&ways.hash)?;
+                self.copied.remove(&file);
+            }
+        }
+        Ok(())
+    }
+
+    fn ways_in_use(&self) -> BTreeSet<AccessFile> {
+        let members: BTreeSet<&Id> = self.ways.iter().map(|file| &file.member).collect();
+        let in_use = members
+            .into_iter()
+            .flat_map(|who| ways_in_use(&self.ways, who));
+        in_use.map(|file| ways_file(&file.hash)).collect()
+    }
+
+    /// Whether there is a copy of this file now. Not if it is gone from the
+    /// folder since it was checked, or is another one.
+    fn copy<D: Disk, L: Disk>(
+        &mut self,
+        shelf: &mut Shelf<'_, D, L>,
+        file: &AccessFile,
+    ) -> Result<bool, Error> {
+        let from = shelf.reader();
+        let sources = self.sources.get(file).cloned().unwrap_or_default();
+        let mut why = Unused::Partial;
+        for source in &sources {
+            match from.whole(source, file, 0) {
+                Ok(bytes) => {
+                    shelf.copies.put(file, &bytes)?;
+                    let copied = Copied {
+                        len: bytes.len() as u64,
+                        is_in_place: *source == Source::Folder(file.path()),
+                    };
+                    self.copied.insert(*file, copied);
+                    self.bad_copies.remove(file);
+                    if file.kind == AccessKind::Change {
+                        shelf.notes.arrive(&file.hash, shelf.now_ms);
+                    }
+                    return Ok(true);
+                }
+                Err(e) if is_unread(&e) => {
+                    let path = file.path();
+                    why = Unused::Unread { path };
+                }
+                Err(_) => {}
+            }
+        }
+        self.unused.insert(*file, (sources, why));
+        Ok(false)
+    }
+
+    // Putting back.
+
+    /// Of which files the folder has none under the right name, or one of
+    /// another length. That is worth asking only once for each.
+    fn compare_places<D: Disk>(&mut self, store: &Store<D>) {
+        for (file, copied) in &mut self.copied {
+            let sources = self.sources.get(file).into_iter().flatten();
+            let path = file.path();
+            let is_listed = sources
+                .clone()
+                .any(|source| matches!(source, Source::Folder(at) if *at == path));
+            let has_its_length = || {
+                store
+                    .access_file_len(file)
+                    .is_ok_and(|len| len == copied.len)
+            };
+            copied.is_in_place = is_listed && (copied.is_in_place || has_its_length());
+        }
+    }
+
+    /// Compares every file in the folder that is among the copies with the hash
+    /// in its name, and gives back the ones that are damaged.
+    /// [`Book::put_back`] replaces them.
+    ///
+    /// This reads all of them, so only a person who asks for it should wait for
+    /// it. Without it, damage that leaves the length as it was is not noticed.
+    pub fn compare_whole<D: Disk>(&mut self, store: &Store<D>) -> Vec<AccessFile> {
+        let from: Reader<D, D> = Reader {
+            store,
+            copies: None,
+        };
+        let in_place = self.copied.iter_mut().filter(|(_, one)| one.is_in_place);
+        let damaged = in_place.filter_map(|(file, copied)| {
+            let source = Source::Folder(file.path());
+            let is_damaged = |e| !is_unread(&e);
+            copied.is_in_place = !from.whole(&source, file, 0).is_err_and(is_damaged);
+            (!copied.is_in_place).then_some(*file)
+        });
+        damaged.collect()
+    }
+
+    /// The files that every device keeps and that are not in the folder as they
+    /// should be.
+    fn absent(&self) -> Vec<AccessFile> {
+        let in_use = self.ways_in_use();
+        let absent = self.copied.iter().filter(|(file, copied)| {
+            let is_wanted = file.kind == AccessKind::Change || in_use.contains(file);
+            is_wanted && !copied.is_in_place
+        });
+        absent.map(|(file, _)| *file).collect()
+    }
+
+    /// Puts back into the folder what is missing there, cut short or longer
+    /// than it should be, and gives names their case back. To be called after
+    /// every look, also while this device may write nothing else, but not by
+    /// somebody who only checks the storage.
+    ///
+    /// A file that cannot be put back does not stop the others. One that a sync
+    /// client says is not downloaded is put back too: anybody can leave a file
+    /// that says so, and a second one with the same content does no harm.
+    pub fn put_back<D: Disk, L: Disk>(
+        &mut self,
+        store: &Store<D>,
+        copies: &Copies<L>,
+    ) -> Vec<News> {
+        let mut news = Vec::new();
+        let absent = self.absent();
+        // Something can be in the place of the whole folder as well.
+        if !absent.is_empty() && store.access_files().is_err_and(|e| is_in_the_way(&e)) {
+            let path = layout::CONFIGS.to_string();
+            if self.told.insert(path.clone()) {
+                news.push(News::InTheWay { path });
+            }
+            return news;
+        }
+        let mut count = 0;
+        let mut failed: Option<(usize, io::Error)> = None;
+        for (done, file) in absent.iter().enumerate() {
+            match self.put_back_one(store, copies, file) {
+                Ok(is_other) => {
+                    let copied = self.copied.get_mut(file).expect("it is absent");
+                    copied.is_in_place = true;
+                    count += usize::from(is_other);
+                }
+                Err(e) if is_in_the_way(&e) => {
+                    let path = file.path();
+                    if self.told.insert(path.clone()) {
+                        news.push(News::InTheWay { path });
+                    }
+                }
+                Err(e) if is_for_all(&e) => {
+                    let files = failed.map_or(0, |(files, _)| files) + absent.len() - done;
+                    failed = Some((files, e));
+                    break;
+                }
+                Err(e) => failed.get_or_insert((0, e)).0 += 1,
+            }
+        }
+        if let Some((files, error)) = failed
+            && self.told.insert(format!("{:?}", error.kind()))
+        {
+            news.push(News::NotPutBack { files, error });
+        }
+        if count > 0 {
+            news.push(News::PutBack(count));
+        }
+        news
+    }
+
+    /// Whether there was something to do: by now the file can be there.
+    fn put_back_one<D: Disk, L: Disk>(
+        &self,
+        store: &Store<D>,
+        copies: &Copies<L>,
+        file: &AccessFile,
+    ) -> io::Result<bool> {
+        let from = Reader {
+            store,
+            copies: Some(copies),
+        };
+        let right = file.path();
+        // A folder would refuse the file only after all of it was written.
+        match store.access_file_len(file) {
+            Err(e) if is_in_the_way(&e) => return Err(e),
+            _ => {}
+        }
+        let mut others = Vec::new();
+        for source in self.sources.get(file).into_iter().flatten() {
+            match source {
+                Source::Folder(path) if *path != right => others.push(path),
+                _ => {}
+            }
+        }
+        // Where case is ignored, this finds it under any of its names.
+        let fits = |path: &str| {
+            let source = Source::Folder(path.to_string());
+            from.whole(&source, file, 0).is_ok()
+        };
+        let mut is_there = fits(&right);
+        let mut is_other = !is_there;
+        if !is_there
+            && let Some(found) = others.iter().find(|path| fits(path))
+            && store.restore_name(found, &right).is_ok()
+        {
+            is_there = true;
+        }
+        if !is_there {
+            let bytes = from.whole(&Source::Copy, file, 0)?;
+            store.put_access_file(file, &bytes)?;
+        }
+        // What was replaced can have kept its name in another case.
+        for found in others {
+            match store.restore_name(found, &right) {
+                Ok(()) => is_other = true,
+                // It is a second file, and both stay, or it has its name now.
+                Err(e) if is_in_the_way(&e) || e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(is_other)
+    }
+
+    // What is remembered.
+
+    /// Brings the notes in line with what is here.
+    fn note<D, L>(&mut self, shelf: &mut Shelf<'_, D, L>) {
+        let Some(view) = &self.view else {
+            return;
+        };
+        let notes = &mut *shelf.notes;
+        for newer in self.newer.values() {
+            if announces(view, &self.storage_id, &newer.signer) {
+                notes.ask_again(&newer.hash);
+            } else if view.role(&newer.signer) != Role::Admin {
+                continue;
+            }
+            notes.saw_newer(*newer);
+        }
+        for (at, file) in &self.files {
+            if !view.is_here(&file.root) && view.accepts(&file.signer, &file.hash) {
+                notes.file_names_missing(at, file);
+            }
+        }
+        // A later change can name the same two million as one that the person
+        // has decided about.
+        for (by, names) in view.changes_naming_missing() {
+            let all = What::AllNamedBy(*by);
+            if notes.goes_on_without(&all) || notes.missing_since(&all).is_some() {
+                continue;
+            }
+            let mut count = 0;
+            let mut names = names.inspect(|_| count += 1);
+            let are_answered = names.all(|change| self.is_answered(notes, change));
+            if are_answered && count > MOST_ONE_BY_ONE {
+                notes.go_on_without(all);
+            }
+        }
+        let missing = self.missing(view, notes);
+        let missing = missing.iter().map(|missing| missing.what).collect();
+        notes.set_missing(&missing, shelf.now_ms);
+    }
+
+    fn tell_unread(&mut self) {
+        for (_, why) in self.unused.values() {
+            if let Unused::Unread { path } = why
+                && self.told.insert(path.clone())
+            {
+                self.looked.news.push(News::Unread { path: path.clone() });
+            }
+        }
+        for file in &self.bad_copies {
+            if self.told.insert(format!("{file:?}")) {
+                self.looked.news.push(News::BadCopy(*file));
+            }
+        }
+    }
+
+    // Headers.
+
+    /// The headers that were read at these places, with signatures that are
+    /// right, or `None` if there is no such header any more. To be called with
+    /// every header before its root is asked for: it can make a change kept,
+    /// and then its root can be opened.
+    ///
+    /// All of one directory together take less time than each by itself.
+    pub fn saw<D: Disk, L: Disk>(
+        &mut self,
+        shelf: &mut Shelf<'_, D, L>,
+        seen: impl IntoIterator<Item = (Place, Option<FileRef>)>,
+    ) -> Result<Looked, Error> {
+        let mut is_other = false;
+        for (at, file) in seen {
+            let before = match file {
+                Some(file) => self.files.insert(at.clone(), file),
+                None => self.files.remove(&at),
+            };
+            let Some(view) = self.view.as_mut().filter(|_| before != file) else {
+                continue;
+            };
+            // Nothing can be taken out of a view. What named a change that
+            // counts has made no difference to it.
+            is_other |= before.is_some_and(|before| {
+                !view.counts(&before.root) && view.accepts(&before.signer, &before.hash)
+            });
+            let names_missing = file
+                .filter(|file| !view.is_here(&file.root) && view.accepts(&file.signer, &file.hash));
+            match names_missing {
+                Some(file) => {
+                    shelf.notes.file_names_missing(&at, &file);
+                    let what = What::Change(file.root);
+                    shelf.notes.is_missing(what, shelf.now_ms);
+                }
+                None => shelf.notes.nothing_missing_at(&at),
+            }
+            is_other |= file.is_some_and(|file| view.add_file(&file));
+        }
+        match is_other {
+            true => self.judge_anew(shelf),
+            false => Ok(Looked::default()),
+        }
+    }
+
+    /// Every header in the storage, after all were read. What was seen before
+    /// and is not among them is gone.
+    pub fn saw_all<D: Disk, L: Disk>(
+        &mut self,
+        shelf: &mut Shelf<'_, D, L>,
+        files: impl IntoIterator<Item = (Place, FileRef)>,
+    ) -> Result<Looked, Error> {
+        self.files = files.into_iter().collect();
+        shelf.notes.forget_files();
+        self.judge_anew(shelf)
+    }
+
+    /// The names under which a header was seen in this directory. Those that
+    /// are not there any more have to be told to [`Book::saw`].
+    pub fn seen_in(&self, dir_id: &[u8; 16]) -> impl Iterator<Item = &str> {
+        let first = Place {
+            dir_id: *dir_id,
+            name: String::new(),
+        };
+        let from_there = self.files.range(first..).map(|(at, _)| at);
+        let there = from_there.take_while(move |at| at.dir_id == *dir_id);
+        there.map(|at| &*at.name)
+    }
+
+    /// After other headers were seen. A copy is made of what is kept by them.
+    fn judge_anew<D: Disk, L: Disk>(
+        &mut self,
+        shelf: &mut Shelf<'_, D, L>,
+    ) -> Result<Looked, Error> {
+        let was_saved = mem::replace(&mut self.is_saved, false);
+        self.keep_changes(shelf)?;
+        self.note(shelf);
+        self.is_saved = was_saved;
+        Ok(self.take_looked())
+    }
+
+    // Waiting.
+
+    /// What keeps this device from writing. Whether its person may write at
+    /// all, and has a root for it, the caller has to look at after that.
+    pub fn waits_for(&self, notes: &Notes) -> Option<Wait> {
+        if !self.is_saved {
+            return Some(Wait::NotSaved);
+        }
+        match &self.view {
+            Some(view) => self.waits_after(view, notes),
+            None => Some(Wait::NotComplete),
+        }
+    }
+
+    /// The same for the view with a change that is to be made: a removal can go
+    /// on without what nothing names any more after it.
+    pub fn waits_after(&self, view: &View, notes: &Notes) -> Option<Wait> {
+        let there = self.newer.values();
+        let announced = there.filter(|newer| announces(view, &self.storage_id, &newer.signer));
+        let announced: Vec<Newer> = announced.copied().collect();
+        if !announced.is_empty() {
+            return Some(Wait::Newer(announced));
+        }
+        let mut missing = self.missing(view, notes);
+        missing.retain(|missing| !missing.is_answered);
+        (!missing.is_empty()).then_some(Wait::Missing(missing))
+    }
+
+    /// All changes that are missing, also those that the person goes on
+    /// without.
+    pub fn missing(&self, view: &View, notes: &Notes) -> Vec<Missing> {
+        let mut found: BTreeMap<What, Missing> = BTreeMap::new();
+        let mut add = |what: What, is_answered: bool, trace: Trace| {
+            let missing = found.entry(what).or_insert_with(|| Missing {
+                what,
+                since_ms: notes.missing_since(&what),
+                is_answered,
+                traces: Vec::new(),
+            });
+            missing.is_answered &= is_answered;
+            missing.traces.push(trace);
+        };
+        for (by, names) in view.changes_naming_missing() {
+            let trace = Trace::Change(*by);
+            let all = What::AllNamedBy(*by);
+            if notes.goes_on_without(&all) {
+                add(all, true, trace);
+                continue;
+            }
+            let names: Vec<&Id> = names.take(MOST_ONE_BY_ONE + 1).collect();
+            if names.len() > MOST_ONE_BY_ONE {
+                add(all, false, trace);
+                continue;
+            }
+            for change in names {
+                let is_answered = self.is_answered(notes, change);
+                add(What::Change(*change), is_answered, trace.clone());
+            }
+        }
+        for (change, signer, naming) in notes.naming() {
+            if view.is_here(change) {
+                continue;
+            }
+            let is_answered = self.is_answered(notes, change);
+            let files = naming.files.iter();
+            let counting = files.filter(|(_, hash)| view.accepts(signer, hash));
+            for (at, _) in counting {
+                let trace = Trace::File {
+                    at: at.clone(),
+                    by: *signer,
+                };
+                add(What::Change(*change), is_answered, trace);
+            }
+            if naming.and_more && view.role(signer) >= Role::Editor {
+                let trace = Trace::Files { by: *signer };
+                add(What::Change(*change), is_answered, trace);
+            }
+        }
+        for newer in notes.newer() {
+            let is_there = self.newer.contains_key(&newer.hash);
+            let is_announced = announces(view, &self.storage_id, &newer.signer);
+            let is_named = match is_announced {
+                // As long as it is there, it is more than missing.
+                true => !is_there,
+                false => view.role(&newer.signer) == Role::Admin,
+            };
+            if is_named && !view.is_here(&newer.hash) {
+                // An answer about an announcement ends when it is there again,
+                // so one about all that a change names does not hold for it.
+                let is_answered = notes.goes_on_without(&What::Change(newer.hash))
+                    || !is_announced && self.is_answered(notes, &newer.hash);
+                let trace = Trace::Newer {
+                    newer: *newer,
+                    is_there,
+                };
+                add(What::Change(newer.hash), is_answered, trace);
+            }
+        }
+        for (file, why) in self.unused() {
+            if let (AccessKind::Change, Unused::Unread { path }) = (file.kind, why) {
+                let is_answered = self.is_answered(notes, &file.hash);
+                let trace = Trace::Unread { path: path.clone() };
+                add(What::Change(file.hash), is_answered, trace);
+            }
+        }
+        for (change, _) in notes.arrived() {
+            if !self.is_known(&change_file(change)) {
+                let what = What::Change(*change);
+                // Only the person can have meant this one: it was here when
+                // they decided about what others name.
+                add(what, notes.goes_on_without(&what), Trace::Lost);
+            }
+        }
+        found.into_values().collect()
+    }
+
+    /// The person has decided to go on without this change, or without all that
+    /// a change names which names this one too.
+    fn is_answered(&self, notes: &Notes, change: &Id) -> bool {
+        notes.goes_on_without(&What::Change(*change))
+            || notes.without().any(|what| match what {
+                What::Change(_) => false,
+                What::AllNamedBy(by) => {
+                    let by = self.changes.get(by);
+                    by.is_some_and(|by| by.knows(change))
+                }
+            })
+    }
+
+    /// What the person goes on without, for whoever makes a change.
+    pub fn goes_on_without(&self, notes: &Notes) -> GoesOnWithout {
+        let mut without = GoesOnWithout::default();
+        let missing = self.view.iter().flat_map(|view| self.missing(view, notes));
+        let answered = missing.filter(|missing| missing.is_answered);
+        let answered = answered.map(|missing| missing.what);
+        for what in answered.chain(notes.without().copied()) {
+            match what {
+                What::Change(change) => without.changes.insert(change),
+                What::AllNamedBy(by) => without.all_named_by.insert(by),
+            };
+        }
+        without
+    }
+
+    /// The changes of a later version that count as missing. Whoever makes a
+    /// change cannot tell this from the others.
+    pub fn newer_missing(&self, view: &View, notes: &Notes) -> BTreeSet<Id> {
+        let is_newer = |trace: &Trace| match trace {
+            Trace::Newer { newer, .. } => Some(newer.hash),
+            _ => None,
+        };
+        let missing = self.missing(view, notes);
+        let traces = missing.iter().flat_map(|missing| &missing.traces);
+        traces.filter_map(is_newer).collect()
+    }
+
+    /// The members who have not got the root of a change that knows a missing
+    /// one: it can have removed them.
+    ///
+    /// For a person who is asked. It looks at all changes several times.
+    pub fn left_out(&self, missing: &Missing) -> BTreeSet<Id> {
+        let Some(view) = &self.view else {
+            return BTreeSet::new();
+        };
+        let mut left_out = BTreeSet::new();
+        for trace in &missing.traces {
+            if let Trace::Change(by) = trace {
+                let holders = view.holders(by);
+                let members = view.members().map(|(who, _)| who);
+                left_out.extend(members.filter(|who| !holders.contains(who)));
+            }
+        }
+        left_out
+    }
+}
+
+/// Whether a later version by this person means that this program may not write.
+/// Their role does not matter, so an Admin cannot end it by a removal.
+fn announces(view: &View, storage_id: &[u8; 16], who: &Id) -> bool {
+    is_owner(who, storage_id) || view.marked().any(|marked| marked == *who)
+}
+
+fn change_file(hash: &Id) -> AccessFile {
+    AccessFile {
+        kind: AccessKind::Change,
+        hash: *hash,
+    }
+}
+
+fn ways_file(hash: &Id) -> AccessFile {
+    AccessFile {
+        kind: AccessKind::Ways,
+        hash: *hash,
+    }
+}
+
+impl<'a, D, L> Shelf<'a, D, L> {
+    fn reader(&self) -> Reader<'a, D, L> {
+        Reader {
+            store: self.store,
+            copies: Some(self.copies),
+        }
+    }
+}
+
+impl<D: Disk, L: Disk> Reader<'_, D, L> {
+    fn read(&self, source: &Source, file: &AccessFile, room: usize) -> io::Result<Vec<u8>> {
+        match (source, self.copies) {
+            (Source::Copy, Some(copies)) => copies.read(file, room),
+            (Source::Copy, None) => Err(ErrorKind::NotFound.into()),
+            (Source::Folder(path), _) => self.store.read_access_at(path, file.kind, room),
+            (Source::NotDownloaded(_), _) => Err(io::Error::other("not downloaded")),
+        }
+    }
+
+    /// The same, and `InvalidData` if it is not the file that the name says.
+    fn whole(&self, source: &Source, file: &AccessFile, room: usize) -> io::Result<Vec<u8>> {
+        let bytes = self.read(source, file, room)?;
+        match Sha256::digest(&bytes[room..])[..] == file.hash {
+            true => Ok(bytes),
+            false => Err(ErrorKind::InvalidData.into()),
+        }
+    }
+}
+
+/// Where each file is, those with names in another case too. The copies come
+/// first, then the right name.
+fn sources<D: Disk, L: Disk>(
+    from: &Reader<'_, D, L>,
+) -> Result<BTreeMap<AccessFile, Vec<Source>>, Error> {
+    let mut sources: BTreeMap<AccessFile, Vec<Source>> = BTreeMap::new();
+    let mut add = |file, source| sources.entry(file).or_default().push(source);
+    if let Some(copies) = from.copies {
+        for file in copies.files()?.items {
+            add(file, Source::Copy);
+        }
+    }
+    let found = in_folder(from.store)?;
+    for file in found.items {
+        add(file, Source::Folder(file.path()));
+    }
+    for path in found.other {
+        if let Some(file) = layout::misnamed_access_file(&path) {
+            add(file, Source::Folder(path));
+        } else if let Some(file) = layout::not_downloaded_access_file(&path) {
+            add(file, Source::NotDownloaded(path));
+        }
+    }
+    Ok(sources)
+}
+
+fn in_folder<D: Disk>(store: &Store<D>) -> Result<Listing<AccessFile>, Error> {
+    let nothing = Listing {
+        items: Vec::new(),
+        other: Vec::new(),
+    };
+    match store.access_files() {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            // An empty folder is one that is not synced yet, or the place of a
+            // drive that is not there. To write into it would do harm.
+            let top = match store.disk().list("") {
+                Err(e) if e.kind() == ErrorKind::NotFound => return Err(Error::NoStorage),
+                top => top?,
+            };
+            let is_ours = |(name, kind): &(String, NodeKind)| {
+                *kind == NodeKind::Directory && layout::fits(name)
+            };
+            match top.iter().any(is_ours) {
+                true => Ok(nothing),
+                false => Err(Error::NoStorage),
+            }
+        }
+        // Somebody has put something else there. The copies are enough.
+        Err(e) if is_in_the_way(&e) => Ok(nothing),
+        found => Ok(found?),
+    }
+}
+
+/// Whether there is something in the place of a file that is none.
+fn is_in_the_way(e: &io::Error) -> bool {
+    use ErrorKind::{AlreadyExists, InvalidInput, IsADirectory, NotADirectory};
+    matches!(
+        e.kind(),
+        AlreadyExists | InvalidInput | IsADirectory | NotADirectory
+    )
+}
+
+/// Whether a file is there and the system does not give it. What anybody can
+/// leave in the folder is not that.
+fn is_unread(e: &io::Error) -> bool {
+    use ErrorKind::{FileTooLarge, InvalidData, NotFound, UnexpectedEof};
+    let is_other = matches!(
+        e.kind(),
+        FileTooLarge | InvalidData | NotFound | UnexpectedEof
+    );
+    !is_other && !is_in_the_way(e)
+}
+
+/// Whether what has failed for one file will fail for all. Not if it is
+/// forbidden: that can be so for one that another program has open.
+fn is_for_all(e: &io::Error) -> bool {
+    use ErrorKind::{QuotaExceeded, ReadOnlyFilesystem, StorageFull};
+    matches!(e.kind(), QuotaExceeded | ReadOnlyFilesystem | StorageFull)
+}
+
+#[cfg(test)]
+mod tests;
