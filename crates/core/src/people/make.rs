@@ -255,7 +255,7 @@ pub enum Reason {
 impl Effects {
     /// Whether the person has seen all of this in `told`. Then there can have
     /// been more.
-    fn are_among(&self, told: &Effects) -> bool {
+    pub fn are_among(&self, told: &Effects) -> bool {
         let mut people = self.people.iter();
         let mut roots = self.get_roots.iter();
         people.all(|(who, effect)| told.people.get(who) == Some(effect))

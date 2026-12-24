@@ -40,7 +40,7 @@ pub use form::{
     About, Change, ChangeFile, Checked, MAX_CHANGE_LEN, NewEntry, NewerChange, OlderRoot, Start,
 };
 #[cfg(any(test, feature = "testing"))]
-pub use form::{any_change, next_version_change};
+pub use form::{any_change, change_closed_to, next_version_change};
 pub use make::{
     Draft, Effect, Effects, Headers, Known, MAX_MEMBERS, Made, Newer, Reason, Refusal, Wish,
     first_change,
