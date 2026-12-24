@@ -466,8 +466,11 @@ impl View {
     }
 
     /// The list for somebody who may not write any more: of the `files` that
-    /// were read those by them that count now and whose change is here, and
-    /// what all lists in force have in common, also if the file is not here.
+    /// were read those by them that count now and whose change is here. If they
+    /// are below Editor already also what all lists in force have in common,
+    /// whether the file is here or not. An Admin about whom somebody has said
+    /// something has such lists too, and could bring out files later that were
+    /// only signed and listed before.
     ///
     /// Before that all headers have to be read: a file that is not among
     /// `files` counts no more once the list is signed.
@@ -476,7 +479,8 @@ impl View {
         who: &Id,
         files: impl IntoIterator<Item = &'a FileRef>,
     ) -> HashList {
-        let listed = self.people.get(who).and_then(|one| one.stay.as_ref());
+        let person = self.people.get(who).filter(|one| one.role < Role::Editor);
+        let listed = person.and_then(|one| one.stay.as_ref());
         let read = files.into_iter().filter(|file| {
             file.signer == *who && self.accepts(who, &file.hash) && self.is_here(&file.root)
         });

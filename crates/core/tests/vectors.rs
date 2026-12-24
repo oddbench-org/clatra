@@ -930,6 +930,21 @@ fn sets() {
             |id| number(&id[8..16]),
             |id| number(&id[24..]),
         );
+        let numbers =
+            |hashes: &HashList| -> Value { hashes.iter().map(|id| number(&id[24..])).collect() };
+        if expected.get("next_files").is_some() {
+            let view = view.as_ref().unwrap();
+            let entries = facts.iter().flat_map(|change| change.people);
+            let everybody = entries.map(|about| about.who);
+            let everybody = everybody.chain(files.iter().map(|file| file.signer));
+            let everybody: BTreeSet<Id> = everybody.collect();
+            let others = everybody.iter().filter(|who| view.role(who) < Role::Owner);
+            let next = others.map(|who| {
+                let files = view.files_that_stay(who, &files);
+                json!({"who": number(&who[8..16]), "files": numbers(&files)})
+            });
+            said["next_files"] = next.collect();
+        }
         if expected.get("next_changes").is_some() {
             let view = view.as_ref().unwrap();
             let next = view.members().filter(|(_, role)| *role >= Role::Admin);
@@ -937,9 +952,6 @@ fn sets() {
                 let open = opens(view, &changes, &who);
                 let none = BTreeSet::new();
                 let next = view.knowledge(|change| open.contains(change), &none, &none);
-                let numbers = |hashes: &HashList| {
-                    hashes.iter().map(|id| number(&id[24..])).collect::<Value>()
-                };
                 json!({
                     "who": number(&who[8..16]),
                     "known": numbers(&next.known),

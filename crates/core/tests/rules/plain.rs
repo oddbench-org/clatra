@@ -384,7 +384,10 @@ pub fn compare(changes: &[Given], files: &[FileRef], open: &BTreeSet<Id>) {
             .iter()
             .filter_map(|one| one.about(who)?.files.as_ref());
         let lists = lists.map(|files| files.iter().copied().collect::<BTreeSet<Id>>());
-        stay.extend(lists.reduce(|a, b| &a & &b).unwrap_or_default());
+        // Of an Admin until now only what is here.
+        if plain.role(who) < Role::Editor {
+            stay.extend(lists.reduce(|a, b| &a & &b).unwrap_or_default());
+        }
         assert_eq!(view.files_that_stay(who, files)[..], Vec::from_iter(stay));
     }
 }
