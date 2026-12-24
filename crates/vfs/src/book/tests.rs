@@ -795,15 +795,20 @@ fn name_that_cannot_be_given_back_is_told_once_and_then_left_alone() {
 fn file_that_is_there_again_beside_another_one_needs_nobody() {
     let all = some_files();
     let all: Vec<&Made> = all.iter().collect();
-    let folder = folder_with(&all);
-    let mut device = Device::with(&folder);
-    let [upper, _] = wrong_names(&all[1].path());
-    folder.create(&upper, &all[1].bytes).unwrap();
-    damage(&folder, all[1], 9);
-    device.look(&folder);
-    put(&folder, &all);
-    let news = device.put_back(&folder);
-    assert!(news.is_empty(), "{news:?}");
+    for is_damaged in [true, false] {
+        let folder = folder_with(&all);
+        let mut device = Device::with(&folder);
+        let [upper, _] = wrong_names(&all[1].path());
+        folder.create(&upper, &all[1].bytes).unwrap();
+        match is_damaged {
+            true => damage(&folder, all[1], 9),
+            false => folder.remove_file(&all[1].path()).unwrap(),
+        }
+        device.look(&folder);
+        put(&folder, &all);
+        let news = device.put_back(&folder);
+        assert!(news.is_empty(), "{news:?}");
+    }
 }
 
 #[test]
@@ -1086,6 +1091,30 @@ fn unreadable_change_is_missing_and_a_damaged_one_is_not() {
     assert_eq!(device.waits(), None);
 }
 
+/// The person is told of a file that is there, and once.
+#[test]
+fn change_that_cannot_be_read_when_it_is_to_be_kept_is_told_by_the_name_that_it_has() {
+    let first = first();
+    let lowers = change(OWNER, vec![says(ADMIN, Role::Editor)], &[first.hash()]);
+    let late = change(ADMIN, vec![says(VIEWER, Role::Nobody)], &[first.hash()]);
+    let known = [&first, &lowers, &late].map(Made::hash);
+    let names_it = change(OWNER, vec![], &known);
+    let [upper, _] = wrong_names(&late.path());
+    let placeholder = late.path().replace("config/", "config/.") + ".icloud";
+    for left in [upper, placeholder] {
+        let folder = folder_with(&[&first, &lowers, &late]);
+        let mut device = Device::with(&folder);
+        assert!(!device.copies().contains(&late.file));
+        put(&folder, &[&names_it]);
+        folder.rename(&late.path(), &left).unwrap();
+        folder.set_readable(&left, false);
+        let looked = device.look(&folder);
+        assert!(matches!(&looked.news[..], [News::Unread { path }] if *path == left));
+        assert!(device.look(&folder).news.is_empty());
+        assert_eq!(device.asks_about(), [change_of(&late)]);
+    }
+}
+
 #[test]
 fn file_that_is_not_downloaded_is_missing_and_put_back() {
     let all = some_files();
@@ -1127,6 +1156,22 @@ fn placeholder_does_not_hide_the_whole_file_beside_it() {
         let device = Device::with(&folder);
         assert_eq!(device.waits(), None);
         assert_eq!(device.role(VIEWER), Role::Nobody);
+    }
+}
+
+/// Of two files with the same content the one with the right name is read first.
+#[test]
+fn file_that_cannot_be_read_does_not_hide_the_whole_one_with_another_name() {
+    let first = first();
+    let removal = change(OWNER, vec![says(VIEWER, Role::Nobody)], &[first.hash()]);
+    let folder = folder_with(&[&first, &removal]);
+    for name in wrong_names(&removal.path()) {
+        folder.create(&name, &removal.bytes).unwrap();
+        folder.set_readable(&removal.path(), false);
+        let device = Device::with(&folder);
+        assert_eq!(device.waits(), None);
+        assert_eq!(device.role(VIEWER), Role::Nobody);
+        folder.remove_file(&name).unwrap();
     }
 }
 
@@ -1178,6 +1223,29 @@ fn bad_copy_is_made_again_or_told() {
     device.look(&folder);
     assert_eq!(device.waits(), None);
     assert_eq!(device.role(OTHER), Role::Editor);
+}
+
+/// That an earlier copy was flushed says nothing about the next one.
+#[test]
+fn copy_that_is_made_again_and_not_flushed_is_none() {
+    let all = some_files();
+    let all: Vec<&Made> = all.iter().collect();
+    let folder = folder_with(&all);
+    for step in 0..12 {
+        for seed in 0..8 {
+            let mut device = Device::with(&folder);
+            device.local.remove_file(&all[2].copy_path()).unwrap();
+            device.local.settle();
+            device.local.fail_after(step, Fault::Once);
+            let _ = device.try_look(&folder);
+            device.local.resume();
+            // The program starts again before the power goes.
+            device.restart(&folder);
+            assert_eq!(device.waits(), None);
+            device.local.restart(seed);
+            assert_eq!(device.copies(), files_of(&all), "{step}, {seed}");
+        }
+    }
 }
 
 /// Nothing names the last change. Only the memory of its arrival says that it
@@ -2582,6 +2650,7 @@ fn ways_are_copied_only_for_members_and_only_those_in_use() {
     device.look(&folder);
     let kept = files_of(&[&first, &second, &next, &other, &viewer, &owner]);
     assert_eq!(device.copies(), kept);
+    assert!(!device.notes.has_copy(&daily.file));
     put(&folder, &[&removal]);
     device.look(&folder);
     let members: BTreeSet<Id> = device
@@ -2819,6 +2888,36 @@ fn copy_of_what_was_kept_only_for_a_moment_does_no_harm() {
         assert_eq!(device.view(), &at_once(&all, &[]));
         assert_eq!(device.copies(), files_of(&all));
         assert_eq!(device.waits(), None);
+    }
+    assert!(cases > 0);
+}
+
+/// The change that makes somebody an Admin cannot be read a second time to copy
+/// it. Then theirs is not here either.
+#[test]
+fn what_follows_from_a_change_that_cannot_be_copied_goes_too() {
+    let first = first();
+    let raises = change(OWNER, vec![says(OTHER, Role::Admin)], &[first.hash()]);
+    let known = [first.hash(), raises.hash()];
+    let theirs = change(OTHER, vec![says(VIEWER, Role::Nobody)], &known);
+    let mut cases = 0;
+    for reads in 0..20 {
+        let folder = folder_with(&[&first]);
+        let mut device = Device::with(&folder);
+        put(&folder, &[&raises, &theirs]);
+        folder.fail_read_after(reads);
+        let _ = device.try_look(&folder);
+        folder.resume();
+        let is_here = |made: &Made| device.book().changes().contains_key(&made.hash());
+        if !is_here(&raises) {
+            let mut arrived = device.notes.arrived();
+            cases += usize::from(arrived.any(|(change, _)| *change == raises.hash()));
+            assert!(!is_here(&theirs), "{reads}");
+            assert_eq!(device.role(VIEWER), Role::Viewer);
+        }
+        device.look(&folder);
+        assert_eq!(device.waits(), None);
+        assert_eq!(device.role(VIEWER), Role::Nobody);
     }
     assert!(cases > 0);
 }

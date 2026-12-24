@@ -974,19 +974,21 @@ impl Book {
         for source in &sources {
             match from.whole(source, file, 0) {
                 Ok(bytes) => {
+                    // One that was there before can have had a mark.
+                    shelf.notes.copy_is_gone(file);
                     shelf.copies.put(file, &bytes)?;
                     self.copied.insert(*file, Copied::new(&bytes));
                     self.bad_copies.remove(file);
                     shelf.notes.copy_is_made(file);
                     return Ok(true);
                 }
-                Err(e) if is_unread(&e) => {
-                    why = Unused::Unread {
-                        path: file.path(),
-                        starts: Vec::new(),
-                    };
-                }
-                Err(_) => {}
+                Err(e) => match source {
+                    Source::Folder(path) | Source::NotDownloaded(path) if is_unread(&e) => {
+                        let (path, starts) = (path.clone(), Vec::new());
+                        why = Unused::Unread { path, starts };
+                    }
+                    _ => {}
+                },
             }
         }
         self.unused.insert(*file, (sources, why));
@@ -1213,7 +1215,10 @@ impl Book {
                         && let Some(name) = store.in_the_way(found, &right)?
                     {
                         let path = format!("{}/{name}", layout::CONFIGS);
-                        outcome = Outcome::Stuck { path };
+                        // Since the look it can have arrived under its own name.
+                        if path != right {
+                            outcome = Outcome::Stuck { path };
+                        }
                         break;
                     }
                 }
