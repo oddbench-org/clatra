@@ -2786,6 +2786,43 @@ fn change_that_is_gone_is_not_used_if_the_copy_of_another_one_fails() {
     assert_eq!(device.asks_about(), [change_of(&gone)]);
 }
 
+/// The change of a former Admin counts for a moment, until the one that names
+/// it cannot be read a second time to copy it. The copy stays, and nothing
+/// follows from it.
+#[test]
+fn copy_of_what_was_kept_only_for_a_moment_does_no_harm() {
+    let first = first();
+    let known = [first.hash()];
+    let lowering = change(OWNER, vec![says(ADMIN, Role::Editor)], &known);
+    let late = change(ADMIN, vec![says(OTHER, Role::Editor)], &known);
+    let names = [first.hash(), lowering.hash(), late.hash()];
+    let gone = change(OWNER, vec![says(VIEWER, Role::Editor)], &names);
+    let before = [&first, &lowering, &late];
+    let mut cases = 0;
+    for reads in 0..10 {
+        let folder = folder_with(&before);
+        let mut device = Device::with(&folder);
+        assert_eq!(device.copies(), files_of(&before[..2]));
+        put(&folder, &[&gone]);
+        folder.fail_read_after(reads);
+        let _ = device.try_look(&folder);
+        folder.resume();
+        if device.copies() == files_of(&before) {
+            cases += 1;
+            assert_eq!(device.view(), &at_once(&before, &[]));
+            assert!(!device.view().is_kept(&late.hash()));
+            assert_eq!(device.role(OTHER), Role::Nobody);
+            assert_eq!(device.asks_about(), [change_of(&gone)]);
+        }
+        device.look(&folder);
+        let all = [&first, &lowering, &late, &gone];
+        assert_eq!(device.view(), &at_once(&all, &[]));
+        assert_eq!(device.copies(), files_of(&all));
+        assert_eq!(device.waits(), None);
+    }
+    assert!(cases > 0);
+}
+
 #[test]
 fn storage_opens_for_reading_when_nothing_can_be_saved() {
     let all = some_files();

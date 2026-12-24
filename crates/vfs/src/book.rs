@@ -1089,9 +1089,9 @@ impl Book {
     }
 
     /// Puts back into the folder what is missing there or damaged, and gives
-    /// names their case back. To be called after
-    /// every look, also while this device may write nothing else, but not by
-    /// somebody who only checks the storage.
+    /// names their case back. To be called after every look, also while this
+    /// device may write nothing else, but not by somebody who only checks the
+    /// storage.
     ///
     /// A file that cannot be put back does not stop the others. One that a sync
     /// client says is not downloaded is put back too: anybody can leave a file
