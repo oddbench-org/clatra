@@ -165,19 +165,30 @@ class State:
     def next_changes(self):
         return [self.next_change(p) for p, role in sorted(self.roles.items()) if role >= 3]
 
-    def files_to_list(self, person):
-        """What goes into `files` if this person gets a role below 2 now.
+    def files_to_list(self, person, taken_back=frozenset()):
+        """What goes into `files` if this person gets a role below 2 now, as if what the same change takes back had
+        never counted.
 
-        Whoever is an Editor or an Admin until then keeps only what is here: nobody has seen the rest."""
-        arrived = {i for i, f in self.files.items() if f.signer == person and f.root in self.here}
-        if self.roles.get(person, 0) >= 2:
-            return arrived
-        lists = [e.files for e in (c.people[person] for c in self.force.get(person, ())) if e.files is not None]
-        return arrived | (set.intersection(*map(set, lists)) if lists else set())
+        Of an Editor or an Admin it is what is here. Of anybody else a file counts only if it is in every list in
+        force, and these also keep what is not here."""
+        force = in_force([c for i, c in self.counts.items() if i not in taken_back], person)
+        if person in self.admins or lowest(force, person) >= 2:
+            return {f.id for f in self.files_here if f.signer == person and f.root in self.here}
+        lists = [c.people[person].files for c in force if c.people[person].role < 2]
+        return set(frozenset.intersection(*lists)) if lists else set()
 
     def next_files(self):
         everybody = {f.signer for f in self.files_here}.union(*(c.people for c in self.here.values())) - {self.owner}
         return [{"who": p, "files": sorted(self.files_to_list(p))} for p in sorted(everybody)]
+
+    def next_files_without(self):
+        """The same if the change takes back all that somebody did, for those about whom that says something"""
+        out = []
+        for by in sorted({c.signer for c in self.counts.values()} - {self.owner}):
+            theirs = {i: c for i, c in self.counts.items() if c.signer == by}
+            for p in sorted({p for c in theirs.values() for p in c.people}):
+                out.append({"by": by, "who": p, "files": sorted(self.files_to_list(p, theirs.keys()))})
+        return out
 
     def unheard(self):
         """What people are asked about: what has no effect because a lowering did not know it.
@@ -196,11 +207,9 @@ class State:
                 wanted = lowest(last, person)
                 asked = {"by": b, "who": person, "role": wanted, "now": now, "changes": sorted(c.id for c in last)}
                 if wanted < now:
-                    # In every list of the last words, and of a Viewer also in every list in force. Only the lists
-                    # decide, not what is here.
-                    to_agree = last + (self.force[person] if now < 2 else [])
-                    lists = [c.people[person].files for c in to_agree if c.people[person].role < 2]
-                    asked["files"] = sorted(frozenset.intersection(*lists))
+                    # What a change would list now, as far as every list of the last words has it too.
+                    lists = [c.people[person].files for c in last if c.people[person].role < 2]
+                    asked["files"] = sorted(self.files_to_list(person).intersection(*lists))
                 out.append(asked)
         return out
 

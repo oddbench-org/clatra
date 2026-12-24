@@ -661,11 +661,24 @@ pub(super) fn all() -> Vec<Value> {
         }
         if name.starts_with("listed-") {
             expected["next_files"] = next_files(&arrived);
+            expected["next_files_without"] = next_files_without(&arrived);
         }
         expected["digest"] = hex(&digest(&name, &arrived, &order)).into();
         vector(name, inputs(&arrived, &order), expected)
     };
     sets.map(case).collect()
+}
+
+/// What `files` of the next change has for this person.
+fn files_to_list(arrived: &Arrived, who: &Id, taken_back: &BTreeSet<Id>) -> Value {
+    let wanted = Wanted {
+        hash: id(u64::MAX),
+        signer: arrived.owner,
+        people: BTreeMap::from([(*who, (NOBODY, 0))]),
+        taken_back: taken_back.clone(),
+    };
+    let files = make(arrived, &wanted).people[who].files.clone();
+    numbers(&files.expect("a list with role 0"))
 }
 
 /// What the list of each person has if they get a role below 2 now. The Owner
@@ -676,14 +689,28 @@ fn next_files(arrived: &Arrived) -> Value {
     let everybody: BTreeSet<Id> = signers.chain(people).collect();
     let others = everybody.iter().filter(|who| **who != arrived.owner);
     let next = others.map(|who| {
-        let wanted = Wanted {
-            hash: id(u64::MAX),
-            signer: arrived.owner,
-            people: BTreeMap::from([(*who, (NOBODY, 0))]),
-            taken_back: BTreeSet::new(),
-        };
-        let files = make(arrived, &wanted).people[who].files.clone();
-        json!({ "who": number(who), "files": numbers(&files.expect("a list with role 0")) })
+        let files = files_to_list(arrived, who, &BTreeSet::new());
+        json!({ "who": number(who), "files": files })
+    });
+    next.collect()
+}
+
+/// The same if the change also takes back everything by one person, for those
+/// about whom that says something.
+fn next_files_without(arrived: &Arrived) -> Value {
+    let counts = View::of(arrived).counts;
+    let mut by_whom: BTreeMap<Id, (BTreeSet<Id>, BTreeSet<Id>)> = BTreeMap::new();
+    let counting = arrived.changes.iter().filter(|c| counts.contains(&c.hash));
+    for change in counting.filter(|c| c.signer != arrived.owner) {
+        let (changes, people) = by_whom.entry(change.signer).or_default();
+        changes.insert(change.hash);
+        people.extend(change.people.keys());
+    }
+    let next = by_whom.iter().flat_map(|(by, (changes, people))| {
+        people.iter().map(move |who| {
+            let files = files_to_list(arrived, who, changes);
+            json!({ "by": number(by), "who": number(who), "files": files })
+        })
     });
     next.collect()
 }
@@ -737,6 +764,41 @@ fn listed() -> Vec<(String, Tale)> {
         let change = listing(tale.change(C, &[(W, VIEWER)]), W, &[3, 4]);
         tale.with([change])
     };
+
+    // H removes E and makes M a Viewer. The second files of both do not count
+    // any more. That of M names this change, which is still here when it is
+    // taken back.
+    let refused = {
+        let mut tale = start.clone();
+        tale.0.files = vec![file(1, E, 1), file(2, E, 1), file(3, M, 1)];
+        let change = tale.change(H, &[(E, NOBODY), (M, VIEWER)]);
+        let mut tale = tale.with([listing(change, E, &[1, 99])]);
+        tale.0.files.push(file(4, M, 2));
+        tale
+    };
+    // The Owner lowers H, takes that back, and removes E in the same change.
+    let made_again = {
+        let change = refused.change_without(O, &[(H, EDITOR), (E, NOBODY)], &[2]);
+        refused.clone().with([change])
+    };
+    let added = {
+        let mut tale = start.clone().then(H, &[(X, EDITOR)]);
+        tale.0.files.push(file(1, X, 2));
+        tale
+    };
+    let one_of_two = {
+        let tale = start.clone().with_files(3);
+        let by_c = listing(tale.change(C, &[(E, VIEWER)]), E, &[1, 2, 98]);
+        let by_h = listing(tale.change(H, &[(E, NOBODY)]), E, &[1, 3, 99]);
+        tale.with([by_c, numbered(by_h, 3)])
+    };
+    // H makes the Viewer E an Editor again, so all files count. Without that the
+    // list by C is in force.
+    let answer = {
+        let tale = start.clone().with_files(2);
+        let by_c = listing(tale.change(C, &[(E, VIEWER)]), E, &[1, 98]);
+        tale.with([by_c]).then(H, &[(E, EDITOR)])
+    };
     let cases = [
         ("by-an-admin-for-an-admin", about_an_admin),
         ("by-an-admin-for-an-admin-who-is-lowered", brought_out),
@@ -744,6 +806,11 @@ fn listed() -> Vec<(String, Tale)> {
         ("viewer-is-removed-and-the-file-arrives", removed),
         ("two-lists-in-force", two_lists),
         ("file-names-what-is-not-here", names_what_is_not_here),
+        ("removal-to-take-back", refused),
+        ("removal-taken-back-and-made-again", made_again),
+        ("addition-to-take-back", added),
+        ("one-of-two-removals-to-take-back", one_of_two),
+        ("answer-to-take-back", answer),
     ];
     let named = cases.map(|(name, tale)| (format!("listed-{name}"), tale));
     named.into()
@@ -782,6 +849,12 @@ fn unheard() -> Vec<(String, Tale)> {
         let mut tale = start.clone().with_files(3);
         tale.0.files[2].signer = id(A);
         let removing = listing(tale.change(B, &[(E, NOBODY)]), E, &[1, 3, 99]);
+        then_lowered(&tale.with([removing]), &lower_b)
+    };
+    let names_ghost = {
+        let mut tale = start.clone().with_files(2);
+        tale.0.files[1].root = id(77);
+        let removing = listing(tale.change(B, &[(E, NOBODY)]), E, &[1, 2]);
         then_lowered(&tale.with([removing]), &lower_b)
     };
     // C and H made E a Viewer at the same time, and B knew neither.
@@ -907,6 +980,10 @@ fn unheard() -> Vec<(String, Tale)> {
         (
             "removal-lists-what-is-not-here-or-by-another",
             only_the_list_decides,
+        ),
+        (
+            "removal-lists-a-file-that-names-what-is-not-here",
+            names_ghost,
         ),
         ("removal-of-a-viewer-with-two-lists-in-force", of_a_viewer),
         (

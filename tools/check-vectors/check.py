@@ -687,7 +687,8 @@ class Check:
         if name.startswith("gone-on-"):
             result["next_changes"] = rules.State(owner, changes, files).next_changes()
         if name.startswith("listed-"):
-            result["next_files"] = rules.State(owner, changes, files).next_files()
+            state = rules.State(owner, changes, files)
+            result |= {"next_files": state.next_files(), "next_files_without": state.next_files_without()}
         whole = encode([name, owner, for_digest, [list(f) for f in files], *orders])
         same({**result, "digest": sha256(whole)}, expected)
 

@@ -128,13 +128,15 @@ fn next_change(arrived: &Arrived, signer: Id) -> (BTreeSet<Id>, BTreeSet<Id>) {
     (made.known, made.older)
 }
 
-/// The list that this person has if they get role 0 now.
-fn files_to_list(arrived: &Arrived, who: Id) -> BTreeSet<Id> {
+/// The list that this person has if they get role 0 now, in a change that takes
+/// back everything by somebody.
+fn files_to_list(arrived: &Arrived, who: Id, without: Option<Id>) -> BTreeSet<Id> {
+    let theirs = arrived.changes.iter().filter(|c| Some(c.signer) == without);
     let wanted = Wanted {
         hash: number(u64::MAX),
         signer: arrived.owner,
         people: BTreeMap::from([(who, (0, 0))]),
-        taken_back: BTreeSet::new(),
+        taken_back: theirs.map(|change| change.hash).collect(),
     };
     make(arrived, &wanted).people[&who].files.clone().unwrap()
 }
@@ -200,9 +202,16 @@ fn sets_in_both_orders() {
         let next = v["expected"].get("next_files");
         assert_eq!(next.is_some(), listed, "{}", v["name"]);
         for next in next.map(list).into_iter().flatten() {
-            let expected = ids(&next["files"]);
-            assert_eq!(files_to_list(&arrived, id(&next["who"])), expected);
-            assert_eq!(files_to_list(&other, id(&next["who"])), expected);
+            let (who, expected) = (id(&next["who"]), ids(&next["files"]));
+            assert_eq!(files_to_list(&arrived, who, None), expected);
+            assert_eq!(files_to_list(&other, who, None), expected);
+        }
+        let without = v["expected"].get("next_files_without");
+        assert_eq!(without.is_some(), listed, "{}", v["name"]);
+        for next in without.map(list).into_iter().flatten() {
+            let (who, by) = (id(&next["who"]), Some(id(&next["by"])));
+            assert_eq!(files_to_list(&arrived, who, by), ids(&next["files"]));
+            assert_eq!(files_to_list(&other, who, by), ids(&next["files"]));
         }
     }
 }
@@ -518,10 +527,49 @@ fn sets_of_files_that_are_listed() {
         let set = sets.iter().find(|v| v["name"] == *name).expect(&name);
         let arrived = arrived(&set["inputs"]);
         let listed = numbers(listed.iter().copied());
-        assert_eq!(files_to_list(&arrived, number(*who)), listed, "{name}");
+        let of_now = files_to_list(&arrived, number(*who), None);
+        assert_eq!(of_now, listed, "{name}");
         let counting = numbers(counting.iter().copied());
         assert_eq!(View::of(&arrived).files, counting, "{name}");
     }
+}
+
+/// The set, whose changes are taken back, about whom, the list now and the one
+/// then.
+type Without<'a> = (&'a str, u64, u64, &'a [u64], &'a [u64]);
+
+#[test]
+fn lists_without_what_is_taken_back() {
+    let sets = vectors("sets.json");
+    let expected: &[Without] = &[
+        // E is an Editor then, so 2 stays and 99, which nobody has seen, does not.
+        ("removal", H, E, &[1, 99], &[1, 2]),
+        // The change that is taken back is still here, and 4 names it.
+        ("removal", H, M, &[3], &[3, 4]),
+        ("addition", H, X, &[1], &[]),
+        ("one-of-two-removals", H, E, &[1], &[1, 2, 98]),
+        ("one-of-two-removals", C, E, &[1], &[1, 3, 99]),
+        ("answer", H, E, &[1, 2], &[1, 98]),
+    ];
+    for (name, by, who, now, then) in expected {
+        let name = format!("listed-{name}-to-take-back");
+        let set = sets.iter().find(|v| v["name"] == *name).expect(&name);
+        let arrived = arrived(&set["inputs"]);
+        let list = |without| files_to_list(&arrived, number(*who), without);
+        assert_eq!(list(None), numbers(now.iter().copied()), "{name}");
+        let without = list(Some(number(*by)));
+        assert_eq!(without, numbers(then.iter().copied()), "{name}");
+    }
+
+    // Taken back and removed again in one change: E never gets a root by it, and
+    // all files stay that were here.
+    let name = "listed-removal-taken-back-and-made-again";
+    let set = sets.iter().find(|v| v["name"] == name).expect(name);
+    let arrived = arrived(&set["inputs"]);
+    let last = arrived.changes.last().unwrap();
+    assert_eq!(last.people[&number(E)].files, Some(numbers([1, 2])));
+    assert!(!last.to.contains(&number(E)) && last.to.contains(&number(M)));
+    assert_eq!(View::of(&arrived).files, numbers(1..=4));
 }
 
 /// Whose word, about whom, the role by it, the role now, the changes behind it,
@@ -545,7 +593,11 @@ fn sets_of_what_the_lowering_did_not_know() {
         ),
         (
             "removal-lists-what-is-not-here-or-by-another",
-            &[(B, E, 0, 2, &[2], Some(&[1, 3, 99]))],
+            &[(B, E, 0, 2, &[2], Some(&[1]))],
+        ),
+        (
+            "removal-lists-a-file-that-names-what-is-not-here",
+            &[(B, E, 0, 2, &[2], Some(&[1]))],
         ),
         (
             "removal-of-a-viewer-with-two-lists-in-force",
@@ -649,7 +701,7 @@ fn every_branch_is_taken_and_noticed() {
     let mut taken: BTreeMap<(Question, bool), (u32, u32)> = BTreeMap::new();
     let sets = vectors("sets.json");
     let is_random = |v: &&Value| v["name"].as_str().unwrap().starts_with("random-");
-    assert_eq!(sets.iter().filter(is_random).count(), 318);
+    assert_eq!(sets.iter().filter(is_random).count(), 328);
     for v in &sets {
         let arrived = arrived(&v["inputs"]);
         let probe = Probe::default();
