@@ -1431,6 +1431,16 @@ mod tests {
         assert_eq!(there(B).refusal(C, Wish::default()), missing(B));
         assert_eq!(there(B).refusal(C, answered(Wish::default())), None);
         assert_eq!(there(W).refusal(C, Wish::default()), None);
+        // Only who announces it is named, not another Admin with one of theirs.
+        let mut two = there(DAILY);
+        two.there.push(NewerChange {
+            hash: [78; 32],
+            ..newer(B)
+        });
+        let refused = Refusal::NewerVersion {
+            by: hashes([id(DAILY)]),
+        };
+        assert_eq!(two.refusal(C, Wish::default()), Some(refused));
 
         // It ends with the office or the mark, if the person says so.
         let ends = |wish| Wish {
