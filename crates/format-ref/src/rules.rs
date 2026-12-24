@@ -121,8 +121,13 @@ pub struct Wanted {
 /// The change that a program makes which keeps to the rules (R3).
 pub fn make(arrived: &Arrived, wanted: &Wanted) -> Said {
     let view = View::of(arrived);
+    // "What the same change takes back does not count for this any more, though
+    // it is still here."
+    let probe = Probe::default();
+    let mut without = Rules::new(arrived, &probe);
+    (without.counting).retain(|change| !wanted.taken_back.contains(&change.hash));
     let people = wanted.people.iter().map(|(who, (role, mark))| {
-        let files = (*role <= VIEWER).then(|| files_to_list(arrived, who));
+        let files = (*role <= VIEWER).then(|| without.files_to_list(&arrived.files, who));
         let about = About {
             role: *role,
             files,
@@ -154,22 +159,6 @@ pub fn make(arrived: &Arrived, wanted: &Wanted) -> Said {
         .map(|(who, _)| who)
         .collect();
     change
-}
-
-/// "What goes into `files`": every header by this person that is here, counts
-/// at this moment and names a change that is here, and every hash that all
-/// changes in force with a list for this person have in common.
-fn files_to_list(arrived: &Arrived, who: &Id) -> BTreeSet<Id> {
-    let probe = Probe::default();
-    let rules = Rules::new(arrived, &probe);
-    let counts = |f: &&FileSaid| f.signer == *who && rules.is_here(&f.root) && rules.file_counts(f);
-    let headers = arrived.files.iter().filter(counts).map(|file| file.hash);
-    let words = rules.in_force(&rules.counting, who);
-    let lists = words
-        .iter()
-        .filter_map(|word| word.people[who].files.clone());
-    let in_common = lists.reduce(|a, b| &a & &b).unwrap_or_default();
-    headers.chain(in_common).collect()
 }
 
 /// Every question that the rules ask and that has two answers.
@@ -246,6 +235,9 @@ questions! {
     AMemberLacksARoot,
     // Mark 1.
     OwnerAlwaysMarksThem,
+    // "What goes into `files`."
+    NamesWhatIsHere,
+    InEveryListInForce,
     // "What the lowering did not know."
     IsAboutThemselves,
     AnsweredByTheSamePerson,
@@ -254,7 +246,6 @@ questions! {
     RoleWouldBeTheSame,
     IsARemoval,
     InEveryListOfTheirs,
-    InEveryListInForce,
 }
 
 /// Remembers which answers were given, and can give a wrong one to a question,
@@ -339,7 +330,7 @@ pub struct Unheard {
     /// The last word: more than one if none of them knows the others.
     pub changes: BTreeSet<Id>,
     /// Only for a removal, which is every lower role: the `files` of the change
-    /// that confirms it.
+    /// that confirms it. Of an Editor these are only headers that are here.
     pub files: Option<BTreeSet<Id>>,
 }
 
@@ -634,9 +625,36 @@ impl<'a> Rules<'a> {
         }
     }
 
+    /// "What goes into `files`": every header by this person that is here, counts
+    /// at this moment and names a change that is here. In addition, if this person
+    /// is below Editor now, every hash that all changes in force with a list for
+    /// them have in common. An Admin could have files listed that nobody has seen,
+    /// and bring them out after the lowering.
+    fn files_to_list(&self, files: &[FileSaid], who: &Id) -> BTreeSet<Id> {
+        use Question::*;
+        let headers = files.iter().filter(|file| {
+            file.signer == *who
+                && self.probe.ask(NamesWhatIsHere, self.is_here(&file.root))
+                && self.file_counts(file)
+        });
+        let headers = headers.map(|file| file.hash);
+        if self.role(who) >= EDITOR {
+            return headers.collect();
+        }
+        let words = self.in_force(&self.counting, who);
+        let lists: Vec<_> = (words.iter())
+            .filter_map(|word| word.people[who].files.as_ref())
+            .collect();
+        let in_common = lists.iter().copied().flatten().filter(|file| {
+            let in_all = lists.iter().all(|list| list.contains(*file));
+            self.probe.ask(InEveryListInForce, in_all)
+        });
+        headers.chain(in_common.copied()).collect()
+    }
+
     /// "What the lowering did not know." Whoever made a change that does not
     /// count has been lowered, and may be an Admin again.
-    fn unheard(&self) -> Vec<Unheard> {
+    fn unheard(&self, files: &[FileSaid]) -> Vec<Unheard> {
         let without_effect = |change: &&&Said| !self.counting.iter().any(|c| c.hash == change.hash);
         let unheard: Vec<_> = (self.here.iter().filter(without_effect).copied()).collect();
         let signers: BTreeSet<Id> = unheard.iter().map(|change| change.signer).collect();
@@ -651,7 +669,7 @@ impl<'a> Rules<'a> {
             // "What B gave to B is left out."
             let others = |who: &&Id| !self.probe.ask(Question::IsAboutThemselves, *who == by);
             for who in about.iter().filter(others) {
-                out.extend(self.last_word(by, who, &of_them));
+                out.extend(self.last_word(by, who, &of_them, files));
             }
         }
         out
@@ -659,7 +677,13 @@ impl<'a> Rules<'a> {
 
     /// "B's changes about them that do not count, and that neither another one
     /// by B nor one that counts answers, the lowest role."
-    fn last_word(&self, by: &Id, who: &Id, unheard: &[&'a Said]) -> Option<Unheard> {
+    fn last_word(
+        &self,
+        by: &Id,
+        who: &Id,
+        unheard: &[&'a Said],
+        files: &[FileSaid],
+    ) -> Option<Unheard> {
         use Question::*;
         let is_left = |word: &&&Said| {
             let mut by_them = self.here.iter().filter(|c| c.signer == *by);
@@ -683,20 +707,16 @@ impl<'a> Rules<'a> {
         {
             return None;
         }
-        // "The hashes that the lists in B's last words about W have in common and,
-        // if W is below Editor now, that all lists in force hold too, whether the
-        // header is here or not." About an Editor no list is in force.
-        let list = |word: &&'a Said| word.people[who].files.as_ref();
-        let theirs: Vec<_> = words.iter().copied().filter_map(list).collect();
-        let in_force = self.in_force(&self.counting, who);
-        let in_force: Vec<_> = in_force.iter().filter_map(list).collect();
-        let stays = |file: &&Id| {
-            let in_theirs = theirs.iter().all(|list| list.contains(*file));
-            let in_all = in_force.iter().all(|list| list.contains(*file));
+        // "Those hashes that go into `files` for W now and that the lists in B's
+        // last words about W have in common."
+        let lists: Vec<_> = (words.iter())
+            .filter_map(|word| word.people[who].files.as_ref())
+            .collect();
+        let stays = |file: &Id| {
+            let in_theirs = lists.iter().all(|list| list.contains(file));
             self.probe.ask(InEveryListOfTheirs, in_theirs)
-                && self.probe.ask(InEveryListInForce, in_all)
         };
-        let files = || theirs.iter().copied().flatten().filter(stays).copied();
+        let files = || self.files_to_list(files, who).into_iter().filter(stays);
         Some(Unheard {
             by: *by,
             who: *who,
@@ -809,7 +829,7 @@ impl<'a> Rules<'a> {
             missing,
             root_to_write,
             makes_a_root,
-            unheard: self.unheard(),
+            unheard: self.unheard(files),
             counts,
             kept,
             holders,
@@ -1251,6 +1271,87 @@ mod tests {
         let made = make(&arrived, &wanted(12, O, &[(A, 2)], &[11]));
         assert_eq!(made.older, ids(&[10]));
         assert_eq!(made.to, ids(&[O, A, B, E, V]));
+    }
+
+    /// B had made the Admin A a Viewer, without effect, and had listed 99, which
+    /// nobody has seen.
+    #[test]
+    fn an_admin_who_is_lowered_brings_nothing_out() {
+        let all = [O, A, B, E, V];
+        let lowered = |arrived: &Arrived, who: u8, role: u8| {
+            let wanted = Wanted {
+                hash: id(20),
+                signer: id(O),
+                people: BTreeMap::from([(id(who), (role, 0))]),
+                taken_back: BTreeSet::new(),
+            };
+            make(arrived, &wanted).people[&id(who)].files.clone()
+        };
+        let listing = with_files(change(11, B, &[(A, 1)], &[10], &all), A, &[50, 99]);
+        let mut arrived = Arrived {
+            owner: id(O),
+            changes: vec![first(), listing],
+            files: vec![file(50, A, 10), file(51, A, 10)],
+        };
+        for role in [NOBODY, VIEWER] {
+            assert_eq!(lowered(&arrived, A, role), Some(ids(&[50, 51])));
+        }
+        // As a Viewer A keeps what is listed, also what has not arrived.
+        let again = with_files(change(12, O, &[(A, 1)], &[10, 11], &all), A, &[50, 98]);
+        arrived.changes.push(again);
+        assert_eq!(lowered(&arrived, A, NOBODY), Some(ids(&[50, 98])));
+    }
+
+    /// The second removal keeps what all lists in force have in common.
+    #[test]
+    fn a_second_removal_loses_no_file() {
+        let all = [O, A, B, E, V];
+        let one = with_files(change(11, A, &[(E, 1)], &[10], &all), E, &[50, 51, 99]);
+        let other = with_files(change(12, B, &[(E, 0)], &[10], &all), E, &[50, 98, 99]);
+        let wanted = Wanted {
+            hash: id(13),
+            signer: id(A),
+            people: BTreeMap::from([(id(E), (NOBODY, 0))]),
+            taken_back: BTreeSet::new(),
+        };
+        let listed = |changes: &[&Said]| {
+            let arrived = Arrived {
+                owner: id(O),
+                changes: changes.iter().map(|change| (*change).clone()).collect(),
+                files: vec![file(50, E, 10), file(51, E, 10), file(52, E, 10)],
+            };
+            make(&arrived, &wanted).people[&id(E)].files.clone()
+        };
+        assert_eq!(listed(&[&first()]), Some(ids(&[50, 51, 52])));
+        assert_eq!(listed(&[&first(), &one]), Some(ids(&[50, 51, 99])));
+        assert_eq!(listed(&[&first(), &one, &other]), Some(ids(&[50, 99])));
+    }
+
+    /// Only one of the changes by A is taken back.
+    #[test]
+    fn a_list_without_what_is_taken_back() {
+        let all = [O, A, B, E, V];
+        let viewer = with_files(change(11, A, &[(E, 1)], &[10], &all), E, &[50, 98]);
+        let removed = with_files(change(12, A, &[(E, 0)], &[10, 11], &all), E, &[50]);
+        let arrived = Arrived {
+            owner: id(O),
+            changes: vec![first(), viewer, removed],
+            files: vec![file(50, E, 10), file(51, E, 12), file(52, E, 97)],
+        };
+        let listed = |taken_back: &[u8]| {
+            let wanted = Wanted {
+                hash: id(13),
+                signer: id(O),
+                people: BTreeMap::from([(id(A), (EDITOR, 0)), (id(E), (NOBODY, 0))]),
+                taken_back: ids(taken_back),
+            };
+            let made = make(&arrived, &wanted);
+            assert!(!made.to.contains(&id(E)));
+            made.people[&id(E)].files.clone()
+        };
+        assert_eq!(listed(&[]), Some(ids(&[50])));
+        assert_eq!(listed(&[12]), Some(ids(&[50, 98])));
+        assert_eq!(listed(&[11, 12]), Some(ids(&[50, 51])));
     }
 
     /// Of two that know as many, that with the smaller hash. One that does not

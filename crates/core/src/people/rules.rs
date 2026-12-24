@@ -116,10 +116,9 @@ pub struct Unheard {
     /// The changes with their last word about this person: more than one if none
     /// of them knows the others. Then `wanted` is the lowest role in them.
     pub changes: Vec<Id>,
-    /// If they had taken something away: the files of this person that all of
-    /// these changes let stay, without those that do not count now. The headers
-    /// need not be here.
-    pub files: Option<HashList>,
+    /// If they had taken something away: what the lists in these changes have in
+    /// common. See [`View::files_that_stay_by`] for what counts of that.
+    let_stay: Option<HashList>,
 }
 
 /// What a change says that its maker knew.
@@ -148,6 +147,18 @@ impl View {
         changes: impl IntoIterator<Item = Facts<'a>>,
         files: impl IntoIterator<Item = &'f FileRef>,
     ) -> Option<View> {
+        View::without(&BTreeSet::new(), storage_id, changes, files)
+    }
+
+    /// As if the changes in `gone` did not count, though they are here. So it
+    /// is once those who made them are lowered by a change that does not know
+    /// them. None is by the Owner.
+    pub(super) fn without<'a, 'f>(
+        gone: &BTreeSet<Id>,
+        storage_id: &[u8; 16],
+        changes: impl IntoIterator<Item = Facts<'a>>,
+        files: impl IntoIterator<Item = &'f FileRef>,
+    ) -> Option<View> {
         let here = those_here(storage_id, changes)?;
         let links = Links::of(&here);
         let mut said: BTreeMap<Id, Vec<Said>> = BTreeMap::new();
@@ -157,7 +168,10 @@ impl View {
                 said.push(Said { change, about });
             }
         }
-        let offices = links.offices(&here, &said, storage_id);
+        let mut offices = links.offices(&here, &said, storage_id);
+        for (counts, facts) in offices.counts.iter_mut().zip(&here) {
+            *counts &= !gone.contains(&facts.hash);
+        }
         let counts = &offices.counts;
 
         let mut people = BTreeMap::new();
@@ -179,7 +193,7 @@ impl View {
                 stay: files_in_all_lists(&in_force),
             };
             if role < Role::Admin {
-                unheard.extend(links.unheard(&here, counts, *who, &person, said));
+                unheard.extend(links.unheard(&here, counts, *who, role, said));
             }
             people.insert(*who, person);
         }
@@ -220,7 +234,18 @@ impl View {
             unheard,
             files_naming_missing: BTreeSet::new(),
         };
+        let mut to_look_up = Vec::new();
         for file in files {
+            if view.role(&file.signer) < Role::Editor {
+                to_look_up.push(file);
+            } else {
+                let _ = view.add_file(file);
+            }
+        }
+        // A list can have two million hashes. In another order each look into
+        // it takes several times longer.
+        to_look_up.sort_unstable_by_key(|file| file.hash);
+        for file in to_look_up {
             let _ = view.add_file(file);
         }
         Some(view)
@@ -240,7 +265,7 @@ impl View {
     pub fn after<'a, 'f>(
         storage_id: &[u8; 16],
         changes: impl IntoIterator<Item = Facts<'a>>,
-        files: impl IntoIterator<Item = &'f FileRef> + Clone,
+        files: impl IntoIterator<Item = &'f FileRef>,
         by: Id,
         people: &[About],
         knowledge: &Knowledge,
@@ -262,8 +287,8 @@ impl View {
             to: &nobody,
         };
         changes.push(new);
-        // Who is a member does not depend on who has which root.
-        let view = View::new(storage_id, changes.iter().copied(), files.clone());
+        // Who is a member depends neither on files nor on who has which root.
+        let view = View::new(storage_id, changes.iter().copied(), []);
         let view = view.filter(|view| view.counts(&hash));
         let view = view.ok_or(FormatError::NotAMember)?;
         let to = view.members().map(|(who, _)| who).collect();
@@ -455,8 +480,11 @@ impl View {
     }
 
     /// The list for somebody who may not write any more: of the `files` that
-    /// were read those by them that count now and whose change is here, and
-    /// what all lists in force have in common, also if the file is not here.
+    /// were read those by them that count now and whose change is here. If they
+    /// are below Editor already also what all lists in force have in common,
+    /// whether the file is here or not. An Admin about whom somebody has said
+    /// something has such lists too, and could bring out files later that were
+    /// only signed and listed before.
     ///
     /// Before that all headers have to be read: a file that is not among
     /// `files` counts no more once the list is signed.
@@ -465,12 +493,27 @@ impl View {
         who: &Id,
         files: impl IntoIterator<Item = &'a FileRef>,
     ) -> HashList {
-        let listed = self.people.get(who).and_then(|one| one.stay.as_ref());
+        let person = self.people.get(who).filter(|one| one.role < Role::Editor);
+        let listed = person.and_then(|one| one.stay.as_ref());
         let read = files.into_iter().filter(|file| {
             file.signer == *who && self.accepts(who, &file.hash) && self.is_here(&file.root)
         });
         let listed = listed.into_iter().flat_map(|files| files.iter());
         read.map(|file| &file.hash).chain(listed).copied().collect()
+    }
+
+    /// The list of a change that confirms what somebody had taken away: a file
+    /// that they did not list does not stay, and none comes in that would not
+    /// stay without them. `None` if they had given something. As in
+    /// [`View::files_that_stay`] all headers have to be read before.
+    pub fn files_that_stay_by<'a>(
+        &self,
+        unheard: &Unheard,
+        files: impl IntoIterator<Item = &'a FileRef>,
+    ) -> Option<HashList> {
+        let let_stay = unheard.let_stay.as_ref()?;
+        let stay = self.files_that_stay(&unheard.who, files);
+        Some(in_both(let_stay, &stay))
     }
 
     /// What has no effect because a lowering does not know it, and would have
@@ -696,7 +739,7 @@ impl Links {
         here: &[Facts],
         counts: &[bool],
         who: Id,
-        person: &Person,
+        now: Role,
         said: &[Said],
     ) -> Vec<Unheard> {
         let (counting, others): (Vec<Said>, Vec<Said>) =
@@ -706,7 +749,6 @@ impl Links {
             let admin = here[said.change].signer;
             by_admin.entry(admin).or_default().push(said);
         }
-        let now = person.role;
         let mut unheard = Vec::new();
         for (admin, others) in by_admin {
             let mut last = self.in_force([&counting[..], &others].concat());
@@ -720,20 +762,14 @@ impl Links {
             if last.is_empty() || admin == who {
                 continue;
             }
-            // A file that does not count now must not come back by an answer.
-            // Of an Editor all count, and there is no list in force.
-            let files = files_in_all_lists(&last).filter(|_| wanted < now);
-            let files = files.map(|files| match &person.stay {
-                Some(stay) => in_both(&files, stay),
-                None => files,
-            });
+            let let_stay = files_in_all_lists(&last).filter(|_| wanted < now);
             unheard.push(Unheard {
                 admin,
                 who,
                 wanted,
                 now,
                 changes: last.iter().map(|said| here[said.change].hash).collect(),
-                files,
+                let_stay,
             });
         }
         unheard

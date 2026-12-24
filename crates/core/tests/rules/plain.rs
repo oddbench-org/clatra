@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use clatra_core::people::{FileRef, HashList, Id, Knowledge, Role, Unheard, View};
+use clatra_core::people::{FileRef, HashList, Id, Knowledge, Role, View};
 
 use super::{Given, PHANTOM, STORAGE, person, view};
 use Role::{Admin, Editor, Nobody, Owner};
@@ -12,6 +12,32 @@ struct Plain<'a> {
     counting: Vec<&'a Given>,
     files: &'a [FileRef],
     everybody: BTreeSet<Id>,
+}
+
+/// Somebody is asked about this.
+#[derive(Debug, PartialEq)]
+pub struct Asked {
+    pub admin: Id,
+    pub who: Id,
+    pub wanted: Role,
+    pub now: Role,
+    pub changes: Vec<Id>,
+    /// Of the change that confirms a removal.
+    pub files: Option<HashList>,
+}
+
+impl Asked {
+    pub fn all_in(view: &View, files: &[FileRef]) -> Vec<Asked> {
+        let unheard = view.unheard().iter().map(|one| Asked {
+            admin: one.admin,
+            who: one.who,
+            wanted: one.wanted,
+            now: one.now,
+            changes: one.changes.clone(),
+            files: view.files_that_stay_by(one, files),
+        });
+        unheard.collect()
+    }
 }
 
 fn is_owner(who: &Id) -> bool {
@@ -260,8 +286,25 @@ impl<'a> Plain<'a> {
             })
     }
 
+    /// "What goes into `files`."
+    fn files_that_stay(&self, who: &Id) -> BTreeSet<Id> {
+        let by_them = self.files().into_iter();
+        let by_them = by_them.filter(|file| file.signer == *who && self.is_here(&file.root));
+        let mut stay: BTreeSet<Id> = by_them.map(|file| file.hash).collect();
+        let in_force = in_force(&self.counting, who);
+        let lists = in_force
+            .iter()
+            .filter_map(|one| one.about(who)?.files.as_ref());
+        let lists = lists.map(|files| files.iter().copied().collect::<BTreeSet<Id>>());
+        // Of an Admin until now only what is here.
+        if self.role(who) < Role::Editor {
+            stay.extend(lists.reduce(|a, b| &a & &b).unwrap_or_default());
+        }
+        stay
+    }
+
     /// "What the lowering did not know."
-    fn unheard(&self) -> Vec<Unheard> {
+    fn unheard(&self) -> Vec<Asked> {
         let is_counting = |one: &Given| self.counting.iter().any(|other| other.hash == one.hash);
         let signers: BTreeSet<Id> = self.here.iter().map(|one| one.signer).collect();
         let mut unheard = Vec::new();
@@ -295,18 +338,16 @@ impl<'a> Plain<'a> {
                 }
                 let lists = last.iter().filter_map(|one| one.about(who)?.files.as_ref());
                 let lists: Vec<&HashList> = lists.collect();
-                // "For a removal the hashes that the lists in B's last words
-                // have in common and, if W is below Editor now, that all lists
-                // in force hold too, whether the header is here or not."
+                // "Those hashes that go into `files` for W now and that the
+                // lists in B's last words about W have in common."
                 let files = (wanted < now).then(|| {
-                    let files = lists[0].iter().filter(|file| {
-                        lists.iter().all(|list| list.contains(file)) && self.accepts(who, file)
-                    });
-                    files.copied().collect()
+                    let mut files = self.files_that_stay(who);
+                    files.retain(|file| lists.iter().all(|list| list.contains(file)));
+                    files.into_iter().collect()
                 });
                 let mut changes: Vec<Id> = last.iter().map(|one| one.hash).collect();
                 changes.sort();
-                unheard.push(Unheard {
+                unheard.push(Asked {
                     admin,
                     who: *who,
                     wanted,
@@ -365,7 +406,7 @@ pub fn compare(changes: &[Given], files: &[FileRef], open: &BTreeSet<Id>) {
         assert_eq!(view.accepts(&file.signer, &file.hash), accepted);
     }
     assert_eq!(missing(view), plain.missing());
-    assert_eq!(view.unheard(), plain.unheard());
+    assert_eq!(Asked::all_in(view, files), plain.unheard());
     let everything = changes.iter().map(|one| one.hash).collect();
     for open in [open, &everything] {
         let can_open = |change: &Id| open.contains(change);
@@ -376,16 +417,8 @@ pub fn compare(changes: &[Given], files: &[FileRef], open: &BTreeSet<Id>) {
         assert_eq!(knowledge, plain.knowledge(open));
     }
     for who in &plain.everybody {
-        let by_them = plain.files().into_iter();
-        let by_them = by_them.filter(|file| file.signer == *who && plain.is_here(&file.root));
-        let mut stay: BTreeSet<Id> = by_them.map(|file| file.hash).collect();
-        let in_force = in_force(&plain.counting, who);
-        let lists = in_force
-            .iter()
-            .filter_map(|one| one.about(who)?.files.as_ref());
-        let lists = lists.map(|files| files.iter().copied().collect::<BTreeSet<Id>>());
-        stay.extend(lists.reduce(|a, b| &a & &b).unwrap_or_default());
-        assert_eq!(view.files_that_stay(who, files)[..], Vec::from_iter(stay));
+        let stay = Vec::from_iter(plain.files_that_stay(who));
+        assert_eq!(view.files_that_stay(who, files)[..], stay);
     }
 }
 

@@ -142,6 +142,12 @@ impl<'a> Reader<'a> {
 #[derive(Debug, Default)]
 pub(crate) struct Writer(Vec<u8>);
 
+/// The length of the head of an array of `number` items, or of a string of
+/// `number` bytes.
+pub(crate) fn head_len(number: usize) -> usize {
+    Writer::default().array(number).0.len()
+}
+
 impl Writer {
     /// Writes behind `text`, as signatures need it with their label.
     pub(crate) fn after(text: &str) -> Writer {

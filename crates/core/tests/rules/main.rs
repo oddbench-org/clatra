@@ -10,11 +10,11 @@ use std::collections::BTreeSet;
 
 use clatra_core::{
     FormatError,
-    people::{About, Facts, FileRef, HashList, Id, Knowledge, Role, Unheard, View},
+    people::{About, Facts, FileRef, HashList, Id, Knowledge, Role, View},
 };
 
 use Role::{Admin, Editor, Nobody, Owner, Viewer};
-use plain::{compare, missing};
+use plain::{Asked, compare, missing};
 
 const STORAGE: [u8; 16] = [200; 16];
 const OWNER: u8 = 0;
@@ -227,6 +227,15 @@ fn who_only_looks_like_the_owner_is_nobody() {
     assert!(!view.needs_new_root(|_| true));
 }
 
+/// Files under the root of the first change.
+fn by_w<const N: usize>(numbers: [u8; N]) -> [FileRef; N] {
+    numbers.map(|number| FileRef {
+        hash: header(number),
+        signer: person(W),
+        root: hash(0),
+    })
+}
+
 #[test]
 fn removal_that_the_lowering_does_not_know_is_unheard() {
     let mut set = Made::storage();
@@ -235,15 +244,17 @@ fn removal_that_the_lowering_does_not_know_is_unheard() {
     set.add(OWNER, &[(B, Editor)], &[0]);
     let view = set.view();
     assert_eq!(view.role(&person(W)), Editor);
-    let expected = Unheard {
+    // Of an Editor only what is here can stay: B could have listed the file 2
+    // before it was signed.
+    let expected = Asked {
         admin: person(B),
         who: person(W),
         wanted: Nobody,
         now: Editor,
         changes: vec![hash(1)],
-        files: Some([header(1), header(2)].into_iter().collect()),
+        files: Some([header(1)].into_iter().collect()),
     };
-    assert_eq!(view.unheard(), [expected]);
+    assert_eq!(Asked::all_in(&view, &by_w([1, 3])), [expected]);
 
     // Yes: an ordinary change, which does not know that of B.
     let mut yes = set.clone();
@@ -269,7 +280,7 @@ fn addition_that_the_lowering_does_not_know_is_unheard() {
     set.add(OWNER, &[(B, Nobody)], &[0]);
     let unheard = set.unheard();
     assert_eq!(unheard, [(B, W, Viewer, Editor), (B, X, Editor, Nobody)]);
-    assert_eq!(set.view().unheard()[1].files, None);
+    assert_eq!(Asked::all_in(&set.view(), &[])[1].files, None);
 
     // Raised again, B is an Admin, but what was lost stays lost.
     set.add(OWNER, &[(B, Admin)], &[0, 2]);
@@ -296,7 +307,7 @@ fn only_the_last_word_of_a_former_admin_is_unheard() {
     set.files(&[2, 3]);
     assert_eq!(set.unheard(), [(B, W, Nobody, Editor)]);
     let view = set.view();
-    let unheard = &view.unheard()[0];
+    let unheard = &Asked::all_in(&view, &by_w([1, 2, 3]))[0];
     let last: BTreeSet<Id> = unheard.changes.iter().copied().collect();
     assert_eq!(last, [hash(2), hash(4), hash(5)].into());
     assert_eq!(unheard.files.as_deref(), Some(&[header(2)][..]));
@@ -583,8 +594,9 @@ fn unheard_list_has_only_files_that_count_now() {
     set.add(OWNER, &[(B, Nobody)], &[0, 1]);
     let view = set.view();
     assert!(!view.accepts(&person(W), &header(9)));
-    let files = view.unheard().iter().map(|one| one.files.as_deref());
-    // X was nobody, so that is an addition.
+    // The files need not be here. X was nobody, so that is an addition.
+    let unheard = Asked::all_in(&view, &by_w([9]));
+    let files = unheard.iter().map(|one| one.files.as_deref());
     assert_eq!(files.collect::<Vec<_>>(), [Some(&[header(1)][..]), None]);
 }
 
@@ -601,7 +613,8 @@ fn unheard_list_has_only_files_that_all_last_words_have() {
         }
         set.add(OWNER, &[(B, Nobody)], &[0]);
         let view = set.view();
-        let [one] = view.unheard() else { panic!() };
+        let all = Asked::all_in(&view, &by_w([1, 2, 3]));
+        let [one] = &all[..] else { panic!() };
         assert_eq!((one.wanted, one.now), (said[0].0, Editor));
         assert_eq!(one.changes, [hash(2), hash(1)]);
         let files = one.files.as_ref().unwrap();
