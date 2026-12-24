@@ -2616,6 +2616,10 @@ fn time_for_a_thousand_changes() {
     time("the question whether to wait", &mut || {
         assert_eq!(book.waits_for(shelf.notes), None);
     });
+    time("what a new change is worked out from", &mut || {
+        let basis = book.basis(shelf.notes);
+        assert!(basis.known(&store, &copies, &[who(OWNER)]).is_some());
+    });
     for n in 0..5000 {
         let made = with_start_by(STRANGER, n, 100_000);
         fs::write(folder.path().join(made.path()), &made.bytes).unwrap();
