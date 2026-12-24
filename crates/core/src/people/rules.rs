@@ -372,6 +372,14 @@ impl View {
         })
     }
 
+    /// Whether files by this person can count, all of them or those in a list.
+    pub fn accepts_some(&self, signer: &Id) -> bool {
+        self.people.get(signer).is_some_and(|person| {
+            let stay = person.stay.as_ref();
+            person.role >= Role::Editor || stay.is_some_and(|files| !files.is_empty())
+        })
+    }
+
     /// Who names changes that are not here, and which. As long as there is one
     /// here or in [`View::files_naming_missing`], the device writes nothing,
     /// unless its person has decided to go on without them.

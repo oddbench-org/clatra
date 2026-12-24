@@ -690,6 +690,41 @@ fn labelled(by: &Identity, storage_id: &[u8; 16], version: u16, body: &[u8]) -> 
         .finish()
 }
 
+/// The file of a change as a program of the next version may sign it. This one
+/// knows only its outer form, so `body` can be anything.
+#[cfg(any(test, feature = "testing"))]
+pub fn next_version_change(by: &Identity, storage_id: &[u8; 16], body: &[u8]) -> Vec<u8> {
+    let unsigned = labelled(by, storage_id, VERSION + 1, body);
+    sign_array(by, LABEL_SIGN_CONFIG, unsigned).split_off(ChangeFile::ROOM_IN_FRONT)
+}
+
+/// A change that says just this, wise or not, for tests of other crates: what
+/// a program that keeps to no rule can leave in the folder. `to` get its root.
+/// Gives the bytes of the file and what it says.
+///
+/// # Panics
+///
+/// If no reader would take it.
+#[cfg(any(test, feature = "testing"))]
+pub fn any_change(
+    by: &Identity,
+    storage_id: &[u8; 16],
+    people: Vec<NewEntry>,
+    known: &[Id],
+    to: &[&Identity],
+) -> (Vec<u8>, Change) {
+    let new = NewChange {
+        storage_id: *storage_id,
+        people,
+        known: known.iter().copied().collect(),
+        older: BTreeMap::new(),
+        to: to.iter().map(|one| Arc::new(PublicKeys::of(one))).collect(),
+        padding: known.is_empty().then_some(true),
+    };
+    let (file, change, _) = new.sign(by).expect("a change that can be read");
+    (file.bytes().to_vec(), change)
+}
+
 impl NewEntry {
     fn entry(&self) -> Entry<'_> {
         Entry {
@@ -991,7 +1026,8 @@ mod tests {
         let (first, ..) = first(&owner, &daily).sign(&owner).unwrap();
         let body = &first.buffer[first.body.clone()];
         for body in [body, b"anything", &[]] {
-            let mut file = with_body(&owner, &storage_id, 2, body);
+            let bytes = next_version_change(&owner, &storage_id, body);
+            let mut file = read(&bytes, &storage_id).unwrap();
             let newer = NewerChange {
                 hash: *file.hash(),
                 version: 2,

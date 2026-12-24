@@ -2,7 +2,7 @@
 
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 
-pub(crate) const CONFIGS: &str = "config";
+pub const CONFIGS: &str = "config";
 pub(crate) const DIRECTORIES: &str = "d";
 pub(crate) const BLOCKS: &str = "b";
 pub(crate) const REQUESTS: &str = "request";
@@ -201,6 +201,34 @@ pub fn renamed_path(path: &str) -> Option<String> {
         _ => "",
     };
     Some(format!("{stem}{ext}")).filter(|right| fits(right))
+}
+
+/// The change or the file with ways that `path` would be if its name were
+/// right: it is in another case, or was left on its way to its own by
+/// [`renaming_path`]. `None` for a path that is right as it is, and for any
+/// other.
+///
+/// Such a file has to be looked at. It can be the only one that says that
+/// somebody was removed, and everybody who can write to the folder can change
+/// its name.
+pub fn misnamed_access_file(path: &str) -> Option<AccessFile> {
+    let right = folded(path);
+    let right = renamed_path(&right).unwrap_or(right);
+    let file = AccessFile::parse(right.strip_prefix(CONFIGS)?.strip_prefix('/')?)?;
+    (file.path() != path).then_some(file)
+}
+
+/// The change or the file with ways for which a sync client has put a file
+/// under the name `path`, because it has not downloaded it, see
+/// [`is_not_downloaded`].
+pub fn not_downloaded_access_file(path: &str) -> Option<AccessFile> {
+    let name = path.strip_prefix(CONFIGS)?.strip_prefix('/')?;
+    if !is_not_downloaded(name) {
+        return None;
+    }
+    let (name, _) = name.rsplit_once('.')?;
+    // iCloud puts a dot in front as well.
+    AccessFile::parse(name.strip_prefix('.').unwrap_or(name))
 }
 
 /// Whether a name ends as one that is on its way to its own, in any case.
@@ -640,6 +668,55 @@ mod tests {
         assert!(differ_only_in_case("d/AB/x.clh", "d/ab/X.clh"));
         assert!(differ_only_in_case("b/ab/x.clb.", "b/ab/x.clb"));
         assert!(!differ_only_in_case("d/ab", "d/ab") && !differ_only_in_case("d/ab", "d/ac"));
+    }
+
+    #[test]
+    fn misnamed_access_files_are_known_by_the_names_they_had() {
+        for kind in [AccessKind::Change, AccessKind::Ways] {
+            let file = AccessFile {
+                kind,
+                hash: [0xcd; 32],
+            };
+            let right = file.path();
+            assert_eq!(misnamed_access_file(&right), None);
+            let aside = renaming_path(&right);
+            let upper = |path: &str| path.to_uppercase().replace("CONFIG/", "config/");
+            for path in [
+                upper(&right),
+                aside.clone(),
+                upper(&aside),
+                format!("{right}."),
+            ] {
+                assert_eq!(misnamed_access_file(&path), Some(file), "{path}");
+                assert_eq!(not_downloaded_access_file(&path), None);
+            }
+            for path in [
+                format!("{right} 2"),
+                format!("{right}.tmp"),
+                right.replace("config/", ""),
+                right.replace("config/", "b/"),
+                right.replace("config/", "config/x/"),
+                right.replace("cd", "xy"),
+            ] {
+                assert_eq!(misnamed_access_file(&path), None, "{path}");
+                assert_eq!(not_downloaded_access_file(&path), None);
+            }
+
+            let name = right.strip_prefix("config/").unwrap();
+            for name in [
+                format!(".{name}.icloud"),
+                format!("{name}.nextcloud"),
+                format!("{name}.rsls"),
+            ] {
+                let path = format!("config/{name}");
+                assert_eq!(not_downloaded_access_file(&path), Some(file), "{path}");
+                assert_eq!(misnamed_access_file(&path), None);
+            }
+        }
+        for path in ["config/.icloud", "config/x.cloud", "config", "x.cloud", ""] {
+            assert_eq!(not_downloaded_access_file(path), None, "{path}");
+            assert_eq!(misnamed_access_file(path), None, "{path}");
+        }
     }
 
     #[test]

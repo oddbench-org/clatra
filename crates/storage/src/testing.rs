@@ -1,7 +1,7 @@
 //! Disks for tests.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
@@ -31,7 +31,7 @@ pub enum Fault {
     /// the device fails, and only [`Disk::failed_flushes`] tells.
     Elsewhere,
     /// As [`Fault::Once`], but every later change fails too until
-    /// [`TestDisk::resume`]. Reading works.
+    /// [`TestDisk::resume`], as on a disk that may only be read. Reading works.
     ReadOnly,
 }
 
@@ -67,6 +67,11 @@ struct State {
     late: Option<(String, Vec<u8>)>,
     /// Added to this file just before the next [`Disk::read`] of it.
     growth: Option<(String, Vec<u8>)>,
+    /// See [`TestDisk::set_readable`].
+    unreadable: BTreeSet<String>,
+    irreplaceable: BTreeSet<String>,
+    /// See [`TestDisk::bytes_read`].
+    bytes_read: usize,
 }
 
 type Names = BTreeMap<String, usize>;
@@ -140,6 +145,9 @@ impl TestDisk {
             can_push: false,
             late: None,
             growth: None,
+            unreadable: BTreeSet::new(),
+            irreplaceable: BTreeSet::new(),
+            bytes_read: 0,
         }))
     }
 
@@ -201,6 +209,32 @@ impl TestDisk {
         self.state().read_fault = Some(count);
     }
 
+    /// Whether the content of this file can be read. Its name and its length
+    /// are there in any case, as for a file that a sync client has not
+    /// downloaded.
+    pub fn set_readable(&self, path: &str, is_readable: bool) {
+        let unreadable = &mut self.state().unreadable;
+        match is_readable {
+            true => unreadable.remove(path),
+            false => unreadable.insert(path.into()),
+        };
+    }
+
+    /// Whether another file can be renamed onto this name. On Windows it cannot
+    /// as long as a program has the file there open.
+    pub fn set_replaceable(&self, path: &str, is_replaceable: bool) {
+        let irreplaceable = &mut self.state().irreplaceable;
+        match is_replaceable {
+            true => irreplaceable.remove(path),
+            false => irreplaceable.insert(path.into()),
+        };
+    }
+
+    /// How much content of files was given out so far.
+    pub fn bytes_read(&self) -> usize {
+        self.state().bytes_read
+    }
+
     /// Flushes everything.
     pub fn settle(&self) {
         for node in &mut self.state().nodes {
@@ -252,9 +286,24 @@ impl TestDisk {
         let mut state = self.powered()?;
         if let Some(left) = state.read_fault {
             state.read_fault = left.checked_sub(1);
-            broken(left == 0)?;
+            state.broken(left == 0)?;
         }
         Ok(state)
+    }
+
+    /// The content of a file, or a part of it that `choose` takes.
+    fn content_of(
+        &self,
+        path: &str,
+        choose: impl FnOnce(&[u8]) -> io::Result<&[u8]>,
+    ) -> io::Result<Vec<u8>> {
+        let mut state = self.reading()?;
+        if state.unreadable.contains(path) {
+            return Err(io::Error::other("not downloaded"));
+        }
+        let content = choose(state.content(state.find(path)?)?)?.to_vec();
+        state.bytes_read += content.len();
+        Ok(content)
     }
 
     /// Takes the state for a changing operation; the flag tells that it has to
@@ -293,7 +342,7 @@ impl TestDisk {
                 state.change_names(dir, change);
             }
         }
-        broken(is_broken)
+        state.broken(is_broken)
     }
 
     fn change_file(&self, path: &str, change: Change) -> io::Result<()> {
@@ -313,7 +362,7 @@ impl TestDisk {
             change => change,
         };
         state.nodes[index].change(change);
-        broken(is_broken)
+        state.broken(is_broken)
     }
 
     fn flush(&self, path: &str, find: fn(&State, &str) -> io::Result<usize>) -> io::Result<()> {
@@ -326,7 +375,7 @@ impl TestDisk {
             state.nodes.iter_mut().for_each(Node::flush_pushed);
             state.nodes[index].flush();
         }
-        broken(is_broken)
+        state.broken(is_broken)
     }
 
     fn hand_over(&self, path: &str, find: fn(&State, &str) -> io::Result<usize>) -> io::Result<()> {
@@ -339,7 +388,7 @@ impl TestDisk {
             true => state.nodes[index].drop_writes(),
             false => state.nodes[index].push(),
         }
-        broken(is_broken)
+        state.broken(is_broken)
     }
 
     /// Everything that was written or named so far, as another program sees
@@ -361,14 +410,15 @@ impl TestDisk {
     }
 }
 
-fn broken(is_broken: bool) -> io::Result<()> {
-    if is_broken {
-        return Err(io::Error::other("injected fault"));
-    }
-    Ok(())
-}
-
 impl State {
+    fn broken(&self, is_broken: bool) -> io::Result<()> {
+        match self.fault {
+            _ if !is_broken => Ok(()),
+            Some((_, Fault::ReadOnly)) => Err(ErrorKind::ReadOnlyFilesystem.into()),
+            _ => Err(io::Error::other("injected fault")),
+        }
+    }
+
     fn is_off(&self) -> bool {
         self.is_off.load(Ordering::Relaxed)
     }
@@ -595,20 +645,18 @@ impl Disk for TestDisk {
         if let Some((path, content)) = growth {
             self.write_at(&path, self.len(&path)?, &content)?;
         }
-        let state = self.reading()?;
-        let content = state.content(state.find(path)?)?;
-        if content.len() as u64 > limit {
-            return Err(too_large());
-        }
-        Ok(content.clone())
+        self.content_of(path, |content| match content.len() as u64 > limit {
+            true => Err(too_large()),
+            false => Ok(content),
+        })
     }
 
     fn read_at(&self, path: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        let state = self.reading()?;
-        let content = state.content(state.find(path)?)?;
-        let rest = usize::try_from(offset).ok().and_then(|o| content.get(o..));
-        let found = rest.and_then(|r| r.get(..len));
-        Ok(found.ok_or(ErrorKind::UnexpectedEof)?.to_vec())
+        self.content_of(path, |content| {
+            let rest = usize::try_from(offset).ok().and_then(|o| content.get(o..));
+            let found = rest.and_then(|r| r.get(..len));
+            Ok(found.ok_or(ErrorKind::UnexpectedEof)?)
+        })
     }
 
     fn len(&self, path: &str) -> io::Result<u64> {
@@ -631,7 +679,7 @@ impl Disk for TestDisk {
         if !is_broken || state.is_off() {
             state.add(path, Node::dir())?;
         }
-        broken(is_broken)
+        state.broken(is_broken)
     }
 
     fn create(&self, path: &str, content: &[u8]) -> io::Result<()> {
@@ -644,7 +692,7 @@ impl Disk for TestDisk {
         };
         let index = state.find(path)?;
         state.nodes[index].change(Change::Write(0, content[..len].to_vec()));
-        broken(is_broken)
+        state.broken(is_broken)
     }
 
     fn write_at(&self, path: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
@@ -660,6 +708,9 @@ impl Disk for TestDisk {
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         self.rename_nodes(|state| {
             let node = state.find(from)?;
+            if state.irreplaceable.contains(to) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
             // Not the node itself under its name in another case.
             if state
                 .find(to)

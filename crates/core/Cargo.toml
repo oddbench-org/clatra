@@ -10,6 +10,8 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
+# What only tests of other crates need: a change of a later version.
+testing = []
 # Lets a release build compile although the format is not ready, for measuring
 # only. See `src/lib.rs`.
 unfinished-format = []

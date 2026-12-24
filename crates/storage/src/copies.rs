@@ -8,7 +8,7 @@ use data_encoding::HEXLOWER;
 use crate::{
     disk::{Disk, NodeKind},
     layout::{AccessFile, AccessKind, CONFIGS},
-    store::{Listing, check_access, listing, read_access, replace},
+    store::{Listing, TEMP_EXT, check_access, listing, read_access, replace},
 };
 
 /// The copies of one storage, in `<state>/<storage id>/config/`, readable for
@@ -70,6 +70,20 @@ impl<L: Disk> Copies<L> {
             &self.path(file),
             bytes,
         )
+    }
+
+    /// Removes what a [`Copies::put`] that was interrupted has left: up to
+    /// 64 MiB each time. Only while no other program can be in one, which the
+    /// lock of the state makes sure of.
+    ///
+    /// Nothing depends on it, so one that cannot be removed stays.
+    pub fn remove_leftovers(&self) -> io::Result<()> {
+        for path in self.files()?.other {
+            if path.ends_with(TEMP_EXT) {
+                let _ = self.disk.remove_file(&path);
+            }
+        }
+        Ok(())
     }
 
     /// Removes the copy of a file with ways that another one of the same
@@ -173,6 +187,44 @@ mod tests {
         disk.create(&left, b"a part").unwrap();
         let listed = copies.files().unwrap();
         assert_eq!((listed.items, listed.other), (vec![file], vec![left]));
+    }
+
+    #[test]
+    fn leftovers_of_a_crash_are_removed_and_nothing_else() {
+        let file = access(AccessKind::Change, b"change");
+        let act = |s: &Store<TestDisk>| Copies::new(s.disk(), &ID).put(&file, b"change");
+        let other = format!("{}/notes.txt", folder());
+        let mut had_some = false;
+        crash_everywhere(
+            |s| {
+                let ways = access(AccessKind::Ways, b"ways");
+                Copies::new(s.disk(), &ID).put(&ways, b"ways").unwrap();
+                s.disk().create(&other, b"").unwrap();
+            },
+            act,
+            |s, _| {
+                let copies = Copies::new(s.disk(), &ID);
+                let before = copies.files().unwrap();
+                copies.remove_leftovers().unwrap();
+                let after = copies.files().unwrap();
+                assert_eq!(after.items, before.items);
+                assert_eq!(after.other, [&*other]);
+            },
+        );
+        for step in 0..9 {
+            let disk = TestDisk::new();
+            disk.fail_after(step, Fault::PowerLoss);
+            let copies = Copies::new(&disk, &ID);
+            let _ = copies.put(&file, b"change");
+            disk.resume();
+            had_some |= !copies.files().unwrap().other.is_empty();
+            copies.remove_leftovers().unwrap();
+            assert_eq!(copies.files().unwrap().other, [""; 0]);
+        }
+        assert!(had_some);
+        // As long as there are no copies there is nothing to remove.
+        let copies = Copies::new(TestDisk::new(), &ID);
+        copies.remove_leftovers().unwrap();
     }
 
     #[test]

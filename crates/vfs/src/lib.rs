@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 
 mod access;
+// Until the switch nothing uses it but its tests.
+#[cfg_attr(not(test), expect(dead_code))]
+mod book;
 mod check;
 mod copies;
 mod error;
@@ -9,6 +12,8 @@ mod group;
 #[cfg(test)]
 mod late;
 mod members;
+#[cfg_attr(not(test), expect(dead_code))]
+mod notes;
 mod read;
 mod reencrypt;
 mod requests;

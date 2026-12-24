@@ -25,6 +25,9 @@ pub const MAX_WAYS_LEN: u64 = 64 << 10;
 /// Header of the largest file: 34 bytes for each block of 1 TiB, and the rest.
 pub const MAX_ENTRY_LEN: u64 = (34 << 24) + (64 << 10);
 
+/// Of a file that has not got its name yet.
+pub(crate) const TEMP_EXT: &str = ".tmp";
+
 /// Content of a directory on the disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listing<T> {
@@ -114,10 +117,15 @@ impl<D: Disk> Store<D> {
     /// The first `len` bytes, or all if the file is shorter. `UnexpectedEof`
     /// if it shrinks between the question for its length and the reading.
     pub fn start_of(&self, file: &AccessFile, len: usize) -> io::Result<Vec<u8>> {
-        let path = file.path();
-        let there = self.disk.len(&path)?;
+        self.start_at(&file.path(), len)
+    }
+
+    /// The same of a file found under another name, see
+    /// [`layout::misnamed_access_file`].
+    pub fn start_at(&self, path: &str, len: usize) -> io::Result<Vec<u8>> {
+        let there = self.disk.len(path)?;
         let len = usize::try_from(there).map_or(len, |there| there.min(len));
-        self.disk.read_at(&path, 0, len)
+        self.disk.read_at(path, 0, len)
     }
 
     /// The whole file behind `room_in_front` zero bytes. `FileTooLarge` if it
@@ -126,7 +134,18 @@ impl<D: Disk> Store<D> {
     /// The content is not compared with the name: the caller must hash what
     /// is behind the room.
     pub fn read_access_file(&self, file: &AccessFile, room_in_front: usize) -> io::Result<Vec<u8>> {
-        read_access(&self.disk, &file.path(), file.kind, room_in_front)
+        self.read_access_at(&file.path(), file.kind, room_in_front)
+    }
+
+    /// The same of a file of this kind found under another name, see
+    /// [`layout::misnamed_access_file`].
+    pub fn read_access_at(
+        &self,
+        path: &str,
+        kind: AccessKind,
+        room_in_front: usize,
+    ) -> io::Result<Vec<u8>> {
+        read_access(&self.disk, path, kind, room_in_front)
     }
 
     /// Stores a change or a file with ways: afterwards it is in `config/`,
@@ -441,7 +460,7 @@ pub(crate) fn replace<D: Disk>(
     let mut random = [0; 8];
     getrandom::fill(&mut random).map_err(io::Error::other)?;
     // Short, because the name of an entry can be as long as is allowed.
-    let aside = format!("{dir}/{}.tmp", HEXLOWER.encode(&random));
+    let aside = format!("{dir}/{}{TEMP_EXT}", HEXLOWER.encode(&random));
     let failed_before = disk.failed_flushes();
     let written = create(disk, &aside, bytes)
         .and_then(|()| disk.sync(&aside))
