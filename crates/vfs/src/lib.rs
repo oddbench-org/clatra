@@ -9,6 +9,9 @@ mod group;
 #[cfg(test)]
 mod late;
 mod members;
+// Until the switch nothing uses it but its tests.
+#[expect(dead_code)]
+mod notes;
 mod read;
 mod reencrypt;
 mod requests;
