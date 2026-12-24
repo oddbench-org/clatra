@@ -35,8 +35,8 @@ pub enum Headers<'a> {
     /// be read, a person has been told how many and goes on without them: once
     /// their writer is removed they are refused.
     All(&'a [FileRef]),
-    /// Enough for a new root for all, and for whatever adds nobody and takes
-    /// nothing from anybody.
+    /// Enough for a new root for all, and for whatever leaves all files as valid
+    /// as they are: an office, or mark 1.
     NotAll(&'a [FileRef]),
 }
 
@@ -214,7 +214,8 @@ pub enum Refusal {
     TheOwner,
     /// It says two things about this person.
     Twice(Id),
-    /// Not all headers were read, and it adds somebody or takes something away.
+    /// Not all headers were read, and other files count after this change than
+    /// before.
     HeadersNotRead,
     /// Exactly one person has to have mark 1 after a change by the Owner, and
     /// they have to be able to write. These would have it.
@@ -313,11 +314,12 @@ impl<'a> Draft<'a> {
         if before.role(&by.id()) < needs {
             return Err(Refusal::NotAllowed { needs });
         }
-        let adds_or_takes_away = |one: &NewEntry| {
+        // Who could not write gets back all files they ever left.
+        let changes_files = |one: &NewEntry| {
             let now = before.role(one.keys.id());
-            now == Role::Nobody || one.role < now.max(Role::Editor)
+            now < Role::Editor || one.role < now
         };
-        let is_about_files = !take_back.is_empty() || people.iter().any(adds_or_takes_away);
+        let is_about_files = !take_back.is_empty() || people.iter().any(changes_files);
         if is_about_files && !known.has_all_files {
             return Err(Refusal::HeadersNotRead);
         }
@@ -531,7 +533,8 @@ impl fmt::Display for Refusal {
             Refusal::TheOwner => f.write_str("there is one Owner for good"),
             Refusal::Twice(who) => write!(f, "{} is named twice", HEXLOWER.encode(who)),
             Refusal::HeadersNotRead => f.write_str(
-                "all files have to be looked at before somebody is added or loses a right",
+                "all files have to be looked at before somebody is added, gets or loses the right \
+                 to write, or something is taken back",
             ),
             Refusal::Mark(who) => match who[..] {
                 [] => f.write_str(
@@ -1357,11 +1360,14 @@ mod tests {
         assert_eq!(device.refusal(OWNER, back), refused);
         let mut device = Device::new();
         device.lacks_headers = true;
+        // V gets the right to write, and with it all files V ever left.
         for (role, who) in [
             (Nobody, W),
             (Viewer, W),
             (Editor, C),
             (Viewer, V),
+            (Editor, V),
+            (Admin, V),
             (Viewer, X),
             (Editor, X),
             (Nobody, X),
@@ -1370,9 +1376,9 @@ mod tests {
         }
         let one_of_two = people([wanted(V, Editor), wanted(W, Nobody)]);
         assert_eq!(device.refusal(OWNER, one_of_two), refused);
-        // A new root, more rights, and the mark take nothing from anybody.
+        // A new root, an office, and the mark take nothing from anybody.
         assert_eq!(device.refusal(B, Wish::default()), None);
-        for (role, who) in [(Editor, V), (Editor, W), (Admin, V), (Admin, C)] {
+        for (role, who) in [(Editor, W), (Admin, W), (Admin, C)] {
             assert_eq!(device.refusal(OWNER, set(role, who)), None);
         }
         let heir = people([wanted(DAILY, Admin), marked(W, Editor)]);
