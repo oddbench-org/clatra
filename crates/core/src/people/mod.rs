@@ -50,8 +50,8 @@ pub use ring::KeyRing;
 pub use roots::{Locked, Roots, open_roots};
 pub use rules::{Facts, FileRef, Knowledge, Unheard, View};
 pub use ways::{
-    MAX_WAYS, MAX_WAYS_LEN, MIN_KEY_FILE_LEN, NewFile, NewWay, WayKey, WayKind, WayOf, WaysFile,
-    replace_ways, ways_in_use,
+    MAX_WAYS, MAX_WAYS_LEN, MIN_KEY_FILE_LEN, NewFile, NewRecoveryKey, NewWay, RecoveryKey, WayKey,
+    WayKind, WayOf, WaysFile, replace_ways, ways_in_use,
 };
 
 /// Of a member, see [`crate::identity::member_id`], or the SHA-256 of a file.

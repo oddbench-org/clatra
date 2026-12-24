@@ -154,15 +154,14 @@ fn ways_of(
 mod tests {
     use super::{
         super::{
-            NewWay, replace_ways,
+            NewRecoveryKey, NewWay, replace_ways,
             testing::{STORAGE, identity},
         },
         *,
     };
-    use crate::types::Secret;
 
     fn ways(member: &Identity, storage_id: &[u8; 16]) -> NewFile {
-        let key = Secret::random();
+        let key = NewRecoveryKey::random().given_out();
         replace_ways(
             member,
             storage_id,
