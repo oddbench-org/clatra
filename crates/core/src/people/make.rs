@@ -1415,8 +1415,8 @@ mod tests {
             .changes
             .retain(|change, _| [first, names_it].contains(change));
         without.make(OWNER, Wish { ..wish(hashes([])) });
-        for change in [removal, [99; 32], [255; 32]] {
-            // Not even beside one that can be.
+        for change in [removal, [0; 32], [255; 32]] {
+            // Not even before or after one that can be.
             for hand_on in [hashes([change]), hashes([names_it, change])] {
                 let refused = without.refusal(B, wish(hand_on));
                 assert_eq!(refused, Some(Refusal::NotOpen(change)));
@@ -1481,7 +1481,7 @@ mod tests {
         let by_an_admin = device.refusal(C, lower(Viewer, both.clone()));
         assert_eq!(by_an_admin, Some(Refusal::NotAllowed { needs }));
         // Not what somebody else did, nor what is not here.
-        for change in [by_c, [99; 32], [255; 32]] {
+        for change in [by_c, [0; 32], [255; 32]] {
             for take_back in [hashes([change]), hashes([adds_x, removes_w, change])] {
                 let refused = device.refusal(OWNER, lower(Viewer, take_back));
                 assert_eq!(refused, Some(Refusal::NotTakenBack(change)));
