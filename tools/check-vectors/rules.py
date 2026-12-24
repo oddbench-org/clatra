@@ -165,6 +165,20 @@ class State:
     def next_changes(self):
         return [self.next_change(p) for p, role in sorted(self.roles.items()) if role >= 3]
 
+    def files_to_list(self, person):
+        """What goes into `files` if this person gets a role below 2 now.
+
+        Whoever is an Editor or an Admin until then keeps only what is here: nobody has seen the rest."""
+        arrived = {i for i, f in self.files.items() if f.signer == person and f.root in self.here}
+        if self.roles.get(person, 0) >= 2:
+            return arrived
+        lists = [e.files for e in (c.people[person] for c in self.force.get(person, ())) if e.files is not None]
+        return arrived | (set.intersection(*map(set, lists)) if lists else set())
+
+    def next_files(self):
+        everybody = {f.signer for f in self.files_here}.union(*(c.people for c in self.here.values())) - {self.owner}
+        return [{"who": p, "files": sorted(self.files_to_list(p))} for p in sorted(everybody)]
+
     def unheard(self):
         """What people are asked about: what has no effect because a lowering did not know it.
 

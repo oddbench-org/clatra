@@ -651,6 +651,7 @@ pub(super) fn all() -> Vec<Value> {
         .chain(extra())
         .chain(gone_on())
         .chain(unheard())
+        .chain(listed())
         .chain(random());
     let case = |(name, Tale(arrived)): (String, Tale)| {
         let order = Order::of(&name, &arrived);
@@ -658,21 +659,100 @@ pub(super) fn all() -> Vec<Value> {
         if name.starts_with("gone-on-") {
             expected["next_changes"] = next_changes(&arrived);
         }
+        if name.starts_with("listed-") {
+            expected["next_files"] = next_files(&arrived);
+        }
         expected["digest"] = hex(&digest(&name, &arrived, &order)).into();
         vector(name, inputs(&arrived, &order), expected)
     };
     sets.map(case).collect()
 }
 
+/// What the list of each person has if they get a role below 2 now. The Owner
+/// cannot get one.
+fn next_files(arrived: &Arrived) -> Value {
+    let signers = arrived.files.iter().map(|file| file.signer);
+    let people = (arrived.changes.iter()).flat_map(|change| change.people.keys().copied());
+    let everybody: BTreeSet<Id> = signers.chain(people).collect();
+    let others = everybody.iter().filter(|who| **who != arrived.owner);
+    let next = others.map(|who| {
+        let wanted = Wanted {
+            hash: id(u64::MAX),
+            signer: arrived.owner,
+            people: BTreeMap::from([(*who, (NOBODY, 0))]),
+            taken_back: BTreeSet::new(),
+        };
+        let files = make(arrived, &wanted).people[who].files.clone();
+        json!({ "who": number(who), "files": numbers(&files.expect("a list with role 0")) })
+    });
+    next.collect()
+}
+
+fn listing(mut change: Said, who: u64, files: &[u64]) -> Said {
+    let about = change.people.get_mut(&id(who)).expect("an entry for them");
+    about.files = Some(ids(files.iter().copied()));
+    change
+}
+
+/// Whose files stay valid when they get a role below 2.
+fn listed() -> Vec<(String, Tale)> {
+    let start = Tale::begin(&EVERYBODY);
+    let file = |hash: u64, signer: u64, root: u64| FileSaid {
+        hash: id(hash),
+        signer: id(signer),
+        root: id(root),
+    };
+
+    // B gives the Admin H a role that has no effect, and lists a file that
+    // nobody has seen. H is lowered and brings it out.
+    let about_an_admin = {
+        let mut tale = start.clone();
+        tale.0.files = vec![file(1, H, 1), file(2, H, 1)];
+        let change = listing(tale.change(B, &[(H, VIEWER)]), H, &[1, 99]);
+        tale.with([change])
+    };
+    let mut brought_out = about_an_admin.clone().then(O, &[(H, VIEWER)]);
+    brought_out.0.files.push(file(99, H, 1));
+
+    // E's file 99 has not arrived yet when B, who has the list by C, removes E.
+    let viewer = {
+        let tale = start.clone().with_files(3);
+        let change = listing(tale.change(C, &[(E, VIEWER)]), E, &[1, 2, 99]);
+        tale.with([change])
+    };
+    let mut removed = viewer.clone().then(B, &[(E, NOBODY)]);
+    removed.0.files.push(file(99, E, 1));
+
+    let two_lists = {
+        let tale = start.clone().with_files(3);
+        let one = listing(tale.change(C, &[(E, VIEWER)]), E, &[1, 2, 98, 99]);
+        let other = listing(tale.change(B, &[(E, NOBODY)]), E, &[2, 3, 99]);
+        tale.with([one, numbered(other, 3)])
+    };
+    // A file that counts and names what is not here, by an Editor and by a
+    // Viewer who has it in the list.
+    let names_what_is_not_here = {
+        let mut tale = start.clone().with_files(1);
+        (tale.0.files).extend([file(2, E, 77), file(3, W, 1), file(4, W, 77), file(5, W, 1)]);
+        let change = listing(tale.change(C, &[(W, VIEWER)]), W, &[3, 4]);
+        tale.with([change])
+    };
+    let cases = [
+        ("by-an-admin-for-an-admin", about_an_admin),
+        ("by-an-admin-for-an-admin-who-is-lowered", brought_out),
+        ("viewer-with-a-file-that-is-not-here", viewer),
+        ("viewer-is-removed-and-the-file-arrives", removed),
+        ("two-lists-in-force", two_lists),
+        ("file-names-what-is-not-here", names_what_is_not_here),
+    ];
+    let named = cases.map(|(name, tale)| (format!("listed-{name}"), tale));
+    named.into()
+}
+
 /// What an Admin had decided and what the lowering does not know. Of B, or of H,
 /// unless something else is said.
 fn unheard() -> Vec<(String, Tale)> {
     let start = Tale::begin(&EVERYBODY);
-    let listing = |mut change: Said, who: u64, files: &[u64]| {
-        let about = change.people.get_mut(&id(who)).expect("an entry for them");
-        about.files = Some(ids(files.iter().copied()));
-        change
-    };
     // The changes in `lost` are made one after the other, by a device that has
     // not heard of the lowering, which is made by one that has none of them.
     let then_lowered = |lost: &Tale, lowered: &[(u64, u8)]| {

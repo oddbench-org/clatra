@@ -128,6 +128,17 @@ fn next_change(arrived: &Arrived, signer: Id) -> (BTreeSet<Id>, BTreeSet<Id>) {
     (made.known, made.older)
 }
 
+/// The list that this person has if they get role 0 now.
+fn files_to_list(arrived: &Arrived, who: Id) -> BTreeSet<Id> {
+    let wanted = Wanted {
+        hash: number(u64::MAX),
+        signer: arrived.owner,
+        people: BTreeMap::from([(who, (0, 0))]),
+        taken_back: BTreeSet::new(),
+    };
+    make(arrived, &wanted).people[&who].files.clone().unwrap()
+}
+
 fn is_as_expected(view: &View, e: &Value, name: &Value) {
     assert_eq!(view.here, ids(&e["here"]), "{name}");
     assert_eq!(view.counts, ids(&e["counts"]), "{name}");
@@ -183,6 +194,15 @@ fn sets_in_both_orders() {
             let expected = (ids(&next["known"]), ids(&next["older"]));
             assert_eq!(next_change(&arrived, id(&next["who"])), expected);
             assert_eq!(next_change(&other, id(&next["who"])), expected);
+        }
+
+        let listed = v["name"].as_str().unwrap().starts_with("listed-");
+        let next = v["expected"].get("next_files");
+        assert_eq!(next.is_some(), listed, "{}", v["name"]);
+        for next in next.map(list).into_iter().flatten() {
+            let expected = ids(&next["files"]);
+            assert_eq!(files_to_list(&arrived, id(&next["who"])), expected);
+            assert_eq!(files_to_list(&other, id(&next["who"])), expected);
         }
     }
 }
@@ -461,6 +481,47 @@ fn sets_of_devices_that_have_gone_on() {
     // Also a removal that is answered has to be known, and by the change itself.
     let c = case("extra-root-in-use-does-not-know-a-removal-taken-back");
     assert_eq!((c.role(M), c.root()), (2, Some(3)));
+}
+
+#[test]
+fn sets_of_files_that_are_listed() {
+    let sets = vectors("sets.json");
+    let expected: &[(&str, u64, &[u64], &[u64])] = &[
+        // 99 was listed by an Admin for another one, so nobody keeps it, and it
+        // does not count when it is brought out after the lowering.
+        ("by-an-admin-for-an-admin", H, &[1, 2], &[1, 2]),
+        (
+            "by-an-admin-for-an-admin-who-is-lowered",
+            H,
+            &[1, 2],
+            &[1, 2],
+        ),
+        // For a Viewer it stays in the list, and counts when it arrives.
+        (
+            "viewer-with-a-file-that-is-not-here",
+            E,
+            &[1, 2, 99],
+            &[1, 2],
+        ),
+        (
+            "viewer-is-removed-and-the-file-arrives",
+            E,
+            &[1, 2, 99],
+            &[1, 2, 99],
+        ),
+        ("two-lists-in-force", E, &[2, 99], &[2]),
+        ("file-names-what-is-not-here", E, &[1], &[1, 2, 3, 4]),
+        ("file-names-what-is-not-here", W, &[3, 4], &[1, 2, 3, 4]),
+    ];
+    for (name, who, listed, counting) in expected {
+        let name = format!("listed-{name}");
+        let set = sets.iter().find(|v| v["name"] == *name).expect(&name);
+        let arrived = arrived(&set["inputs"]);
+        let listed = numbers(listed.iter().copied());
+        assert_eq!(files_to_list(&arrived, number(*who)), listed, "{name}");
+        let counting = numbers(counting.iter().copied());
+        assert_eq!(View::of(&arrived).files, counting, "{name}");
+    }
 }
 
 /// Whose word, about whom, the role by it, the role now, the changes behind it,
