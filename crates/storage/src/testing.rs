@@ -1,7 +1,7 @@
 //! Disks for tests.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
@@ -67,6 +67,10 @@ struct State {
     late: Option<(String, Vec<u8>)>,
     /// Added to this file just before the next [`Disk::read`] of it.
     growth: Option<(String, Vec<u8>)>,
+    /// See [`TestDisk::set_readable`].
+    unreadable: BTreeSet<String>,
+    /// See [`TestDisk::bytes_read`].
+    bytes_read: usize,
 }
 
 type Names = BTreeMap<String, usize>;
@@ -140,6 +144,8 @@ impl TestDisk {
             can_push: false,
             late: None,
             growth: None,
+            unreadable: BTreeSet::new(),
+            bytes_read: 0,
         }))
     }
 
@@ -201,6 +207,22 @@ impl TestDisk {
         self.state().read_fault = Some(count);
     }
 
+    /// Whether the content of this file can be read. Its name and its length
+    /// are there in any case, as for a file that a sync client has not
+    /// downloaded.
+    pub fn set_readable(&self, path: &str, is_readable: bool) {
+        let unreadable = &mut self.state().unreadable;
+        match is_readable {
+            true => unreadable.remove(path),
+            false => unreadable.insert(path.into()),
+        };
+    }
+
+    /// How much content of files was given out so far.
+    pub fn bytes_read(&self) -> usize {
+        self.state().bytes_read
+    }
+
     /// Flushes everything.
     pub fn settle(&self) {
         for node in &mut self.state().nodes {
@@ -255,6 +277,21 @@ impl TestDisk {
             broken(left == 0)?;
         }
         Ok(state)
+    }
+
+    /// The content of a file, or a part of it that `choose` takes.
+    fn content_of(
+        &self,
+        path: &str,
+        choose: impl FnOnce(&[u8]) -> io::Result<&[u8]>,
+    ) -> io::Result<Vec<u8>> {
+        let mut state = self.reading()?;
+        if state.unreadable.contains(path) {
+            return Err(io::Error::other("not downloaded"));
+        }
+        let content = choose(state.content(state.find(path)?)?)?.to_vec();
+        state.bytes_read += content.len();
+        Ok(content)
     }
 
     /// Takes the state for a changing operation; the flag tells that it has to
@@ -595,20 +632,18 @@ impl Disk for TestDisk {
         if let Some((path, content)) = growth {
             self.write_at(&path, self.len(&path)?, &content)?;
         }
-        let state = self.reading()?;
-        let content = state.content(state.find(path)?)?;
-        if content.len() as u64 > limit {
-            return Err(too_large());
-        }
-        Ok(content.clone())
+        self.content_of(path, |content| match content.len() as u64 > limit {
+            true => Err(too_large()),
+            false => Ok(content),
+        })
     }
 
     fn read_at(&self, path: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        let state = self.reading()?;
-        let content = state.content(state.find(path)?)?;
-        let rest = usize::try_from(offset).ok().and_then(|o| content.get(o..));
-        let found = rest.and_then(|r| r.get(..len));
-        Ok(found.ok_or(ErrorKind::UnexpectedEof)?.to_vec())
+        self.content_of(path, |content| {
+            let rest = usize::try_from(offset).ok().and_then(|o| content.get(o..));
+            let found = rest.and_then(|r| r.get(..len));
+            Ok(found.ok_or(ErrorKind::UnexpectedEof)?)
+        })
     }
 
     fn len(&self, path: &str) -> io::Result<u64> {
