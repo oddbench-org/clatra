@@ -1408,6 +1408,40 @@ fn half_replaced_recovery_key_is_finished_or_the_identity_replaced() {
     assert!(opened_by(&session, 1).is_empty());
 }
 
+/// If a key opens several, whoever can do more comes first, but the Owner last.
+#[test]
+fn key_that_opens_several_signs_in_as_the_one_for_every_day() {
+    let device = BASE.device();
+    let store = Store::new(&device.folder);
+    let signs_in = |key: &Key| {
+        let offers = offers(&store, key, None, None).unwrap();
+        offers[0].me.id()
+    };
+    let same = [0x77; 32];
+    for (n, first) in [(VIEWER, VIEWER), (ADMIN, ADMIN), (EDITOR, ADMIN)] {
+        let ways = [NewWay::KeyFile(&same)];
+        let ways = replace_ways(who(n), &BASE.storage_id, &[], |_| false, &ways).unwrap();
+        store
+            .put_access_file(&ways_file(&ways.hash), &ways.bytes)
+            .unwrap();
+        assert_eq!(signs_in(&Key::Keyfile(&same)), who(first).id());
+    }
+    // The mark is worth more than a role.
+    let key = owners_key();
+    gets_the_owners_key(&device, ADMIN);
+    let mut session = device
+        .open(&BASE.storage_id, &Key::Identity(&BASE.daily))
+        .unwrap();
+    session.change(
+        By::Owner(&key),
+        &Plan {
+            people: vec![marked(&BASE.daily, Role::Editor)],
+            ..Plan::default()
+        },
+    );
+    assert_eq!(signs_in(&Key::Recovery(&key)), BASE.daily.id());
+}
+
 /// Changes are cheap to make, and each could keep the device busy.
 #[test]
 fn offers_say_what_is_here_and_try_only_so_much() {
@@ -1460,6 +1494,14 @@ fn offers_say_what_is_here_and_try_only_so_much() {
         let found = offers(&Store::new(&part.folder), &key, None, None);
         assert!(matches!(found.err(), Some(Error::NotComplete)));
     }
+    // The same if only the change is missing that adds this person.
+    let is_later = |path: &str| path.ends_with(".clc") && *path != first;
+    let part = BASE.folder.iter().filter(|(path, _)| !is_later(path));
+    let part = Device::of(&part.cloned().collect(), &Vec::new());
+    let found = |key: &Key| offers(&Store::new(&part.folder), key, None, None).err();
+    let editor = Key::Keyfile(&[EDITOR; 32]);
+    assert!(matches!(found(&editor), Some(Error::NotComplete)));
+    assert!(found(&key).is_none());
     let empty = TestDisk::new();
     assert!(matches!(
         offers(&Store::new(&empty), &key, None, None).err(),
@@ -1487,7 +1529,10 @@ fn offers_say_what_is_here_and_try_only_so_much() {
         folder
             .put_access_file(&change_file(&change.hash), &bytes)
             .unwrap();
+        // What is said about the others is less, before it and after it.
+        let revoked = offers(&folder, &key_file, None, Some(&editor));
         let is_too_many = n == MOST_STORAGES as u8 - 2;
+        assert_eq!(matches!(revoked.err(), Some(Error::Revoked)), !is_too_many);
         assert_eq!(
             matches!(all(&key, None), Err(Error::TooManySlots)),
             is_too_many
@@ -1516,9 +1561,9 @@ fn expensive_passwords_of_others_do_not_keep_anybody_out() {
         m_kib: COST.m_kib + 1,
         ..COST
     };
-    way(ADMIN, "mine", COST);
+    way(VIEWER, "mine", COST);
     // Tried last, though it is the way of an Admin and the other of a Viewer.
-    way(VIEWER, "slow", dear);
+    way(ADMIN, "slow", dear);
     let with = |text, max_memory_kib, max_attempts| {
         let key = Key::Password {
             password: text,
@@ -1528,12 +1573,12 @@ fn expensive_passwords_of_others_do_not_keep_anybody_out() {
         };
         offers(&folder, &key, Some(id), None).map(|offers| offers[0].me.id())
     };
-    assert_eq!(with("mine", dear.m_kib, 1).unwrap(), who(ADMIN).id());
+    assert_eq!(with("mine", dear.m_kib, 1).unwrap(), who(VIEWER).id());
     assert!(matches!(
         with("slow", dear.m_kib, 1),
         Err(Error::TooManySlots)
     ));
-    assert_eq!(with("slow", dear.m_kib, 2).unwrap(), who(VIEWER).id());
+    assert_eq!(with("slow", dear.m_kib, 2).unwrap(), who(ADMIN).id());
     let needed = with("slow", COST.m_kib, 2);
     assert!(matches!(needed, Err(Error::TooMuchMemory { needed_kib }) if needed_kib == dear.m_kib));
 }

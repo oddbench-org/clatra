@@ -480,6 +480,32 @@ fn power_can_go_again_while_the_program_finishes() {
     });
 }
 
+/// The disk has damaged the only copy of a change that is not in the folder yet.
+#[test]
+fn interrupted_change_with_a_damaged_copy_has_no_effect() {
+    let key = Key::Identity(&BASE.daily);
+    let device = BASE.device();
+    let mut session = device.open(&BASE.storage_id, &key).unwrap();
+    device.folder.fail_after(0, Fault::ReadOnly);
+    let stored = by_me(&mut session, &set(who(EDITOR), Role::Nobody)).unwrap();
+    device.folder.resume();
+    drop(session);
+    let copy = change_file(&stored.made[0].hash).path();
+    let copy = format!("{}/{copy}", HEXLOWER.encode(&BASE.storage_id));
+    device.local.write_at(&copy, 100, b"other").unwrap();
+    let mut session = device.open(&BASE.storage_id, &key).unwrap();
+    let news = finished(&session.people.take_news());
+    assert_eq!(news, [(stored.made[0], false)]);
+    assert_eq!(session.role(who(EDITOR)), Role::Editor);
+    // It was there once, and somebody can have it.
+    let Err(Wait::Missing(missing)) = session.root() else {
+        panic!("it is lost");
+    };
+    assert_eq!(missing[0].traces, [book::Trace::Lost]);
+    session.answer();
+    session.root().unwrap();
+}
+
 /// The new recovery key is stored for three identities of the Owner's person: the
 /// Owner, the everyday identity, and one that was it before. Wherever that was
 /// interrupted, a person who tries again is not told that an old key is of no use

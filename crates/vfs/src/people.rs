@@ -184,7 +184,8 @@ pub(crate) enum News {
     /// should.
     Locked(Locked),
     /// This device was interrupted while it made this file, or could not put it
-    /// into the folder before. Now it is there, or it was never made. This is
+    /// into the folder before. Now it is there, or it was never made. If it was
+    /// made and the disk has lost it since, [`Wait::Missing`] says so too. This is
     /// told once more if the notes cannot be saved after it.
     Finished {
         file: AccessFile,
