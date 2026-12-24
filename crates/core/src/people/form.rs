@@ -690,6 +690,14 @@ fn labelled(by: &Identity, storage_id: &[u8; 16], version: u16, body: &[u8]) -> 
         .finish()
 }
 
+/// The file of a change as a program of the next version may sign it. This one
+/// knows only its outer form, so `body` can be anything.
+#[cfg(any(test, feature = "testing"))]
+pub fn next_version_change(by: &Identity, storage_id: &[u8; 16], body: &[u8]) -> Vec<u8> {
+    let unsigned = labelled(by, storage_id, VERSION + 1, body);
+    sign_array(by, LABEL_SIGN_CONFIG, unsigned).split_off(ChangeFile::ROOM_IN_FRONT)
+}
+
 impl NewEntry {
     fn entry(&self) -> Entry<'_> {
         Entry {
@@ -991,7 +999,8 @@ mod tests {
         let (first, ..) = first(&owner, &daily).sign(&owner).unwrap();
         let body = &first.buffer[first.body.clone()];
         for body in [body, b"anything", &[]] {
-            let mut file = with_body(&owner, &storage_id, 2, body);
+            let bytes = next_version_change(&owner, &storage_id, body);
+            let mut file = read(&bytes, &storage_id).unwrap();
             let newer = NewerChange {
                 hash: *file.hash(),
                 version: 2,
