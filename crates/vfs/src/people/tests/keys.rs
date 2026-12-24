@@ -1,5 +1,6 @@
 //! Whom a key opens, and what is said if it opens nobody, several, or a part of
-//! the storage is not here.
+//! the storage is not here. And whom an old one still opens after a new one was
+//! made.
 
 use super::*;
 
@@ -411,4 +412,252 @@ fn storage_that_has_lost_its_first_change_is_not_called_revoked() {
     }
     let looked = session.act(|people, desk| people.look(desk));
     assert!(matches!(looked, Err(Error::NotComplete)));
+}
+
+fn sets(session: &mut Session, ways: NewWays) -> Result<Stored, NotMade> {
+    session.act(|people, desk| people.set_ways(desk, ways))
+}
+
+fn to_password(text: &str) -> NewWays<'_> {
+    NewWays::Password {
+        text,
+        key_file: None,
+        cost: COST,
+        old: NobodyElseKnowsIt,
+    }
+}
+
+/// Spec, "The ways of a member": the Owner's file is replaced last, in the folder
+/// too. Another device has only that if this one is lost, and somebody whose new
+/// key opens the Owner alone does not find out that the old one opens the other.
+#[test]
+fn new_recovery_key_opens_the_owner_last_in_the_folder_too() {
+    let id = &BASE.storage_id;
+    let base = BASE.device();
+    let key = Key::Identity(&BASE.daily);
+    drop(base.open(id, &key).unwrap());
+    let (folder, local) = (base.folder.files(), base.local.files());
+    let opened = |device: &Device| {
+        let other = Device::new_with(&device.folder);
+        let session = other.open_to_look(id, &key).unwrap();
+        let opened = opened_by(&session, 7);
+        [&BASE.daily, &BASE.owner].map(|one| opened.contains(&one.id()))
+    };
+    let power = (0..3).map(|seed| (Fault::PowerLoss, seed));
+    let faults = [(Fault::Once, 0), (Fault::ReadOnly, 0)].into_iter();
+    let mut seen = BTreeSet::new();
+    for (fault, seed) in faults.chain(power) {
+        for n in 0.. {
+            let device = Device::of(&folder, &local);
+            let mut session = device.open(id, &key).unwrap();
+            device.folder.fail_after(n, fault);
+            let (now, new) = (&owners_key(), &recovery_key(7));
+            let stored = sets(&mut session, NewWays::OfTheOwner { now, new }).unwrap();
+            let is_fine = stored.trouble.is_none();
+            drop(session);
+            device.folder.resume();
+            if fault == Fault::PowerLoss {
+                device.restart(seed + n as u64);
+            }
+            // What is left is put there later, and that can fail as well.
+            for again in 0.. {
+                let opened = opened(&device);
+                seen.insert(opened);
+                assert_ne!(opened, [false, true], "{fault:?} {n}, {again}");
+                if opened == [true, true] {
+                    break;
+                }
+                let mut session = device.open_to_look(id, &key).unwrap();
+                device.folder.fail_after(again, Fault::Once);
+                session.settle();
+                device.folder.resume();
+            }
+            if is_fine {
+                break;
+            }
+        }
+    }
+    assert_eq!(seen.len(), 3);
+}
+
+/// A file with ways that cannot be read is not replaced: what is in it goes on
+/// opening the same person. So it is named.
+#[test]
+fn ways_that_could_not_be_replaced_are_named() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    only_one(sets(&mut session, to_password("first")).unwrap());
+    drop(session);
+    let is_way = |path: &str| path.ends_with(".clw");
+    let whole: Files = device.folder.files();
+    let whole: Files = whole.into_iter().filter(|(path, _)| is_way(path)).collect();
+    let ring = KeyRing::of([&BASE.daily]);
+    let of_daily = |bytes: &[u8]| {
+        let hash = Sha256::digest(bytes).into();
+        WaysFile::read(bytes, &hash, id, &ring).is_ok()
+    };
+    let theirs: BTreeSet<&String> = whole
+        .iter()
+        .filter(|(_, bytes)| of_daily(bytes))
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(theirs.len(), 2);
+    let owners = owners_key();
+    let new = &recovery_key(7);
+    let of_the_owner = NewWays::OfTheOwner { now: &owners, new };
+    for (ways, is_cut) in [to_password("second"), of_the_owner]
+        .into_iter()
+        .flat_map(|ways| [false, true].map(|is_cut| (ways, is_cut)))
+    {
+        // A device that has got the folder anew, and knows the keys.
+        let device = Device::new_with(&device.folder);
+        let set_readable = |is_whole: bool| {
+            for path in &theirs {
+                if !is_cut {
+                    device.folder.set_readable(path, is_whole);
+                    continue;
+                }
+                let (_, bytes) = whole.iter().find(|(one, _)| one == *path).unwrap();
+                let len = if is_whole { bytes.len() } else { 100 };
+                device.folder.remove_file(path).unwrap();
+                device.folder.create(path, &bytes[..len]).unwrap();
+            }
+        };
+        set_readable(false);
+        let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+        let stored = sets(&mut session, ways).unwrap();
+        assert!(stored.trouble.is_none());
+        let named = stored.unread_ways.iter().map(AccessFile::path);
+        assert_eq!(
+            named.collect::<BTreeSet<_>>(),
+            theirs.iter().map(|path| path.to_string()).collect()
+        );
+        set_readable(true);
+        session.refresh().unwrap();
+        let still = || {
+            let old = [tries("first", COST.m_kib, 9), Key::Recovery(&owners)];
+            old.map(|key| first_offer(&device.folder, &key, None, None).is_ok())
+        };
+        assert_eq!(still(), [true, true]);
+        // The same again helps, and then nothing is named. The Owner has the new
+        // key by now.
+        let seven = Secret::from_bytes([7; 32]);
+        let again = match ways {
+            NewWays::OfTheOwner { new, .. } => NewWays::OfTheOwner { now: &seven, new },
+            ways => ways,
+        };
+        let stored = sets(&mut session, again).unwrap();
+        assert!(stored.unread_ways.is_empty());
+        assert_eq!(still().iter().filter(|opens| **opens).count(), 1);
+    }
+}
+
+/// Spec, "Changing the password": "Only a member can do that". They would be told
+/// that the new password holds, and if they come back the old one opens them.
+#[test]
+fn who_was_removed_gets_no_new_password() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    let mut session = device.open(id, &Key::Identity(who(EDITOR))).unwrap();
+    only_one(sets(&mut session, to_password("first")).unwrap());
+    let elsewhere = Device::new_with(&device.folder);
+    let mut admin = elsewhere.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    admin.change(By::Me, &set(who(EDITOR), Role::Nobody));
+    // The removal arrives while they type.
+    send(&elsewhere.folder, &device.folder);
+    let refused = sets(&mut session, to_password("second"));
+    assert!(matches!(refused, Err(NotMade::Failed(Error::Revoked))));
+
+    send(&device.folder, &elsewhere.folder);
+    admin.change(By::Me, &set(who(EDITOR), Role::Editor));
+    let opens = |text| first_offer(&elsewhere.folder, &password(text), Some(id), None).is_ok();
+    assert_eq!(["first", "second"].map(opens), [true, false]);
+}
+
+/// Spec, "The ways of a member": "an identity that has mark 1 or had it once does
+/// not open with the old one, the program names it: an older key may still open
+/// it".
+#[test]
+fn identities_of_the_owner_that_can_have_an_older_key_are_named() {
+    let id = &BASE.storage_id;
+    let owners = owners_key();
+    let device = BASE.device();
+    let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    let as_editor = Plan {
+        people: vec![marked(&BASE.daily, Role::Editor)],
+        ..Plan::default()
+    };
+    session.change(By::Owner(&owners), &as_editor);
+    drop(session);
+
+    // An Admin removes the everyday identity: it keeps the mark.
+    let mut session = device.open(id, &Key::Identity(&BASE.owner)).unwrap();
+    let gone = NewEntry {
+        files: Some(HashList::default()),
+        ..says(&BASE.daily, Role::Nobody)
+    };
+    session.put_change(&by_admin(&session, vec![gone], &[]));
+    session.refresh().unwrap();
+    let (now, new) = (&owners, &recovery_key(7));
+    let stored = sets(&mut session, NewWays::OfTheOwner { now, new }).unwrap();
+    assert_eq!(stored.older_key, [BASE.daily.id()]);
+    // The Owner gives them the role back, and the old key comes with it.
+    let seven = Secret::from_bytes([7; 32]);
+    session.change(By::Owner(&seven), &as_editor);
+    assert_eq!(opened_by(&session, 1), [BASE.daily.id()].into());
+
+    // Somebody who had the mark once, and whose ways have not arrived.
+    let device = BASE.device();
+    let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    for [to, from] in [[who(ADMIN), &BASE.daily], [&BASE.daily, who(ADMIN)]] {
+        let plan = Plan {
+            people: vec![marked(to, Role::Admin), says(from, Role::Admin)],
+            ..Plan::default()
+        };
+        session.change(By::Owner(&owners), &plan);
+    }
+    drop(session);
+    let ring = KeyRing::of([who(ADMIN)]);
+    let is_theirs = |bytes: &[u8]| {
+        let hash = Sha256::digest(bytes).into();
+        WaysFile::read(bytes, &hash, id, &ring).is_ok()
+    };
+    for has_arrived in [true, false] {
+        let files = device.folder.files().into_iter();
+        let files = files.filter(|(_, bytes)| has_arrived || !is_theirs(bytes));
+        let device = Device::of(&files.collect(), &Vec::new());
+        let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+        let stored = sets(&mut session, NewWays::OfTheOwner { now, new }).unwrap();
+        // With a key file alone there is no older recovery key.
+        let named = if has_arrived {
+            vec![]
+        } else {
+            vec![who(ADMIN).id()]
+        };
+        assert_eq!(stored.older_key, named);
+    }
+}
+
+/// A person who has the right key has to know that it cannot open anything here.
+#[test]
+fn wrong_recovery_key_and_none_for_the_owner_are_two_things() {
+    let wrong = Secret::from_bytes([9; 32]);
+    for has_key in [true, false] {
+        let device = Device::new();
+        let first = recovery_key(1);
+        let founded = found(&device, has_key.then_some(&first), Role::Editor).unwrap();
+        drop(founded.state);
+        let mut session = device.open(&founded.storage_id, &founded.me.key()).unwrap();
+        let by_owner = session.try_change(By::Owner(&wrong), &Plan::default(), &ToTell::default());
+        let new = &recovery_key(7);
+        let new_key = sets(&mut session, NewWays::OfTheOwner { now: &wrong, new });
+        for refused in [by_owner, new_key] {
+            match (has_key, refused.unwrap_err()) {
+                (true, NotMade::Failed(Error::WrongKey)) => {}
+                (false, NotMade::Failed(Error::OwnerHasNoWays)) => {}
+                (_, other) => panic!("{has_key}: {other:?}"),
+            }
+        }
+    }
 }

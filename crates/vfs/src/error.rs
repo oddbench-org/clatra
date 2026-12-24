@@ -41,6 +41,9 @@ pub enum Error {
     NamesClosed,
     /// The password, key or identity opens nothing.
     WrongKey,
+    /// Nothing opens the Owner here. The recovery key was refused when the storage
+    /// was made, or the file with it has not arrived or cannot be read.
+    OwnerHasNoWays,
     /// The password or key file opens these members, by their fingerprints, or
     /// there are ways of others that were not tried. A person has to say which one
     /// is meant: somebody who knows a shared password can have put it on their own
@@ -160,6 +163,10 @@ impl fmt::Display for Error {
             }
             Error::NamesClosed => "the names of the files cannot be read with your keys",
             Error::WrongKey => "wrong password or key",
+            Error::OwnerHasNoWays => {
+                "nothing here opens the Owner: either there never was a recovery key, or it has \
+                 not arrived yet"
+            }
             Error::WhichMember(_) => {
                 "more than one member can sign in with this, so say which one is meant"
             }

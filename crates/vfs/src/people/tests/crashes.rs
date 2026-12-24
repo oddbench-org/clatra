@@ -168,7 +168,8 @@ fn said(result: &Result<Stored, NotMade>, files: usize) -> Said {
         },
         Ok(stored) => {
             let (made, not_made) = (stored.made.len(), stored.not_made.len());
-            let unsure = files - made - not_made;
+            let unsure = stored.unclear.len();
+            assert_eq!(made + not_made + unsure, files);
             assert!(made == files || stored.trouble.is_some());
             // Otherwise it is an error.
             assert!(not_made < files);

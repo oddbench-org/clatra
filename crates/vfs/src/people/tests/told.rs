@@ -225,3 +225,114 @@ fn new_root_that_is_due_does_not_wait_for_unread_headers() {
     assert_eq!(new_roots(&session.take_news()), 1);
     session.root().unwrap();
 }
+
+/// The office of an Admin has ended on another device, and that arrives while
+/// they make a change.
+#[test]
+fn change_without_effect_is_not_told_as_one() {
+    let id = &BASE.storage_id;
+    let owners = owners_key();
+    for is_late in [true, false] {
+        let device = BASE.device();
+        let elsewhere = Device::new_with(&device.folder);
+        let mut admin = device.open(id, &Key::Identity(who(ADMIN))).unwrap();
+        let mut owner = elsewhere.open(id, &Key::Identity(&BASE.daily)).unwrap();
+        owner.change(By::Owner(&owners), &set(who(ADMIN), Role::Editor));
+        let plan = set(who(EDITOR), Role::Nobody);
+        let made = admin.act(|people, desk| {
+            people.change(desk, By::Me, &plan, &ToTell::default(), |_| {
+                if is_late {
+                    send(&elsewhere.folder, &device.folder);
+                }
+                Ok(AllHeaders::default())
+            })
+        });
+        let stored = made.unwrap();
+        assert_eq!(stored.has_no_effect, is_late);
+        only_one(stored);
+        assert_eq!(admin.role(who(EDITOR)) == Role::Nobody, !is_late);
+    }
+}
+
+/// The state of somebody whose new copies another program deletes, at one of the
+/// calls.
+struct Meddling<'s, 'a> {
+    state: &'s mut State<'a>,
+    local: &'a TestDisk,
+    before: BTreeSet<String>,
+    at: usize,
+}
+
+impl Keeper for Meddling<'_, '_> {
+    fn notes(&mut self) -> &mut Notes {
+        if self.at == 0 {
+            let new = self.local.files().into_iter().map(|(path, _)| path);
+            let new = new.filter(|path| path.contains("/config/") && !self.before.contains(path));
+            for path in new {
+                self.local.remove_file(&path).unwrap();
+            }
+        }
+        self.at = self.at.wrapping_sub(1);
+        self.state.notes()
+    }
+
+    fn save(&mut self) -> io::Result<()> {
+        self.state.save()
+    }
+}
+
+/// Nothing has failed, and there is no copy. Then it was not made, and that is
+/// said.
+#[test]
+fn file_whose_copy_vanishes_is_not_called_made() {
+    let paths = |disk: &TestDisk| -> BTreeSet<String> {
+        disk.files().into_iter().map(|(path, _)| path).collect()
+    };
+    let mut said = BTreeSet::new();
+    for (at, is_due) in (0..30).flat_map(|at| [false, true].map(|is_due| (at, is_due))) {
+        let device = BASE.device();
+        let mut session = daily_session(&device);
+        if is_due {
+            // This leaves a root that not every member has.
+            let known: Vec<Id> = session.people.book().changes().keys().copied().collect();
+            let to = [&BASE.owner, &BASE.daily];
+            let id = &BASE.storage_id;
+            session.put_change(&any_change(&BASE.daily, id, vec![], &known, &to));
+            session.act(|people, desk| people.look(desk)).unwrap();
+        }
+        let before = paths(&device.local);
+        let folder = paths(&device.folder);
+        session.take_news();
+        let mut state = Meddling {
+            state: &mut session.state,
+            local: &device.local,
+            before,
+            at,
+        };
+        let mut desk = Desk {
+            store: &session.store,
+            state: &mut state,
+            now_ms: 9,
+        };
+        let people = &mut session.people;
+        let is_told = match is_due {
+            true => {
+                people.settle(&mut desk);
+                let news = session.take_news();
+                let failed = |one: &News| matches!(one, News::NoNewRoot(NotMade::Failed(_)));
+                assert_eq!(new_roots(&news) + usize::from(news.iter().any(failed)), 1);
+                new_roots(&news) == 1
+            }
+            false => {
+                let all = |_: &People<_>| Ok(AllHeaders::default());
+                let (plan, told) = (Plan::default(), ToTell::default());
+                let made = people.change(&mut desk, By::Me, &plan, &told, all);
+                assert!(matches!(made, Ok(_) | Err(NotMade::Failed(Error::Io(_)))));
+                made.is_ok_and(|stored| stored.made.len() == 1 && stored.not_made.is_empty())
+            }
+        };
+        assert_eq!(is_told, paths(&device.folder) != folder, "{at}");
+        said.insert(is_told);
+    }
+    assert_eq!(said.len(), 2);
+}

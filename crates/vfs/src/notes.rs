@@ -61,8 +61,9 @@ pub(crate) struct Notes {
     /// By the missing change and the one who signed the files.
     naming: BTreeMap<Id, BTreeMap<Id, Naming>>,
     newer: BTreeMap<Id, NewerChange>,
-    /// Files of this device that may not be in the folder yet.
-    making: BTreeSet<AccessFile>,
+    /// Files of this device that may not be in the folder yet, in the order in
+    /// which it has begun to make them.
+    making: Vec<AccessFile>,
     /// The removals without effect that the person has seen: the former Admin,
     /// and whom they had removed.
     unheard_seen: BTreeSet<(Id, Id)>,
@@ -198,10 +199,10 @@ impl Notes {
                 self.newer.insert(newer.hash, newer);
             }
             Event::Making(file) => {
-                self.making.insert(file);
+                self.making.push(file);
             }
             Event::MakesNoMore(file) => {
-                self.making.remove(&file);
+                self.making.retain(|one| *one != file);
             }
             Event::SawUnheard(admin, who) => {
                 self.unheard_seen.insert((admin, who));
@@ -261,6 +262,7 @@ impl Notes {
         }
     }
 
+    /// Those that were begun first come first.
     pub fn making(&self) -> impl Iterator<Item = &AccessFile> {
         self.making.iter()
     }
@@ -855,5 +857,21 @@ mod tests {
             }
         }
         assert!(crashes > steps.len());
+    }
+
+    /// The Owner's file with ways is made last, also after a restart.
+    #[test]
+    fn files_are_finished_in_the_order_in_which_they_were_begun() {
+        let mut notes = Notes::default();
+        for n in [5, 1, 3, 1] {
+            notes.makes(&copy(n));
+        }
+        notes.makes_no_more(&copy(1));
+        notes.makes(&copy(1));
+        for saved in [notes.changes().unwrap(), &notes.encode()] {
+            let restored = Notes::restore([saved]).unwrap();
+            let order: Vec<&AccessFile> = restored.making().collect();
+            assert_eq!(order, [5, 3, 1].map(copy).iter().collect::<Vec<_>>());
+        }
     }
 }

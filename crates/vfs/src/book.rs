@@ -1148,7 +1148,16 @@ impl Book {
         copies: &Copies<L>,
     ) -> Vec<News> {
         let mut news = Vec::new();
-        let absent = self.absent();
+        let mut absent = self.absent();
+        // A new recovery key opens the Owner last, see `People::set_ways`. So
+        // these files wait until all other ways are in place.
+        let ways = self.ways.iter();
+        let owners = ways.filter(|file| is_owner(&file.member, &self.storage_id));
+        let owners: BTreeSet<Id> = owners.map(|file| file.hash).collect();
+        let is_owners =
+            |file: &AccessFile| file.kind == AccessKind::Ways && owners.contains(&file.hash);
+        absent.sort_by_key(is_owners);
+        let mut are_ways_absent = false;
         // Something can be in the place of the whole folder as well.
         if !absent.is_empty() && store.access_files().is_err_and(|e| is_in_the_way(&e)) {
             let path = layout::CONFIGS.to_string();
@@ -1160,7 +1169,13 @@ impl Book {
         let mut count = 0;
         let mut failed: Option<(usize, io::Error)> = None;
         for (done, file) in absent.iter().enumerate() {
-            match self.put_back_one(store, copies, file) {
+            if are_ways_absent && is_owners(file) {
+                failed.iter_mut().for_each(|(files, _)| *files += 1);
+                continue;
+            }
+            let outcome = self.put_back_one(store, copies, file);
+            are_ways_absent |= outcome.is_err() && file.kind == AccessKind::Ways;
+            match outcome {
                 Ok(outcome) => {
                     let copied = self.copied.get_mut(file).expect("it is absent");
                     copied.is_in_place = true;

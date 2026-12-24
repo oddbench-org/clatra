@@ -731,7 +731,10 @@ fn storage_can_be_made_without_a_recovery_key() {
         &set(who(OTHER), Role::Viewer),
         &ToTell::default(),
     );
-    assert!(matches!(refused, Err(NotMade::Failed(Error::WrongKey))));
+    assert!(matches!(
+        refused,
+        Err(NotMade::Failed(Error::OwnerHasNoWays))
+    ));
     let refused = session.try_change(By::Me, &set(who(OTHER), Role::Viewer), &ToTell::default());
     let needs = Role::Admin;
     assert!(matches!(refused, Err(NotMade::Refused(e)) if e == Refusal::NotAllowed { needs }));

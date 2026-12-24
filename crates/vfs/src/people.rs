@@ -42,7 +42,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Error, Key,
-    book::{self, Book, Looked, Missing, Shelf, Traces, Wait, change_file, ways_file},
+    book::{self, Book, Looked, Missing, Shelf, Traces, Unused, Wait, change_file, ways_file},
     notes::{Notes, Place, What},
 };
 
@@ -156,25 +156,37 @@ pub(crate) enum NotMade {
 }
 
 /// Which files were made, each by the hash in its name.
-///
-/// Of a file that is in neither list the disk does not say whether it was made.
-/// Then something is wrong, and [`People::settle`] tells it with
-/// [`News::Finished`] later, also after a restart.
 #[derive(Debug, Default)]
 #[must_use = "a part can have failed"]
 pub(crate) struct Stored {
-    /// They hold from now on.
+    /// They hold from now on, see also `has_no_effect`.
     pub made: Vec<AccessFile>,
     pub not_made: Vec<AccessFile>,
+    /// The disk does not say whether these were made. Then something is wrong,
+    /// and [`People::settle`] tells it with [`News::Finished`] later, also after a
+    /// restart.
+    pub unclear: Vec<AccessFile>,
+    /// The change was made and says nothing: another one has arrived in the
+    /// meantime that ended the office of whoever signed it.
+    pub has_no_effect: bool,
     /// What went wrong all the same. Then a file that was made can be missing in
     /// the folder until [`People::settle`] succeeds, and nothing is written under
     /// its root before.
     pub trouble: Option<Error>,
-    /// After [`NewWays::OfTheOwner`]: who had mark 1 once and has a recovery key
-    /// that is neither the one that was given nor the new one. The person has to
-    /// be told, for it can be an older one of theirs that was given away. If they
-    /// sign in with that one and do the same again, it is replaced too.
+    /// After [`NewWays::OfTheOwner`]: who has mark 1 or had it once, and can have
+    /// a recovery key that is neither the one that was given nor the new one. The
+    /// person has to be told, for it can be an older one of theirs that was given
+    /// away. If they sign in with that one and do the same again, it is replaced
+    /// too.
+    ///
+    /// Also who has mark 1 and no role, because an Admin has taken it from them:
+    /// of nobody ways are read, and if the role comes back, the old key does too.
     pub older_key: Vec<Id>,
+    /// After new ways: these files with ways cannot be read now. One of them can
+    /// have what was to be replaced, and then it goes on opening the same person.
+    /// They have to do the same again once these can be read, the Owner's person
+    /// with the new key in place of the old one.
+    pub unread_ways: Vec<AccessFile>,
 }
 
 /// Something that a person should know. What has happened is told once, and what
@@ -196,7 +208,8 @@ pub(crate) enum News {
         file: AccessFile,
         is_made: bool,
     },
-    /// This device has made a new root for all, because one was due.
+    /// This device has made a new root for all, because one was due. It is without
+    /// effect if this person was no Admin any more, as the next look says.
     NewRoot(Id),
     /// One is due and could not be made. Reading goes on. If the disk does not
     /// say whether it was, [`News::Finished`] tells it later.
@@ -666,44 +679,73 @@ fn reading<D, L, T>(
     result
 }
 
-/// Brings every file that this device has begun to make to its end. It holds as
-/// soon as there is a copy of it, and without one it was never made. If the copy
-/// is gone and the folder has the file, the look before this has made another.
+/// Brings every file that this device has begun to make to its end, in the order
+/// in which they were begun. It holds as soon as there is a copy of it, and
+/// without one it was never made. If the copy is gone and the folder has the file,
+/// the look before this has made another.
+///
+/// Ways do not go into the folder before others that were begun earlier: the last
+/// ones can be the Owner's, see [`People::set_ways`].
 fn finish<D: Disk, L: Disk>(desk: &mut Desk<'_, D>, copies: &Copies<L>) -> Stored {
     let mut stored = Stored::default();
     let making: Vec<AccessFile> = desk.state.notes().making().copied().collect();
+    let mut do_ways_wait = false;
     for file in making {
-        let copy = match copies.read(&file, 0) {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                stored.trouble.get_or_insert(e.into());
+        let is_ways = file.kind == AccessKind::Ways;
+        let result = match finish_copy(desk, copies, &file) {
+            Ok(None) => {
+                stored.not_made.push(file);
                 continue;
             }
-            copy => copy.ok(),
-        };
-        let is_whole = |bytes: &Vec<u8>| Sha256::digest(bytes)[..] == file.hash;
-        let Some(bytes) = copy.filter(is_whole) else {
-            desk.state.notes().makes_no_more(&file);
-            stored.not_made.push(file);
-            continue;
-        };
-        // One that is there can have failed to be flushed.
-        if !desk.state.notes().has_copy(&file) {
-            if let Err(e) = copies.put(&file, &bytes) {
-                stored.trouble.get_or_insert(e.into());
+            Ok(Some(_)) if is_ways && do_ways_wait => {
+                stored.made.push(file);
                 continue;
             }
-            desk.state.notes().copy_is_made(&file);
-        }
-        stored.made.push(file);
-        match desk.store.put_access_file(&file, &bytes) {
+            Ok(Some(bytes)) => {
+                stored.made.push(file);
+                desk.store.put_access_file(&file, &bytes)
+            }
+            Err(e) => {
+                stored.unclear.push(file);
+                Err(e)
+            }
+        };
+        match result {
             Ok(()) => desk.state.notes().makes_no_more(&file),
-            Err(e) => drop(stored.trouble.get_or_insert(e.into())),
+            Err(e) => {
+                do_ways_wait |= is_ways;
+                stored.trouble.get_or_insert(e.into());
+            }
         }
     }
     if let Err(e) = desk.state.save() {
         stored.trouble.get_or_insert(e.into());
     }
     stored
+}
+
+/// The copy of a file that this device makes, flushed; `None` if there is none.
+fn finish_copy<D, L: Disk>(
+    desk: &mut Desk<'_, D>,
+    copies: &Copies<L>,
+    file: &AccessFile,
+) -> io::Result<Option<Vec<u8>>> {
+    let copy = match copies.read(file, 0) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        copy => copy.ok(),
+    };
+    let copy = copy.filter(|bytes| Sha256::digest(bytes)[..] == file.hash);
+    let notes = desk.state.notes();
+    match &copy {
+        None => notes.makes_no_more(file),
+        // One that is there can have failed to be flushed.
+        Some(bytes) if !notes.has_copy(file) => {
+            copies.put(file, bytes)?;
+            notes.copy_is_made(file);
+        }
+        Some(_) => {}
+    }
+    Ok(copy)
 }
 
 impl<L: Disk> People<L> {
@@ -952,16 +994,20 @@ impl<L: Disk> People<L> {
         let file = change_file(&made.change.hash);
         let mut stored = self.store(desk, &[(file, made.file.bytes())])?;
         self.after(desk, &by, &mut stored);
+        let has_none = |view: &View| view.is_here(&file.hash) && !view.counts(&file.hash);
+        stored.has_no_effect = self.book.view().is_some_and(has_none);
         Ok(stored)
     }
 
-    /// Replaces ways to sign in.
+    /// Replaces ways to sign in. The old file stays in the folder, so whoever has
+    /// it and what opened it still gets the identity.
     ///
     /// With [`NewWays::OfTheOwner`] a file is made for each identity that belongs
-    /// to the Owner's person, and the Owner's is the last. So after an
-    /// interruption the old key still opens the Owner, and the same again with it
-    /// finds everybody whom it opens. Until all are made the person has to keep
-    /// both keys: nothing but the old one opens the Owner.
+    /// to the Owner's person, and the Owner's is the last, in the copies as well as
+    /// in the folder. So after an interruption the old key still opens the Owner,
+    /// and the same again with it finds everybody whom it opens. The person has to
+    /// keep both keys until all are made and the folder has synced: until then
+    /// other devices know only the old one.
     pub fn set_ways<D: Disk>(
         &mut self,
         desk: &mut Desk<'_, D>,
@@ -970,6 +1016,10 @@ impl<L: Disk> People<L> {
         self.refresh(desk)?;
         if let Some(wait) = self.book.waits_for(desk.state.notes()) {
             return Err(wait.into());
+        }
+        // Of nobody no ways are read, so nothing would be replaced.
+        if self.role_of(&self.me) == Role::Nobody {
+            return Err(Error::Revoked.into());
         }
         let me = Arc::clone(&self.me);
         let mut older_key = Vec::new();
@@ -1015,8 +1065,14 @@ impl<L: Disk> People<L> {
         let files: Vec<_> = files
             .map(|file| (ways_file(&file.hash), &*file.bytes))
             .collect();
+        let unread = |(file, why): (&AccessFile, &Unused)| {
+            let is_unread = matches!(why, Unused::Unread { .. } | Unused::Partial);
+            (is_unread && file.kind == AccessKind::Ways).then_some(*file)
+        };
+        let unread_ways = self.book.unused().filter_map(unread).collect();
         let mut stored = self.store(desk, &files)?;
         stored.older_key = older_key;
+        stored.unread_ways = unread_ways;
         self.after(desk, whose.last().unwrap_or(&me), &mut stored);
         Ok(stored)
     }
@@ -1024,13 +1080,15 @@ impl<L: Disk> People<L> {
     /// Every identity of the Owner's person that has another recovery key than
     /// `new`, with the Owner as the last one; nobody if all was done before. These
     /// are everybody whom `now` opens, whether they have mark 1 or not, and
-    /// everybody with mark 1. So afterwards `now` opens nobody.
+    /// everybody with mark 1. So afterwards `now` opens no member by the ways in
+    /// use, as far as they are here and can be read.
     ///
     /// There can be nobody with mark 1, or several, if the Owner has made changes
     /// on two devices at the same time. If one of them is closed to `now` and has
     /// not opened the storage, nothing is done. Somebody else who is closed can be
     /// another person with a key of their own. Only if they had mark 1 once they
-    /// are put into `older_key`.
+    /// are put into `older_key`, also if none of their ways are here, and whoever
+    /// has it without a role.
     fn owners_identities(
         &self,
         now: &Secret<32>,
@@ -1044,16 +1102,18 @@ impl<L: Disk> People<L> {
         let once: BTreeSet<Id> = said.filter(|one| one.mark).map(|one| one.who).collect();
         // Whether they have a recovery key, and whether it is the new one alone.
         let keys_of = |who: &Id| {
-            let ways = ways_in_use(self.book.ways(), who).into_iter();
-            let ways = ways.flat_map(WaysFile::ways);
+            let files = ways_in_use(self.book.ways(), who);
+            let ways = files.iter().flat_map(|file| file.ways());
             let mut ways = ways
                 .filter(|way| way.kind() == WayKind::Recovery)
                 .peekable();
-            let has_one = ways.peek().is_some();
+            // Nobody knows it as long as their ways are not here.
+            let has_one = ways.peek().is_some() || files.is_empty();
             let is_new = ways.all(|way| way.open(&WayKey::Recovery(new), 0).is_ok());
-            (has_one, has_one && is_new)
+            (has_one, has_one && !files.is_empty() && is_new)
         };
         let (mut whose, mut closed) = (Vec::new(), Vec::new());
+        older_key.extend(marked.iter().filter(|who| view.role(who) == Role::Nobody));
         for (who, _) in view.members().filter(|(_, role)| *role < Role::Owner) {
             let (has_one, is_done) = keys_of(&who);
             if is_done {
@@ -1094,8 +1154,14 @@ impl<L: Disk> People<L> {
             return Ok(Arc::clone(&self.me));
         };
         let owner = self.book.view().and_then(owner_in);
-        let owner = owner.and_then(|owner| self.opened(&owner, key));
-        Ok(Arc::new(owner.ok_or(Error::WrongKey)?))
+        let owner = owner.ok_or(Error::NotComplete)?;
+        let ways = ways_in_use(self.book.ways(), &owner).into_iter();
+        let mut ways = ways.flat_map(WaysFile::ways);
+        if !ways.any(|way| way.kind() == WayKind::Recovery) {
+            return Err(Error::OwnerHasNoWays);
+        }
+        let owner = self.opened(&owner, key).ok_or(Error::WrongKey)?;
+        Ok(Arc::new(owner))
     }
 
     /// The keys of this member, if this recovery key opens them.
@@ -1231,6 +1297,10 @@ impl<L: Disk> People<L> {
         }
         let files: Vec<AccessFile> = files.iter().map(|(file, _)| *file).collect();
         let mut stored = self.finish(desk, &files);
+        // A copy can be gone again although nothing has failed.
+        if made.is_ok() && !stored.not_made.is_empty() {
+            made = Err(ErrorKind::NotFound.into());
+        }
         if let Err(e) = made {
             if stored.not_made.len() == files.len() {
                 return Err(e.into());
@@ -1244,6 +1314,7 @@ impl<L: Disk> People<L> {
     /// once they are in the folder.
     fn finish<D: Disk>(&mut self, desk: &mut Desk<'_, D>, files: &[AccessFile]) -> Stored {
         let mut stored = finish(desk, &self.copies);
+        stored.unclear.retain(|file| files.contains(file));
         let making: BTreeSet<&AccessFile> = desk.state.notes().making().collect();
         for (all, is_made) in [(&mut stored.made, true), (&mut stored.not_made, false)] {
             let others = all.extract_if(.., |file| !files.contains(file));
@@ -1282,10 +1353,10 @@ impl<L: Disk> People<L> {
         });
         let news = match stored {
             Err(e) => News::NoNewRoot(e),
-            Ok(stored) => match stored.made.first() {
-                Some(file) => News::NewRoot(file.hash),
-                None => {
-                    let e = stored.trouble.expect("a file is in neither list");
+            Ok(stored) => match (stored.made.first(), stored.trouble) {
+                (Some(file), _) => News::NewRoot(file.hash),
+                (None, e) => {
+                    let e = e.unwrap_or(Error::Io(ErrorKind::NotFound.into()));
                     News::NoNewRoot(e.into())
                 }
             },
