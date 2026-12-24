@@ -927,6 +927,11 @@ impl Book {
         Ok(None)
     }
 
+    /// The ways in a file that this device has made.
+    pub fn ways_in(&self, file: &AccessFile, bytes: &[u8]) -> Option<WaysFile> {
+        WaysFile::read(bytes, &file.hash, &self.storage_id, &self.ring).ok()
+    }
+
     // Copies.
 
     /// Works out what all changes say, and makes copies of those that are kept
@@ -972,8 +977,8 @@ impl Book {
     }
 
     /// Makes copies of the ways to sign in that members use, and then removes
-    /// those that others have replaced. One that this device still makes stays until
-    /// it is in the folder: without a copy it would count as never made.
+    /// those that others have replaced. One that this device still makes stays:
+    /// without a copy it would count as never made.
     fn keep_ways<D: Disk, L: Disk>(&mut self, shelf: &mut Shelf<'_, D, L>) -> io::Result<()> {
         let in_use = loop {
             let in_use = self.ways_in_use();

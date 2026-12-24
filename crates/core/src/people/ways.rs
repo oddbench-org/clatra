@@ -474,6 +474,21 @@ pub fn replace_ways(
     sign(member, storage_id, &replaces, &ways).read_back(member, storage_id, new)
 }
 
+/// A file with just this way that names just these, wise or not, for tests of other
+/// crates.
+#[cfg(any(test, feature = "testing"))]
+pub fn any_ways(
+    member: &Identity,
+    storage_id: &[u8; 16],
+    replaces: &[Id],
+    way: &NewWay<'_>,
+) -> NewFile {
+    let way = Way::seal(member, way).expect("a way that can be made");
+    let replaces = replaces.iter().copied().collect();
+    let Unread(file) = sign(member, storage_id, &replaces, &[way]);
+    file
+}
+
 /// The files that the next one with these ways names: all of `member` that are
 /// here, and what they name, since one between can be missing on another
 /// device.

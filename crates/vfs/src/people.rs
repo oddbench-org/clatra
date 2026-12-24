@@ -214,6 +214,11 @@ pub(crate) enum News {
         file: AccessFile,
         is_made: bool,
     },
+    /// This device has made this file with ways to sign in, could not put it into
+    /// the folder, and has made another one since that replaces it. So what it had
+    /// opens nobody any more, and it is not put there. This can be told once more
+    /// like [`News::Finished`].
+    Replaced(AccessFile),
     /// This device has made a new root for all, because one was due. It is without
     /// effect if this person was no Admin any more, as the next look says.
     NewRoot(Id),
@@ -419,7 +424,7 @@ pub(crate) fn create<D: Disk, L: Disk, S: Keeper>(
     if copy.is_ok() {
         desk.state.notes().copy_is_made(&first);
     }
-    let stored = finish(&mut desk, &copies);
+    let stored = finish(&mut desk, &copies, vec![first]);
     if stored.not_made.contains(&first) {
         let e = copy.err().unwrap_or(ErrorKind::NotFound.into());
         return Err(e.into());
@@ -696,16 +701,19 @@ fn tell<D>(desk: &mut Desk<'_, D>, looked: Looked) -> bool {
     looked.are_others_kept
 }
 
-/// Brings every file that this device has begun to make to its end, in the order
-/// in which they were begun. It holds as soon as there is a copy of it, and
-/// without one it was never made. If the copy is gone and the folder has the file,
-/// the look before this has made another.
+/// Brings these files that this device has begun to make to their end. One holds
+/// as soon as there is a copy of it, and without one it was never made. If the
+/// copy is gone and the folder has the file, the look before this has made
+/// another.
 ///
 /// After something has failed no ways go into the folder: they can be the Owner's,
 /// which have to be the last ones there, see [`People::set_ways`].
-fn finish<D: Disk, L: Disk>(desk: &mut Desk<'_, D>, copies: &Copies<L>) -> Stored {
+fn finish<D: Disk, L: Disk>(
+    desk: &mut Desk<'_, D>,
+    copies: &Copies<L>,
+    making: Vec<AccessFile>,
+) -> Stored {
     let mut stored = Stored::default();
-    let making: Vec<AccessFile> = desk.state.notes().making().copied().collect();
     for file in making {
         let has_to_wait = file.kind == AccessKind::Ways && stored.trouble.is_some();
         let result = match finish_copy(desk, copies, &file) {
@@ -1331,7 +1339,8 @@ impl<L: Disk> People<L> {
     /// What has become of `files`. Others that were left from before are news,
     /// once they are in the folder.
     fn finish<D: Disk>(&mut self, desk: &mut Desk<'_, D>, files: &[AccessFile]) -> Stored {
-        let mut stored = finish(desk, &self.copies);
+        let making = self.still_making(desk);
+        let mut stored = finish(desk, &self.copies, making);
         stored.unclear.retain(|file| files.contains(file));
         let making: BTreeSet<&AccessFile> = desk.state.notes().making().collect();
         for (all, is_made) in [(&mut stored.made, true), (&mut stored.not_made, false)] {
@@ -1341,6 +1350,42 @@ impl<L: Disk> People<L> {
             news.for_each(&mut *desk.tell);
         }
         stored
+    }
+
+    /// What this device has begun to make, in the order in which it was begun, but
+    /// the Owner's ways last.
+    ///
+    /// Without the ways that a later file replaces, see [`News::Replaced`]. That
+    /// one has a flushed copy, and it names all that the earlier one names. If
+    /// there are too many to name them all, the earlier one is needed too:
+    /// otherwise a password from before both could go on opening this person on
+    /// other devices.
+    fn still_making<D: Disk>(&self, desk: &mut Desk<'_, D>) -> Vec<AccessFile> {
+        let mut making: Vec<AccessFile> = desk.state.notes().making().copied().collect();
+        let mut ways: BTreeMap<AccessFile, WaysFile> = BTreeMap::new();
+        for file in making.iter().filter(|file| file.kind == AccessKind::Ways) {
+            // Whatever goes wrong is told when the file is finished.
+            if let Ok(Some(bytes)) = finish_copy(desk, &self.copies, file) {
+                let read = self.book.ways_in(file, &bytes);
+                ways.extend(read.map(|read| (*file, read)));
+            }
+        }
+        let is_replaced = |file: &AccessFile| {
+            let old = ways.get(file);
+            old.is_some_and(|old| {
+                ways.values().any(|new| {
+                    let mut all = old.replaces.iter().chain([&old.hash]);
+                    all.all(|hash| new.replaces.contains(hash))
+                })
+            })
+        };
+        for file in making.extract_if(.., |file| is_replaced(file)) {
+            desk.state.notes().makes_no_more(&file);
+            (desk.tell)(News::Replaced(file));
+        }
+        let is_owners = |ways: &WaysFile| is_owner(&ways.member, &self.storage_id);
+        making.sort_by_key(|file| ways.get(file).is_some_and(is_owners));
+        making
     }
 
     /// Whatever goes wrong from here on, the files are made.

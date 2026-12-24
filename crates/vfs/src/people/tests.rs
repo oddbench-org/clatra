@@ -1,8 +1,8 @@
 use std::sync::{LazyLock, OnceLock};
 
 use clatra_core::people::{
-    ChangeFile, HashList, KeyRing, NewRecoveryKey, OlderRoot, any_change, change_closed_to,
-    next_version_change,
+    ChangeFile, HashList, KeyRing, NewRecoveryKey, OlderRoot, any_change, any_ways,
+    change_closed_to, next_version_change,
 };
 use clatra_storage::{
     BlockFile, Log,

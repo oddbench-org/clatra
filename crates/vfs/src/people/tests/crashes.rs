@@ -544,6 +544,126 @@ fn power_can_go_again_while_the_program_finishes() {
     });
 }
 
+/// Whoever replaces ways to sign in that have never been in the folder can have a
+/// reason: a password was mistyped, or others know it. So these are not put there
+/// any more. All the same the ones that are there do not stay in use on another
+/// device, and those of the Owner are the last to be replaced.
+#[test]
+fn ways_that_were_given_up_never_get_into_the_folder() {
+    let id = &BASE.storage_id;
+    let mut outcomes = BTreeSet::new();
+    let whose = [vec![who(EDITOR)], vec![&BASE.daily, &BASE.owner]];
+    let cases = whose
+        .iter()
+        .flat_map(|whose| [(whose, false), (whose, true)]);
+    for (whose, is_refused_again) in cases {
+        let me = Key::Identity(whose[0]);
+        let sets_key = |session: &mut Session, now: u8, new: u8| {
+            let (now, new) = (&Secret::from_bytes([now; 32]), &recovery_key(new));
+            let ways = match whose.len() {
+                1 => NewWays::Recovery(new),
+                _ => NewWays::OfTheOwner { now, new },
+            };
+            sets(session, ways)
+        };
+        // Which of the keys opens each of them on a device that has only the
+        // folder.
+        let opening = |device: &Device| -> Vec<u8> {
+            let book = Book::look_only(&Store::new(&device.folder), id).unwrap();
+            let key_of = |who: &&Identity| {
+                let files = ways_in_use(book.ways(), &who.id());
+                let opens = |n: &u8| {
+                    let key = Secret::from_bytes([*n; 32]);
+                    let mut ways = files.iter().flat_map(|file| file.ways());
+                    ways.any(|way| way.open(&WayKey::Recovery(&key), 0).is_ok())
+                };
+                let keys: Vec<u8> = [1, 5, 7].into_iter().filter(opens).collect();
+                let [key] = keys[..] else {
+                    panic!("{keys:?} open the same person");
+                };
+                key
+            };
+            whose.iter().map(key_of).collect()
+        };
+
+        // Key 1 is in the folder, 5 is only on this device, and 7 replaces it.
+        let base = BASE.device();
+        let mut session = base.open(id, &me).unwrap();
+        if whose.len() == 1 {
+            hashes(sets_key(&mut session, 1, 1).unwrap());
+        }
+        base.folder.fail_after(0, Fault::ReadOnly);
+        let given_up = sets_key(&mut session, 1, 5).unwrap().made;
+        assert_eq!(given_up.len(), whose.len());
+        session.take_news();
+        if is_refused_again {
+            let stored = sets_key(&mut session, 5, 7).unwrap();
+            assert_eq!(stored.made.len(), whose.len());
+            // In the order in which they were begun, and only now.
+            let news = session.take_news();
+            let replaced = news.iter().filter_map(|news| match news {
+                News::Replaced(file) => Some(*file),
+                _ => None,
+            });
+            assert_eq!(replaced.collect::<Vec<_>>(), given_up);
+        }
+        base.folder.resume();
+        drop(session);
+        assert!(opening(&base).iter().all(|key| *key == 1));
+        let (folder, local) = (base.folder.files(), base.local.files());
+
+        for ((name, disk), seed) in DISKS.iter().flat_map(|disk| (0..3).map(move |n| (disk, n))) {
+            for n in 0.. {
+                let at = format!("{name} {n}, seed {seed}, {is_refused_again}");
+                let device = Device::of(&folder, &local);
+                let mut session = device.open_to_look(id, &me).unwrap();
+                disk(&device).fail_after(n, Fault::PowerLoss);
+                match is_refused_again {
+                    true => session.settle(),
+                    false => drop(sets_key(&mut session, 5, 7)),
+                }
+                let mut news = session.take_news();
+                drop(session);
+                let is_over = disk(&device).resume();
+                device.restart(seed + 3 * n as u64);
+
+                let on_the_way = opening(&device);
+                if let [daily, owner] = on_the_way[..] {
+                    assert!(owner == 1 || daily > 1, "{at}: {on_the_way:?}");
+                    assert!(owner < 7 || daily == 7, "{at}: {on_the_way:?}");
+                }
+                let mut session = device.open(id, &me).unwrap();
+                news.extend(session.take_news());
+                let done = opening(&device);
+                for (file, key) in given_up.iter().zip(&done) {
+                    let folder = device.folder.files().into_iter();
+                    let is_there = folder.map(|(path, _)| path).any(|path| path == file.path());
+                    let is_told = |news: &News| matches!(news, News::Replaced(one) if one == file);
+                    assert_eq!(
+                        (is_there, *key),
+                        if is_there { (true, 5) } else { (false, 7) }
+                    );
+                    let is_due = !is_there && !is_refused_again;
+                    assert_eq!(news.iter().any(is_told), is_due, "{at}");
+                    assert!(!finished(&news).contains(&(*file, false)), "{at}");
+                }
+                // The same again with the key that opens the Owner puts everything
+                // right.
+                let now = *done.last().unwrap();
+                drop(sets_key(&mut session, now, 7).unwrap());
+                outcomes.insert(done);
+                assert!(opening(&device).iter().all(|key| *key == 7), "{at}");
+                if is_over {
+                    break;
+                }
+            }
+        }
+    }
+    // Between the two copies too.
+    let all = [vec![5], vec![7], vec![5, 5], vec![7, 5], vec![7, 7]];
+    assert_eq!(outcomes, all.into());
+}
+
 /// The disk has damaged the copy of a change before the program could finish.
 #[test]
 fn interrupted_change_with_a_damaged_copy_is_taken_from_the_folder() {
@@ -644,7 +764,7 @@ fn copy_that_was_never_flushed_is_made_again() {
             tell: &mut |_| {},
         };
         let copies = Copies::new(&device.local, &BASE.storage_id);
-        assert_eq!(finish(&mut desk, &copies).made, [file]);
+        assert_eq!(finish(&mut desk, &copies, vec![file]).made, [file]);
         device.restart(seed);
         assert_eq!(copies.read(&file, 0).unwrap(), bytes);
     }

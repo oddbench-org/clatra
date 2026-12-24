@@ -226,7 +226,11 @@ fn only_so_many_storages_and_passwords_are_tried() {
 
     // Two strangers leave a storage in which a password takes long, and one of
     // them comes first. Each storage has its own part of the limit.
-    let mut owners = (100..).map(|n| Identity::from_seed(&Secret::from_bytes([n; 96])));
+    let mut owners = (0u32..).map(|n| {
+        let mut seed = [0x99; 96];
+        seed[..4].copy_from_slice(&n.to_be_bytes());
+        Identity::from_seed(&Secret::from_bytes(seed))
+    });
     let is_first = |owner: &Identity| owner.id()[..16] < ours[..];
     let first = owners.by_ref().find(is_first).unwrap();
     let mine = tries("mine", DEAR.m_kib, 4);
@@ -590,9 +594,10 @@ fn ways_that_could_not_be_replaced_are_named() {
 }
 
 /// As long as nothing can be written into the folder, a new password holds on this
-/// device alone, and the next one replaces it there. All the same it was made.
+/// device alone, and the next one replaces it there. It was made all the same, and
+/// nobody else ever sees it.
 #[test]
-fn password_that_was_replaced_before_it_was_in_the_folder_was_made() {
+fn password_that_was_replaced_before_it_was_in_the_folder_stays_out() {
     let device = BASE.device();
     let key = Key::Identity(&BASE.daily);
     let mut session = device.open(&BASE.storage_id, &key).unwrap();
@@ -603,10 +608,17 @@ fn password_that_was_replaced_before_it_was_in_the_folder_was_made() {
         assert!(stored.trouble.is_some() && stored.not_made.is_empty());
         stored.made[0]
     });
+    let news = session.take_news();
+    let is_told = |news: &News| matches!(news, News::Replaced(file) if *file == made[0]);
+    assert!(news.iter().any(is_told) && finished(&news).is_empty());
     device.folder.resume();
     session.refresh().unwrap();
-    let done = finished(&session.take_news());
-    assert_eq!(done, made.map(|file| (file, true)));
+    let news = session.take_news();
+    assert!(!news.iter().any(is_told));
+    assert_eq!(finished(&news), [(made[1], true)]);
+    let folder = device.folder.files();
+    let is_there = |file: &AccessFile| folder.iter().any(|(path, _)| *path == file.path());
+    assert_eq!(made.each_ref().map(is_there), [false, true]);
     let opens = |text| first_offer(&device.folder, &tries(text, COST.m_kib, 9), None, None);
     assert!(opens("second").is_ok() && opens("first").is_err());
     // Nobody needs a copy of the first one any more.
@@ -638,9 +650,41 @@ fn file_from_before_is_no_part_of_what_was_done() {
 
     device.local.set_readable(&copy, true);
     session.refresh().unwrap();
-    let mut done = finished(&session.take_news());
-    done.retain(|(file, _)| stored.made != [*file]);
-    assert_eq!(done, [(before.made[0], true)]);
+    let news = session.take_news();
+    assert_eq!(finished(&news), [(stored.made[0], true)]);
+    let is_told = |news: &News| matches!(news, News::Replaced(file) if *file == before.made[0]);
+    assert!(news.iter().any(is_told));
+}
+
+/// A file names all that the ones before it have named, until they are too many.
+/// Then it takes both to tell another device what is not in use any more.
+#[test]
+fn password_that_was_replaced_is_stored_if_the_next_one_cannot_name_all() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    let opens = |text| first_offer(&device.folder, &tries(text, COST.m_kib, 9), None, None);
+    // More names than a file with one way more has room for.
+    let names = (0..1930u16).map(|n| Sha256::digest(n.to_be_bytes()).into());
+    let names: Vec<Id> = names.collect();
+    let old = any_ways(&BASE.daily, id, &names, &with_password("old", COST));
+    let folder = Store::new(&device.folder);
+    let file = ways_file(&old.hash);
+    folder.put_access_file(&file, &old.bytes).unwrap();
+    assert!(opens("old").is_ok());
+
+    let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    session.take_news();
+    device.folder.fail_after(0, Fault::ReadOnly);
+    let made = ["first", "second"].map(|text| {
+        let stored = sets(&mut session, to_password(text)).unwrap();
+        stored.made[0]
+    });
+    device.folder.resume();
+    session.refresh().unwrap();
+    let done = finished(&session.take_news());
+    assert_eq!(done, made.map(|file| (file, true)));
+    let opens = ["old", "first", "second"].map(|text| opens(text).is_ok());
+    assert_eq!(opens, [false, false, true]);
 }
 
 /// Spec, "Changing the password": "Only a member can do that". They would be told
@@ -750,4 +794,29 @@ fn wrong_recovery_key_and_none_for_the_owner_are_two_things() {
             }
         }
     }
+}
+
+/// A program that keeps to no rule has stored the Owner under a password. That is
+/// no way in which the Owner can be opened.
+#[test]
+fn owner_with_a_password_alone_has_no_ways() {
+    let id = &BASE.storage_id;
+    let ring = KeyRing::of([&BASE.owner]);
+    let is_owners = |path: &str, bytes: &[u8]| {
+        let hash = Sha256::digest(bytes).into();
+        path.ends_with(".clw") && WaysFile::read(bytes, &hash, id, &ring).is_ok()
+    };
+    let mut files = BASE.folder.clone();
+    files.retain(|(path, bytes)| !is_owners(path, bytes));
+    let device = Device::of(&files, &Vec::new());
+    let ways = any_ways(&BASE.owner, id, &[], &with_password("theirs", COST));
+    let folder = Store::new(&device.folder);
+    let file = ways_file(&ways.hash);
+    folder.put_access_file(&file, &ways.bytes).unwrap();
+    let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    assert_eq!(session.people.book().ways().len(), 5);
+    let by_owner = By::Owner(&owners_key());
+    let refused = session.try_change(by_owner, &Plan::default(), &ToTell::default());
+    let is_right = matches!(refused, Err(NotMade::Failed(Error::OwnerHasNoWays)));
+    assert!(is_right, "{refused:?}");
 }
