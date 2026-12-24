@@ -377,7 +377,9 @@ impl Device {
                 goes_on_without_all_named_by: answers.goes_on_without_all_named_by,
                 ..wish
             };
-            Draft::new(&known, who(by), wish)?.sign()
+            let draft = Draft::new(&known, who(by), wish)?;
+            let told = draft.effects().clone();
+            draft.sign(&told)
         })
     }
 }

@@ -14,8 +14,8 @@ use std::{
 use clatra_core::{
     identity::Identity,
     people::{
-        Change, ChangeFile, Draft, Headers, Id, Known, NewEntry, Newer, PublicKeys, Role, View,
-        Wish, first_change, open_roots,
+        Change, ChangeFile, Draft, Effects, Headers, Id, Known, NewEntry, Newer, PublicKeys, Role,
+        View, Wish, first_change, open_roots,
     },
     types::Secret,
 };
@@ -95,8 +95,8 @@ fn no_root_is_left_in_memory() {
         let read = |change: &Id| files.get(change).cloned();
         let headers = Headers::All(&[]);
         let known = Known::new(&changes, headers, Newer::default(), &[&me], read).unwrap();
-        let made = Draft::new(&known, &me, Wish::default()).and_then(Draft::sign);
-        let made = made.unwrap();
+        let draft = Draft::new(&known, &me, Wish::default()).unwrap();
+        let made = draft.sign(&Effects::default()).unwrap();
         view = made.view;
         files = take(made.file, made.change, &mut changes);
     }
