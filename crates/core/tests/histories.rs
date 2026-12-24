@@ -18,8 +18,8 @@ use std::{
 use clatra_core::{
     identity::Identity,
     people::{
-        Change, ChangeFile, Draft, Facts, FileRef, Headers, Id, Known, Made, NewEntry, PublicKeys,
-        Refusal, Role, Roots, View, Wish, first_change, open_roots,
+        Change, ChangeFile, Draft, Facts, FileRef, Headers, Id, Known, Made, NewEntry, Newer,
+        PublicKeys, Refusal, Role, Roots, View, Wish, first_change, open_roots,
     },
     types::Secret,
 };
@@ -240,7 +240,7 @@ impl World {
         let me = [at, by].map(|who| &PERSONS[who].identity);
         let read = |change: &Id| Some(self.changes[change].bytes.clone());
         let files = Headers::All(&device.files);
-        let known = Known::new(&device.changes, files, &[], &me, read).unwrap();
+        let known = Known::new(&device.changes, files, Newer::default(), &me, read).unwrap();
         wish.goes_on_without = device.without.clone();
         let wanted = wish.people.iter().map(|one| (*one.keys.id(), one.role));
         let wanted: Vec<(Id, Role)> = wanted.collect();

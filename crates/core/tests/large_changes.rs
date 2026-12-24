@@ -22,7 +22,7 @@ use clatra_core::{
     identity::Identity,
     people::{
         Change, ChangeFile, Draft, Facts, FileRef, Headers, Id, Known, MAX_CHANGE_LEN, Made,
-        NewEntry, PublicKeys, Role, View, Wish, first_change, open_roots,
+        NewEntry, Newer, PublicKeys, Role, View, Wish, first_change, open_roots,
     },
 };
 
@@ -145,7 +145,7 @@ impl Storage {
     fn make(&self, by: &Identity, wish: Wish) -> Made {
         let read = |change: &Id| self.bytes.get(change).cloned();
         let files = Headers::All(&self.files);
-        let known = Known::new(&self.changes, files, &[], &[by], read).unwrap();
+        let known = Known::new(&self.changes, files, Newer::default(), &[by], read).unwrap();
         Draft::new(&known, by, wish).and_then(Draft::sign).unwrap()
     }
 }

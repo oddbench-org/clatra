@@ -39,7 +39,7 @@ use form::NewChange;
 pub use form::{
     About, Change, ChangeFile, Checked, MAX_CHANGE_LEN, NewEntry, NewerChange, OlderRoot, Start,
 };
-pub use make::{Draft, Headers, Known, MAX_MEMBERS, Made, Refusal, Wish, first_change};
+pub use make::{Draft, Headers, Known, MAX_MEMBERS, Made, Newer, Refusal, Wish, first_change};
 pub use request::{MAX_REQUEST_LEN, MAX_REQUEST_NAME_LEN, Request};
 pub use ring::KeyRing;
 pub use roots::{Locked, Roots, open_roots};
