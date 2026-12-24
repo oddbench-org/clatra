@@ -220,7 +220,18 @@ impl View {
             unheard,
             files_naming_missing: BTreeSet::new(),
         };
+        let mut to_look_up = Vec::new();
         for file in files {
+            if view.role(&file.signer) < Role::Editor {
+                to_look_up.push(file);
+            } else {
+                let _ = view.add_file(file);
+            }
+        }
+        // A list can have two million hashes. In another order each look into
+        // it takes several times longer.
+        to_look_up.sort_unstable_by_key(|file| file.hash);
+        for file in to_look_up {
             let _ = view.add_file(file);
         }
         Some(view)
