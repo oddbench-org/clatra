@@ -706,8 +706,9 @@ fn tell<D>(desk: &mut Desk<'_, D>, looked: Looked) -> bool {
 /// copy is gone and the folder has the file, the look before this has made
 /// another.
 ///
-/// After something has failed no ways go into the folder: they can be the Owner's,
-/// which have to be the last ones there, see [`People::set_ways`].
+/// After something has failed the others do not go into the folder yet: a change
+/// can name the one before it, and the Owner's ways have to be the last ones
+/// there, see [`People::set_ways`].
 fn finish<D: Disk, L: Disk>(
     desk: &mut Desk<'_, D>,
     copies: &Copies<L>,
@@ -715,13 +716,12 @@ fn finish<D: Disk, L: Disk>(
 ) -> Stored {
     let mut stored = Stored::default();
     for file in making {
-        let has_to_wait = file.kind == AccessKind::Ways && stored.trouble.is_some();
         let result = match finish_copy(desk, copies, &file) {
             Ok(None) => {
                 stored.not_made.push(file);
                 continue;
             }
-            Ok(Some(_)) if has_to_wait => {
+            Ok(Some(_)) if stored.trouble.is_some() => {
                 stored.made.push(file);
                 continue;
             }

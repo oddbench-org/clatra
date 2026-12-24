@@ -93,8 +93,13 @@ fn shared_key_opens_everybody_who_has_it_and_a_person_chooses() {
 #[test]
 fn who_has_the_same_password_twice_is_offered_once() {
     let device = BASE.device();
+    // This takes longer than the other one, but less memory.
+    let slow = Argon2Cost {
+        t: COST.t + 1,
+        ..COST
+    };
     let ways = [
-        (EDITOR, COST),
+        (EDITOR, slow),
         (EDITOR, DEAR),
         (VIEWER, COST),
         (ADMIN, DEAR),
@@ -104,7 +109,7 @@ fn who_has_the_same_password_twice_is_offered_once() {
     }
     let all = offered(&device, &tries("shared", DEAR.m_kib, 9));
     assert_eq!(all, [ADMIN, EDITOR, VIEWER].map(|n| who(n).id()));
-    // The other one is not tried, and can open nobody else.
+    // The other one is not tried before, and can open nobody else.
     let (store, key) = (Store::new(&device.folder), tries("shared", COST.m_kib, 9));
     let found = offers(&store, &key, None, Some(&fingerprint(EDITOR))).unwrap();
     assert!(found.open.len() == 1 && found.closed.is_empty());

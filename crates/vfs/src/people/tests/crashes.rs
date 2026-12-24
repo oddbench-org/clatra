@@ -484,6 +484,36 @@ fn storage_is_made_whole_or_not_at_all() {
     assert!(all.iter().all(|what| said.contains(what)), "{said:?}");
 }
 
+/// The disk says that the copy of the first change could not be written. So it is
+/// certain that there is no storage, and another one can be made. One that is
+/// damaged says the same.
+#[test]
+fn storage_without_a_copy_of_its_first_change_was_not_made() {
+    let device = Device::new();
+    let founding = Founding {
+        recovery_key: None,
+        ways: &[NewWay::KeyFile(&DAILY_FILE)],
+        role: Role::Editor,
+        padding: true,
+        in_spite_of: &BTreeSet::new(),
+    };
+    let store = Store::new(&device.folder);
+    let made = create(&store, &device.local, &founding, |storage_id, notes| {
+        let state = State::create(&device.local, storage_id, notes);
+        device.local.fail_after(0, Fault::Once);
+        state
+    });
+    assert!(!device.local.resume());
+    let e = made.map(drop).unwrap_err();
+    assert!(matches!(e, Error::Io(_)), "{e:?}");
+
+    let id = HEXLOWER.encode(&states(&device)[0]);
+    let copy = format!("{id}/{}", change_file(&[9; 32]).path());
+    device.local.create_private(&copy, b"a change").unwrap();
+    let left = Traces::read(&store).unwrap().ways;
+    found_in_spite_of(&device, None, Role::Editor, &left).unwrap();
+}
+
 /// Goes through `settle` with a power loss at every operation. `check` gets the
 /// session after that, and what was told in it.
 fn power_goes_while_settling(folder: &Files, local: &Files, check: impl Fn(&mut Session, &[News])) {
@@ -542,6 +572,30 @@ fn power_can_go_again_while_the_program_finishes() {
         assert!(finished.iter().all(|one| all.contains(one)), "{finished:?}");
         assert!(finished.len() != 1, "{finished:?}");
     });
+}
+
+/// A change names the one before it. Without that one other devices would ask
+/// their person about it.
+#[test]
+fn change_waits_until_the_one_before_it_is_in_the_folder() {
+    let device = BASE.device();
+    let key = Key::Identity(&BASE.daily);
+    let mut session = device.open(&BASE.storage_id, &key).unwrap();
+    let made = [(EDITOR, Fault::ReadOnly), (VIEWER, Fault::Once)].map(|(n, fault)| {
+        device.folder.fail_after(0, fault);
+        let stored = by_me(&mut session, &set(who(n), Role::Nobody)).unwrap();
+        device.folder.resume();
+        assert!(stored.trouble.is_some());
+        stored.made[0]
+    });
+    let is_there = |file: &AccessFile| {
+        let mut files = device.folder.files().into_iter();
+        files.any(|(path, _)| path == file.path())
+    };
+    assert_eq!(made.each_ref().map(is_there), [false, false]);
+    session.refresh().unwrap();
+    assert_eq!(made.each_ref().map(is_there), [true, true]);
+    assert_eq!(session.root(), Ok(made[1].hash));
 }
 
 /// Whoever replaces ways to sign in that have never been in the folder can have a
