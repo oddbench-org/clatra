@@ -257,6 +257,15 @@ impl Notes {
         self.without.iter()
     }
 
+    /// The changes of which the person goes on without all that they name.
+    pub fn without_all_named_by(&self) -> impl Iterator<Item = &Id> {
+        let many = self.without.range(What::AllNamedBy([0; 32])..);
+        many.filter_map(|what| match what {
+            What::AllNamedBy(by) => Some(by),
+            What::Change(_) => None,
+        })
+    }
+
     /// The answer has ended.
     pub fn ask_again(&mut self, change: &Id) {
         if self.without.contains(&What::Change(*change)) {
@@ -318,6 +327,10 @@ impl Notes {
         if !self.newer.contains_key(&newer.hash) {
             self.record(Event::Newer(newer.clone()));
         }
+    }
+
+    pub fn has_seen_newer(&self, change: &Id) -> bool {
+        self.newer.contains_key(change)
     }
 
     /// All that were ever there, by whoever had a say then.

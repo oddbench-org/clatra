@@ -18,8 +18,9 @@ use std::{
 use clatra_core::{
     identity::Identity,
     people::{
-        Change, ChangeFile, Checked, Facts, FileRef, Headers, Id, KeyRing, Known, NewerChange,
-        Role, Roots, Start, View, WaysFile, Wish, is_owner, open_roots, ways_in_use,
+        Change, ChangeFile, Checked, Facts, FileRef, Headers, Id, KeyRing, Known,
+        Newer as LaterVersions, NewerChange, Role, Roots, Start, View, WaysFile, Wish, is_owner,
+        open_roots, ways_in_use,
     },
     types::FormatError,
 };
@@ -217,8 +218,9 @@ pub(crate) struct Missing {
 pub(crate) struct Basis<'a> {
     book: &'a Book,
     files: Vec<FileRef>,
-    /// Whoever has signed them, those that are gone too.
+    /// Of a later version and there, whoever has signed them.
     newer: Vec<NewerChange>,
+    newer_and_gone: Vec<NewerChange>,
     /// Every header was read after the last look, see [`Book::saw_all`]. If
     /// some cannot be read, and the person was told how many and goes on, the
     /// caller sets it.
@@ -415,7 +417,8 @@ impl Book {
         Basis {
             book: self,
             files: self.files.values().copied().collect(),
-            newer: self.ever_newer(notes).cloned().collect(),
+            newer: self.newer.values().cloned().collect(),
+            newer_and_gone: self.newer_and_gone(notes).cloned().collect(),
             were_all_read: self.were_all_read,
         }
     }
@@ -1260,7 +1263,7 @@ impl Book {
                 add(What::Change(*change), is_answered, trace);
             }
         }
-        for newer in self.ever_newer(notes) {
+        for newer in self.newer_and_gone(notes).chain(self.newer.values()) {
             let is_there = self.newer.contains_key(&newer.hash);
             let is_announced = announces(view, &self.storage_id, &newer.signer);
             let is_named = match is_announced {
@@ -1269,10 +1272,7 @@ impl Book {
                 false => view.role(&newer.signer) == Role::Admin,
             };
             if is_named && !view.is_here(&newer.hash) {
-                // An answer about an announcement ends when it is there again,
-                // so one about all that a change names does not hold for it.
-                let is_answered = notes.goes_on_without(&What::Change(newer.hash))
-                    || !is_announced && self.is_answered(notes, &newer.hash);
+                let is_answered = self.is_answered(notes, &newer.hash);
                 let trace = Trace::Newer {
                     newer: newer.clone(),
                     is_there,
@@ -1299,25 +1299,25 @@ impl Book {
     }
 
     /// The person has decided to go on without this change, or without all that
-    /// a change names which names this one too.
+    /// a change names which names this one too. The second says nothing about one
+    /// of a later version: the answer about that ends when it is there again.
     fn is_answered(&self, notes: &Notes, change: &Id) -> bool {
+        let is_newer = || self.newer.contains_key(change) || notes.has_seen_newer(change);
         notes.goes_on_without(&What::Change(*change))
-            || notes.without().any(|what| match what {
-                What::Change(_) => false,
-                What::AllNamedBy(by) => {
+            || !is_newer()
+                && notes.without_all_named_by().any(|by| {
                     let by = self.changes.get(by);
                     by.is_some_and(|by| by.knows(change))
-                }
-            })
+                })
     }
 
     /// A wish for a new change with nothing in it yet but what the person goes
     /// on without. What a missing change names itself is not in it: that is
     /// asked about when it arrives.
     ///
-    /// No answer helps against an announcement that is there. If its signer
-    /// stays an Admin after the change that takes mark 1 from them, it only
-    /// counts as missing then, and the caller asks about that and adds it.
+    /// If the signer of an announcement that is there stays an Admin after the
+    /// change that takes mark 1 from them, the person is asked about it before
+    /// that change. The next look with that change leaves the answer as it is.
     pub fn wish(&self, notes: &Notes) -> Wish {
         let mut wish = Wish::default();
         let missing = self.view.iter().flat_map(|view| self.missing(view, notes));
@@ -1329,18 +1329,13 @@ impl Book {
                 What::AllNamedBy(by) => wish.goes_on_without_all_named_by.insert(by),
             };
         }
-        for announced in self.view.iter().flat_map(|view| self.announced(view)) {
-            wish.goes_on_without.remove(&announced.hash);
-        }
         wish
     }
 
-    /// All of a later version that are there, whoever has signed them, and those
-    /// that are gone and were by somebody who had a say.
-    fn ever_newer<'a>(&'a self, notes: &'a Notes) -> impl Iterator<Item = &'a NewerChange> {
-        let gone = notes.newer();
-        let gone = gone.filter(|newer| !self.newer.contains_key(&newer.hash));
-        gone.chain(self.newer.values())
+    /// Those of a later version that were there once, by somebody who had a say.
+    fn newer_and_gone<'a>(&self, notes: &'a Notes) -> impl Iterator<Item = &'a NewerChange> {
+        let seen = notes.newer();
+        seen.filter(|newer| !self.newer.contains_key(&newer.hash))
     }
 
     /// Those that are there and say that a later version is needed.
@@ -1382,7 +1377,11 @@ impl Basis<'_> {
             false => Headers::NotAll(&self.files),
         };
         let read = |change: &Id| self.book.file_of(store, copies, change);
-        Known::new(&self.book.changes, files, &self.newer, me, read)
+        let newer = LaterVersions {
+            there: &self.newer,
+            gone: &self.newer_and_gone,
+        };
+        Known::new(&self.book.changes, files, newer, me, read)
     }
 }
 

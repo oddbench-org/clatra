@@ -1672,9 +1672,9 @@ fn old_answer_about_an_announcement_that_is_there_is_never_handed_on() {
         let made = newer_by(by, b"new");
         let is_refused = |device: &mut Device, folder: &TestDisk| {
             assert!(matches!(device.waits(), Some(Wait::Newer(_))));
-            let wish = device.book().wish(&device.notes);
+            let by = [who(by).id()].into();
             let refused = device.make(folder, OWNER, Wish::default());
-            !wish.goes_on_without.contains(&made.hash()) && is_refused_for(&refused, by)
+            refused.is_err_and(|refused| refused == Refusal::NewerVersion { by })
         };
         let folder = folder_with(&[&first]);
         let mut device = Device::with(&folder);
@@ -1724,25 +1724,36 @@ fn old_answer_about_an_announcement_that_is_there_is_never_handed_on() {
 fn change_that_takes_the_mark_from_who_announced_a_version_can_be_made() {
     let first = first();
     let made = newer_by(DAILY, b"new");
-    let folder = folder_with(&[&first, &made]);
+    // The person has gone on without all that somebody names, and this is
+    // among it.
+    let named = [&invented(70)[..], &[first.hash(), made.hash()]].concat();
+    let many = change(ADMIN, vec![says(VIEWER, Role::Nobody)], &named);
+    let folder = folder_with(&[&first, &many]);
     let mut device = Device::with(&folder);
+    device.go_on();
+    put(&folder, &[&made]);
+    device.look(&folder);
     device.saw_all(&folder, &[]);
-    let moves = |role, answered: &[Id]| Wish {
+    let moves = |role| Wish {
         people: vec![with_mark(ADMIN, Role::Admin), says(DAILY, role)],
-        goes_on_without: answered.iter().copied().collect(),
         and_what_it_ends: true,
         ..Wish::default()
     };
-    let to_editor = device.make(&folder, OWNER, moves(Role::Editor, &[]));
+    let to_editor = device.make(&folder, OWNER, moves(Role::Editor));
     let view = to_editor.unwrap().view;
     assert_eq!(device.book().waits_after(&view, &device.notes), None);
     // By an Admin it can be a removal, and that takes an answer of its own.
-    let refused = device.make(&folder, OWNER, moves(Role::Admin, &[]));
+    let refused = device.make(&folder, OWNER, moves(Role::Admin));
     assert!(is_refused_for(&refused, DAILY));
-    let to_admin = device.make(&folder, OWNER, moves(Role::Admin, &[made.hash()]));
-    let view = to_admin.unwrap().view;
-    let waits = device.book().waits_after(&view, &device.notes);
-    assert!(matches!(waits, Some(Wait::Missing(_))));
+    device.notes.go_on_without(change_of(&made));
+    let to_admin = device.make(&folder, OWNER, moves(Role::Admin)).unwrap();
+    let waits = device.book().waits_after(&to_admin.view, &device.notes);
+    assert_eq!(waits, None);
+    // The answer holds when the change is there, and nobody is asked again.
+    let bytes = to_admin.file.bytes().to_vec();
+    put(&folder, &[&Made::new(AccessKind::Change, bytes)]);
+    device.look(&folder);
+    assert_eq!(device.waits(), None);
 }
 
 #[test]
