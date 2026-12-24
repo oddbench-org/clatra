@@ -527,6 +527,36 @@ fn cut_longer_and_damaged_files_are_replaced() {
     });
 }
 
+/// Without a new start. Only some lengths are compared at each look, but each
+/// has its turn.
+#[test]
+fn files_cut_short_later_are_replaced_too() {
+    let first = first();
+    let known = [first.hash()];
+    let mut all = vec![first];
+    all.extend((0..LENGTHS + 6).map(|_| change(DAILY, vec![], &known)));
+    let all: Vec<&Made> = all.iter().collect();
+    let folder = folder_with(&all);
+    let mut device = Device::with(&folder);
+    device.look(&folder);
+    for made in &all {
+        overwrite(&folder, &made.path(), &made.bytes[..100]);
+    }
+    let mut count = 0;
+    for look in 0..2 {
+        device.look(&folder);
+        let news = device.put_back(&folder);
+        let [News::PutBack(some)] = news[..] else {
+            panic!("{look} {news:?}");
+        };
+        count += some;
+    }
+    assert_eq!(count, all.len());
+    assert!(has_just(&folder, &all));
+    device.look(&folder);
+    assert!(device.put_back(&folder).is_empty());
+}
+
 /// The names that a file can have instead of its own.
 fn wrong_names(path: &str) -> [String; 2] {
     let upper = path.to_uppercase().replace("CONFIG/", "config/");

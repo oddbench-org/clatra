@@ -12,6 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, ErrorKind},
     mem,
+    ops::Bound::{Excluded, Unbounded},
 };
 
 use clatra_core::{
@@ -40,6 +41,10 @@ use crate::{
 const AGAIN: usize = 4 << 20;
 /// To open a file takes as long as to read so much.
 const OPENING: usize = 4 << 10;
+
+/// Of so many files in the folder the length is compared again at each look, in
+/// turn.
+const LENGTHS: usize = 64;
 
 /// More files with ways to sign in are not read for one person. No program
 /// deletes any, so there are as many as they have changed their password, but
@@ -83,6 +88,8 @@ pub(crate) struct Book {
     copied: BTreeMap<AccessFile, Copied>,
     /// What was read again last, see [`AGAIN`].
     again: BTreeMap<AccessKind, AccessFile>,
+    /// Of which file the length was compared last, see [`LENGTHS`].
+    compared: Option<AccessFile>,
     bytes_read: usize,
     /// What was kept when the caller was last told, and what was found since
     /// then by looks that have failed.
@@ -243,6 +250,7 @@ impl Book {
             unused: BTreeMap::new(),
             copied: BTreeMap::new(),
             again: BTreeMap::new(),
+            compared: None,
             bytes_read: 0,
             kept: BTreeSet::new(),
             looked: Looked::default(),
@@ -842,20 +850,31 @@ impl Book {
     // Putting back.
 
     /// Of which files the folder has none under the right name, or one of
-    /// another length. That is worth asking only once for each.
+    /// another length. At each look the length is asked for where it is not
+    /// known to be right, and of [`LENGTHS`] others.
     fn compare_places<D: Disk>(&mut self, store: &Store<D>) {
+        let first = self.compared.map_or(Unbounded, Excluded);
+        let next = self.copied.range((first, Unbounded));
+        let in_turn = next.chain(&self.copied).map(|(file, _)| *file);
+        let in_turn: Vec<AccessFile> = in_turn.take(LENGTHS.min(self.copied.len())).collect();
+        self.compared = in_turn.last().copied();
+        for file in &in_turn {
+            let copied = self.copied.get_mut(file).expect("it is one of them");
+            copied.is_in_place = false;
+        }
         for (file, copied) in &mut self.copied {
             let sources = self.sources.get(file).into_iter().flatten();
             let path = file.path();
-            let is_listed = sources
-                .clone()
-                .any(|source| matches!(source, Source::Folder(at) if *at == path));
+            let mut paths = sources.filter_map(|source| match source {
+                Source::Folder(path) => Some(path),
+                _ => None,
+            });
             let has_its_length = || {
-                store
-                    .access_file_len(file)
-                    .is_ok_and(|len| len == copied.len)
+                let len = store.access_file_len(file);
+                len.is_ok_and(|len| len == copied.len)
             };
-            copied.is_in_place = is_listed && (copied.is_in_place || has_its_length());
+            copied.is_in_place =
+                paths.any(|at| *at == path) && (copied.is_in_place || has_its_length());
         }
     }
 
@@ -865,6 +884,7 @@ impl Book {
     ///
     /// This reads all of them, so only a person who asks for it should wait for
     /// it. Without it, damage that leaves the length as it was is not noticed.
+    /// It does no harm on this device, which uses its copies.
     pub fn compare_whole<D: Disk>(&mut self, store: &Store<D>) -> Vec<AccessFile> {
         let from: Reader<D, D> = Reader {
             store,
