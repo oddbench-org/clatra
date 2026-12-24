@@ -342,6 +342,7 @@ impl Book {
         self.trust_copies(shelf);
         self.look_again(&from, AccessKind::Change);
         self.read_changes(&from, known);
+        self.recognise_newer(shelf.notes);
         let are_changes_saved = self.keep_changes(shelf);
         self.look_again(&from, AccessKind::Ways);
         self.read_ways(&from);
@@ -552,6 +553,17 @@ impl Book {
                 _ => false,
             });
             to_read = can_be_here.map(|(file, _)| *file).collect();
+        }
+    }
+
+    /// Of a change of a later version that was read once, the name says enough.
+    /// So it is there also if its file cannot be read or is not downloaded.
+    fn recognise_newer(&mut self, notes: &Notes) {
+        for newer in notes.newer() {
+            let unused = self.unused.get(&change_file(&newer.hash));
+            if matches!(unused, Some((_, Unused::Unread { .. }))) {
+                self.newer.insert(newer.hash, newer.clone());
+            }
         }
     }
 
@@ -1112,7 +1124,7 @@ impl Book {
                 notes.go_on_without(all);
             }
         }
-        let missing = self.missing(view, notes);
+        let missing = self.missing(notes);
         let missing = missing.iter().map(|missing| missing.what).collect();
         notes.set_missing(&missing, shelf.now_ms);
     }
@@ -1220,32 +1232,48 @@ impl Book {
     /// What keeps this device from writing. Whether its person may write at
     /// all, and has a root for it, the caller has to look at after that.
     pub fn waits_for(&self, notes: &Notes) -> Option<Wait> {
+        if !self.is_saved {
+            return Some(Wait::NotSaved);
+        }
         match &self.view {
-            Some(view) => self.waits_after(view, notes),
-            None if self.is_saved => Some(Wait::NotComplete),
-            None => Some(Wait::NotSaved),
+            Some(view) => self.waits_with(view, notes),
+            None => Some(Wait::NotComplete),
         }
     }
 
     /// The same for the view with a change that is to be made: a removal can go
-    /// on without what nothing names any more after it. Files by somebody who
-    /// has a say only after it are not read before.
+    /// on without what nothing names any more after it, and the files of
+    /// somebody who gets the right to write back can name something. Changes of
+    /// a later version by somebody who has a say only after it are not read
+    /// before.
     pub fn waits_after(&self, view: &View, notes: &Notes) -> Option<Wait> {
         if !self.is_saved {
             return Some(Wait::NotSaved);
         }
+        // As the first look with that change will note it.
+        let mut notes = notes.clone();
+        note_files(&self.files, view, &mut notes);
+        self.waits_with(view, &notes)
+    }
+
+    fn waits_with(&self, view: &View, notes: &Notes) -> Option<Wait> {
         let announced: Vec<NewerChange> = self.announced(view).cloned().collect();
         if !announced.is_empty() {
             return Some(Wait::Newer(announced));
         }
-        let mut missing = self.missing(view, notes);
+        let mut missing = self.missing_in(view, notes);
         missing.retain(|missing| !missing.is_answered);
         (!missing.is_empty()).then_some(Wait::Missing(missing))
     }
 
     /// All changes that are missing, also those that the person goes on
     /// without.
-    pub fn missing(&self, view: &View, notes: &Notes) -> Vec<Missing> {
+    pub fn missing(&self, notes: &Notes) -> Vec<Missing> {
+        let view = self.view.iter();
+        view.flat_map(|view| self.missing_in(view, notes)).collect()
+    }
+
+    fn missing_in(&self, view: &View, notes: &Notes) -> Vec<Missing> {
         let mut found: BTreeMap<What, Missing> = BTreeMap::new();
         let mut add = |what: What, is_answered: bool, trace: Trace| {
             let missing = found.entry(what).or_insert_with(|| Missing {
@@ -1288,7 +1316,7 @@ impl Book {
                 };
                 add(What::Change(*change), is_answered, trace);
             }
-            if naming.and_more && view.role(signer) >= Role::Editor {
+            if naming.and_more && view.accepts_some(signer) {
                 let trace = Trace::Files { by: *signer };
                 add(What::Change(*change), is_answered, trace);
             }
@@ -1350,7 +1378,7 @@ impl Book {
     /// that change. The next look with that change leaves the answer as it is.
     pub fn wish(&self, notes: &Notes) -> Wish {
         let mut wish = Wish::default();
-        let missing = self.view.iter().flat_map(|view| self.missing(view, notes));
+        let missing = self.missing(notes).into_iter();
         let answered = missing.filter(|missing| missing.is_answered);
         let answered = answered.map(|missing| missing.what);
         for what in answered.chain(notes.without().copied()) {

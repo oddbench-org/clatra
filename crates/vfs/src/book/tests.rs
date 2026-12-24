@@ -290,7 +290,7 @@ impl Device {
     }
 
     fn missing(&self) -> Vec<Missing> {
-        self.book().missing(self.view(), &self.notes)
+        self.book().missing(&self.notes)
     }
 
     /// What the person would be asked about.
@@ -1357,6 +1357,49 @@ fn announcement_of_a_newer_version_stops_all_writing() {
     }
 }
 
+/// What it says is known by its name. An answer would have to end at every look
+/// as long as it is there.
+#[test]
+fn announcement_that_comes_back_unreadable_is_there_again() {
+    let first = first();
+    let made = newer_by(DAILY, b"new");
+    let name = made.path().replace("config/", "");
+    let placeholder = format!("config/.{name}.icloud");
+    for is_placeholder in [false, true] {
+        let folder = folder_with(&[&first, &made]);
+        let mut device = Device::with(&folder);
+        folder.remove_file(&made.path()).unwrap();
+        device.look(&folder);
+        device.go_on();
+        match is_placeholder {
+            true => overwrite(&folder, &placeholder, b""),
+            false => {
+                put(&folder, &[&made]);
+                folder.set_readable(&made.path(), false);
+            }
+        }
+        for restarts in [false, true, false] {
+            match restarts {
+                true => device.restart(&folder),
+                false => device.look(&folder),
+            };
+            assert!(matches!(device.waits(), Some(Wait::Newer(_))));
+        }
+        // Gone once more, it is asked about once more.
+        folder.set_readable(&made.path(), true);
+        empty(&folder);
+        put(&folder, &[&first]);
+        device.look(&folder);
+        assert_eq!(device.asks_about(), [change_of(&made)]);
+    }
+    // To a device that has not read it, it is like every change that cannot be
+    // read.
+    let folder = folder_with(&[&first, &made]);
+    folder.set_readable(&made.path(), false);
+    let device = Device::with(&folder);
+    assert_eq!(device.asks_about(), [change_of(&made)]);
+}
+
 #[test]
 fn announcement_ends_when_its_signer_has_no_mark_any_more() {
     let all = some_files();
@@ -1559,6 +1602,26 @@ fn missing_change_ends_when_its_signer_is_removed() {
         assert_eq!(device.waits(), None);
         assert_eq!(device.notes.naming().count(), 0);
     }
+}
+
+/// Somebody was removed and eight files of theirs stay. The four that are
+/// remembered are replaced after the next start.
+#[test]
+fn files_that_stay_are_waited_for_also_if_there_are_many() {
+    let first = first();
+    let missing = [0xee; 32];
+    let files = [0, 1, 2, 3, 4, 5, 6, 7].map(|n| header(n, EDITOR, missing));
+    let removed = NewEntry {
+        files: Some(files.iter().map(|file| file.hash).collect()),
+        ..says(EDITOR, Role::Nobody)
+    };
+    let folder = folder_with(&[&first, &change(OWNER, vec![removed], &[first.hash()])]);
+    let mut device = Device::with(&folder);
+    device.saw(&folder, &files.map(|file| (file.hash[0], Some(file))));
+    device.restart(&folder);
+    let others = [0, 1, 2, 3].map(|n| (n, Some(header(100 + n, ADMIN, first.hash()))));
+    device.saw(&folder, &others);
+    assert_eq!(device.asks_about(), [What::Change(missing)]);
 }
 
 /// An Editor names an invented change ten thousand times.
@@ -1902,6 +1965,42 @@ fn newer_version_by_an_admin_keeps_others_from_making_a_change() {
         let made = device.make(&folder, OWNER, raises(true));
         assert_eq!(made.is_ok(), has_answered);
         assert_eq!(is_refused_for(&made, ADMIN), !has_answered);
+    }
+}
+
+/// Whoever gets the right to write back can have signed a file that names a
+/// removal which is not here. The person is told before the change is signed.
+#[test]
+fn what_headers_name_that_count_only_after_a_change_is_told_before_it() {
+    let first = first();
+    let missing = invented(1)[0];
+    for is_taken_back in [false, true] {
+        let maker = if is_taken_back { ADMIN } else { OWNER };
+        let removal = change(maker, vec![says(EDITOR, Role::Nobody)], &[first.hash()]);
+        let folder = folder_with(&[&first, &removal]);
+        let mut device = Device::with(&folder);
+        device.saw_all(&folder, &[(1, header(1, EDITOR, missing))]);
+        assert_eq!(device.waits(), None);
+        let wish = match is_taken_back {
+            false => Wish {
+                people: vec![says(EDITOR, Role::Editor)],
+                ..Wish::default()
+            },
+            true => Wish {
+                people: vec![says(ADMIN, Role::Nobody)],
+                take_back: [removal.hash()].into(),
+                ..Wish::default()
+            },
+        };
+        let made = device.make(&folder, OWNER, wish).unwrap();
+        let waits = device.book().waits_after(&made.view, &device.notes);
+        let Some(Wait::Missing(told)) = waits else {
+            panic!("{waits:?}");
+        };
+        let told: Vec<What> = told.iter().map(|missing| missing.what).collect();
+        assert_eq!(told, [What::Change(missing)]);
+        // The change is not made yet.
+        assert_eq!(device.waits(), None);
     }
 }
 
