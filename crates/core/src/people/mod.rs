@@ -35,9 +35,9 @@ mod rules;
 mod sets;
 pub(crate) mod ways;
 
+use form::NewChange;
 pub use form::{
-    About, Change, ChangeFile, Checked, MAX_CHANGE_LEN, NewChange, NewEntry, NewerChange,
-    OlderRoot, Start,
+    About, Change, ChangeFile, Checked, MAX_CHANGE_LEN, NewEntry, NewerChange, OlderRoot, Start,
 };
 pub use make::{Draft, Known, MAX_MEMBERS, Made, Refusal, Wish, first_change};
 pub use request::{MAX_REQUEST_LEN, MAX_REQUEST_NAME_LEN, Request};

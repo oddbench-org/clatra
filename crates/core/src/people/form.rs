@@ -583,7 +583,7 @@ pub struct NewEntry {
 }
 
 /// A change to be made. Lists can be in any order.
-pub struct NewChange<'a> {
+pub(super) struct NewChange<'a> {
     pub storage_id: [u8; 16],
     pub people: Vec<NewEntry>,
     pub known: HashList,

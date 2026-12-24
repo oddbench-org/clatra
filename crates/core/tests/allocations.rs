@@ -24,8 +24,8 @@ use clatra_core::{
     identity::Identity,
     memory::EntryMemory,
     people::{
-        About, ChangeFile, Facts, HashList, KeyRing, NewChange, NewEntry, PublicKeys, Request,
-        Role, View, WaysFile,
+        About, ChangeFile, Facts, HashList, KeyRing, NewEntry, PublicKeys, Request, Role, View,
+        WaysFile, first_change,
     },
 };
 use data_encoding::HEXLOWER;
@@ -69,9 +69,9 @@ fn cost_of<T>(error: FormatError, read: impl FnOnce() -> Result<T, FormatError>)
 
 const STORAGE: [u8; 16] = [7; 16];
 
-fn read_change(file: &[u8]) -> ChangeFile {
+fn read_change(file: &[u8], storage_id: &[u8; 16]) -> ChangeFile {
     let buffer = [&[0; ChangeFile::ROOM_IN_FRONT], file].concat();
-    ChangeFile::read(buffer, &Sha256::digest(file).into(), &STORAGE).unwrap()
+    ChangeFile::read(buffer, &Sha256::digest(file).into(), storage_id).unwrap()
 }
 
 /// A change with this body in the right outer form, not signed.
@@ -87,7 +87,7 @@ fn change_with(body: &Value) -> ChangeFile {
     ];
     let mut bytes = Vec::new();
     ciborium::into_writer(&Value::Array(fields.into()), &mut bytes).unwrap();
-    read_change(&bytes)
+    read_change(&bytes, &STORAGE)
 }
 
 const MIB: usize = 1 << 20;
@@ -188,26 +188,18 @@ fn refusing_costs_little_memory() {
 
     // What somebody has written down who did not sign it is not even copied.
     // Unpacked, the keys would take ten times as much as the file.
-    let people = (0..100).map(|_| NewEntry {
+    let people = (0..255).map(|who| NewEntry {
         keys: Arc::new(PublicKeys::of(&Identity::generate())),
         role: Role::Editor,
         files: None,
-        mark: false,
+        mark: who == 0,
     });
     let me = Identity::generate();
-    let known = (0..MIB / 32).map(|n| *Sha256::digest(n.to_be_bytes()).as_ref());
-    let new = NewChange {
-        storage_id: STORAGE,
-        people: people.collect(),
-        known: known.collect(),
-        older: [].into(),
-        to: vec![Arc::new(PublicKeys::of(&me))],
-        padding: None,
-    };
-    let mut bytes = new.sign(&me).unwrap().0.bytes().to_vec();
+    let made = first_change(&me, people.collect(), true).unwrap();
+    let mut bytes = made.file.bytes().to_vec();
     *bytes.last_mut().unwrap() ^= 1;
     let ring = KeyRing::of([&me]);
-    let mut change = read_change(&bytes);
+    let mut change = read_change(&bytes, &made.change.storage_id);
     let cost = cost_of(FormatError::BadSignature, || change.check(&ring));
     println!("{cost} bytes for a change of {}", bytes.len());
     // Most of it is the unpacked key of the signer.
