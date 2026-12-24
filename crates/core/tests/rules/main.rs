@@ -448,8 +448,11 @@ fn change_to_be_made_is_named_by_nobody() {
         root: hash(78),
     };
     let people = [];
-    let (_, view) =
-        View::after(&STORAGE, changes(), &[file], person(C), &people, &knowledge).unwrap();
+    let after =
+        || View::after(&STORAGE, changes(), &[file], person(C), &people, &knowledge).unwrap();
+    let (new, view) = after();
+    // Nor can anybody foretell its hash and name it.
+    assert_ne!(new, after().0);
     assert_eq!(
         missing(&view),
         [(hash(77), hash(1)), (hash(78), header(1))].into()
@@ -610,15 +613,16 @@ fn unheard_list_has_only_files_that_all_last_words_have() {
     assert_eq!(unheard([removed, (Editor, None)]), [1, 2]);
 }
 
-/// The Owner has decided about B. That B wanted less is worth a question.
+/// The lowering is about B too. Had it known what B said about B, it would have
+/// answered it.
 #[test]
-fn what_somebody_gave_to_themselves_is_not_unheard() {
+fn what_somebody_said_about_themselves_is_not_unheard() {
     let mut set = Made::storage();
     set.add(OWNER, &[(B, Viewer)], &[0]);
     set.add(B, &[(B, Editor)], &[0, 1]);
     assert_eq!(set.unheard(), []);
     set.add(B, &[(B, Nobody)], &[0, 1, 2]);
-    assert_eq!(set.unheard(), [(B, B, Nobody, Viewer)]);
+    assert_eq!(set.unheard(), []);
 }
 
 #[test]

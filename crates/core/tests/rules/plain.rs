@@ -289,10 +289,7 @@ impl<'a> Plain<'a> {
                 let heard = self.here.iter().copied();
                 let heard = heard.filter(|one| is_counting(one) || one.signer == admin);
                 let in_force = in_force(&heard.collect::<Vec<_>>(), who);
-                if last.is_empty()
-                    || now >= Admin
-                    || lowest(&in_force, who) == now
-                    || admin == *who && wanted > now
+                if last.is_empty() || now >= Admin || lowest(&in_force, who) == now || admin == *who
                 {
                     continue;
                 }

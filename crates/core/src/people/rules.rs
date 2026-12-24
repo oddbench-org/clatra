@@ -717,7 +717,7 @@ impl Links {
             let wanted = lowest_role(&last);
             // Somebody who knew all of it has decided since, or the Owner has
             // decided about this Admin.
-            if last.is_empty() || admin == who && wanted > now {
+            if last.is_empty() || admin == who {
                 continue;
             }
             // A file that does not count now must not come back by an answer.
