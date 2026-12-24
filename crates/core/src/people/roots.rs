@@ -28,29 +28,23 @@ struct Open {
     keys: RootKeys,
 }
 
-/// A kept change that should have given this device a root and did not. Nobody
+/// A kept change that should have given this device roots and did not. Nobody
 /// else can see that, so a person has to be told who made it. If an Admin has
-/// the root, they can make a new one for all, which hands this one on.
+/// the roots, they can make a new one for all, which hands these on.
 ///
-/// The device can have got the root from another change all the same, see
+/// The device can have got them from other changes all the same, see
 /// [`Roots::is_open`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Locked {
     pub change: Id,
     /// Who made it.
     pub by: Id,
-    pub what: Lock,
-}
-
-/// What in a change does not fit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Lock {
-    /// Its root, encrypted to this person, does not open or is another one.
-    Wrapping { to: Id },
-    /// The older roots do not open at all.
-    OlderRoots,
-    /// What it gives as the root of this older change is another one.
-    OlderRoot(Id),
+    /// Those of `me` for whom its own root does not open, or is another one.
+    pub closed_to: Vec<Id>,
+    /// How many older roots in it are not the right ones: all, if they do not
+    /// open. Only their number, for each of a thousand changes can hand on a
+    /// thousand.
+    pub wrong_older: usize,
 }
 
 /// Opens as many roots as this device can get, with the keys of everybody in
@@ -100,35 +94,41 @@ pub fn open_roots(
             roots.unread.push(*hash);
             continue;
         };
-        let locked = |what| Locked {
-            change: *hash,
-            by: change.signer,
-            what,
-        };
-        for (to, me) in mine {
+        let mut closed_to = Vec::new();
+        for (id, me) in mine {
             match change.open_root(&file, me) {
                 Ok(Some(root)) => roots.add(change, &root),
-                _ => roots.locked.push(locked(Lock::Wrapping { to: *to })),
+                _ => closed_to.push(*id),
             }
         }
-        let Some(root) = roots.root(hash) else {
-            continue;
-        };
         let place = |older: &Id| here.binary_search(older).ok();
         let check = |older: &Id| place(older).map(|_| changes[older].check);
-        let Ok(older) = change.open_older_roots(&file, root, check) else {
-            roots.locked.push(locked(Lock::OlderRoots));
-            continue;
-        };
-        for (older, root) in &older {
-            match root {
-                OlderRoot::Right(root) => {
-                    roots.add(&changes[older], root);
-                    handed_on.insert(place(older).expect("it was compared"));
+        let own = roots.root(hash);
+        let older = own.map(|root| change.open_older_roots(&file, root, check));
+        let mut wrong_older = 0;
+        match older {
+            None => {}
+            Some(Err(_)) => wrong_older = change.older.len(),
+            Some(Ok(older)) => {
+                for (older, root) in &older {
+                    match root {
+                        OlderRoot::Right(root) => {
+                            roots.add(&changes[older], root);
+                            handed_on.insert(place(older).expect("it was compared"));
+                        }
+                        OlderRoot::Wrong => wrong_older += 1,
+                        OlderRoot::NotHere => {}
+                    }
                 }
-                OlderRoot::Wrong => roots.locked.push(locked(Lock::OlderRoot(*older))),
-                OlderRoot::NotHere => {}
             }
+        }
+        if !closed_to.is_empty() || wrong_older > 0 {
+            roots.locked.push(Locked {
+                change: *hash,
+                by: change.signer,
+                closed_to,
+                wrong_older,
+            });
         }
     }
     roots
@@ -233,20 +233,22 @@ mod tests {
             assert_eq!(read_once.len(), read.len(), "{name}");
             assert!(read.iter().all(|change| view.is_kept(change)), "{name}");
             let me = me.id();
-            for Locked { change, by, what } in roots.locked() {
-                assert_eq!(*by, set.changes[change].signer, "{name}");
-                let is_so = match what {
-                    Lock::Wrapping { to } => *to == me && set.broken_for.contains(&(*change, me)),
-                    Lock::OlderRoots => set.sealed_broken.contains(change),
-                    Lock::OlderRoot(_) => false,
-                };
-                assert!(is_so, "{name}: {what:?}");
+            for locked in roots.locked() {
+                let change = &set.changes[&locked.change];
+                assert_eq!(locked.by, change.signer, "{name}");
+                let is_closed = set.broken_for.contains(&(change.hash, me));
+                let closed_to = if is_closed { vec![me] } else { vec![] };
+                assert_eq!(locked.closed_to, closed_to, "{name}");
+                // Its root can have come from a newer change.
+                let is_open = roots.is_open(&change.hash);
+                let is_broken = is_open && set.sealed_broken.contains(&change.hash);
+                let wrong_older = if is_broken { change.older.len() } else { 0 };
+                assert_eq!(locked.wrong_older, wrong_older, "{name}");
             }
             // Whatever is closed and has a wrapping for me is told.
             let closed = view.kept().filter(|one| !roots.is_open(one));
             for change in closed.filter(|one| set.changes[*one].to.contains(&me)) {
-                let what = Lock::Wrapping { to: me };
-                let is_it = |one: &Locked| one.change == *change && one.what == what;
+                let is_it = |one: &Locked| one.change == *change && one.closed_to == [me];
                 assert!(roots.locked().iter().any(is_it), "{name}");
             }
             roots.locked().len()
@@ -375,16 +377,19 @@ mod tests {
 
     #[test]
     fn what_does_not_open_is_told_and_the_rest_opens() {
-        let locked = |storage: &Storage, me: u8, what| {
+        let open_but = |storage: &Storage, closed_to: &[Id], wrong_older| {
             let change = *storage.made.last().unwrap();
-            let by = storage.changes[&change].signer;
-            let (roots, open, _) = storage.open(&[me]);
-            assert_eq!(roots.locked(), [Locked { change, by, what }]);
+            let locked = Locked {
+                change,
+                by: storage.changes[&change].signer,
+                closed_to: closed_to.into(),
+                wrong_older,
+            };
+            let (roots, open, _) = storage.open(&[5]);
+            assert_eq!(roots.locked(), [locked]);
             open
         };
-        let mine = Lock::Wrapping {
-            to: identity(5).id(),
-        };
+        let me = [identity(5).id()];
         let wrap = |root: &Secret<32>| seal_root(&identity(5).kem.public_key(), root);
 
         // A wrapping that does not open, and one with another root.
@@ -396,7 +401,7 @@ mod tests {
             storage.add(2, &[], &[first], &ALL);
             storage.add(3, &[], &[first, storage.made[1]], &ALL);
             storage.spoil(3, [(identity(5).id(), wrap)].into(), true);
-            assert_eq!(locked(&storage, 5, mine), [0, 1]);
+            assert_eq!(open_but(&storage, &me, 0), [0, 1]);
             // Nobody else sees it, and one of them can help.
             let (roots, open, _) = storage.open(&[4]);
             assert_eq!((roots.locked(), &open[..]), (&[][..], &[0, 1, 2][..]));
@@ -413,7 +418,7 @@ mod tests {
         storage.add(2, &[first], &[], &[2, 3]);
         storage.add(3, &[], &[first, storage.made[1]], &ALL);
         storage.spoil(3, BTreeMap::new(), false);
-        assert_eq!(locked(&storage, 5, Lock::OlderRoots), [0, 2]);
+        assert_eq!(open_but(&storage, &[], 2), [0, 2]);
 
         // One of them is exchanged, first one that is needed, then one that has
         // a wrapping as well.
@@ -429,7 +434,7 @@ mod tests {
                 new.sign(&identity(3)).unwrap()
             };
             storage.take(made);
-            assert_eq!(locked(&storage, 5, Lock::OlderRoot(exchanged)), expected);
+            assert_eq!(open_but(&storage, &[], 1), expected);
         }
     }
 
@@ -504,9 +509,13 @@ mod tests {
         let change = storage.spoil(3, [(identity(1).id(), wrong)].into(), true);
         let (roots, open, _) = storage.open(&[1, 2]);
         assert_eq!(open, [0, 1, 2, 3, 4]);
-        let (by, to) = (identity(3).id(), identity(1).id());
-        let what = Lock::Wrapping { to };
-        assert_eq!(roots.locked(), [Locked { change, by, what }]);
+        let locked = Locked {
+            change,
+            by: identity(3).id(),
+            closed_to: vec![identity(1).id()],
+            wrong_older: 0,
+        };
+        assert_eq!(roots.locked(), [locked]);
     }
 
     #[test]

@@ -42,7 +42,7 @@ pub use form::{
 pub use make::{Draft, Known, MAX_MEMBERS, Made, Refusal, Wish, first_change};
 pub use request::{MAX_REQUEST_LEN, MAX_REQUEST_NAME_LEN, Request};
 pub use ring::KeyRing;
-pub use roots::{Lock, Locked, Roots, open_roots};
+pub use roots::{Locked, Roots, open_roots};
 pub use rules::{Facts, FileRef, Knowledge, Unheard, View};
 pub use ways::{
     MAX_WAYS, MAX_WAYS_LEN, MIN_KEY_FILE_LEN, NewFile, NewWay, WayKey, WayKind, WayOf, WaysFile,
