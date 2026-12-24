@@ -147,6 +147,18 @@ impl View {
         changes: impl IntoIterator<Item = Facts<'a>>,
         files: impl IntoIterator<Item = &'f FileRef>,
     ) -> Option<View> {
+        View::without(&BTreeSet::new(), storage_id, changes, files)
+    }
+
+    /// As if the changes in `gone` did not count, though they are here. So it
+    /// is once those who made them are lowered by a change that does not know
+    /// them. None is by the Owner.
+    pub(super) fn without<'a, 'f>(
+        gone: &BTreeSet<Id>,
+        storage_id: &[u8; 16],
+        changes: impl IntoIterator<Item = Facts<'a>>,
+        files: impl IntoIterator<Item = &'f FileRef>,
+    ) -> Option<View> {
         let here = those_here(storage_id, changes)?;
         let links = Links::of(&here);
         let mut said: BTreeMap<Id, Vec<Said>> = BTreeMap::new();
@@ -156,7 +168,10 @@ impl View {
                 said.push(Said { change, about });
             }
         }
-        let offices = links.offices(&here, &said, storage_id);
+        let mut offices = links.offices(&here, &said, storage_id);
+        for (counts, facts) in offices.counts.iter_mut().zip(&here) {
+            *counts &= !gone.contains(&facts.hash);
+        }
         let counts = &offices.counts;
 
         let mut people = BTreeMap::new();
@@ -506,22 +521,6 @@ impl View {
     pub fn unheard(&self) -> &[Unheard] {
         &self.unheard
     }
-}
-
-/// Which of these changes about `who` are in force among them. They count, and
-/// are in the order of their hashes.
-pub(super) fn in_force_about<'a>(who: &Id, changes: impl Iterator<Item = Facts<'a>>) -> Vec<Id> {
-    let (changes, about): (Vec<Facts>, Vec<&About>) = changes
-        .filter_map(|facts| {
-            let about = facts.people.iter().find(|about| about.who == *who)?;
-            Some((facts, about))
-        })
-        .unzip();
-    let said = about.into_iter().enumerate();
-    let said = said.map(|(change, about)| Said { change, about });
-    let in_force = Links::of(&changes).in_force(said.collect());
-    let hashes = in_force.iter().map(|said| changes[said.change].hash);
-    hashes.collect()
 }
 
 impl Said<'_> {

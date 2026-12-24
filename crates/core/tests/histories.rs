@@ -88,6 +88,8 @@ enum Step {
         who: usize,
         role: Role,
         take_back: u64,
+        /// Whoever would come back by that is named in the same change.
+        keeps_out: bool,
     },
 }
 
@@ -101,8 +103,10 @@ fn step() -> impl Strategy<Value = Step> {
         4 => (DAILY..OTHERS, OTHERS..PEOPLE, role())
             .prop_map(|(by, who, role)| Step::Say { by, who, role }),
         1 => (DAILY + 1..OTHERS, prop::sample::select(vec![Admin, Admin, Editor, Editor, Viewer, Nobody]),
-              prop_oneof![Just(0), any::<u64>()])
-            .prop_map(|(who, role, take_back)| Step::Decide { who, role, take_back }),
+              prop_oneof![Just(0), any::<u64>()], any::<bool>())
+            .prop_map(|(who, role, take_back, keeps_out)| {
+                Step::Decide { who, role, take_back, keeps_out }
+            }),
     ]
 }
 
@@ -234,22 +238,34 @@ impl World {
         !self.missing(who).is_subset(&self.device(who).without)
     }
 
-    /// The new change, unless this person waits for something.
-    fn make(&mut self, at: usize, by: usize, mut wish: Wish) -> Option<Id> {
+    /// `None` if this person waits for something.
+    fn draft<T>(
+        &self,
+        at: usize,
+        by: usize,
+        wish: Wish,
+        take: impl FnOnce(Draft) -> Result<T, Refusal>,
+    ) -> Option<T> {
         let device = self.device(at);
         let me = [at, by].map(|who| &PERSONS[who].identity);
         let read = |change: &Id| Some(self.changes[change].bytes.clone());
         let files = Headers::All(&device.files);
         let known = Known::new(&device.changes, files, Newer::default(), &me, read).unwrap();
-        wish.goes_on_without = device.without.clone();
+        let wish = Wish {
+            goes_on_without: device.without.clone(),
+            ..wish
+        };
+        match Draft::new(&known, &PERSONS[by].identity, wish).and_then(take) {
+            Ok(taken) => Some(taken),
+            Err(Refusal::SomethingMissing { .. }) => None,
+            Err(refusal) => panic!("{refusal:?}"),
+        }
+    }
+
+    fn make(&mut self, at: usize, by: usize, wish: Wish) -> Option<Id> {
         let wanted = wish.people.iter().map(|one| (*one.keys.id(), one.role));
         let wanted: Vec<(Id, Role)> = wanted.collect();
-        let made = Draft::new(&known, &PERSONS[by].identity, wish).and_then(Draft::sign);
-        let made = match made {
-            Ok(made) => made,
-            Err(Refusal::SomethingMissing { .. }) => return None,
-            Err(refusal) => panic!("{refusal:?}"),
-        };
+        let made = self.draft(at, by, wish, |draft| draft.sign())?;
         let is_so = |(who, role): &(Id, Role)| made.view.role(who) == *role;
         assert!(wanted.iter().all(is_so));
         let change = self.publish(at, made);
@@ -337,19 +353,42 @@ impl World {
                 who,
                 role,
                 take_back,
+                keeps_out,
             } => {
                 let device = self.device(DAILY);
                 let theirs = |change: &&Change| change.signer == PERSONS[who].id;
                 let theirs = device.changes.values().filter(theirs).enumerate();
                 let taken =
                     theirs.filter(|(at, _)| role < Admin && take_back >> (at % 64) & 1 == 1);
-                let wish = Wish {
-                    people: vec![entry(who, role)],
-                    take_back: taken.map(|(_, change)| change.hash).collect(),
+                let taken: BTreeSet<Id> = taken.map(|(_, change)| change.hash).collect();
+                let wish = |others: &[usize]| Wish {
+                    people: (others.iter().map(|who| entry(*who, Nobody)))
+                        .chain([entry(who, role)])
+                        .collect(),
+                    take_back: taken.clone(),
                     ..Wish::default()
                 };
-                self.make(DAILY, OWNER, wish);
+                let coming_back = |draft: Draft| {
+                    let others = draft.others().filter(|(_, before, _)| *before == Nobody);
+                    let others = others.map(|(who, ..)| who);
+                    let number = |id: Id| PERSONS.iter().position(|one| one.id == id).unwrap();
+                    Ok(others.map(number).collect::<Vec<usize>>())
+                };
+                let others = self.draft(DAILY, OWNER, wish(&[]), coming_back);
+                let others = others.filter(|_| keeps_out).unwrap_or_default();
+
+                let is_out = |world: &World, who: &usize| {
+                    world.device(DAILY).view.role(&PERSONS[*who].id) == Nobody
+                };
+                let out = (0..PEOPLE).filter(|who| is_out(self, who));
+                let out = out.map(|who| (who, self.everything_open_to(who).len()));
+                let out: Vec<(usize, usize)> = out.collect();
+                self.make(DAILY, OWNER, wish(&others));
                 self.settle(DAILY);
+                assert!(others.iter().all(|who| is_out(self, who)));
+                for (who, open) in out.into_iter().filter(|(who, _)| is_out(self, who)) {
+                    assert_eq!(self.everything_open_to(who).len(), open, "{who} got more");
+                }
             }
         }
     }
