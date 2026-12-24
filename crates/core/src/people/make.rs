@@ -1699,9 +1699,18 @@ mod tests {
             files,
             is_late,
         });
+        // To what others have said about them, also if the Owner has not heard
+        // that yet.
+        let answer = word.clone().prop_map(|word| Word {
+            who: word.by,
+            knows: u64::MAX,
+            is_late: false,
+            ..word
+        });
         let step = prop_oneof![
-            2 => (admin(), any_role).prop_map(|(who, role)| Step::Decide(who, role)),
+            3 => (admin(), any_role).prop_map(|(who, role)| Step::Decide(who, role)),
             4 => word.prop_map(Step::Say),
+            2 => answer.prop_map(Step::Say),
             1 => (who(), 0..16_u8).prop_map(|(who, file)| Step::Write(who, file)),
         ];
         prop::collection::vec(step, 1..12)
