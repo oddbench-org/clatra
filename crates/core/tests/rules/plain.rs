@@ -397,6 +397,11 @@ pub fn compare(changes: &[Given], files: &[FileRef], open: &BTreeSet<Id>) {
     }
     for who in (0..10).map(person).chain([PHANTOM]) {
         assert_eq!(view.role(&who), plain.role(&who));
+        let about = changes.iter().filter_map(|one| one.about(&who));
+        let mut lists = about.filter_map(|about| about.files.as_ref());
+        let some = lists.any(|files| files.iter().any(|file| plain.accepts(&who, file)));
+        let some = some || plain.role(&who) >= Editor;
+        assert_eq!(view.accepts_some(&who), some);
     }
     let members: BTreeSet<Id> = view.members().map(|(who, _)| who).collect();
     assert_eq!(members, plain.members());
