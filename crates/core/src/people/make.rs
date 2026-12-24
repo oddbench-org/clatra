@@ -159,6 +159,9 @@ pub struct Wish {
     /// stay valid, as far as they are known. If it is given, only those of them
     /// do that are in it, as in the answer to what somebody else has said, see
     /// [`View::files_that_stay_by`].
+    ///
+    /// It can also have files that only something in `take_back` refuses. They
+    /// can have been signed after that, so a person has to see them before.
     pub people: Vec<NewEntry>,
     /// Changes by an Admin whom this change lowers, or lowers once more. They
     /// lose their effect, because it does not know them, and for the files of
@@ -366,7 +369,7 @@ impl<'a> Draft<'a> {
             return Err(Refusal::NotOpen(*change));
         }
         // What came in by a change that is taken back does not stay, and what was
-        // refused by it does.
+        // refused by it can.
         let without;
         let counting = if take_back.is_empty() {
             before
@@ -377,12 +380,15 @@ impl<'a> Draft<'a> {
             &without
         };
         for one in &mut people {
-            let files = one.files.take();
+            let (who, files) = (one.keys.id(), one.files.take());
             if one.role < Role::Editor {
-                let stay = counting.files_that_stay(one.keys.id(), known.files);
-                let stays = |file: &&Id| stay.contains(file);
-                let files = files.map(|files| files.iter().filter(stays).copied().collect());
-                one.files = Some(files.unwrap_or(stay));
+                let stay = counting.files_that_stay(who, known.files);
+                let is_wanted = |file: &&Id| match &files {
+                    Some(files) => files.contains(file),
+                    // What was refused until now can have been signed after that.
+                    None => before.accepts(who, file),
+                };
+                one.files = Some(stay.iter().filter(is_wanted).copied().collect());
             }
         }
         let root = |change: &Id| known.roots.root(change).expect("it is open");
@@ -940,8 +946,8 @@ mod tests {
         assert!(made > 50, "{made}");
     }
 
-    /// The list for somebody who is removed by the same change that takes back
-    /// everything by one Admin.
+    /// What can stay for somebody who is removed by the same change that takes
+    /// back everything by one Admin.
     #[test]
     fn next_lists_are_as_the_vectors_say() {
         for v in vectors(SETS) {
@@ -956,11 +962,16 @@ mod tests {
             let files = Headers::All(&set.files);
             let known = Known::new(&set.changes, files, Newer::default(), &[owner], read);
             let known = known.unwrap();
+            let said = set.changes.values().flat_map(|change| &change.people);
+            let listed = said.filter_map(|about| about.files.as_ref());
+            let all = set.files.iter().map(|file| file.hash);
+            let all = all.chain(listed.flat_map(|files| files.iter().copied()));
+            let all: HashList = all.collect();
             for expected in expected.as_array().unwrap() {
                 let [by, who] = ["by", "who"].map(|one| &set.people[&number(&expected[one])]);
                 let theirs = set.changes.values().filter(|one| one.signer == by.id());
                 let gone = |who| NewEntry {
-                    files: None,
+                    files: Some(all.clone()),
                     ..entry(who, Nobody)
                 };
                 let wish = Wish {
@@ -1646,18 +1657,27 @@ mod tests {
             let by_b = device.make(B, set(said, who));
             // Under its root too: it is still here.
             device.write(who, 2, by_b);
+            let count = device.view();
+            let count = |file: &u8| count.accepts(&id(who), &header(*file));
+            let all: HashList = [1, 2, 3].map(header).into_iter().collect();
             for role in [Nobody, Viewer] {
-                let mut device = device.clone();
-                let gone = device.make(OWNER, after(by_b, who, role));
-                assert_eq!(roles(&device.view(), [B, who]), [Nobody, role]);
-                assert_eq!(device.list(gone, who).unwrap(), stay);
-                let all = [1, 2, 3].map(header).into_iter().collect();
-                let all = NewEntry {
-                    files: Some(all),
-                    ..wanted(who, Nobody)
-                };
-                let again = device.make(OWNER, people([all]));
-                assert_eq!(device.list(again, who).unwrap(), stay);
+                // W can have signed the second one because of the removal. So it
+                // comes in only if somebody says so.
+                let by_itself = stay.iter().copied().filter(count).collect();
+                for (files, stay) in [(None, by_itself), (Some(all.clone()), stay.to_vec())] {
+                    let mut device = device.clone();
+                    let mut wish = after(by_b, who, role);
+                    wish.people[1].files = files;
+                    let gone = device.make(OWNER, wish);
+                    assert_eq!(roles(&device.view(), [B, who]), [Nobody, role]);
+                    assert_eq!(device.list(gone, who), Some(stay.clone()));
+                    let again = NewEntry {
+                        files: Some(all.clone()),
+                        ..wanted(who, Nobody)
+                    };
+                    let again = device.make(OWNER, people([again]));
+                    assert_eq!(device.list(again, who), Some(stay));
+                }
             }
         }
 
@@ -2009,12 +2029,27 @@ mod tests {
             for file in never.files.iter_mut().filter(|file| taken.contains(&file.root)) {
                 file.root = first;
             }
+            let was = device.view();
             let people = || wish.people.clone();
             let gone = Wish { people: people(), goes_on_without: taken.clone(), ..Wish::default() };
             let never = after(&never, gone).unwrap().view();
-            let back = Wish { people: people(), take_back: taken, ..Wish::default() };
+            let back = Wish { people: people(), take_back: taken.clone(), ..Wish::default() };
             let mut later = after(&device, back).unwrap();
-            let back = later.view();
+            for one in people() {
+                let who = one.keys.id();
+                for file in (0..16).map(header) {
+                    let expected = never.accepts(who, &file) && was.accepts(who, &file);
+                    let accepts = later.view().accepts(who, &file);
+                    prop_assert!(one.role >= Editor || accepts == expected);
+                }
+            }
+            let all = |mut one: NewEntry| {
+                one.files = (one.role < Editor).then(|| (0..16).map(header).collect());
+                one
+            };
+            let all = people().into_iter().map(all).collect();
+            let back = Wish { people: all, take_back: taken, ..Wish::default() };
+            let back = after(&device, back).unwrap().view();
             for who in [B, C, W, X] {
                 prop_assert_eq!(back.role(&id(who)), never.role(&id(who)));
                 for file in 0..16 {
@@ -2026,7 +2061,6 @@ mod tests {
             // Whoever was out and stays out gets nothing by it, nor by the next
             // new root.
             later = after(&later, Wish::default()).unwrap();
-            let was = device.view();
             for who in [B, C, W, X].map(id) {
                 if was.role(&who) == Nobody && back.role(&who) == Nobody {
                     prop_assert_eq!(later.everything_open_to(&who), device.everything_open_to(&who));
