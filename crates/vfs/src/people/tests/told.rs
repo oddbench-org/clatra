@@ -329,7 +329,7 @@ fn file_whose_copy_vanishes_is_not_called_made() {
                 let (plan, told) = (Plan::default(), ToTell::default());
                 let made = people.change(&mut desk, By::Me, &plan, &told, all);
                 assert!(matches!(made, Ok(_) | Err(NotMade::Failed(Error::Io(_)))));
-                made.is_ok_and(|stored| stored.made.len() == 1 && stored.not_made.is_empty())
+                made.map(only_one).is_ok()
             }
         };
         assert_eq!(is_told, paths(&device.folder) != folder, "{at}");

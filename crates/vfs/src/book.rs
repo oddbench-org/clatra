@@ -972,7 +972,8 @@ impl Book {
     }
 
     /// Makes copies of the ways to sign in that members use, and then removes
-    /// those that others have replaced.
+    /// those that others have replaced. One that this device still makes stays until
+    /// it is in the folder: without a copy it would count as never made.
     fn keep_ways<D: Disk, L: Disk>(&mut self, shelf: &mut Shelf<'_, D, L>) -> io::Result<()> {
         let in_use = loop {
             let in_use = self.ways_in_use();
@@ -988,7 +989,8 @@ impl Book {
         };
         for ways in &self.ways {
             let file = ways_file(&ways.hash);
-            if self.copied.contains_key(&file) && !in_use.contains(&file) {
+            let is_made = !shelf.notes.making().any(|one| *one == file);
+            if self.copied.contains_key(&file) && !in_use.contains(&file) && is_made {
                 shelf.copies.remove_ways(&ways.hash)?;
                 self.copied.remove(&file);
                 shelf.notes.copy_is_gone(&file);

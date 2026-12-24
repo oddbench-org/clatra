@@ -87,6 +87,29 @@ fn shared_key_opens_everybody_who_has_it_and_a_person_chooses() {
     }
 }
 
+/// Two devices can have made the same new password at the same time, or for
+/// different costs. The cheap one is tried first, and says nothing about who
+/// comes first.
+#[test]
+fn who_has_the_same_password_twice_is_offered_once() {
+    let device = BASE.device();
+    let ways = [
+        (EDITOR, COST),
+        (EDITOR, DEAR),
+        (VIEWER, COST),
+        (ADMIN, DEAR),
+    ];
+    for (n, cost) in ways {
+        gives_ways(&device, n, &[with_password("shared", cost)]);
+    }
+    let all = offered(&device, &tries("shared", DEAR.m_kib, 9));
+    assert_eq!(all, [ADMIN, EDITOR, VIEWER].map(|n| who(n).id()));
+    // The other one is not tried, and can open nobody else.
+    let (store, key) = (Store::new(&device.folder), tries("shared", COST.m_kib, 9));
+    let found = offers(&store, &key, None, Some(&fingerprint(EDITOR))).unwrap();
+    assert!(found.open.len() == 1 && found.closed.is_empty());
+}
+
 /// Then nobody can tell whether it opens somebody else too.
 #[test]
 fn ways_that_were_not_tried_are_told() {
@@ -225,7 +248,10 @@ fn only_so_many_storages_and_passwords_are_tried() {
         stranger_makes_one(&device, &owner, &file);
         let found = offers(&folder, &Key::Keyfile(&DAILY_FILE), None, None);
         match found {
-            Ok(found) => assert_eq!(found.open.len() + found.closed.len(), n),
+            Ok(found) => {
+                assert_eq!(found.open.len() + found.closed.len(), n);
+                assert!(n <= MOST_STORAGES);
+            }
             Err(Error::TooManyStorages) => assert_eq!(n, MOST_STORAGES + 1),
             Err(other) => panic!("{other:?}"),
         }
@@ -363,6 +389,12 @@ fn right_key_is_not_called_wrong_or_revoked_while_something_is_on_its_way() {
     let unread = Device::new_with(&unread.folder);
     unread.folder.set_readable(path, false);
     assert!(is_part(why(&unread, &key_file, None)));
+
+    // The file of a new key is only half there, beside the old one.
+    let half = BASE.device();
+    let new = ways_file(&[9; 32]).path();
+    half.folder.create(&new, &bytes[..1000]).unwrap();
+    assert!(is_part(why(&half, &Key::Keyfile(&[OTHER; 32]), None)));
 
     // When everything is here, it is clear.
     let device = BASE.device();
@@ -526,6 +558,9 @@ fn ways_that_could_not_be_replaced_are_named() {
             }
         };
         set_readable(false);
+        // This is still arriving too, but has no ways.
+        let change = change_file(&[9; 32]).path();
+        device.folder.create(&change, b"a change").unwrap();
         let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
         let stored = sets(&mut session, ways).unwrap();
         assert!(stored.trouble.is_none());
@@ -552,6 +587,60 @@ fn ways_that_could_not_be_replaced_are_named() {
         assert!(stored.unread_ways.is_empty());
         assert_eq!(still().iter().filter(|opens| **opens).count(), 1);
     }
+}
+
+/// As long as nothing can be written into the folder, a new password holds on this
+/// device alone, and the next one replaces it there. All the same it was made.
+#[test]
+fn password_that_was_replaced_before_it_was_in_the_folder_was_made() {
+    let device = BASE.device();
+    let key = Key::Identity(&BASE.daily);
+    let mut session = device.open(&BASE.storage_id, &key).unwrap();
+    session.take_news();
+    device.folder.fail_after(0, Fault::ReadOnly);
+    let made = ["first", "second"].map(|text| {
+        let stored = sets(&mut session, to_password(text)).unwrap();
+        assert!(stored.trouble.is_some() && stored.not_made.is_empty());
+        stored.made[0]
+    });
+    device.folder.resume();
+    session.refresh().unwrap();
+    let done = finished(&session.take_news());
+    assert_eq!(done, made.map(|file| (file, true)));
+    let opens = |text| first_offer(&device.folder, &tries(text, COST.m_kib, 9), None, None);
+    assert!(opens("second").is_ok() && opens("first").is_err());
+    // Nobody needs a copy of the first one any more.
+    session.refresh().unwrap();
+    let copies = device.local.files();
+    let has_copy = |file: &AccessFile| copies.iter().any(|(at, _)| at.ends_with(&file.path()));
+    assert_eq!(made.each_ref().map(has_copy), [false, true]);
+}
+
+/// It is told when it is finished.
+#[test]
+fn file_from_before_is_no_part_of_what_was_done() {
+    let device = BASE.device();
+    let key = Key::Identity(&BASE.daily);
+    let mut session = device.open(&BASE.storage_id, &key).unwrap();
+    session.take_news();
+    device.folder.fail_after(0, Fault::ReadOnly);
+    let before = sets(&mut session, to_password("first")).unwrap();
+    device.folder.resume();
+    assert!(before.trouble.is_some());
+    let name = ways_file(&before.made[0].hash).path();
+    let mut copies = device.local.files().into_iter().map(|(path, _)| path);
+    let copy = copies.find(|path| path.ends_with(&name)).unwrap();
+    device.local.set_readable(&copy, false);
+    let stored = sets(&mut session, to_password("second")).unwrap();
+    assert!(stored.unclear.is_empty() && stored.trouble.is_some());
+    assert_eq!(stored.made.len(), 1);
+    assert!(finished(&session.take_news()).is_empty());
+
+    device.local.set_readable(&copy, true);
+    session.refresh().unwrap();
+    let mut done = finished(&session.take_news());
+    done.retain(|(file, _)| stored.made != [*file]);
+    assert_eq!(done, [(before.made[0], true)]);
 }
 
 /// Spec, "Changing the password": "Only a member can do that". They would be told

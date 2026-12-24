@@ -41,6 +41,8 @@ fn act(session: &mut Session, random: &mut Random) {
         Err(NotMade::Waits(Wait::Missing(_))) => {}
         Err(NotMade::Waits(Wait::Unseen(_))) => session.see_removals(),
         Err(NotMade::Refused(Refusal::NotAllowed { .. })) => {}
+        // Somebody else has added them before.
+        Err(NotMade::NotNew(_)) => {}
         Err(other) => panic!("{other:?}"),
     }
 }

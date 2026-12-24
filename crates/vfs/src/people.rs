@@ -701,20 +701,19 @@ fn tell<D>(desk: &mut Desk<'_, D>, looked: Looked) -> bool {
 /// without one it was never made. If the copy is gone and the folder has the file,
 /// the look before this has made another.
 ///
-/// Ways do not go into the folder before others that were begun earlier: the last
-/// ones can be the Owner's, see [`People::set_ways`].
+/// After something has failed no ways go into the folder: they can be the Owner's,
+/// which have to be the last ones there, see [`People::set_ways`].
 fn finish<D: Disk, L: Disk>(desk: &mut Desk<'_, D>, copies: &Copies<L>) -> Stored {
     let mut stored = Stored::default();
     let making: Vec<AccessFile> = desk.state.notes().making().copied().collect();
-    let mut do_ways_wait = false;
     for file in making {
-        let is_ways = file.kind == AccessKind::Ways;
+        let has_to_wait = file.kind == AccessKind::Ways && stored.trouble.is_some();
         let result = match finish_copy(desk, copies, &file) {
             Ok(None) => {
                 stored.not_made.push(file);
                 continue;
             }
-            Ok(Some(_)) if is_ways && do_ways_wait => {
+            Ok(Some(_)) if has_to_wait => {
                 stored.made.push(file);
                 continue;
             }
@@ -730,7 +729,6 @@ fn finish<D: Disk, L: Disk>(desk: &mut Desk<'_, D>, copies: &Copies<L>) -> Store
         match result {
             Ok(()) => desk.state.notes().makes_no_more(&file),
             Err(e) => {
-                do_ways_wait |= is_ways;
                 stored.trouble.get_or_insert(e.into());
             }
         }
