@@ -36,11 +36,11 @@ mod sets;
 pub(crate) mod ways;
 
 use form::NewChange;
-#[cfg(any(test, feature = "testing"))]
-pub use form::next_version_change;
 pub use form::{
     About, Change, ChangeFile, Checked, MAX_CHANGE_LEN, NewEntry, NewerChange, OlderRoot, Start,
 };
+#[cfg(any(test, feature = "testing"))]
+pub use form::{any_change, next_version_change};
 pub use make::{Draft, Headers, Known, MAX_MEMBERS, Made, Newer, Refusal, Wish, first_change};
 pub use request::{MAX_REQUEST_LEN, MAX_REQUEST_NAME_LEN, Request};
 pub use ring::KeyRing;
