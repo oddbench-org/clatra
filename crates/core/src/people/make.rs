@@ -43,11 +43,14 @@ pub enum Headers<'a> {
 /// What a device knows when it makes a change, and all of it at the same time:
 /// with roots that were opened before the last change arrived, the new one
 /// would hand on less than this device has.
+///
+/// So one of these is good for one change: the second would not know the first.
 pub struct Known<'a> {
     changes: &'a BTreeMap<Id, Change>,
     files: &'a [FileRef],
     has_all_files: bool,
     newer: &'a [NewerChange],
+    me: Vec<Id>,
     view: View,
     roots: Roots,
 }
@@ -57,6 +60,7 @@ impl<'a> Known<'a> {
     /// long as the first change is not here.
     ///
     /// `changes` are all that are here, `me` and `read` as in [`open_roots`].
+    /// Whoever makes the change is one of `me`.
     ///
     /// `newer` are the changes of a later version, whoever signed them, those
     /// in the folder and those that this device has seen there before. They are
@@ -85,6 +89,7 @@ impl<'a> Known<'a> {
             files,
             has_all_files,
             newer,
+            me: me.iter().map(|one| one.id()).collect(),
             view,
             roots,
         })
@@ -313,6 +318,10 @@ impl<'a> Draft<'a> {
         };
         if before.role(&by.id()) < needs {
             return Err(Refusal::NotAllowed { needs });
+        }
+        if !known.me.contains(&by.id()) {
+            // It would hand on less than they have.
+            return Err(Refusal::NotAsWanted);
         }
         // Who could not write gets back all files they ever left.
         let changes_files = |one: &NewEntry| {
@@ -1431,6 +1440,21 @@ mod tests {
     }
 
     /// Otherwise it would hand on less than this device has.
+    #[test]
+    fn who_makes_a_change_has_opened_the_roots() {
+        let device = Device::new();
+        let [me, by] = [identity(DAILY), identity(OWNER)];
+        let read = |change: &Id| Some(device.bytes[change].clone());
+        let made_by = |me: &[&Identity]| {
+            let files = Headers::All(&device.files);
+            let known = Known::new(&device.changes, files, &[], me, read);
+            Draft::new(&known.unwrap(), &by, Wish::default()).err()
+        };
+        assert_eq!(made_by(&[&me]), Some(Refusal::NotAsWanted));
+        assert_eq!(made_by(&[&me, &by]), None);
+    }
+
+    /// The same.
     #[test]
     fn nothing_is_made_while_a_file_cannot_be_read() {
         let device = Device::new();
