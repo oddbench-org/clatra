@@ -2,7 +2,7 @@
 
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 
-pub(crate) const CONFIGS: &str = "config";
+pub const CONFIGS: &str = "config";
 pub(crate) const DIRECTORIES: &str = "d";
 pub(crate) const BLOCKS: &str = "b";
 pub(crate) const REQUESTS: &str = "request";

@@ -31,7 +31,7 @@ pub enum Fault {
     /// the device fails, and only [`Disk::failed_flushes`] tells.
     Elsewhere,
     /// As [`Fault::Once`], but every later change fails too until
-    /// [`TestDisk::resume`]. Reading works.
+    /// [`TestDisk::resume`], as on a disk that may only be read. Reading works.
     ReadOnly,
 }
 
@@ -274,7 +274,7 @@ impl TestDisk {
         let mut state = self.powered()?;
         if let Some(left) = state.read_fault {
             state.read_fault = left.checked_sub(1);
-            broken(left == 0)?;
+            state.broken(left == 0)?;
         }
         Ok(state)
     }
@@ -330,7 +330,7 @@ impl TestDisk {
                 state.change_names(dir, change);
             }
         }
-        broken(is_broken)
+        state.broken(is_broken)
     }
 
     fn change_file(&self, path: &str, change: Change) -> io::Result<()> {
@@ -350,7 +350,7 @@ impl TestDisk {
             change => change,
         };
         state.nodes[index].change(change);
-        broken(is_broken)
+        state.broken(is_broken)
     }
 
     fn flush(&self, path: &str, find: fn(&State, &str) -> io::Result<usize>) -> io::Result<()> {
@@ -363,7 +363,7 @@ impl TestDisk {
             state.nodes.iter_mut().for_each(Node::flush_pushed);
             state.nodes[index].flush();
         }
-        broken(is_broken)
+        state.broken(is_broken)
     }
 
     fn hand_over(&self, path: &str, find: fn(&State, &str) -> io::Result<usize>) -> io::Result<()> {
@@ -376,7 +376,7 @@ impl TestDisk {
             true => state.nodes[index].drop_writes(),
             false => state.nodes[index].push(),
         }
-        broken(is_broken)
+        state.broken(is_broken)
     }
 
     /// Everything that was written or named so far, as another program sees
@@ -398,14 +398,15 @@ impl TestDisk {
     }
 }
 
-fn broken(is_broken: bool) -> io::Result<()> {
-    if is_broken {
-        return Err(io::Error::other("injected fault"));
-    }
-    Ok(())
-}
-
 impl State {
+    fn broken(&self, is_broken: bool) -> io::Result<()> {
+        match self.fault {
+            _ if !is_broken => Ok(()),
+            Some((_, Fault::ReadOnly)) => Err(ErrorKind::ReadOnlyFilesystem.into()),
+            _ => Err(io::Error::other("injected fault")),
+        }
+    }
+
     fn is_off(&self) -> bool {
         self.is_off.load(Ordering::Relaxed)
     }
@@ -666,7 +667,7 @@ impl Disk for TestDisk {
         if !is_broken || state.is_off() {
             state.add(path, Node::dir())?;
         }
-        broken(is_broken)
+        state.broken(is_broken)
     }
 
     fn create(&self, path: &str, content: &[u8]) -> io::Result<()> {
@@ -679,7 +680,7 @@ impl Disk for TestDisk {
         };
         let index = state.find(path)?;
         state.nodes[index].change(Change::Write(0, content[..len].to_vec()));
-        broken(is_broken)
+        state.broken(is_broken)
     }
 
     fn write_at(&self, path: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
