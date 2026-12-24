@@ -19,8 +19,8 @@ use clatra_core::{
     identity::Identity,
     people::{
         Change, ChangeFile, Checked, Facts, FileRef, Headers, Id, KeyRing, Known,
-        Newer as LaterVersions, NewerChange, Role, Roots, Start, View, WaysFile, Wish, is_owner,
-        open_roots, ways_in_use,
+        Newer as LaterVersions, NewerChange, PublicKeys, Role, Roots, Start, Unheard, View,
+        WaysFile, Wish, is_owner, open_roots, ways_in_use,
     },
     types::{FormatError, Secret},
 };
@@ -234,6 +234,18 @@ pub(crate) enum Wait {
     /// [`Notes::go_on_without`]. If one is a removal, the person removed can
     /// read what is written.
     Missing(Vec<Missing>),
+    /// This person has only this role.
+    NotAWriter(Role),
+    /// A former Admin had removed these people or made them less, and that has
+    /// no effect. They read what is written, so the person has to see it once,
+    /// see [`crate::people::People::saw_removals`].
+    Unseen(Vec<Unheard>),
+    /// A change by this device, or the one whose root would be used, is not in
+    /// the folder. A file under its root would name what nobody else has.
+    NotStored,
+    /// There is no root that all members have and nobody else. One of these can
+    /// make it, and for the Owner that takes the recovery key.
+    NoRoot { can_make: Vec<Id> },
 }
 
 /// A change that is not here, or several.
@@ -407,6 +419,18 @@ impl Book {
 
     pub fn changes(&self) -> &BTreeMap<Id, Change> {
         &self.changes
+    }
+
+    /// Of everybody about whom a change that is here says something.
+    pub fn keys_of(&self, who: &Id) -> Option<&PublicKeys> {
+        self.ring.get(who).map(|keys| &**keys)
+    }
+
+    /// Whether the folder has this change under its own name, as far as the last
+    /// look and what was put back since tell.
+    pub fn is_in_folder(&self, change: &Id) -> bool {
+        let copied = self.copied.get(&change_file(change));
+        copied.is_some_and(|copied| copied.is_in_place && !copied.is_damaged)
     }
 
     /// Those of members, also the ones that others replace.
@@ -1431,9 +1455,10 @@ impl Book {
 
     /// The same for the view with a change that is to be made: a removal can go
     /// on without what nothing names any more after it, and the files of
-    /// somebody who gets the right to write back can name something. Changes of
-    /// a later version by somebody who has a say only after it are not read
-    /// before.
+    /// somebody who gets the right to write back can name something.
+    ///
+    /// Whoever announces a later version only by getting mark 1 from it is not
+    /// among this, see [`clatra_core::people::Effects::announce`].
     pub fn waits_after(&self, view: &View, notes: &Notes) -> Option<Wait> {
         if !self.is_saved || notes.changes().is_some() {
             return Some(Wait::NotSaved);
@@ -1445,7 +1470,11 @@ impl Book {
     }
 
     fn waits_with(&self, view: &View, notes: &Notes) -> Option<Wait> {
-        let announced: Vec<NewerChange> = self.announced(view).cloned().collect();
+        let now = self.view.iter().flat_map(|now| self.announced(now));
+        let now: BTreeSet<&Id> = now.map(|newer| &newer.hash).collect();
+        let announced = self.announced(view);
+        let announced = announced.filter(|newer| now.contains(&newer.hash));
+        let announced: Vec<NewerChange> = announced.cloned().collect();
         if !announced.is_empty() {
             return Some(Wait::Newer(announced));
         }
@@ -1669,14 +1698,14 @@ fn announces(view: &View, storage_id: &[u8; 16], who: &Id) -> bool {
     is_owner(who, storage_id) || view.marked().any(|marked| marked == *who)
 }
 
-fn change_file(hash: &Id) -> AccessFile {
+pub(crate) fn change_file(hash: &Id) -> AccessFile {
     AccessFile {
         kind: AccessKind::Change,
         hash: *hash,
     }
 }
 
-fn ways_file(hash: &Id) -> AccessFile {
+pub(crate) fn ways_file(hash: &Id) -> AccessFile {
     AccessFile {
         kind: AccessKind::Ways,
         hash: *hash,
@@ -1736,6 +1765,50 @@ fn sources<D: Disk, L: Disk>(
         }
     }
     Ok(sources)
+}
+
+/// What there is of any storage in a folder. Nothing of it is proven.
+#[derive(Debug, Default)]
+pub(crate) struct Traces {
+    /// There is a change that says it is by the Owner of this storage.
+    pub storages: BTreeSet<[u8; 16]>,
+    /// There are changes, whatever they say and also if they cannot be read.
+    pub has_changes: bool,
+    /// The files with ways, and the storages that they say they are for. `None`
+    /// if one cannot be read or says nothing.
+    pub ways: BTreeMap<AccessFile, Option<[u8; 16]>>,
+}
+
+impl Traces {
+    pub fn read<D: Disk>(store: &Store<D>) -> Result<Traces, Error> {
+        let from: Reader<D, D> = Reader {
+            store,
+            copies: None,
+        };
+        let mut traces = Traces::default();
+        for (file, sources) in sources(&from)? {
+            let paths = sources.iter().filter_map(|source| match source {
+                Source::Folder(path) => Some(path),
+                _ => None,
+            });
+            match file.kind {
+                AccessKind::Change => {
+                    traces.has_changes = true;
+                    let starts = paths.filter_map(|path| store.start_at(path, Start::LEN).ok());
+                    let starts = starts.filter_map(|bytes| Start::read(&bytes).ok());
+                    let by_owners = starts.filter(|one| is_owner(&one.signer, &one.storage_id));
+                    traces.storages.extend(by_owners.map(|one| one.storage_id));
+                }
+                AccessKind::Ways => {
+                    let len = WaysFile::START_LEN;
+                    let mut starts = paths.filter_map(|path| store.start_at(path, len).ok());
+                    let storage = starts.find_map(|bytes| WaysFile::storage_in(&bytes));
+                    traces.ways.insert(file, storage);
+                }
+            }
+        }
+        Ok(traces)
+    }
 }
 
 fn in_folder<D: Disk>(store: &Store<D>) -> Result<Listing<AccessFile>, Error> {

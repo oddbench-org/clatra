@@ -14,6 +14,8 @@ mod late;
 mod members;
 #[cfg_attr(not(test), expect(dead_code))]
 mod notes;
+#[cfg_attr(not(test), expect(dead_code))]
+mod people;
 mod read;
 mod reencrypt;
 mod requests;

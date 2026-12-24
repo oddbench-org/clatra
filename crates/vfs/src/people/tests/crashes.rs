@@ -1,0 +1,551 @@
+//! Whatever fails, and wherever the power goes: nothing has happened or
+//! everything, and the program says which.
+
+use super::*;
+
+/// One operation by one of the members.
+struct Step {
+    name: &'static str,
+    who: fn() -> &'static Identity,
+    /// What was there before.
+    before: fn(&mut Session),
+    act: fn(&mut Session) -> Result<Stored, NotMade>,
+    /// For each file that is made, whether its effect is there.
+    is_done: fn(&Session) -> Vec<bool>,
+}
+
+fn daily() -> &'static Identity {
+    &BASE.daily
+}
+
+/// The Admin has added somebody, who is made a Viewer again by the other steps.
+fn admin_has_added(session: &mut Session) {
+    let device = Device::new_with(session.store.disk());
+    let key = Key::Identity(who(ADMIN));
+    let mut admin = device.open(&BASE.storage_id, &key).unwrap();
+    admin.change(By::Me, &adds(OTHER, Role::Viewer, &BASE.storage_id));
+    send(&device.folder, session.store.disk());
+}
+
+fn by_the_owner(session: &mut Session, plan: &Plan) -> Result<Stored, NotMade> {
+    let key = owners_key();
+    session
+        .agree(By::Owner(&key), plan)
+        .map(|(stored, _)| stored)
+}
+
+fn by_me(session: &mut Session, plan: &Plan) -> Result<Stored, NotMade> {
+    session.agree(By::Me, plan).map(|(stored, _)| stored)
+}
+
+fn sets(session: &mut Session, ways: NewWays) -> Result<Stored, NotMade> {
+    session.act(|people, desk| people.set_ways(desk, ways))
+}
+
+/// Whether this recovery key opens each of the two.
+fn new_key_opens(session: &Session, n: u8) -> [bool; 2] {
+    let key = Secret::from_bytes([n; 32]);
+    [&BASE.owner, &BASE.daily].map(|who| {
+        let ways = ways_in_use(session.people.book().ways(), &who.id());
+        let mut ways = ways.into_iter().flat_map(WaysFile::ways);
+        ways.any(|way| way.open(&WayKey::Recovery(&key), 0).is_ok())
+    })
+}
+
+const STEPS: [Step; 7] = [
+    Step {
+        name: "add",
+        who: daily,
+        before: |_| {},
+        act: |session| by_me(session, &adds(OTHER, Role::Viewer, &BASE.storage_id)),
+        is_done: |session| vec![session.role(who(OTHER)) == Role::Viewer],
+    },
+    Step {
+        name: "remove",
+        who: || who(ADMIN),
+        before: |_| {},
+        act: |session| by_me(session, &set(who(EDITOR), Role::Nobody)),
+        is_done: |session| vec![session.role(who(EDITOR)) == Role::Nobody],
+    },
+    Step {
+        name: "raise",
+        who: daily,
+        before: |_| {},
+        act: |session| by_the_owner(session, &set(who(VIEWER), Role::Admin)),
+        is_done: |session| vec![session.role(who(VIEWER)) == Role::Admin],
+    },
+    Step {
+        name: "lower and take back",
+        who: daily,
+        before: admin_has_added,
+        act: |session| {
+            let changes = session.people.book().changes().values();
+            let theirs = changes.filter(|change| change.signer == who(ADMIN).id());
+            let plan = Plan {
+                take_back: theirs.map(|change| change.hash).collect(),
+                ..set(who(ADMIN), Role::Editor)
+            };
+            by_the_owner(session, &plan)
+        },
+        is_done: |session| {
+            let is_done = session.role(who(ADMIN)) == Role::Editor;
+            assert_eq!(session.role(who(OTHER)) == Role::Nobody, is_done);
+            vec![is_done]
+        },
+    },
+    Step {
+        name: "new root",
+        who: daily,
+        before: |_| {},
+        act: |session| by_me(session, &Plan::default()),
+        // The first one, the three who were added, and this.
+        is_done: |session| vec![session.people.book().changes().len() == 5],
+    },
+    Step {
+        name: "ways",
+        who: || who(EDITOR),
+        before: |_| {},
+        act: |session| sets(session, NewWays::Recovery(&recovery_key(7))),
+        is_done: |session| {
+            let ways = ways_in_use(session.people.book().ways(), &who(EDITOR).id());
+            // The other way stays.
+            let kinds: BTreeSet<bool> = ways
+                .into_iter()
+                .flat_map(WaysFile::ways)
+                .map(|way| way.kind() == WayKind::Recovery)
+                .collect();
+            assert!(kinds.contains(&false));
+            vec![kinds.contains(&true)]
+        },
+    },
+    Step {
+        name: "ways of the Owner",
+        who: daily,
+        before: |_| {},
+        act: |session| {
+            let (now, new) = (&owners_key(), &recovery_key(7));
+            sets(session, NewWays::OfTheOwner { now, new })
+        },
+        is_done: |session| {
+            let [old, new] = [1, 7].map(|n| new_key_opens(session, n));
+            // One of the two opens each of them at any time.
+            assert_eq!(old, new.map(|opens| !opens));
+            new.to_vec()
+        },
+    },
+];
+
+/// The files on both disks when the step begins.
+fn before(step: &Step) -> (Files, Files) {
+    let device = BASE.device();
+    let key = Key::Identity((step.who)());
+    let mut session = device.open(&BASE.storage_id, &key).unwrap();
+    (step.before)(&mut session);
+    session.refresh().unwrap();
+    session.root().unwrap();
+    drop(session);
+    (device.folder.files(), device.local.files())
+}
+
+/// The outcomes for which every key was tried. That takes the longest, and what
+/// is in a change does not depend on where something failed.
+type Tried = BTreeSet<(Vec<bool>, usize)>;
+
+/// What the program has said about the files of an operation.
+#[derive(Debug, Default)]
+struct Said {
+    made: usize,
+    not_made: usize,
+    unsure: usize,
+}
+
+fn said(result: &Result<Stored, NotMade>, files: usize) -> Said {
+    match result {
+        // Nothing has happened.
+        Err(_) => Said {
+            not_made: files,
+            ..Said::default()
+        },
+        Ok(stored) => {
+            let (made, not_made) = (stored.made.len(), stored.not_made.len());
+            let unsure = files - made - not_made;
+            assert!(unsure == 0 || stored.trouble.is_some());
+            Said {
+                made,
+                not_made,
+                unsure,
+            }
+        }
+    }
+}
+
+/// Compares it with what is there now, and with what was told since.
+fn agrees(said: &Said, session: &mut Session, step: &Step, tried: &mut Tried, at: &str) {
+    let is_done = step.is_done;
+    let done = is_done(session);
+    let made = done.iter().filter(|is_done| **is_done).count();
+    let not_made = done.len() - made;
+    assert!(
+        said.made <= made && said.not_made <= not_made,
+        "{at}: {said:?}, {done:?}"
+    );
+    let finished = finished(&session.people.take_news());
+    let now_made = finished.iter().filter(|(_, is_made)| *is_made).count();
+    let never = finished.len() - now_made;
+    assert!(
+        now_made <= made && never <= not_made,
+        "{at}: {finished:?}, {done:?}"
+    );
+    // What was unsure is told.
+    assert!(
+        finished.len() >= said.unsure,
+        "{at}: {said:?}, {finished:?}"
+    );
+
+    let root = session
+        .root()
+        .unwrap_or_else(|wait| panic!("{at}: {wait:?}"));
+    let changes = session.people.book().changes().len();
+    if tried.insert((done.clone(), changes)) {
+        only_members_open(session, &root);
+    }
+    // Nobody is told twice, and nothing changes any more.
+    session.refresh().unwrap();
+    assert_eq!(is_done(session), done, "{at}");
+    let news = session.people.take_news();
+    assert!(news.is_empty(), "{at}: {news:?}");
+    assert_eq!(session.root(), Ok(root), "{at}");
+}
+
+type Which = fn(&Device) -> &TestDisk;
+
+const DISKS: [(&str, Which); 2] = [
+    ("folder", |device| &device.folder),
+    ("local", |device| &device.local),
+];
+
+/// The power goes at every operation of either disk.
+#[test]
+fn after_a_power_loss_nothing_was_done_or_everything() {
+    let mut count = 0;
+    for step in &STEPS {
+        let (folder, local) = before(step);
+        let key = Key::Identity((step.who)());
+        let mut tried = Tried::new();
+        for ((name, disk), seed) in DISKS.iter().flat_map(|disk| (0..3).map(move |n| (disk, n))) {
+            let mut outcomes = BTreeSet::new();
+            for n in 0.. {
+                let at = format!("{}, {name} {n}, seed {seed}", step.name);
+                let device = Device::of(&folder, &local);
+                let mut session = device.open(&BASE.storage_id, &key).unwrap();
+                session.people.take_news();
+                disk(&device).fail_after(n, Fault::PowerLoss);
+                let result = (step.act)(&mut session);
+                drop(session);
+                let is_over = disk(&device).resume();
+                device.restart(seed + 3 * n as u64);
+                let mut session = device.open(&BASE.storage_id, &key).unwrap();
+                let done = (step.is_done)(&session);
+                let said = said(&result, done.len());
+                agrees(&said, &mut session, step, &mut tried, &at);
+                outcomes.insert(done.clone());
+                count += 1;
+                if is_over {
+                    let stored = result.unwrap();
+                    assert!(stored.trouble.is_none(), "{at}");
+                    assert!(done.iter().all(|is_done| *is_done), "{at}");
+                    break;
+                }
+            }
+            // The copy on this device decides, and it is made first.
+            assert!(*name == "folder" || outcomes.len() > 1, "{}", step.name);
+        }
+    }
+    println!("{count} power losses");
+}
+
+/// What fails at each operation. The program goes on after it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fails {
+    Changing(Fault),
+    Reading,
+}
+
+fn after_failures(steps: &[Step], fails: &[Fails]) {
+    let mut count = 0;
+    for step in steps {
+        let (folder, local) = before(step);
+        let key = Key::Identity((step.who)());
+        let mut tried = Tried::new();
+        let ways_to_fail = DISKS
+            .iter()
+            .flat_map(|disk| fails.iter().map(move |one| (disk, *one)));
+        for ((name, disk), fails) in ways_to_fail {
+            for n in 0.. {
+                let at = format!("{}, {name} {n}, {fails:?}", step.name);
+                let device = Device::of(&folder, &local);
+                let mut session = device.open(&BASE.storage_id, &key).unwrap();
+                session.people.take_news();
+                match fails {
+                    Fails::Changing(fault) => disk(&device).fail_after(n, fault),
+                    Fails::Reading => disk(&device).fail_read_after(n),
+                }
+                let result = (step.act)(&mut session);
+                // Nothing is written as long as something is wrong with it.
+                if let Ok(stored) = &result
+                    && stored.trouble.is_some()
+                    && fails == ONLY_READ
+                {
+                    let refused = session.root();
+                    let waits = matches!(refused, Err(Wait::NotStored | Wait::NotSaved));
+                    assert!(waits, "{at}: {refused:?}");
+                }
+                // A disk that takes nothing stays so until then.
+                let is_fine = matches!(&result, Ok(stored) if stored.trouble.is_none());
+                let is_over = disk(&device).resume() && (fails != ONLY_READ || is_fine);
+                let is_done = (step.is_done)(&session);
+                let said = said(&result, is_done.len());
+                session.refresh().unwrap();
+                agrees(&said, &mut session, step, &mut tried, &at);
+                let done = (step.is_done)(&session);
+                drop(session);
+
+                device.restart(n as u64);
+                let mut session = device.open(&BASE.storage_id, &key).unwrap();
+                assert_eq!((step.is_done)(&session), done, "{at}");
+                agrees(&Said::default(), &mut session, step, &mut tried, &at);
+                count += 1;
+                if is_over {
+                    let stored = result.unwrap();
+                    assert!(stored.trouble.is_none(), "{at}");
+                    assert!(done.iter().all(|is_done| *is_done), "{at}");
+                    break;
+                }
+            }
+        }
+    }
+    println!("{count} failed operations");
+}
+
+const ONLY_READ: Fails = Fails::Changing(Fault::ReadOnly);
+
+#[test]
+fn after_a_failed_operation_the_program_says_what_was_done() {
+    let fails = [Fault::Once, Fault::Elsewhere].map(Fails::Changing);
+    after_failures(&STEPS, &fails);
+}
+
+/// It is full, or may only be read. That goes for the notes too.
+#[test]
+fn where_nothing_can_be_written_the_program_says_what_was_done() {
+    after_failures(&STEPS, &[ONLY_READ]);
+}
+
+#[test]
+fn after_a_failed_read_the_program_says_what_was_done() {
+    // One of each kind: a change with ways, one that depends on much, and two
+    // files.
+    for n in [0, 3, 6] {
+        after_failures(&STEPS[n..=n], &[Fails::Reading]);
+    }
+}
+
+/// The names of the storages of which there is a state on this device.
+fn states(device: &Device) -> Vec<[u8; 16]> {
+    let files = device.local.files().into_iter();
+    let states = files.filter_map(|(path, _)| {
+        let id = path.strip_suffix("/state.log")?;
+        HEXLOWER.decode(id.as_bytes()).ok()?.try_into().ok()
+    });
+    states.collect()
+}
+
+/// Either there is a storage, and a state that leads to it, or it can be made
+/// again in the same place.
+#[test]
+fn storage_is_made_whole_or_not_at_all() {
+    let key = owners_key();
+    let faults = [Fault::Once, Fault::ReadOnly].map(|fault| (fault, 0));
+    let faults = faults
+        .into_iter()
+        .chain((0..3).map(|seed| (Fault::PowerLoss, seed)));
+    for ((name, disk), (fault, seed)) in
+        faults.flat_map(|fault| DISKS.iter().map(move |disk| (disk, fault)))
+    {
+        let mut outcomes = BTreeSet::new();
+        for n in 0.. {
+            let at = format!("{name} {n}, {fault:?}, seed {seed}");
+            let device = Device::new();
+            disk(&device).fail_after(n, fault);
+            let founded = found(&device, Some(&recovery_key(1)), Role::Editor);
+            let is_fine = matches!(&founded, Ok(founded) if founded.trouble.is_none());
+            let id = founded.map(|founded| founded.storage_id);
+            let is_over = disk(&device).resume() && (fault != Fault::ReadOnly || is_fine);
+            device.restart(seed + 3 * n as u64);
+            let states = states(&device);
+            assert!(
+                states.len() < 2 && id.iter().all(|id| states.contains(id)),
+                "{at}"
+            );
+            outcomes.insert(!states.is_empty());
+            if let [id] = states[..] {
+                let mut session = device.open(&id, &Key::Recovery(&key)).unwrap();
+                let finished = finished(&session.people.take_news());
+                assert!(finished.iter().all(|(_, is_made)| *is_made), "{at}");
+                session.root().unwrap();
+                session.change(By::Owner(&key), &set(who(OTHER), Role::Admin));
+                session.root().unwrap();
+            } else {
+                // Not even a part of a change, so nobody else can take it for a
+                // storage.
+                let traces = Traces::read(&Store::new(&device.folder));
+                let traces = traces.unwrap_or_default();
+                assert!(!traces.has_changes, "{at}");
+                let left = traces.ways.into_keys().collect();
+                let again = found_in_spite_of(&device, None, Role::Editor, &left).unwrap();
+                assert!(again.trouble.is_none(), "{at}");
+            }
+            if is_over {
+                assert!(is_fine, "{at}");
+                break;
+            }
+        }
+        assert!(*name == "folder" || outcomes.len() == 2, "{outcomes:?}");
+    }
+}
+
+/// Goes through `settle` with a power loss at every operation. `check` gets the
+/// session after that, and what was told in it.
+fn power_goes_while_settling(folder: &Files, local: &Files, check: impl Fn(&mut Session, &[News])) {
+    let key = Key::Identity(&BASE.daily);
+    for ((_, disk), seed) in DISKS.iter().flat_map(|disk| (0..3).map(move |n| (disk, n))) {
+        for n in 0.. {
+            let device = Device::of(folder, local);
+            let mut session = device.open_to_look(&BASE.storage_id, &key).unwrap();
+            disk(&device).fail_after(n, Fault::PowerLoss);
+            session.settle();
+            let mut news = session.people.take_news();
+            drop(session);
+            let is_over = disk(&device).resume();
+            device.restart(seed + 3 * n as u64);
+            let mut session = device.open(&BASE.storage_id, &key).unwrap();
+            if !is_over {
+                // What was on the screen when the power went.
+                news.clear();
+            }
+            news.extend(session.people.take_news());
+            check(&mut session, &news);
+            session.refresh().unwrap();
+            let after = session.people.take_news();
+            assert!(finished(&after).is_empty() && new_roots(&after) == 0);
+            if is_over {
+                break;
+            }
+        }
+    }
+}
+
+/// What was interrupted is finished, however often.
+#[test]
+fn power_can_go_again_while_the_program_finishes() {
+    let key = Key::Identity(&BASE.daily);
+    let device = BASE.device();
+    let mut session = device.open(&BASE.storage_id, &key).unwrap();
+    device.folder.fail_after(1, Fault::ReadOnly);
+    let stored = by_me(&mut session, &set(who(EDITOR), Role::Nobody)).unwrap();
+    assert!(stored.made.len() == 1 && stored.trouble.is_some());
+    device.folder.resume();
+    // Another one was noted, and there is no copy of it.
+    let lost = change_file(&[3; 32]);
+    session.state.notes.makes(&lost);
+    session.state.save().unwrap();
+    drop(session);
+    let made = change_file(&stored.made[0].hash);
+    let (folder, local) = (device.folder.files(), device.local.files());
+    assert!(folder.iter().all(|(path, _)| *path != made.path()));
+    power_goes_while_settling(&folder, &local, |session, news| {
+        assert_eq!(session.role(who(EDITOR)), Role::Nobody);
+        assert_eq!(session.root(), Ok(made.hash));
+        let finished = finished(news);
+        // Nothing is told only if all of it was done before the power went.
+        let all = [(lost, false), (made, true)];
+        assert!(finished.iter().all(|one| all.contains(one)), "{finished:?}");
+        assert!(finished.len() != 1, "{finished:?}");
+    });
+}
+
+/// Two Admins have removed somebody at the same time, so nobody has a root that
+/// both do not know.
+#[test]
+fn new_root_that_is_due_is_made_once() {
+    let key = Key::Identity(&BASE.daily);
+    let device = BASE.device();
+    let elsewhere = Device::new_with(&device.folder);
+    let mut session = device.open(&BASE.storage_id, &key).unwrap();
+    let mut admin = elsewhere
+        .open(&BASE.storage_id, &Key::Identity(who(ADMIN)))
+        .unwrap();
+    session.change(By::Me, &set(who(EDITOR), Role::Nobody));
+    admin.change(By::Me, &set(who(VIEWER), Role::Nobody));
+    drop(session);
+    send(&elsewhere.folder, &device.folder);
+    let (folder, local) = (device.folder.files(), device.local.files());
+    let there_were = changes_in(&folder).len();
+    power_goes_while_settling(&folder, &local, |session, news| {
+        assert_eq!(session.people.book().changes().len(), there_were + 1);
+        let mut finished = finished(news);
+        finished.retain(|(_, is_made)| *is_made);
+        assert!(finished.len() + new_roots(news) <= 1, "{news:?}");
+        only_members_open(session, &session.root().unwrap());
+    });
+
+    // Where it cannot be stored, it is told and tried again.
+    let mut failed = 0;
+    for n in 0..12 {
+        let device = Device::of(&folder, &local);
+        let mut session = device.open_to_look(&BASE.storage_id, &key).unwrap();
+        device.local.fail_after(n, Fault::ReadOnly);
+        session.settle();
+        let news = session.people.take_news();
+        let has_failed = |news: &&News| matches!(news, News::NoNewRoot(NotMade::Failed(_)));
+        failed += news.iter().filter(has_failed).count();
+        device.local.resume();
+        session.refresh().unwrap();
+        let changes = session.people.book().changes().len();
+        assert_eq!(changes, there_were + 1, "{news:?}");
+        only_members_open(&session, &session.root().unwrap());
+    }
+    assert!(failed > 0);
+}
+
+/// The answer of a person is asked for again or it holds.
+#[test]
+fn answers_are_kept_once_the_program_says_so() {
+    let key = Key::Identity(&BASE.daily);
+    for (fault, seed) in [
+        (Fault::Once, 0),
+        (Fault::PowerLoss, 1),
+        (Fault::PowerLoss, 2),
+    ] {
+        for n in 0.. {
+            let device = BASE.device();
+            let mut session = device.open(&BASE.storage_id, &key).unwrap();
+            let there = header(1, who(EDITOR), UNKNOWN);
+            session.act(|people, desk| people.saw(desk, [(place(1), Some(there))]));
+            let Err(Wait::Missing(missing)) = session.root() else {
+                panic!("nothing is missing");
+            };
+            device.local.fail_after(n, fault);
+            let answered = session.act(|people, desk| people.go_on_without(desk, &missing));
+            assert!(answered.is_ok() || session.root().is_err());
+            drop(session);
+            let is_over = device.local.resume();
+            device.restart(seed);
+            let session = device.open(&BASE.storage_id, &key).unwrap();
+            assert!(answered.is_err() || session.root().is_ok());
+            if is_over {
+                break;
+            }
+        }
+    }
+}

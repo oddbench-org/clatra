@@ -1,6 +1,7 @@
-use std::{fmt, io};
+use std::{collections::BTreeSet, fmt, io};
 
-use clatra_core::{memory::Alarm, types::FormatError};
+use clatra_core::{memory::Alarm, people::Refusal, types::FormatError};
+use clatra_storage::layout::AccessFile;
 
 use crate::state;
 
@@ -19,6 +20,16 @@ pub enum Error {
     OtherVersion(FormatError),
     /// There is a storage here already.
     StorageExists,
+    /// There are ways to sign in to a storage, and nothing else of it: making it
+    /// was interrupted, or the rest is still arriving. These files say so.
+    OnlyWays(BTreeSet<AccessFile>),
+    /// Nothing opens, and a part of a storage is not here yet.
+    NotComplete,
+    /// The first storage cannot be made like this.
+    Refused(Refusal),
+    /// The names of files cannot be read: the root of the first change does not
+    /// open. Whoever has added this person can have caused that.
+    NamesClosed,
     /// The password, key or identity opens nothing.
     WrongKey,
     /// Nothing fits, but a password slot that needs this much memory was not
@@ -115,7 +126,14 @@ impl fmt::Display for Error {
                 return write!(f, "the change needs {needed} bytes of free space");
             }
             Error::NoStorage => "there is no storage here",
+            Error::Refused(e) => return e.fmt(f),
             Error::StorageExists => "there is a storage here already",
+            Error::OnlyWays(_) => {
+                "There are ways to sign in to a storage here, but not the storage itself. Either \
+                 making it was interrupted, or it is still arriving."
+            }
+            Error::NotComplete => "nothing opens, and a part of a storage has not arrived yet",
+            Error::NamesClosed => "the names of the files cannot be read with your keys",
             Error::WrongKey => "wrong password or key",
             Error::TooManySlots => "too many password slots",
             Error::ConfigDamaged => "the configuration is damaged",
@@ -171,5 +189,11 @@ impl From<clatra_storage::Error> for Error {
 impl From<FormatError> for Error {
     fn from(e: FormatError) -> Error {
         Error::Format(e)
+    }
+}
+
+impl From<Refusal> for Error {
+    fn from(e: Refusal) -> Error {
+        Error::Refused(e)
     }
 }
