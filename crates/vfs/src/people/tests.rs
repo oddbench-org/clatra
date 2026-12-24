@@ -1628,3 +1628,180 @@ fn expensive_passwords_of_others_do_not_keep_anybody_out() {
     let needed = with("slow", COST.m_kib, 2);
     assert!(matches!(needed, Err(Error::TooMuchMemory { needed_kib }) if needed_kib == dear.m_kib));
 }
+
+/// Keys made on two devices at the same time are both in use. Whoever has the
+/// one that they want to keep can end the other.
+#[test]
+fn two_new_recovery_keys_can_be_made_one_again() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    let other = Device::new_with(&device.folder);
+    let replace = |device: &Device, now: &Secret<32>, n: u8| {
+        let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+        let new = &recovery_key(n);
+        let ways = NewWays::OfTheOwner { now, new };
+        let stored = session.act(|people, desk| people.set_ways(desk, ways));
+        assert_eq!(hashes(stored.unwrap()).len(), 2);
+        [1, 7, 8].map(|n| opened_by(&session, n).len())
+    };
+    assert_eq!(replace(&device, &owners_key(), 7), [0, 2, 0]);
+    assert_eq!(replace(&other, &owners_key(), 8), [0, 0, 2]);
+    send(&other.folder, &device.folder);
+    let session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    assert_eq!([7, 8].map(|n| opened_by(&session, n).len()), [2, 2]);
+    drop(session);
+    // It is the new one already, but not the only one.
+    let seven = Secret::from_bytes([7; 32]);
+    assert_eq!(replace(&device, &seven, 7), [0, 2, 0]);
+}
+
+/// Before the program forgets the Owner's keys, they make the root that is due.
+/// Without an Admin nobody else can.
+#[test]
+fn new_recovery_key_brings_the_root_that_is_due() {
+    let device = Device::new();
+    let founded = found(&device, Some(&recovery_key(1)), Role::Editor).unwrap();
+    let (id, me) = (&founded.storage_id, &founded.me);
+    let owners = owners_key();
+    drop(founded.state);
+    let mut session = device.open(id, &Key::Identity(me)).unwrap();
+    for n in [EDITOR, VIEWER] {
+        session.change(By::Owner(&owners), &adds(n, Role::Viewer, id));
+    }
+    let other = Device::new_with(&device.folder);
+    let mut elsewhere = other.open(id, &Key::Identity(me)).unwrap();
+    session.change(By::Owner(&owners), &set(who(EDITOR), Role::Nobody));
+    elsewhere.change(By::Owner(&owners), &set(who(VIEWER), Role::Nobody));
+    send(&other.folder, &device.folder);
+    session.refresh().unwrap();
+    let owner = session.people.identity(By::Owner(&owners)).unwrap().id();
+    let can_make = vec![owner];
+    assert_eq!(session.root(), Err(Wait::NoRoot { can_make }));
+
+    let new = &recovery_key(7);
+    let ways = NewWays::OfTheOwner { now: &owners, new };
+    let stored = session.act(|people, desk| people.set_ways(desk, ways));
+    assert_eq!(hashes(stored.unwrap()).len(), 2);
+    let news = session.people.take_news();
+    assert_eq!(new_roots(&news), 1, "{news:?}");
+    session.root().unwrap();
+}
+
+/// Nothing else decides it: in the test above who can do more also comes first in
+/// the order of the identifiers.
+#[test]
+fn role_decides_who_signs_in_and_the_owner_comes_last() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    let store = Store::new(&device.folder);
+    let signs_in = |key: &Key| offers(&store, key, None, None).unwrap()[0].me.id();
+    let owners = owners_key();
+    let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    let last = [ADMIN, EDITOR, VIEWER]
+        .into_iter()
+        .max_by_key(|n| who(*n).id());
+    let last = last.unwrap();
+    for n in [ADMIN, EDITOR, VIEWER] {
+        let role = if n == last { Role::Admin } else { Role::Viewer };
+        if session.role(who(n)) != role {
+            session.change(By::Owner(&owners), &set(who(n), role));
+        }
+        let ways = [NewWay::KeyFile(&[0x77; 32])];
+        let ways = replace_ways(who(n), id, &[], |_| false, &ways).unwrap();
+        store
+            .put_access_file(&ways_file(&ways.hash), &ways.bytes)
+            .unwrap();
+    }
+    assert_eq!(signs_in(&Key::Keyfile(&[0x77; 32])), who(last).id());
+
+    // Also without mark 1, which can be nobody's after two changes at the same
+    // time.
+    let known: Vec<Id> = session.people.book().changes().keys().copied().collect();
+    let people = vec![says(&BASE.daily, Role::Editor)];
+    let everybody = BASE.everybody();
+    let unmarks = any_change(&BASE.owner, id, people, &known, &everybody);
+    session.put_change(&unmarks);
+    session.refresh().unwrap();
+    assert_eq!(session.view().marked().count(), 0);
+    assert_eq!(signs_in(&Key::Recovery(&owners)), BASE.daily.id());
+}
+
+/// Also what is only read has to be noted: here that a file names a change that is
+/// missing. That it could not be is said each time.
+#[test]
+fn who_only_reads_is_told_that_nothing_can_be_noted() {
+    let device = BASE.device();
+    let key = Key::Identity(&BASE.daily);
+    let mut session = device.open(&BASE.storage_id, &key).unwrap();
+    session.people.take_news();
+    device.local.fail_after(0, Fault::ReadOnly);
+    let seen = [(place(1), Some(header(1, who(EDITOR), UNKNOWN)))];
+    session.act(|people, desk| people.saw(desk, seen));
+    for _ in 0..2 {
+        let news = session.people.take_news();
+        let [News::Book(book::News::NotSaved(_))] = &news[..] else {
+            panic!("{news:?}");
+        };
+        assert_eq!(session.root(), Err(Wait::NotSaved));
+        session.act(|people, desk| people.look(desk)).unwrap();
+    }
+    device.local.resume();
+    session.act(|people, desk| people.look(desk)).unwrap();
+    session.people.take_news();
+    assert!(matches!(session.root(), Err(Wait::Missing(_))));
+    assert!(session.state.notes.changes().is_none());
+}
+
+/// If the file of the everyday identity cannot be made, that of the Owner is not
+/// made either: whoever does the same again has the old key, and it has to open
+/// the Owner.
+#[test]
+fn new_recovery_key_never_opens_the_owner_alone() {
+    let owners = owners_key();
+    let mut outcomes = BTreeSet::new();
+    for n in 0.. {
+        let device = BASE.device();
+        let key = Key::Identity(&BASE.daily);
+        let mut session = device.open(&BASE.storage_id, &key).unwrap();
+        device.local.fail_after(n, Fault::Once);
+        let new = &recovery_key(7);
+        let ways = NewWays::OfTheOwner { now: &owners, new };
+        let stored = session.act(|people, desk| people.set_ways(desk, ways));
+        let is_over = device.local.resume();
+        session.refresh().unwrap();
+        let opened = opened_by(&session, 7);
+        let opened = [&BASE.daily, &BASE.owner].map(|one| opened.contains(&one.id()));
+        assert!(opened != [false, true], "{n}: {stored:?}");
+        outcomes.insert(opened);
+        if is_over {
+            break;
+        }
+    }
+    let all = [[false, false], [true, false], [true, true]];
+    assert_eq!(outcomes, all.into());
+}
+
+/// A root that an Admin has kept from the everyday identity. As soon as the
+/// Owner's keys are there, they hand it on.
+#[test]
+fn owner_hands_on_what_only_they_can_open() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    let known: Vec<Id> = session.people.book().changes().keys().copied().collect();
+    let to = [&BASE.owner, who(ADMIN), who(EDITOR), who(VIEWER)];
+    let kept_back = any_change(who(ADMIN), id, vec![], &known, &to);
+    session.put_change(&kept_back);
+    session.refresh().unwrap();
+    let is_open = |session: &Session| session.people.root(&kept_back.1.hash).is_some();
+    // This device has nothing that it could hand on.
+    assert_eq!(new_roots(&session.people.take_news()), 0);
+    assert!(!is_open(&session));
+
+    let (now, new) = (&owners_key(), &recovery_key(7));
+    let ways = NewWays::OfTheOwner { now, new };
+    let stored = session.act(|people, desk| people.set_ways(desk, ways));
+    assert_eq!(hashes(stored.unwrap()).len(), 2);
+    assert_eq!(new_roots(&session.people.take_news()), 1);
+    assert!(is_open(&session));
+}
