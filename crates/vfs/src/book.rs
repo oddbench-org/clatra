@@ -87,8 +87,11 @@ pub(crate) struct Book {
     /// `None` until the first change is here.
     view: Option<View>,
     files: BTreeMap<Place, FileRef>,
-    /// `files` are all that there were when the folder was last looked at.
-    were_all_read: bool,
+    /// The headers that could not be read since the folder was last looked at.
+    /// `None` if nobody has tried to read all.
+    unread: Option<BTreeSet<Place>>,
+    /// The person goes on without what is in `unread`.
+    goes_on_without_unread: bool,
     /// Where each file was found at the last look.
     sources: BTreeMap<AccessFile, Vec<Source>>,
     unused: BTreeMap<AccessFile, (Vec<Source>, Unused)>,
@@ -221,8 +224,8 @@ pub(crate) enum Wait {
     /// There is no first change, so nobody has access. It is still on its way,
     /// or somebody was interrupted while making the storage.
     NotComplete,
-    /// The last look has failed. What it found can still be lost, and nothing
-    /// may be written that depends on it.
+    /// The last look has failed, or the notes are not saved. What was found can
+    /// still be lost, and nothing may be written that depends on it.
     NotSaved,
     /// These say that a later version of the program is needed. A change by
     /// the Owner that takes mark 1 from their signer can still be made.
@@ -251,10 +254,7 @@ pub(crate) struct Basis<'a> {
     /// Of a later version and there, whoever has signed them.
     newer: Vec<NewerChange>,
     newer_and_gone: Vec<NewerChange>,
-    /// Every header was read after the last look, see [`Book::saw_all`]. If
-    /// some cannot be read, and the person was told how many and goes on, the
-    /// caller sets it.
-    pub were_all_read: bool,
+    were_all_read: bool,
 }
 
 /// How this device knows that a change is missing.
@@ -295,7 +295,8 @@ impl Book {
             ways: Vec::new(),
             view: None,
             files: BTreeMap::new(),
-            were_all_read: false,
+            unread: None,
+            goes_on_without_unread: false,
             sources: BTreeMap::new(),
             unused: BTreeMap::new(),
             copied: BTreeMap::new(),
@@ -362,7 +363,7 @@ impl Book {
         shelf: &mut Shelf<'_, D, L>,
     ) -> Result<Looked, Error> {
         self.is_saved = false;
-        self.were_all_read = false;
+        self.unread = None;
         let from = shelf.reader();
         self.sources = sources(&from)?;
         self.leave_out_what_is_gone();
@@ -472,7 +473,11 @@ impl Book {
             files: self.files.values().copied().chain(gone).collect(),
             newer: self.newer.values().cloned().collect(),
             newer_and_gone: self.newer_and_gone(notes).cloned().collect(),
-            were_all_read: self.were_all_read,
+            were_all_read: self.is_saved
+                && self
+                    .unread
+                    .as_ref()
+                    .is_some_and(|unread| unread.is_empty() || self.goes_on_without_unread),
         }
     }
 
@@ -1285,6 +1290,10 @@ impl Book {
     /// every header before its root is asked for: it can make a change kept,
     /// and then its root can be opened.
     ///
+    /// Those with a name that a sync client has given to a second version belong
+    /// to them too, here and in [`Book::saw_all`]: what they name can be missing,
+    /// and a change that takes a role away has to list them.
+    ///
     /// All of one directory together take less time than each by itself.
     pub fn saw<D: Disk, L: Disk>(
         &mut self,
@@ -1318,23 +1327,42 @@ impl Book {
         }
     }
 
-    /// Every header in the storage, after all were read. What was seen before
-    /// and is not among them is gone. So this must not be called if one could
-    /// not be read: a change that takes a role away would leave its file out.
+    /// Every header in the storage, after all of them were asked for, and where
+    /// there is one that cannot be read, is not downloaded or is cut short. If
+    /// the names in a directory cannot be read, its place has an empty name. What
+    /// was seen there before stays, and everything else that is not among `files`
+    /// is gone.
+    ///
+    /// Only after this a change can be made that lists files, and no longer than
+    /// until the next look. If something is in `unread`, it also takes
+    /// [`Book::go_on_without_unread`].
     pub fn saw_all<D: Disk, L: Disk>(
         &mut self,
         shelf: &mut Shelf<'_, D, L>,
         files: impl IntoIterator<Item = (Place, FileRef)>,
+        unread: BTreeSet<Place>,
     ) -> Looked {
-        self.files = files.into_iter().collect();
+        let before = mem::replace(&mut self.files, files.into_iter().collect());
+        for (at, file) in before {
+            let directory = Place {
+                name: String::new(),
+                ..at
+            };
+            if unread.contains(&directory) || unread.contains(&at) {
+                self.files.entry(at).or_insert(file);
+            }
+        }
         if let Some(view) = &self.view {
             note_files(&self.files, view, shelf.notes);
         }
         let looked = self.judge_anew(shelf);
-        self.were_all_read = self.is_saved;
+        let is_all = unread.is_empty();
+        self.unread = self.is_saved.then_some(unread);
+        self.goes_on_without_unread = false;
         // As long as a change is missing it is not certain whose files count.
         let mut missing = self.missing(shelf.notes).into_iter();
         if let Some(view) = &self.view
+            && is_all
             && missing.all(|missing| missing.is_answered)
         {
             forget_what_does_not_count(view, shelf.notes);
@@ -1342,8 +1370,23 @@ impl Book {
         looked
     }
 
-    /// The names under which a header was seen in this directory. Those that
-    /// are not there any more have to be told to [`Book::saw`].
+    /// The headers that could not be read the last time that all were asked for.
+    /// `None` if that was before the last look, or if it was not saved.
+    pub fn unread(&self) -> Option<&BTreeSet<Place>> {
+        self.unread.as_ref()
+    }
+
+    /// The person was told that these headers cannot be read, and makes a change
+    /// without them. If it lowers or removes whoever has signed them, they count
+    /// no more. It holds until the next look, and not if there are others.
+    pub fn go_on_without_unread(&mut self, told: &BTreeSet<Place>) {
+        let unread = self.unread.as_ref();
+        self.goes_on_without_unread = unread.is_some_and(|unread| unread.is_subset(told));
+    }
+
+    /// The names under which a header was seen in this directory, whatever a sync
+    /// client has called it. Those that are not there any more have to be told to
+    /// [`Book::saw`].
     pub fn seen_in(&self, dir_id: &[u8; 16]) -> impl Iterator<Item = &str> {
         let first = Place {
             dir_id: *dir_id,
@@ -1366,10 +1409,11 @@ impl Book {
 
     // Waiting.
 
-    /// What keeps this device from writing. Whether its person may write at
-    /// all, and has a root for it, the caller has to look at after that.
+    /// What keeps this device from writing, `NotSaved` also as long as the
+    /// caller has not saved the notes. Whether its person may write at all, and
+    /// has a root for it, the caller has to look at after that.
     pub fn waits_for(&self, notes: &Notes) -> Option<Wait> {
-        if !self.is_saved {
+        if !self.is_saved || notes.changes().is_some() {
             return Some(Wait::NotSaved);
         }
         match &self.view {
@@ -1384,7 +1428,7 @@ impl Book {
     /// a later version by somebody who has a say only after it are not read
     /// before.
     pub fn waits_after(&self, view: &View, notes: &Notes) -> Option<Wait> {
-        if !self.is_saved {
+        if !self.is_saved || notes.changes().is_some() {
             return Some(Wait::NotSaved);
         }
         // As the first look with that change will note it.

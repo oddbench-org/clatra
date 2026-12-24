@@ -1,4 +1,7 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    slice,
+    sync::{Arc, OnceLock},
+};
 
 use clatra_core::{
     people::{
@@ -186,6 +189,8 @@ fn has_just(folder: &TestDisk, all: &[&Made]) -> bool {
 struct Device {
     local: TestDisk,
     notes: Notes,
+    /// The notes as they were saved, one part after the other.
+    saved: Vec<Vec<u8>>,
     book: Option<Book>,
     now_ms: i64,
 }
@@ -195,6 +200,7 @@ impl Device {
         Device {
             local: TestDisk::new(),
             notes: Notes::default(),
+            saved: Vec::new(),
             book: None,
             now_ms: 0,
         }
@@ -220,7 +226,14 @@ impl Device {
             notes: &mut self.notes,
             now_ms: self.now_ms,
         };
-        act(&mut self.book, &mut shelf)
+        let result = act(&mut self.book, &mut shelf);
+        self.save();
+        result
+    }
+
+    fn save(&mut self) {
+        self.saved.extend(self.notes.changes().map(<[u8]>::to_vec));
+        self.notes.mark_saved();
     }
 
     fn try_open<D: Disk>(&mut self, folder: D) -> Result<Looked, Error> {
@@ -237,7 +250,7 @@ impl Device {
 
     /// The program ends and is started again.
     fn restart(&mut self, folder: &TestDisk) -> Looked {
-        self.notes = Notes::restore([&*self.notes.encode()]).unwrap();
+        self.notes = Notes::restore(self.saved.iter().map(Vec::as_slice)).unwrap();
         self.open(folder)
     }
 
@@ -264,10 +277,25 @@ impl Device {
     }
 
     fn saw_all(&mut self, folder: &TestDisk, files: &[(u8, FileRef)]) -> Looked {
+        self.saw_all_but(folder, files, &[])
+    }
+
+    fn saw_all_but(
+        &mut self,
+        folder: &TestDisk,
+        files: &[(u8, FileRef)],
+        unread: &[Place],
+    ) -> Looked {
         let files: Vec<_> = files.iter().map(|(n, file)| (place(*n), *file)).collect();
+        let unread = unread.iter().cloned().collect();
         self.act(folder, |book, shelf| {
-            book.as_mut().unwrap().saw_all(shelf, files)
+            book.as_mut().unwrap().saw_all(shelf, files, unread)
         })
+    }
+
+    fn go_on_without_unread(&mut self, told: &[Place]) {
+        let told = told.iter().cloned().collect();
+        self.book.as_mut().unwrap().go_on_without_unread(&told);
     }
 
     fn roots(&mut self, folder: &TestDisk, n: u8) -> Roots {
@@ -309,9 +337,14 @@ impl Device {
     /// The person decides to go on without all that they are asked about.
     fn go_on(&mut self) {
         for what in self.asks_about() {
-            self.notes.go_on_without(what);
+            self.go_on_without(what);
         }
         assert_eq!(self.waits(), None);
+    }
+
+    fn go_on_without(&mut self, what: What) {
+        self.notes.go_on_without(what);
+        self.save();
     }
 
     /// Of which files there are copies. Each has to be whole.
@@ -2101,7 +2134,7 @@ fn old_answer_about_an_announcement_that_is_there_is_never_handed_on() {
             assert!(is_refused(&mut device, &folder));
         }
         // An answer that came too late to be ended by a look.
-        device.notes.go_on_without(change_of(&made));
+        device.go_on_without(change_of(&made));
         assert!(is_refused(&mut device, &folder));
 
         // One about all that somebody names, and this among them.
@@ -2120,6 +2153,29 @@ fn old_answer_about_an_announcement_that_is_there_is_never_handed_on() {
         device.look(&folder);
         assert!(is_refused(&mut device, &folder));
     }
+}
+
+/// After a power loss nobody would know what it was that was found.
+#[test]
+fn nothing_may_be_written_before_the_notes_are_saved() {
+    let (folder, mut device, removal) = with_a_file_that_names_a_missing_change(EDITOR);
+    let view = device.view().clone();
+    device.notes.go_on_without(change_of(&removal));
+    assert_eq!(device.waits(), Some(Wait::NotSaved));
+    let waits = |device: &Device| device.book().waits_after(&view, &device.notes);
+    assert_eq!(waits(&device), Some(Wait::NotSaved));
+    device.save();
+    assert_eq!((device.waits(), waits(&device)), (None, None));
+    let seen = Some(header(2, EDITOR, [0xee; 32]));
+    device.saw(&folder, &[(2, seen)]);
+    device.go_on();
+    device.look(&folder);
+    // One more finds nothing new and leaves nothing to be saved.
+    device.act(&folder, |book, shelf| {
+        let book = book.as_mut().unwrap();
+        assert!(is_saved(&book.refresh(shelf).unwrap()));
+        assert_eq!(book.waits_for(shelf.notes), None);
+    });
 }
 
 /// The one thing that can still be done.
@@ -2148,7 +2204,7 @@ fn change_that_takes_the_mark_from_who_announced_a_version_can_be_made() {
     // By an Admin it can be a removal, and that takes an answer of its own.
     let refused = device.make(&folder, OWNER, moves(Role::Admin));
     assert!(is_refused_for(&refused, DAILY));
-    device.notes.go_on_without(change_of(&made));
+    device.go_on_without(change_of(&made));
     let to_admin = device.make(&folder, OWNER, moves(Role::Admin)).unwrap();
     let waits = device.book().waits_after(&to_admin.view, &device.notes);
     assert_eq!(waits, None);
@@ -2283,6 +2339,46 @@ fn nobody_is_added_or_removed_before_all_headers_are_read() {
     // Others can have arrived by the time of another look.
     device.look(&folder);
     assert!(is_refused(&mut device));
+
+    // Nor if one of them cannot be read, until the person goes on without it. It
+    // is taken for what it was.
+    for unread in [
+        place(1),
+        Place {
+            name: String::new(),
+            ..place(1)
+        },
+    ] {
+        let mut device = Device::with(&folder);
+        device.saw(
+            &folder,
+            &[(1, Some(file)), (17, Some(header(17, EDITOR, file.root)))],
+        );
+        device.saw_all_but(&folder, &[], slice::from_ref(&unread));
+        assert_eq!(
+            device.book().files().collect::<Vec<_>>(),
+            [(&place(1), &file)]
+        );
+        assert!(is_refused(&mut device));
+        // They were told about others.
+        for told in [&[][..], &[place(2)]] {
+            device.go_on_without_unread(told);
+            assert!(is_refused(&mut device));
+        }
+        let told = [place(2), unread.clone()];
+        device.go_on_without_unread(&told);
+        let made = device.make(&folder, OWNER, removal()).unwrap();
+        assert!(made.view.accepts(&who(EDITOR).id(), &file.hash));
+        // It is a decision about what there was then.
+        device.saw_all_but(&folder, &[], &[unread]);
+        assert!(is_refused(&mut device));
+        device.go_on_without_unread(&told);
+        assert!(device.make(&folder, OWNER, removal()).is_ok());
+        device.look(&folder);
+        device.go_on_without_unread(&told);
+        assert!(is_refused(&mut device));
+        assert_eq!(device.book().unread(), None);
+    }
 
     // Nor if what they say could not be saved.
     let raised = change(OWNER, vec![says(OTHER, Role::Editor)], &[first().hash()]);
@@ -2622,13 +2718,13 @@ fn copy_that_was_not_flushed_is_made_again() {
                 let folder = folder_with(&[&first]);
                 let mut device = Device::with(&folder);
                 device.local.settle();
-                let before = device.notes.clone();
+                let before = device.saved.clone();
                 put(&folder, &new);
                 device.local.fail_after(step, fault);
                 failed += usize::from(!device.try_look(&folder).is_ok_and(|one| is_saved(&one)));
                 device.local.resume();
                 if !are_notes_saved {
-                    device.notes = before;
+                    device.saved = before;
                 }
                 match restarts {
                     true => device.restart(&folder),
@@ -2709,7 +2805,7 @@ fn copies_survive_a_crash_at_every_step() {
             let folder = folder_with(&before);
             let mut device = Device::with(&folder);
             device.local.settle();
-            let saved = device.notes.encode();
+            let saved = device.saved.clone();
             put(&folder, &all);
             device.local.fail_after(step, Fault::PowerLoss);
             let is_done = device.try_look(&folder).is_ok_and(|one| is_saved(&one));
@@ -2723,13 +2819,10 @@ fn copies_survive_a_crash_at_every_step() {
                 empty(&folder);
             }
             // The notes may not have been saved in time.
-            let notes = if is_done {
-                device.notes.encode()
-            } else {
-                saved
-            };
-            device.notes = Notes::restore([&*notes]).unwrap();
-            let looked = device.open(&folder);
+            if !is_done {
+                device.saved = saved;
+            }
+            let looked = device.restart(&folder);
             assert!(looked.news.is_empty(), "{looked:?}");
             assert_eq!(device.view(), &at_once(&all, &[]));
             assert_eq!(device.waits(), None);
@@ -3161,11 +3254,16 @@ fn time_for_a_thousand_changes() {
     });
     let files: Vec<_> = files.collect();
     time("100 000 headers", &mut || {
-        assert!(is_saved(&book.saw_all(&mut shelf, files.clone())));
+        assert!(is_saved(&book.saw_all(
+            &mut shelf,
+            files.clone(),
+            BTreeSet::new()
+        )));
     });
     time("before a write after that", &mut || {
         assert!(book.refresh(&mut shelf).is_ok());
     });
+    shelf.notes.mark_saved();
     time("the question whether to wait", &mut || {
         assert_eq!(book.waits_for(shelf.notes), None);
     });
