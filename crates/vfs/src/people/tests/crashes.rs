@@ -191,7 +191,7 @@ fn agrees(said: &Said, session: &mut Session, step: &Step, tried: &mut Tried, at
         said.made <= made && said.not_made <= not_made,
         "{at}: {said:?}, {done:?}"
     );
-    let finished = finished(&session.people.take_news());
+    let finished = finished(&session.take_news());
     let now_made = finished.iter().filter(|(_, is_made)| *is_made).count();
     let never = finished.len() - now_made;
     assert!(
@@ -214,7 +214,7 @@ fn agrees(said: &Said, session: &mut Session, step: &Step, tried: &mut Tried, at
     // Nobody is told twice, and nothing changes any more.
     session.refresh().unwrap();
     assert_eq!(is_done(session), done, "{at}");
-    let news = session.people.take_news();
+    let news = session.take_news();
     assert!(news.is_empty(), "{at}: {news:?}");
     assert_eq!(session.root(), Ok(root), "{at}");
 }
@@ -240,7 +240,7 @@ fn after_a_power_loss_nothing_was_done_or_everything() {
                 let at = format!("{}, {name} {n}, seed {seed}", step.name);
                 let device = Device::of(&folder, &local);
                 let mut session = device.open(&BASE.storage_id, &key).unwrap();
-                session.people.take_news();
+                session.take_news();
                 disk(&device).fail_after(n, Fault::PowerLoss);
                 let result = (step.act)(&mut session);
                 drop(session);
@@ -293,7 +293,7 @@ fn after_failures(steps: &[Step], fails: &[Fails]) {
                 let at = format!("{}, {name} {n}, {fails:?}", step.name);
                 let device = Device::of(&folder, &local);
                 let mut session = device.open(&BASE.storage_id, &key).unwrap();
-                session.people.take_news();
+                session.take_news();
                 match fails {
                     Fails::Changing(fault) => disk(&device).fail_after(n, fault),
                     Fails::Reading => disk(&device).fail_read_after(n),
@@ -402,7 +402,7 @@ fn storage_is_made_whole_or_not_at_all() {
             outcomes.insert(!states.is_empty());
             if let [id] = states[..] {
                 let mut session = device.open(&id, &Key::Recovery(&key)).unwrap();
-                let finished = finished(&session.people.take_news());
+                let finished = finished(&session.take_news());
                 assert!(finished.iter().all(|(_, is_made)| *is_made), "{at}");
                 session.root().unwrap();
                 session.change(By::Owner(&key), &set(who(OTHER), Role::Admin));
@@ -436,7 +436,7 @@ fn power_goes_while_settling(folder: &Files, local: &Files, check: impl Fn(&mut 
             let mut session = device.open_to_look(&BASE.storage_id, &key).unwrap();
             disk(&device).fail_after(n, Fault::PowerLoss);
             session.settle();
-            let mut news = session.people.take_news();
+            let mut news = session.take_news();
             drop(session);
             let is_over = disk(&device).resume();
             device.restart(seed + 3 * n as u64);
@@ -445,10 +445,10 @@ fn power_goes_while_settling(folder: &Files, local: &Files, check: impl Fn(&mut 
                 // What was on the screen when the power went.
                 news.clear();
             }
-            news.extend(session.people.take_news());
+            news.extend(session.take_news());
             check(&mut session, &news);
             session.refresh().unwrap();
-            let after = session.people.take_news();
+            let after = session.take_news();
             assert!(finished(&after).is_empty() && new_roots(&after) == 0);
             if is_over {
                 break;
@@ -506,7 +506,7 @@ fn interrupted_change_with_a_damaged_copy_is_taken_from_the_folder() {
         }
         device.local.write_at(&copy, 100, b"other").unwrap();
         let mut session = device.open(&BASE.storage_id, &key).unwrap();
-        let news = finished(&session.people.take_news());
+        let news = finished(&session.take_news());
         assert_eq!(news, [(file, is_in_folder)]);
         let is_gone = session.role(who(EDITOR)) == Role::Nobody;
         assert_eq!(is_gone, is_in_folder);
@@ -768,7 +768,7 @@ fn new_root_that_is_due_is_made_once() {
         let mut session = device.open_to_look(&BASE.storage_id, &key).unwrap();
         device.local.fail_after(n, Fault::ReadOnly);
         session.settle();
-        let news = session.people.take_news();
+        let news = session.take_news();
         let has_failed = |news: &&News| matches!(news, News::NoNewRoot(NotMade::Failed(_)));
         failed += news.iter().filter(has_failed).count();
         device.local.resume();

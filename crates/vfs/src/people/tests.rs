@@ -274,6 +274,18 @@ impl<'a> Session<'a> {
         answered.unwrap();
     }
 
+    fn take_news(&mut self) -> Vec<News> {
+        self.people.take_news()
+    }
+
+    /// The person looks at every removal that has no effect.
+    fn see_removals(&mut self) {
+        if let Err(Wait::Unseen(unseen)) = self.people.has_seen_removals(&self.state.notes) {
+            let seen = self.act(|people, desk| people.saw_removals(desk, &unseen));
+            seen.unwrap();
+        }
+    }
+
     fn write(&mut self, n: u8, by: &Identity, root: Id) {
         self.headers.push((place(n), header(n, by, root)));
     }
@@ -532,7 +544,7 @@ fn new_storage_opens_with_every_way_of_its_owner() {
                 (session.role(&me), session.people.padding()),
                 (role, padding)
             );
-            let news = session.people.take_news();
+            let news = session.take_news();
             assert!(finished(&news).is_empty(), "{news:?}");
             session.root().unwrap();
             // They have one recovery key for both.
@@ -654,7 +666,6 @@ fn every_change_gives_its_root_to_the_members_alone() {
         assert!(opens(&changes, &BASE.daily).is_superset(&[before, BASE.first()].into()));
         assert!(
             session
-                .people
                 .take_news()
                 .iter()
                 .all(|news| { matches!(news, News::Arrived(_)) })
@@ -977,7 +988,7 @@ fn who_was_locked_out_is_told_and_an_admin_makes_a_new_root() {
     session.put_change(&to_editor);
     let other = Device::new_with(&device.folder);
     let mut theirs = other.open(id, &Key::Identity(editor)).unwrap();
-    let news = theirs.people.take_news();
+    let news = theirs.take_news();
     assert_eq!(locked(&news), [(true, 0)]);
     assert!(!news.iter().any(|news| matches!(news, News::NoNewRoot(_))));
     let Err(Wait::NoRoot { can_make }) = theirs.root() else {
@@ -989,11 +1000,11 @@ fn who_was_locked_out_is_told_and_an_admin_makes_a_new_root() {
     );
     // Told once.
     theirs.refresh().unwrap();
-    assert!(locked(&theirs.people.take_news()).is_empty());
+    assert!(locked(&theirs.take_news()).is_empty());
     // Somebody else sees only that an older root in it is wrong, and makes a new
     // one if asked.
     session.refresh().unwrap();
-    assert_eq!(locked(&session.people.take_news()), [(false, 1)]);
+    assert_eq!(locked(&session.take_news()), [(false, 1)]);
     assert_eq!(session.root(), Ok(to_editor.1.hash));
     assert_ne!(to_editor.1.hash, old);
     let made = session.change(By::Me, &Plan::default());
@@ -1006,7 +1017,7 @@ fn who_was_locked_out_is_told_and_an_admin_makes_a_new_root() {
     let mut session = device.open(id, &Key::Identity(daily)).unwrap();
     session.put_change(&close_to(daily, [owner, admin, editor]));
     session.refresh().unwrap();
-    let news = session.people.take_news();
+    let news = session.take_news();
     assert_eq!((locked(&news), new_roots(&news)), (vec![(true, 0)], 1));
     only_members_open(&session, &session.root().unwrap());
 }
@@ -1067,11 +1078,11 @@ fn nothing_is_written_under_a_root_that_the_folder_has_not_got() {
     assert!(stored.made.len() == 1 && stored.trouble.is_some());
     session.refresh().unwrap();
     assert_eq!(session.root(), Err(Wait::NotStored));
-    assert!(finished(&session.people.take_news()).is_empty());
+    assert!(finished(&session.take_news()).is_empty());
     device.folder.resume();
     session.refresh().unwrap();
     assert_eq!(session.root(), Ok(stored.made[0].hash));
-    let news = finished(&session.people.take_news());
+    let news = finished(&session.take_news());
     assert_eq!(news, [(stored.made[0], true)]);
 }
 
@@ -1683,7 +1694,7 @@ fn new_recovery_key_brings_the_root_that_is_due() {
     let ways = NewWays::OfTheOwner { now: &owners, new };
     let stored = session.act(|people, desk| people.set_ways(desk, ways));
     assert_eq!(hashes(stored.unwrap()).len(), 2);
-    let news = session.people.take_news();
+    let news = session.take_news();
     assert_eq!(new_roots(&news), 1, "{news:?}");
     session.root().unwrap();
 }
@@ -1734,12 +1745,12 @@ fn who_only_reads_is_told_that_nothing_can_be_noted() {
     let device = BASE.device();
     let key = Key::Identity(&BASE.daily);
     let mut session = device.open(&BASE.storage_id, &key).unwrap();
-    session.people.take_news();
+    session.take_news();
     device.local.fail_after(0, Fault::ReadOnly);
     let seen = [(place(1), Some(header(1, who(EDITOR), UNKNOWN)))];
     session.act(|people, desk| people.saw(desk, seen));
     for _ in 0..2 {
-        let news = session.people.take_news();
+        let news = session.take_news();
         let [News::Book(book::News::NotSaved(_))] = &news[..] else {
             panic!("{news:?}");
         };
@@ -1748,7 +1759,7 @@ fn who_only_reads_is_told_that_nothing_can_be_noted() {
     }
     device.local.resume();
     session.act(|people, desk| people.look(desk)).unwrap();
-    session.people.take_news();
+    session.take_news();
     assert!(matches!(session.root(), Err(Wait::Missing(_))));
     assert!(session.state.notes.changes().is_none());
 }
@@ -1796,13 +1807,13 @@ fn owner_hands_on_what_only_they_can_open() {
     session.refresh().unwrap();
     let is_open = |session: &Session| session.people.root(&kept_back.1.hash).is_some();
     // This device has nothing that it could hand on.
-    assert_eq!(new_roots(&session.people.take_news()), 0);
+    assert_eq!(new_roots(&session.take_news()), 0);
     assert!(!is_open(&session));
 
     let (now, new) = (&owners_key(), &recovery_key(7));
     let ways = NewWays::OfTheOwner { now, new };
     let stored = session.act(|people, desk| people.set_ways(desk, ways));
     assert_eq!(hashes(stored.unwrap()).len(), 2);
-    assert_eq!(new_roots(&session.people.take_news()), 1);
+    assert_eq!(new_roots(&session.take_news()), 1);
     assert!(is_open(&session));
 }

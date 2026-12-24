@@ -63,9 +63,9 @@ pub(crate) struct Notes {
     newer: BTreeMap<Id, NewerChange>,
     /// Files of this device that may not be in the folder yet.
     making: BTreeSet<AccessFile>,
-    /// The former Admins whose removals the person has seen that have no
-    /// effect.
-    unheard_seen: BTreeSet<Id>,
+    /// The removals without effect that the person has seen: the former Admin,
+    /// and whom they had removed.
+    unheard_seen: BTreeSet<(Id, Id)>,
     unsaved: Vec<u8>,
 }
 
@@ -126,8 +126,8 @@ impl Notes {
         for file in &self.making {
             write(Event::Making(*file));
         }
-        for admin in &self.unheard_seen {
-            write(Event::SawUnheard(*admin));
+        for (admin, who) in &self.unheard_seen {
+            write(Event::SawUnheard(*admin, *who));
         }
         out
     }
@@ -203,8 +203,8 @@ impl Notes {
             Event::MakesNoMore(file) => {
                 self.making.remove(&file);
             }
-            Event::SawUnheard(admin) => {
-                self.unheard_seen.insert(admin);
+            Event::SawUnheard(admin, who) => {
+                self.unheard_seen.insert((admin, who));
             }
         }
     }
@@ -265,15 +265,16 @@ impl Notes {
         self.making.iter()
     }
 
-    /// The person has seen whom this former Admin had removed without effect.
-    pub fn saw_unheard(&mut self, admin: &Id) {
-        if !self.unheard_seen.contains(admin) {
-            self.record(Event::SawUnheard(*admin));
+    /// The person has seen that this former Admin had removed `who` without
+    /// effect.
+    pub fn saw_unheard(&mut self, admin: &Id, who: &Id) {
+        if !self.has_seen_unheard(admin, who) {
+            self.record(Event::SawUnheard(*admin, *who));
         }
     }
 
-    pub fn has_seen_unheard(&self, admin: &Id) -> bool {
-        self.unheard_seen.contains(admin)
+    pub fn has_seen_unheard(&self, admin: &Id, who: &Id) -> bool {
+        self.unheard_seen.contains(&(*admin, *who))
     }
 
     // What is missing.
@@ -408,7 +409,7 @@ enum Event {
     Newer(NewerChange),
     Making(AccessFile),
     MakesNoMore(AccessFile),
-    SawUnheard(Id),
+    SawUnheard(Id, Id),
 }
 
 impl Event {
@@ -452,7 +453,7 @@ impl Event {
             }
             Event::Making(file) => put(&[&[12, kind(file)], &file.hash]),
             Event::MakesNoMore(file) => put(&[&[13, kind(file)], &file.hash]),
-            Event::SawUnheard(admin) => put(&[&[14], admin]),
+            Event::SawUnheard(admin, who) => put(&[&[14], admin, who]),
         }
     }
 
@@ -484,7 +485,7 @@ impl Event {
             }),
             12 => Event::Making(fields.file()?),
             13 => Event::MakesNoMore(fields.file()?),
-            14 => Event::SawUnheard(fields.take()?),
+            14 => Event::SawUnheard(fields.take()?, fields.take()?),
             _ => return None,
         })
     }
@@ -608,7 +609,7 @@ mod tests {
             |notes| notes.names_no_more(&id(5), &id(8)),
             |notes| [2, 3].map(copy).iter().for_each(|one| notes.makes(one)),
             |notes| notes.makes_no_more(&copy(2)),
-            |notes| notes.saw_unheard(&id(7)),
+            |notes| notes.saw_unheard(&id(7), &id(8)),
         ]
     }
 
@@ -652,7 +653,7 @@ mod tests {
             notes.set_missing(&missing, now_ms);
             notes.makes(&copy(3));
             notes.makes_no_more(&copy(2));
-            notes.saw_unheard(&id(7));
+            notes.saw_unheard(&id(7), &id(8));
         };
         look(&mut notes, 1);
         notes.mark_saved();
@@ -661,8 +662,9 @@ mod tests {
         assert_eq!(notes.missing_since(&What::Change(id(2))), Some(1));
         assert_eq!(notes.arrived().collect::<Vec<_>>(), [(&id(1), 1)]);
         assert_eq!(notes.making().collect::<Vec<_>>(), [&copy(3)]);
-        let seen = [7, 8].map(|n| notes.has_seen_unheard(&id(n)));
-        assert_eq!(seen, [true, false]);
+        let seen = [(7, 8), (7, 9), (8, 8)];
+        let seen = seen.map(|(admin, who)| notes.has_seen_unheard(&id(admin), &id(who)));
+        assert_eq!(seen, [true, false, false]);
 
         notes.go_on_without(What::Change(id(2)));
         notes.mark_saved();

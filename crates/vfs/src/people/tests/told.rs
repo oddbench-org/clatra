@@ -132,3 +132,96 @@ fn answer_does_not_hold_for_something_else() {
     assert_eq!(effect(&told, VIEWER), [2, 0, 0]);
     only_one(session.try_change(By::Me, &plan, &told).unwrap());
 }
+
+/// Spec, "Until somebody answers": every open removal is shown once for each
+/// former Admin and each person, and until then this person writes nothing and
+/// changes nothing. A new root that is due does not wait.
+#[test]
+fn every_removal_without_effect_is_shown_before_anything_else() {
+    let id = &BASE.storage_id;
+    let owners = owners_key();
+    let device = BASE.device();
+    let mut session = daily_session(&device);
+    let elsewhere = Device::new_with(&device.folder);
+    let mut admin = elsewhere.open(id, &Key::Identity(who(ADMIN))).unwrap();
+    for (n, role) in [(VIEWER, Role::Editor), (EDITOR, Role::Viewer)] {
+        admin.see_removals();
+        admin.change(By::Me, &set(who(n), Role::Nobody));
+        session.change(By::Owner(&owners), &set(who(ADMIN), role));
+        send(&elsewhere.folder, &device.folder);
+        // This leaves a root that not every member has.
+        session.act(|people, desk| people.look(desk)).unwrap();
+        let known: Vec<Id> = session.people.book().changes().keys().copied().collect();
+        let to = [&BASE.owner, &BASE.daily];
+        session.put_change(&any_change(&BASE.daily, id, vec![], &known, &to));
+        session.take_news();
+        session.refresh().unwrap();
+        assert_eq!(new_roots(&session.take_news()), 1, "one is due");
+        assert_ne!(session.role(who(n)), Role::Nobody);
+
+        let Err(Wait::Unseen(unseen)) = session.root() else {
+            panic!("they were not shown");
+        };
+        let shown = |unseen: &[Unheard]| -> Vec<(Id, Id)> {
+            unseen.iter().map(|one| (one.admin, one.who)).collect()
+        };
+        assert_eq!(shown(&unseen), [(who(ADMIN).id(), who(n).id())]);
+        let before = device.folder.files();
+        let removes = set(who(n), Role::Nobody);
+        for plan in [&removes, &Plan::default()] {
+            let made = session.try_change(By::Me, plan, &ToTell::default());
+            let Err(NotMade::Waits(Wait::Unseen(again))) = made else {
+                panic!("{made:?}");
+            };
+            assert_eq!(again, unseen);
+        }
+        assert!(device.folder.files() == before);
+        let seen = session.act(|people, desk| people.saw_removals(desk, &unseen));
+        seen.unwrap();
+        session.root().unwrap();
+
+        // Another office, and another removal in it that comes too late.
+        session.change(By::Owner(&owners), &set(who(ADMIN), Role::Admin));
+        send(&device.folder, &elsewhere.folder);
+        admin.refresh().unwrap();
+    }
+}
+
+/// A root that is due is made without asking anybody, so it cannot wait for
+/// headers that nobody can read.
+#[test]
+fn new_root_that_is_due_does_not_wait_for_unread_headers() {
+    let closes = |session: &Session| {
+        let first = BASE.first();
+        let mut known: Vec<Id> = session.people.book().changes().keys().copied().collect();
+        known.retain(|change| *change != first);
+        let gone = NewEntry {
+            files: Some(HashList::default()),
+            ..says(who(VIEWER), Role::Nobody)
+        };
+        let to = [&BASE.owner, who(ADMIN), who(EDITOR)];
+        let id = &BASE.storage_id;
+        change_closed_to(
+            &BASE.daily,
+            who(ADMIN),
+            id,
+            vec![gone],
+            &known,
+            &[first],
+            &to,
+        )
+    };
+    let device = BASE.device();
+    let mut session = daily_session(&device);
+    session.put_change(&closes(&session));
+    session.act(|people, desk| people.look(desk)).unwrap();
+    let all = AllHeaders {
+        files: Vec::new(),
+        unread: [place(1)].into(),
+    };
+    session.act(|people, desk| people.saw_all(desk, all));
+    session.take_news();
+    session.settle();
+    assert_eq!(new_roots(&session.take_news()), 1);
+    session.root().unwrap();
+}

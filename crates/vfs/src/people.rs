@@ -112,8 +112,9 @@ pub(crate) struct ToTell {
     /// These are missing only after this change, and it is the answer to go on
     /// without them.
     pub missing: BTreeSet<What>,
-    /// The headers that cannot be read. If they are by somebody who may write no
-    /// more, they are refused from then on.
+    /// The headers that cannot be read. One of them can name a change that is
+    /// missing, and if they are by somebody who may write no more, they are
+    /// refused from then on.
     pub unread: BTreeSet<Place>,
     /// Who is an Admin and will be none, or was one, and what they have done as
     /// far as it is here. Whatever else they have done loses its effect. When it
@@ -715,13 +716,7 @@ impl<L: Disk> People<L> {
         if role < Role::Editor {
             return Err(Wait::NotAWriter(role));
         }
-        let unheard = view.unheard().iter();
-        let removals = unheard.filter(|one| one.wanted < one.now);
-        let unseen = removals.filter(|one| !notes.has_seen_unheard(&one.admin));
-        let unseen: Vec<Unheard> = unseen.cloned().collect();
-        if !unseen.is_empty() {
-            return Err(Wait::Unseen(unseen));
-        }
+        self.has_seen_removals(notes)?;
         let root = view.root_to_write(|change| self.roots.is_open(change));
         let Some(root) = root.and_then(|change| self.roots.keys(&change)) else {
             let who_is = |role| {
@@ -739,6 +734,18 @@ impl<L: Disk> People<L> {
             return Err(Wait::NotStored);
         }
         Ok(Writer { me: &self.me, root })
+    }
+
+    /// Whether the person has seen every removal that has no effect.
+    fn has_seen_removals(&self, notes: &Notes) -> Result<(), Wait> {
+        let unheard = self.book.view().into_iter().flat_map(View::unheard);
+        let removals = unheard.filter(|one| one.wanted < one.now);
+        let unseen = removals.filter(|one| !notes.has_seen_unheard(&one.admin, &one.who));
+        let unseen: Vec<Unheard> = unseen.cloned().collect();
+        match unseen.is_empty() {
+            true => Ok(()),
+            false => Err(Wait::Unseen(unseen)),
+        }
     }
 
     // Answers.
@@ -763,7 +770,7 @@ impl<L: Disk> People<L> {
         shown: &[Unheard],
     ) -> Result<(), Error> {
         for unheard in shown {
-            desk.state.notes().saw_unheard(&unheard.admin);
+            desk.state.notes().saw_unheard(&unheard.admin, &unheard.who);
         }
         Ok(desk.state.save()?)
     }
@@ -773,8 +780,11 @@ impl<L: Disk> People<L> {
     /// Makes one change, and a new root for all after it if one is due. `told` is
     /// what the person has seen of it and agreed to, at first nothing.
     ///
-    /// `all_headers` reads every header in the storage. It is asked only if the
-    /// change depends on whose files are here.
+    /// Before that the person has to have seen the removals without effect, see
+    /// [`Wait::Unseen`]: this change can be the answer to them.
+    ///
+    /// `all_headers` reads every header in the storage, for each of them can name
+    /// a change that is missing.
     pub fn change<D: Disk>(
         &mut self,
         desk: &mut Desk<'_, D>,
@@ -784,15 +794,11 @@ impl<L: Disk> People<L> {
         all_headers: impl FnOnce(&People<L>) -> Result<AllHeaders, Error>,
     ) -> Result<Stored, NotMade> {
         self.refresh(desk)?;
+        self.has_seen_removals(desk.state.notes())?;
         let by = self.identity(by)?;
-        let made = match self.sign(desk, &by, plan, told) {
-            Err(NotMade::Refused(Refusal::HeadersNotRead)) => {
-                let all = all_headers(self)?;
-                self.saw_all(desk, all);
-                self.sign(desk, &by, plan, told)
-            }
-            made => made,
-        }?;
+        let all = all_headers(self)?;
+        self.saw_all(desk, all);
+        let made = self.sign(desk, &by, plan, Some(told))?;
         // Whoever is added can sign in as soon as the change is there. Ways of
         // somebody who is no member do nothing.
         for ways in &plan.ways {
@@ -958,20 +964,24 @@ impl<L: Disk> People<L> {
 
     /// The change that this plan needs, if the person has been told all of it.
     /// The only place where one is signed after the first.
+    ///
+    /// `told` is `None` for a new root that is due. Nobody is asked about it, and
+    /// it does not depend on the headers that cannot be read.
     fn sign<D: Disk>(
         &mut self,
         desk: &mut Desk<'_, D>,
         by: &Identity,
         plan: &Plan,
-        told: &ToTell,
+        told: Option<&ToTell>,
     ) -> Result<Made, NotMade> {
         let notes = desk.state.notes();
         let waits = self.book.waits_for(notes);
         if let Some(wait @ (Wait::NotComplete | Wait::NotSaved)) = waits {
             return Err(wait.into());
         }
+        let unread = self.book.unread().filter(|_| told.is_some());
         let mut to_tell = ToTell {
-            unread: self.book.unread().cloned().unwrap_or_default(),
+            unread: unread.cloned().unwrap_or_default(),
             lowers: self.lowers(by, plan),
             ..ToTell::default()
         };
@@ -1024,6 +1034,8 @@ impl<L: Disk> People<L> {
             Some(wait) => return Err(wait.into()),
         }
         to_tell.effects = draft.effects().clone();
+        let nothing = ToTell::default();
+        let told = told.unwrap_or(&nothing);
         if !to_tell.is_among(told) {
             return Err(NotMade::NotTold(Box::new(to_tell)));
         }
@@ -1120,7 +1132,7 @@ impl<L: Disk> People<L> {
         if !view.needs_new_root(is_open) {
             return;
         }
-        let made = self.sign(desk, by, &Plan::default(), &ToTell::default());
+        let made = self.sign(desk, by, &Plan::default(), None);
         let stored = made.and_then(|made| {
             let file = change_file(&made.change.hash);
             self.store(desk, &[(file, made.file.bytes())])

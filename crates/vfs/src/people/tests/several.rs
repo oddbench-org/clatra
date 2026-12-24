@@ -39,6 +39,7 @@ fn act(session: &mut Session, random: &mut Random) {
     match session.agree(by, &plan) {
         Ok((stored, _)) => assert!(!hashes(stored).is_empty()),
         Err(NotMade::Waits(Wait::Missing(_))) => {}
+        Err(NotMade::Waits(Wait::Unseen(_))) => session.see_removals(),
         Err(NotMade::Refused(Refusal::NotAllowed { .. })) => {}
         Err(other) => panic!("{other:?}"),
     }
@@ -114,10 +115,7 @@ fn come_to_rest(admins: &[&'static Identity], seeds: u64) {
 
         let mut roots = BTreeSet::new();
         for session in &mut sessions {
-            if let Err(Wait::Unseen(unseen)) = session.root() {
-                let seen = session.act(|people, desk| people.saw_removals(desk, &unseen));
-                seen.unwrap();
-            }
+            session.see_removals();
             roots.insert(session.root().unwrap());
         }
         let [root] = Vec::from_iter(roots)[..] else {
@@ -157,9 +155,9 @@ fn new_roots_made_at_the_same_time_need_no_other() {
         send(&devices[0].folder, &devices[1].folder);
         send(&devices[1].folder, &devices[0].folder);
         for session in [&mut one, &mut other] {
-            session.people.take_news();
+            session.take_news();
             session.refresh().unwrap();
-            assert_eq!(new_roots(&session.people.take_news()), 0);
+            assert_eq!(new_roots(&session.take_news()), 0);
         }
         let root = one.root().unwrap();
         assert!(made.contains(&root) && other.root() == Ok(root));
@@ -180,16 +178,16 @@ fn no_new_root_is_made_while_something_is_missing() {
     send(&elsewhere.folder, &device.folder);
     let there = header(1, who(ADMIN), UNKNOWN);
     session.act(|people, desk| people.saw(desk, [(place(1), Some(there))]));
-    session.people.take_news();
+    session.take_news();
     session.refresh().unwrap();
-    let news = session.people.take_news();
+    let news = session.take_news();
     assert!(
         news.iter().all(|news| matches!(news, News::Arrived(_))),
         "{news:?}"
     );
     session.answer();
     session.refresh().unwrap();
-    assert_eq!(new_roots(&session.people.take_news()), 1);
+    assert_eq!(new_roots(&session.take_news()), 1);
     only_members_open(&session, &session.root().unwrap());
 }
 
@@ -227,7 +225,7 @@ fn others_can_write_to_the_folder_in_between() {
         let root = session.root().unwrap();
         session.write(1, who(EDITOR), UNKNOWN);
         session.write(2, who(EDITOR), root);
-        session.people.take_news();
+        session.take_news();
         (session.root().unwrap(), session.headers)
     };
 
@@ -241,7 +239,7 @@ fn others_can_write_to_the_folder_in_between() {
         send(&elsewhere.folder, folder)
     });
     let made = only_one(stored.unwrap());
-    let news = session.people.take_news();
+    let news = session.take_news();
     let arrived: BTreeSet<Id> = news
         .iter()
         .filter_map(|news| match news {
@@ -284,7 +282,7 @@ fn others_can_write_to_the_folder_in_between() {
         session.refresh().unwrap();
         // But the ways of whoever is no member any more.
         let count = before.len() - 1;
-        let news = session.people.take_news();
+        let news = session.take_news();
         let is_put_back =
             |news: &News| matches!(news, News::Book(book::News::PutBack(n)) if *n == count);
         assert!(news.iter().any(is_put_back), "{news:?}");
@@ -446,22 +444,32 @@ fn owner_is_told_what_a_lowered_admin_has_done() {
     );
 }
 
-/// If the headers cannot be read at all, nothing has happened.
+/// Any header can name a change that is missing, so nothing that a person asks
+/// for is done without them.
 #[test]
 fn without_the_headers_nothing_happens() {
-    let device = BASE.device();
-    let key = Key::Identity(&BASE.daily);
-    let mut session = device.open(&BASE.storage_id, &key).unwrap();
-    let before = device.folder.files();
-    let remove = set(who(EDITOR), Role::Nobody);
-    let nothing = |_: &People<_>| Err(Error::Io(io::Error::other("no")));
-    let told = ToTell::default();
-    let made = session.act(|people, desk| people.change(desk, By::Me, &remove, &told, nothing));
-    assert!(matches!(made, Err(NotMade::Failed(Error::Io(_)))));
-    assert!(device.folder.files() == before);
-    // They are not asked for if nothing depends on them.
-    let nothing = |_: &People<_>| panic!("nobody needs them");
-    let new_root = Plan::default();
-    let made = session.act(|people, desk| people.change(desk, By::Me, &new_root, &told, nothing));
-    only_one(made.unwrap());
+    let owners = owners_key();
+    let removes = (By::Me, set(who(EDITOR), Role::Nobody));
+    let new_office = (By::Owner(&owners), set(who(EDITOR), Role::Admin));
+    for (by, plan) in [removes, new_office, (By::Me, Plan::default())] {
+        let device = BASE.device();
+        let key = Key::Identity(&BASE.daily);
+        let mut session = device.open(&BASE.storage_id, &key).unwrap();
+        let before = device.folder.files();
+        let nothing = |_: &People<_>| Err(Error::Io(io::Error::other("no")));
+        let told = ToTell::default();
+        let made = session.act(|people, desk| people.change(desk, by, &plan, &told, nothing));
+        assert!(matches!(made, Err(NotMade::Failed(Error::Io(_)))));
+
+        // One that cannot be read is told, and one that is says something.
+        session.unread = [place(1)].into();
+        assert_eq!(session.told(by, &plan).unread, [place(1)].into());
+        session.write(2, who(ADMIN), UNKNOWN);
+        let made = session.try_change(by, &plan, &told);
+        assert!(
+            matches!(made, Err(NotMade::Waits(Wait::Missing(_)))),
+            "{made:?}"
+        );
+        assert!(device.folder.files() == before);
+    }
 }
