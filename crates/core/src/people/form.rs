@@ -251,8 +251,10 @@ pub enum Checked {
 /// Whoever has an entry in any change can make one, also somebody who was
 /// removed long ago. So what it means depends on what the signer is, which
 /// takes all changes together: by most people it means nothing.
+///
+/// A device remembers those that it has seen, for one that is gone can be
+/// missing.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct NewerChange {
     pub hash: Id,
     pub version: u16,

@@ -14,8 +14,8 @@ use std::{
 use clatra_core::{
     identity::Identity,
     people::{
-        Change, ChangeFile, Draft, Id, Known, NewEntry, PublicKeys, Role, View, Wish, first_change,
-        open_roots,
+        Change, ChangeFile, Draft, Headers, Id, Known, NewEntry, PublicKeys, Role, View, Wish,
+        first_change, open_roots,
     },
     types::Secret,
 };
@@ -92,13 +92,9 @@ fn no_root_is_left_in_memory() {
     // The newest change hands on all others. A map with so many begins to move
     // them from one block of memory to another.
     for _ in 0..14 {
-        let roots = open(&view, &changes, &files);
-        let known = Known {
-            changes: &changes,
-            files: &[],
-            roots: &roots,
-        };
-        let made = Draft::new(known, &me, Wish::default()).and_then(Draft::sign);
+        let read = |change: &Id| files.get(change).cloned();
+        let known = Known::new(&changes, Headers::All(&[]), &[], &[&me], read).unwrap();
+        let made = Draft::new(&known, &me, Wish::default()).and_then(Draft::sign);
         let made = made.unwrap();
         view = made.view;
         files = take(made.file, made.change, &mut changes);

@@ -19,7 +19,7 @@ use data_encoding::HEXLOWER;
 
 use super::{
     About, Change, ChangeFile, Facts, FileRef, HashList, Id, Knowledge, MAX_CHANGE_LEN, NewChange,
-    NewEntry, OlderRoot, PublicKeys, Role, Roots, View, is_owner,
+    NewEntry, NewerChange, OlderRoot, PublicKeys, Role, Roots, View, is_owner, open_roots,
 };
 use crate::identity::Identity;
 
@@ -27,17 +27,105 @@ use crate::identity::Identity;
 /// the same time, and then there are more.
 pub const MAX_MEMBERS: usize = 256;
 
-/// What a device has when it makes a change.
-#[derive(Clone, Copy)]
+/// The headers of files that a device has read.
+#[derive(Clone, Copy, Debug)]
+pub enum Headers<'a> {
+    /// All that there are, also of versions that were replaced. If some cannot
+    /// be read, a person has been told how many and goes on without them: once
+    /// their writer is removed they are refused.
+    All(&'a [FileRef]),
+    /// Enough for a new root for all, and for whatever adds nobody and takes
+    /// nothing from anybody.
+    NotAll(&'a [FileRef]),
+}
+
+/// What a device knows when it makes a change, and all of it at the same time:
+/// with roots that were opened before the last change arrived, the new one
+/// would hand on less than this device has.
 pub struct Known<'a> {
-    /// All changes that are here.
-    pub changes: &'a BTreeMap<Id, Change>,
-    /// The headers that were read. Before a change that adds somebody or takes
-    /// something away these have to be all: a file that is not among them is
-    /// refused once its writer is removed.
-    pub files: &'a [FileRef],
-    /// What this device can open of `changes`.
-    pub roots: &'a Roots,
+    changes: &'a BTreeMap<Id, Change>,
+    files: &'a [FileRef],
+    has_all_files: bool,
+    newer: &'a [NewerChange],
+    view: View,
+    roots: Roots,
+}
+
+impl<'a> Known<'a> {
+    /// Works out what everything together says, and opens the roots. `None` as
+    /// long as the first change is not here.
+    ///
+    /// `changes` are all that are here, `me` and `read` as in [`open_roots`].
+    ///
+    /// `newer` are the changes of a later version, whoever signed them, those
+    /// in the folder and those that this device has seen there before. They are
+    /// missing like one that somebody names, as long as an Admin has signed
+    /// them, the Owner or who has mark 1. One by the last two that is still in
+    /// the folder announces the version. No answer helps then, and the caller
+    /// must not hand in an old one: all that can be done is a change by the
+    /// Owner that takes mark 1 from who announced it.
+    pub fn new(
+        changes: &'a BTreeMap<Id, Change>,
+        files: Headers<'a>,
+        newer: &'a [NewerChange],
+        me: &[&Identity],
+        read: impl FnMut(&Id) -> Option<Vec<u8>>,
+    ) -> Option<Known<'a>> {
+        let (files, has_all_files) = match files {
+            Headers::All(files) => (files, true),
+            Headers::NotAll(files) => (files, false),
+        };
+        let storage_id = changes.values().next()?.storage_id;
+        let facts = changes.values().map(Facts::from);
+        let view = View::new(&storage_id, facts, files)?;
+        let roots = open_roots(&view, changes, me, read);
+        Some(Known {
+            changes,
+            files,
+            has_all_files,
+            newer,
+            view,
+            roots,
+        })
+    }
+
+    pub fn view(&self) -> &View {
+        &self.view
+    }
+
+    pub fn roots(&self) -> &Roots {
+        &self.roots
+    }
+
+    /// Whoever has made or signed something that names a change which is not
+    /// here, or has signed one of a later version, and nobody has decided to go
+    /// on without it.
+    fn who_names_missing(
+        &self,
+        view: &View,
+        without: &BTreeSet<Id>,
+        without_all_named_by: &BTreeSet<Id>,
+    ) -> BTreeSet<Id> {
+        let is_open = |missing: &Id| !without.contains(missing);
+        let changes = view.changes_naming_missing();
+        let changes = changes.filter_map(|(by, mut names)| {
+            let signer = self.changes.get(by)?.signer;
+            (!without_all_named_by.contains(by) && names.any(is_open)).then_some(signer)
+        });
+        let files = view.files_naming_missing();
+        let files = files.filter(|(_, missing)| is_open(missing));
+        let files: BTreeSet<&Id> = files.map(|(file, _)| file).collect();
+        let files = self.files.iter().filter(|file| files.contains(&file.hash));
+        let files = files.map(|file| file.signer);
+        let newer = self.newer.iter().filter(|newer| {
+            let has_mark = || view.marked().any(|who| who == newer.signer);
+            let is_heeded = view.role(&newer.signer) >= Role::Admin || has_mark();
+            // A later program reads it, and then it is like every other.
+            is_heeded && !view.is_here(&newer.hash) && is_open(&newer.hash)
+        });
+        let newer = newer.map(|newer| newer.signer);
+        changes.chain(files).chain(newer).collect()
+    }
 }
 
 /// What a person wants. With nothing in it, it is a new root for all (R4).
@@ -45,29 +133,34 @@ pub struct Known<'a> {
 pub struct Wish {
     /// Whose role, keys or mark become others. If `files` is left out for
     /// somebody who may not write from now on, all their files that count now
-    /// stay valid, as far as they are known. If it is given, only those do that
-    /// are in it as well.
+    /// stay valid, as far as they are known. If it is given, those do that are
+    /// in it and count now. It can name files that are not here, as the answer
+    /// to what somebody else has said can, but not of an Admin.
     pub people: Vec<NewEntry>,
-    /// Changes by an Admin whom this change lowers, or has lowered before. They
+    /// Changes by an Admin whom this change lowers, or lowers once more. They
     /// lose their effect, because it does not know them.
     pub take_back: BTreeSet<Id>,
     /// Changes that name one which will never come. Their roots are not handed
     /// on without this, for the missing one can have removed somebody. The
     /// person has to be told before who gets them, see [`Draft::view`].
     pub hand_on: BTreeSet<Id>,
-    /// The missing changes that the person has decided to go on without. A
-    /// change that names some can stand here for all that it names: it can be
-    /// two million.
+    /// The missing changes that the person has decided to go on without. Of one
+    /// that arrives later nobody knew what it names, so this says nothing about
+    /// that.
     pub goes_on_without: BTreeSet<Id>,
-    /// The person has also decided to go on without whatever nothing names any
-    /// more after this change. Whoever keeps naming invented changes could
-    /// never be removed otherwise.
+    /// Changes that are here, if the person has decided to go on without all
+    /// that they name: that can be two million.
+    pub goes_on_without_all_named_by: BTreeSet<Id>,
+    /// The person was told what is missing now and will not be named by
+    /// anything any more after this change, and goes on without that as well.
+    /// Whoever keeps naming invented changes could never be removed otherwise.
     pub and_what_it_ends: bool,
 }
 
 /// A change that can be made, for a person to look at before it is signed.
 pub struct Draft<'a> {
-    known: Known<'a>,
+    /// `None` for the first change.
+    known: Option<&'a Known<'a>>,
     by: &'a Identity,
     new: NewChange<'a>,
     view: View,
@@ -80,9 +173,10 @@ pub struct Made {
     /// What all changes say together with this one.
     ///
     /// Another new root can be due now (R4): files of somebody who was raised
-    /// can make a change kept whose root not everybody has. So the caller opens
-    /// the roots anew with this view, and asks it [`View::needs_new_root`]. The
-    /// new root for all that is made then is the last one.
+    /// can make a change kept whose root not everybody has. So the caller works
+    /// out [`Known`] anew with this change, and asks its view
+    /// [`View::needs_new_root`]. The new root for all that is made then is the
+    /// last one.
     pub view: View,
 }
 
@@ -95,19 +189,25 @@ pub enum Refusal {
     TheOwner,
     /// It says two things about this person.
     Twice(Id),
+    /// Not all headers were read, and it adds somebody or takes something away.
+    HeadersNotRead,
     /// Exactly one person has to have mark 1 after a change by the Owner, and
     /// they have to be able to write. These would have it.
     Mark(Vec<Id>),
-    /// It adds somebody, and then there would be so many.
+    /// It adds somebody or brings them back, and then there would be so many.
     TooManyMembers { members: usize },
     /// So many hashes have to go. Those of files are the only ones that can: who
     /// may write has to sign these files again.
     TooLarge { hashes_too_many: usize },
-    /// These people name changes that are not here. One of them can be a
-    /// removal, so a person has to decide whether to go on (R2).
+    /// These people name changes that are not here, or have signed one of a
+    /// later version. One of them can be a removal, so a person has to decide
+    /// whether to go on (R2).
     SomethingMissing { named_by: BTreeSet<Id> },
     /// The root of this change should be handed on, and is not open here.
     NotOpen(Id),
+    /// The file of this change is needed for its roots and was not given, or
+    /// not as it was when it was checked.
+    Unread(Id),
     /// This change would keep its effect: the new one lowers somebody else.
     NotTakenBack(Id),
     /// What came out is not what was wanted. This program or the memory is at
@@ -137,12 +237,6 @@ pub fn first_change(
         files: None,
         mark: false,
     });
-    let (changes, roots) = (BTreeMap::new(), Roots::default());
-    let known = Known {
-        changes: &changes,
-        files: &[],
-        roots: &roots,
-    };
     let new = NewChange {
         storage_id,
         people,
@@ -151,26 +245,21 @@ pub fn first_change(
         to: Vec::new(),
         padding: Some(padding),
     };
-    Draft::work_out(known, None, owner, new)?.sign()
+    Draft::work_out(None, owner, new)?.sign()
 }
 
 impl<'a> Draft<'a> {
     /// Works out the change that `by` has to make for `wish`.
-    ///
-    /// Whether a newer version of the format was announced, the caller has to
-    /// know: then nothing is changed either.
-    pub fn new(known: Known<'a>, by: &'a Identity, wish: Wish) -> Result<Draft<'a>, Refusal> {
-        // Without the first change nobody has a role, not even the Owner.
-        let nobody = Refusal::NotAllowed { needs: Role::Owner };
-        let before = known.view_with(None).ok_or(nobody)?;
+    pub fn new(known: &'a Known<'a>, by: &'a Identity, wish: Wish) -> Result<Draft<'a>, Refusal> {
+        let before = &known.view;
         let first = known.changes.values().next().expect("there is a view");
         let storage_id = first.storage_id;
-
         let Wish {
             mut people,
             take_back,
             hand_on,
             goes_on_without,
+            goes_on_without_all_named_by,
             and_what_it_ends,
         } = wish;
         check_people(&people, &storage_id)?;
@@ -191,15 +280,24 @@ impl<'a> Draft<'a> {
         if before.role(&by.id()) < needs {
             return Err(Refusal::NotAllowed { needs });
         }
+        let adds_or_takes_away = |one: &NewEntry| {
+            let now = before.role(one.keys.id());
+            now == Role::Nobody || one.role < now.max(Role::Editor)
+        };
+        let is_about_files = !take_back.is_empty() || people.iter().any(adds_or_takes_away);
+        if is_about_files && !known.has_all_files {
+            return Err(Refusal::HeadersNotRead);
+        }
         let missing = |view: &View| {
-            let named_by = known.who_names_missing(view, &goes_on_without);
+            let named_by =
+                known.who_names_missing(view, &goes_on_without, &goes_on_without_all_named_by);
             if named_by.is_empty() {
                 return Ok(());
             }
             Err(Refusal::SomethingMissing { named_by })
         };
         if !and_what_it_ends {
-            missing(&before)?;
+            missing(before)?;
         }
 
         let lowers = |who: &Id| {
@@ -213,28 +311,29 @@ impl<'a> Draft<'a> {
         if let Some(change) = take_back.iter().find(keeps_effect) {
             return Err(Refusal::NotTakenBack(*change));
         }
+        if let Some(change) = known.roots.unread().first() {
+            return Err(Refusal::Unread(*change));
+        }
         let is_open = |change: &Id| known.roots.is_open(change);
         let Knowledge {
             known: only_known,
             older,
         } = before.knowledge(is_open, &hand_on, &take_back);
-        let mut not_handed_on = hand_on.iter().filter(|change| !older.contains(change));
-        let unread = known.roots.unread().first();
-        if let Some(change) = not_handed_on.next().or(unread) {
+        if let Some(change) = hand_on.iter().find(|change| !older.contains(change)) {
             return Err(Refusal::NotOpen(*change));
         }
         for one in &mut people {
             let files = one.files.take();
             if one.role < Role::Editor {
                 let who = one.keys.id();
-                one.files = Some(match files {
+                let stay = before.files_that_stay(who, known.files);
+                let may_stay = |file: &&Id| match before.role(who) {
+                    Role::Owner | Role::Admin => stay.contains(file),
                     // None that does not count now comes back by a list.
-                    Some(files) => (files.iter())
-                        .filter(|file| before.accepts(who, file))
-                        .copied()
-                        .collect(),
-                    None => before.files_that_stay(who, known.files),
-                });
+                    _ => before.accepts(who, file),
+                };
+                let files = files.map(|files| files.iter().filter(may_stay).copied().collect());
+                one.files = Some(files.unwrap_or(stay));
             }
         }
         let root = |change: &Id| known.roots.root(change).expect("it is open");
@@ -247,7 +346,7 @@ impl<'a> Draft<'a> {
             to: Vec::new(),
             padding: None,
         };
-        let draft = Draft::work_out(known, Some(&before), by, new)?;
+        let draft = Draft::work_out(Some(known), by, new)?;
         if and_what_it_ends {
             missing(&draft.view)?;
         }
@@ -257,8 +356,7 @@ impl<'a> Draft<'a> {
     /// Who gets the root of `new`, which has everything else already, and
     /// whether it keeps to the limits.
     fn work_out(
-        known: Known<'a>,
-        before: Option<&View>,
+        known: Option<&'a Known<'a>>,
         by: &'a Identity,
         mut new: NewChange<'a>,
     ) -> Result<Draft<'a>, Refusal> {
@@ -267,25 +365,29 @@ impl<'a> Draft<'a> {
             older: new.older.keys().copied().collect(),
         };
         let people: Vec<About> = new.people.iter().map(NewEntry::about).collect();
-        let changes = known.changes.values().map(Facts::from);
         let by_id = by.id();
         let after = View::after(
             &new.storage_id,
-            changes,
-            known.files,
+            changes_in(known).map(Facts::from),
+            files_in(known),
             by_id,
             &people,
             &knowledge,
         );
         let (_, view) = after.map_err(|_| Refusal::NotAsWanted)?;
 
+        let before = known.map(|known| &known.view);
         let marked: Vec<Id> = view.marked().collect();
         let had_mark = |who: &Id| before.is_some_and(|view| view.marked().any(|one| one == *who));
+        // An Admin can have taken this from them while the Owner gave them the
+        // mark.
+        let can_write = |who: &Id| view.role(who) >= Role::Editor;
         // Two devices can have made two at the same time. Until a person ends
         // one of them, the Owner can do everything else.
-        let is_no_worse = marked.len() > 1 && marked.iter().all(had_mark);
+        let is_right =
+            marked.iter().any(can_write) && (marked.len() == 1 || marked.iter().all(had_mark));
         let is_asked = is_owner(&by_id, &new.storage_id) && !people.is_empty();
-        if is_asked && marked.len() != 1 && !is_no_worse {
+        if is_asked && !is_right {
             return Err(Refusal::Mark(marked));
         }
         let members = view.members().count();
@@ -294,7 +396,7 @@ impl<'a> Draft<'a> {
             return Err(Refusal::TooManyMembers { members });
         }
 
-        let in_changes = known.changes.values().flat_map(|change| &change.keys);
+        let in_changes = changes_in(known).flat_map(|change| &change.keys);
         let keys = in_changes.chain(new.people.iter().map(|one| &one.keys));
         let keys: BTreeMap<&Id, &Arc<PublicKeys>> = keys.map(|keys| (keys.id(), keys)).collect();
         let to = view
@@ -322,30 +424,40 @@ impl<'a> Draft<'a> {
 
     pub fn sign(self) -> Result<Made, Refusal> {
         let (file, change, _) = self.new.sign(self.by).map_err(|_| Refusal::NotAsWanted)?;
-        let view = read_back(&self.known, &self.view, self.by, &file, &change);
+        let view = read_back(self.known, &self.view, self.by, &file, &change);
         let view = view.ok_or(Refusal::NotAsWanted)?;
         Ok(Made { file, change, view })
     }
 }
 
+fn changes_in<'a>(known: Option<&'a Known>) -> impl Iterator<Item = &'a Change> {
+    known.into_iter().flat_map(|known| known.changes.values())
+}
+
+fn files_in<'a>(known: Option<&'a Known>) -> impl Iterator<Item = &'a FileRef> {
+    known.into_iter().flat_map(|known| known.files)
+}
+
 /// Everything that a person must not find out only when it is too late. `None`
 /// if the change is not the one that was planned.
 fn read_back(
-    known: &Known,
+    known: Option<&Known>,
     planned: &View,
     by: &Identity,
     file: &ChangeFile,
     change: &Change,
 ) -> Option<View> {
     let root = change.open_root(file, by).ok()??;
-    let check = |older: &Id| known.changes.get(older).map(|older| older.check);
+    let check = |older: &Id| known?.changes.get(older).map(|older| older.check);
     let older = change.open_older_roots(file, &root, check).ok()?;
     let all_fit = older
         .iter()
         .all(|(_, root)| matches!(root, OlderRoot::Right(_)));
 
-    let view = known.view_with(Some(change))?;
-    let can_open = |one: &Id| *one == change.hash || known.roots.is_open(one);
+    let facts = changes_in(known).chain([change]).map(Facts::from);
+    let view = View::new(&change.storage_id, facts, files_in(known))?;
+    let was_open = |one: &Id| known.is_some_and(|known| known.roots.is_open(one));
+    let can_open = |one: &Id| *one == change.hash || was_open(one);
     let is_as_planned = view.members().eq(planned.members())
         && view.marked().eq(planned.marked())
         // It counts, exactly the members get its root, and it knows every
@@ -372,30 +484,6 @@ fn check_people(people: &[NewEntry], storage_id: &[u8; 16]) -> Result<(), Refusa
     Ok(())
 }
 
-impl Known<'_> {
-    fn view_with(&self, new: Option<&Change>) -> Option<View> {
-        let changes = self.changes.values().chain(new);
-        let storage_id = changes.clone().next()?.storage_id;
-        View::new(&storage_id, changes.map(Facts::from), self.files)
-    }
-
-    /// Whoever has made or signed something that names a change which is not
-    /// here, and not in `without` either.
-    fn who_names_missing(&self, view: &View, without: &BTreeSet<Id>) -> BTreeSet<Id> {
-        let is_open = |missing: &Id| !without.contains(missing);
-        let changes = view.changes_naming_missing();
-        let changes = changes.filter_map(|(by, mut names)| {
-            let signer = self.changes.get(by)?.signer;
-            (is_open(by) && names.any(is_open)).then_some(signer)
-        });
-        let files = view.files_naming_missing();
-        let files = files.filter(|(_, missing)| is_open(missing));
-        let files: BTreeSet<&Id> = files.map(|(file, _)| file).collect();
-        let files = self.files.iter().filter(|file| files.contains(&file.hash));
-        changes.chain(files.map(|file| file.signer)).collect()
-    }
-}
-
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -403,33 +491,49 @@ impl fmt::Display for Refusal {
             Refusal::NotAllowed { .. } => f.write_str("only the Owner or an Admin can do this"),
             Refusal::TheOwner => f.write_str("there is one Owner for good"),
             Refusal::Twice(who) => write!(f, "{} is named twice", HEXLOWER.encode(who)),
-            Refusal::Mark(who) => write!(
-                f,
-                "one person who may write has to be the Owner's identity for every day, not {}",
-                who.len()
+            Refusal::HeadersNotRead => f.write_str(
+                "all files have to be looked at before somebody is added or loses a right",
             ),
-            Refusal::TooManyMembers { members } => {
-                write!(
+            Refusal::Mark(who) => match who[..] {
+                [] => f.write_str(
+                    "somebody who may write has to be the Owner's identity for every day",
+                ),
+                [who] => write!(
                     f,
-                    "{members} members are too many, {MAX_MEMBERS} can be added"
-                )
-            }
+                    "{} is the Owner's identity for every day and has to be able to write",
+                    HEXLOWER.encode(&who)
+                ),
+                _ => write!(
+                    f,
+                    "one person can be the Owner's identity for every day, not {}",
+                    who.len()
+                ),
+            },
+            Refusal::TooManyMembers { members } => write!(
+                f,
+                "there would be {members} members, and there can be {MAX_MEMBERS}"
+            ),
             Refusal::TooLarge { hashes_too_many } => {
                 write!(
                     f,
                     "{hashes_too_many} files too many to keep all of them valid"
                 )
             }
-            Refusal::SomethingMissing { .. } => {
-                f.write_str("a change of who has access is missing, and it can be a removal")
-            }
-            Refusal::NotOpen(change) => {
-                write!(
-                    f,
-                    "the root of the change {} is not open",
-                    HEXLOWER.encode(change)
-                )
-            }
+            Refusal::SomethingMissing { .. } => f.write_str(
+                "a change of who has access is missing, or a later version has made it, and it \
+                 can be a removal",
+            ),
+            Refusal::NotOpen(change) => write!(
+                f,
+                "the root of the change {} cannot be handed on, for it is not open here",
+                HEXLOWER.encode(change)
+            ),
+            Refusal::Unread(change) => write!(
+                f,
+                "the file of the change {} cannot be read now; wait until it has arrived or was \
+                 downloaded, and try again",
+                HEXLOWER.encode(change)
+            ),
             Refusal::NotTakenBack(change) => write!(
                 f,
                 "the change {} was made by somebody whom this one does not lower",
@@ -472,6 +576,8 @@ mod tests {
         changes: BTreeMap<Id, Change>,
         bytes: BTreeMap<Id, Vec<u8>>,
         files: Vec<FileRef>,
+        newer: Vec<NewerChange>,
+        lacks_headers: bool,
     }
 
     fn id(who: u8) -> Id {
@@ -537,13 +643,13 @@ mod tests {
             look: impl FnOnce(Draft) -> Result<T, Refusal>,
         ) -> Result<T, Refusal> {
             let by = identity(by);
-            let roots = self.roots(&self.view(), &by);
-            let known = Known {
-                changes: &self.changes,
-                files: &self.files,
-                roots: &roots,
+            let files = match self.lacks_headers {
+                true => Headers::NotAll(&self.files),
+                false => Headers::All(&self.files),
             };
-            look(Draft::new(known, &by, wish)?)
+            let read = |change: &Id| Some(self.bytes[change].clone());
+            let known = Known::new(&self.changes, files, &self.newer, &[&by], read);
+            look(Draft::new(&known.unwrap(), &by, wish)?)
         }
 
         fn signed(&self, by: u8, wish: Wish) -> Made {
@@ -559,6 +665,16 @@ mod tests {
             self.bytes.insert(hash, with_room(&made.file));
             self.changes.insert(hash, made.change);
             assert_eq!(self.view(), made.view);
+            hash
+        }
+
+        /// To sign takes longer than all the rest.
+        fn take_unsigned(&mut self, new: NewChange, by: u8) -> Id {
+            let file = new.leave_unsigned(&identity(by)).0;
+            let change = file.trust_own_copy(&KeyRing::default()).unwrap();
+            let hash = change.hash;
+            self.bytes.insert(hash, with_room(&file));
+            self.changes.insert(hash, change);
             hash
         }
 
@@ -704,20 +820,16 @@ mod tests {
             for expected in expected.as_array().unwrap() {
                 let me = &set.people[&number(&expected["who"])];
                 let read = |change: &Id| Some(set.bytes[change].clone());
-                let roots = open_roots(&view, &set.changes, &[me], read);
-                let known = Known {
-                    changes: &set.changes,
-                    files: &set.files,
-                    roots: &roots,
-                };
+                let files = Headers::NotAll(&set.files);
+                let known = Known::new(&set.changes, files, &[], &[me], read).unwrap();
                 let wish = |goes_on_without| Wish {
                     goes_on_without,
                     ..Wish::default()
                 };
                 let is_waiting = view.changes_naming_missing().next().is_some();
-                let refused = Draft::new(known, me, wish(BTreeSet::new())).err();
+                let refused = Draft::new(&known, me, wish(BTreeSet::new())).err();
                 assert_eq!(refused.is_some(), is_waiting, "{name}: {refused:?}");
-                let draft = Draft::new(known, me, wish(missing.clone())).unwrap();
+                let draft = Draft::new(&known, me, wish(missing.clone())).unwrap();
                 let change = draft.sign().unwrap().change;
                 let numbers_of = |list: &HashList| Value::from(set.numbers_of(list.iter()));
                 assert_eq!(numbers_of(&change.known), expected["known"], "{name}");
@@ -776,15 +888,9 @@ mod tests {
         assert_eq!(device.refusal(C, set(Editor, W)), None);
 
         // Nothing at all is here.
-        let nothing = Device::default();
-        let (roots, owner) = (Roots::default(), identity(OWNER));
-        let known = Known {
-            changes: &nothing.changes,
-            files: &[],
-            roots: &roots,
-        };
-        let refused = Draft::new(known, &owner, Wish::default()).err();
-        assert_eq!(refused, needs(Owner));
+        let nothing = BTreeMap::new();
+        let known = Known::new(&nothing, Headers::All(&[]), &[], &[], |_| None);
+        assert!(known.is_none());
     }
 
     #[test]
@@ -818,6 +924,25 @@ mod tests {
             (change, other)
         };
 
+        // An Admin removes the heir at the same time, or makes them a Viewer.
+        for role in [Nobody, Viewer] {
+            let (mut device, mut at_c) = (device.clone(), device.clone());
+            let taken = at_c.make(C, set(role, W));
+            let to_w = people([wanted(DAILY, Nobody), marked(W, Editor)]);
+            device.make(OWNER, to_w);
+            device.get(taken, &at_c);
+            assert!(device.view().marked().eq([id(W)]));
+            assert_eq!(device.refusal(OWNER, set(Editor, V)), mark(&[W]));
+            let second = people([marked(V, Editor)]);
+            assert_eq!(device.refusal(OWNER, second), mark(&[V, W]));
+            // Somebody else gets it, or W the role back. A new root is made all
+            // the same.
+            let anew = people([wanted(W, Nobody), marked(V, Editor)]);
+            assert_eq!(device.refusal(OWNER, anew), None);
+            assert_eq!(device.refusal(OWNER, people([marked(W, Editor)])), None);
+            assert_eq!(device.refusal(OWNER, Wish::default()), None);
+        }
+
         // On two devices at the same time: now two have it.
         device.make(OWNER, heir(W));
         device.get(other.0, &other.1);
@@ -832,6 +957,20 @@ mod tests {
         let mut one = device.clone();
         one.make(OWNER, people([wanted(X, Nobody), marked(W, Admin)]));
         assert!(one.view().marked().eq([id(W)]));
+
+        // An Admin who does not know it removes one of two, or both.
+        let mut two = Device::new();
+        let [mut other, mut at_c] = [two.clone(), two.clone()];
+        two.make(OWNER, people([wanted(DAILY, Nobody), marked(W, Editor)]));
+        let to_v = other.make(OWNER, people([wanted(DAILY, Nobody), marked(V, Editor)]));
+        two.get(to_v, &other);
+        let removals = [W, V].map(|who| at_c.make(C, set(Nobody, who)));
+        two.get(removals[0], &at_c);
+        assert_eq!(two.refusal(OWNER, set(Editor, X)), None);
+        two.get(removals[1], &at_c);
+        assert_eq!(two.refusal(OWNER, set(Editor, X)), mark(&[W, V]));
+        let anew = people([wanted(W, Nobody), wanted(V, Nobody), marked(X, Editor)]);
+        assert_eq!(two.refusal(OWNER, anew), None);
 
         // Each device ends another one, and nobody has it.
         let ends = |ended| {
@@ -899,6 +1038,29 @@ mod tests {
         );
         assert_eq!(
             device.refusal(B, people([gone(&one), gone(&two), wanted(V, Viewer)])),
+            None
+        );
+    }
+
+    #[test]
+    fn who_comes_back_counts_as_added() {
+        let mut others = crowd(MAX_MEMBERS - 4);
+        others.extend([marked(DAILY, Admin), wanted(B, Admin), wanted(W, Editor)]);
+        let mut device = Device::default();
+        device.take(first_change(&identity(OWNER), others, false).unwrap());
+        let removal = device.make(B, set(Nobody, W));
+        device.make(DAILY, set(Editor, X));
+        assert_eq!(device.view().members().count(), MAX_MEMBERS);
+        let back = |more: Option<NewEntry>, role| Wish {
+            take_back: hashes([removal]),
+            ..people([wanted(B, role)].into_iter().chain(more))
+        };
+        let too_many = Some(Refusal::TooManyMembers { members: 257 });
+        assert_eq!(device.refusal(OWNER, back(None, Editor)), too_many);
+        // Somebody else goes with the same change.
+        assert_eq!(device.refusal(OWNER, back(None, Nobody)), None);
+        assert_eq!(
+            device.refusal(OWNER, back(Some(wanted(X, Nobody)), Editor)),
             None
         );
     }
@@ -975,6 +1137,7 @@ mod tests {
     fn nothing_is_made_while_something_is_missing() {
         let mut device = Device::new();
         let first = *device.changes.keys().next().unwrap();
+        let start = device.clone();
         let mut other = device.clone();
         let removal = other.make(C, set(Nobody, V));
         let names_it = other.make(C, set(Editor, X));
@@ -994,13 +1157,48 @@ mod tests {
             device.refusal(B, without(hashes([first]), false, root())),
             missing(&[C])
         );
-        // Either the missing one or the one that names it is enough.
-        for answered in [removal, names_it] {
-            assert_eq!(
-                device.refusal(B, without(hashes([answered]), false, root())),
-                None
-            );
+        let answered = without(hashes([removal]), false, root());
+        assert_eq!(device.refusal(B, answered), None);
+        // Or an answer for all that a change names.
+        let all_named_by = |change| Wish {
+            goes_on_without_all_named_by: hashes([change]),
+            ..Wish::default()
+        };
+        assert_eq!(device.refusal(B, all_named_by(names_it)), None);
+        // Neither stands for the other: what a missing one names nobody knows.
+        assert_eq!(device.refusal(B, all_named_by(removal)), missing(&[C]));
+        let of_names_it = without(hashes([names_it]), false, root());
+        assert_eq!(device.refusal(B, of_names_it), missing(&[C]));
+
+        // One of two is not enough.
+        let mut names_two = start.clone();
+        let another = names_two.make(DAILY, set(Viewer, W));
+        names_two.get(removal, &other);
+        let names_both = names_two.make(DAILY, Wish::default());
+        let mut lacks_two = start.clone();
+        lacks_two.get(names_both, &names_two);
+        for (answered, refused) in [
+            (hashes([removal]), missing(&[DAILY])),
+            (hashes([another]), missing(&[DAILY])),
+            (hashes([removal, another]), None),
+        ] {
+            let wish = without(answered, false, root());
+            assert_eq!(lacks_two.refusal(B, wish), refused);
         }
+
+        // The answer for one ends for what it names when it arrives.
+        let mut late = start;
+        late.make(C, Wish::default());
+        let mut from_afar = other.clone();
+        let last = from_afar.make(C, set(Viewer, X));
+        late.get(last, &from_afar);
+        let answered = || without(hashes([removal, names_it]), false, root());
+        assert_eq!(late.refusal(B, answered()), None);
+        let only_newer = || without(hashes([names_it]), false, root());
+        assert_eq!(late.refusal(B, only_newer()), missing(&[C]));
+        late.get(names_it, &from_afar);
+        assert_eq!(late.refusal(B, only_newer()), missing(&[C]));
+        assert_eq!(late.refusal(B, answered()), None);
 
         // Files name others, and one person has answered for one of them.
         let invented = [[88; 32], [89; 32]];
@@ -1025,6 +1223,107 @@ mod tests {
         device.files.clear();
         device.get(removal, &other);
         assert_eq!(device.refusal(B, root()), None);
+    }
+
+    /// What a later version has made can be a removal.
+    #[test]
+    fn change_of_a_later_version_is_missing() {
+        let start = Device::new();
+        let by = |who| {
+            let mut device = start.clone();
+            device.newer.push(NewerChange {
+                hash: [77; 32],
+                version: 2,
+                signer: id(who),
+            });
+            device
+        };
+        let missing = |who| {
+            let named_by = hashes([id(who)]);
+            Some(Refusal::SomethingMissing { named_by })
+        };
+        let answered = |wish| Wish {
+            goes_on_without: hashes([[77; 32]]),
+            ..wish
+        };
+        for who in [OWNER, DAILY, B] {
+            assert_eq!(by(who).refusal(C, Wish::default()), missing(who));
+            assert_eq!(by(who).refusal(C, answered(Wish::default())), None);
+        }
+        // Nobody else can stop anything by that.
+        for who in [W, V, X] {
+            assert_eq!(by(who).refusal(C, Wish::default()), None);
+        }
+
+        // It ends with the office or the mark, if the person says so.
+        let ends = |wish| Wish {
+            and_what_it_ends: true,
+            ..wish
+        };
+        assert_eq!(by(B).refusal(OWNER, set(Editor, B)), missing(B));
+        assert_eq!(by(B).refusal(OWNER, ends(set(Editor, B))), None);
+        assert_eq!(by(B).refusal(OWNER, ends(set(Editor, C))), missing(B));
+        // An Editor with the mark is heeded, also after a removal by an Admin
+        // who did not know of it.
+        let mut device = by(W);
+        let mut at_c = start.clone();
+        let removal = at_c.make(C, set(Nobody, W));
+        let to_w = || people([wanted(DAILY, Admin), marked(W, Editor)]);
+        assert_eq!(device.refusal(OWNER, ends(to_w())), missing(W));
+        device.make(OWNER, answered(to_w()));
+        assert_eq!(device.refusal(C, Wish::default()), missing(W));
+        device.get(removal, &at_c);
+        assert_eq!(device.view().role(&id(W)), Nobody);
+        assert_eq!(device.refusal(C, Wish::default()), missing(W));
+        let to_another = people([wanted(W, Editor), marked(DAILY, Admin)]);
+        assert_eq!(device.refusal(OWNER, ends(to_another)), None);
+
+        // A later program knows what it says.
+        let mut device = start.clone();
+        let change = device.make(B, set(Viewer, W));
+        device.newer.push(NewerChange {
+            hash: change,
+            version: 2,
+            signer: id(B),
+        });
+        assert_eq!(device.refusal(C, Wish::default()), None);
+    }
+
+    #[test]
+    fn whoever_adds_or_takes_away_has_read_all_headers() {
+        let mut device = Device::new();
+        let by_c = device.make(C, set(Editor, V));
+        device.make(OWNER, set(Editor, C));
+        device.lacks_headers = true;
+        let refused = Some(Refusal::HeadersNotRead);
+        // C stays an Editor, but V is no longer one.
+        let back = Wish {
+            take_back: hashes([by_c]),
+            ..set(Editor, C)
+        };
+        assert_eq!(device.refusal(OWNER, back), refused);
+        let mut device = Device::new();
+        device.lacks_headers = true;
+        for (role, who) in [
+            (Nobody, W),
+            (Viewer, W),
+            (Editor, C),
+            (Viewer, V),
+            (Viewer, X),
+            (Editor, X),
+            (Nobody, X),
+        ] {
+            assert_eq!(device.refusal(OWNER, set(role, who)), refused, "{role:?}");
+        }
+        let one_of_two = people([wanted(V, Editor), wanted(W, Nobody)]);
+        assert_eq!(device.refusal(OWNER, one_of_two), refused);
+        // A new root, more rights, and the mark take nothing from anybody.
+        assert_eq!(device.refusal(B, Wish::default()), None);
+        for (role, who) in [(Editor, V), (Editor, W), (Admin, V), (Admin, C)] {
+            assert_eq!(device.refusal(OWNER, set(role, who)), None);
+        }
+        let heir = people([wanted(DAILY, Admin), marked(W, Editor)]);
+        assert_eq!(device.refusal(OWNER, heir), None);
     }
 
     /// Whoever went on without a removal must not hand the root in use to the
@@ -1063,9 +1362,12 @@ mod tests {
             .changes
             .retain(|change, _| [first, names_it].contains(change));
         without.make(OWNER, Wish { ..wish(hashes([])) });
-        for change in [removal, [99; 32]] {
-            let refused = without.refusal(B, wish(hashes([change])));
-            assert_eq!(refused, Some(Refusal::NotOpen(change)));
+        for change in [removal, [99; 32], [255; 32]] {
+            // Not even beside one that can be.
+            for hand_on in [hashes([change]), hashes([names_it, change])] {
+                let refused = without.refusal(B, wish(hand_on));
+                assert_eq!(refused, Some(Refusal::NotOpen(change)));
+            }
         }
     }
 
@@ -1075,14 +1377,16 @@ mod tests {
         let device = Device::new();
         let first = *device.changes.keys().next().unwrap();
         let by = identity(B);
-        let roots = open_roots(&device.view(), &device.changes, &[&by], |_| None);
-        let known = Known {
-            changes: &device.changes,
-            files: &device.files,
-            roots: &roots,
-        };
-        let refused = Draft::new(known, &by, Wish::default()).err();
-        assert_eq!(refused, Some(Refusal::NotOpen(first)));
+        let files = Headers::All(&device.files);
+        let known = Known::new(&device.changes, files, &[], &[&by], |_| None).unwrap();
+        for hand_on in [hashes([]), hashes([first])] {
+            let wish = Wish {
+                hand_on,
+                ..Wish::default()
+            };
+            let refused = Draft::new(&known, &by, wish).err();
+            assert_eq!(refused, Some(Refusal::Unread(first)));
+        }
     }
 
     #[test]
@@ -1124,9 +1428,11 @@ mod tests {
         let by_an_admin = device.refusal(C, lower(Viewer, both.clone()));
         assert_eq!(by_an_admin, Some(Refusal::NotAllowed { needs }));
         // Not what somebody else did, nor what is not here.
-        for change in [by_c, [99; 32]] {
-            let refused = device.refusal(OWNER, lower(Viewer, hashes([change])));
-            assert_eq!(refused, Some(Refusal::NotTakenBack(change)));
+        for change in [by_c, [99; 32], [255; 32]] {
+            for take_back in [hashes([change]), hashes([adds_x, removes_w, change])] {
+                let refused = device.refusal(OWNER, lower(Viewer, take_back));
+                assert_eq!(refused, Some(Refusal::NotTakenBack(change)));
+            }
         }
         let still_an_admin = device.refusal(OWNER, lower(Admin, both.clone()));
         assert!(matches!(still_an_admin, Some(Refusal::NotTakenBack(_))));
@@ -1135,6 +1441,55 @@ mod tests {
         // X keeps nothing that is made from now on.
         let last = device.make(C, Wish::default());
         assert!(!device.roots(&device.view(), &identity(X)).is_open(&last));
+    }
+
+    /// Else an Admin could sign files in advance, have them listed, and bring
+    /// them out after the lowering.
+    #[test]
+    fn admin_leaves_only_files_that_are_here() {
+        for by in [B, C] {
+            let mut device = Device::new();
+            let first = *device.changes.keys().next().unwrap();
+            device.write(B, 1, first);
+            let listed: HashList = [1, 9].map(header).into_iter().collect();
+            let about_b = NewChange {
+                known: [first].into_iter().collect(),
+                people: vec![NewEntry {
+                    files: Some(listed.clone()),
+                    ..wanted(B, Viewer)
+                }],
+                ..nothing_new(storage_of(&identity(OWNER)), &identity(by))
+            };
+            let about_b = device.take_unsigned(about_b, by);
+            // Only the Owner ends the office, and nobody is asked about this.
+            assert_eq!(device.view().role(&id(B)), Admin);
+            assert!(device.view().unheard().is_empty());
+
+            let gone = |files| NewEntry {
+                files,
+                ..wanted(B, Nobody)
+            };
+            let signer = (by != B).then(|| wanted(by, Editor));
+            let taking_back = |files| Wish {
+                take_back: hashes([about_b]),
+                ..people([gone(files)].into_iter().chain(signer.clone()))
+            };
+            for files in [None, Some(listed.clone())] {
+                for wish in [people([gone(files.clone())]), taking_back(files.clone())] {
+                    let mut device = device.clone();
+                    let gone = device.make(OWNER, wish);
+                    assert_eq!(device.list(gone, B), Some(vec![1]));
+                }
+            }
+            // As in two changes.
+            let back = Wish {
+                take_back: hashes([about_b]),
+                ..set(Editor, by)
+            };
+            device.make(OWNER, back);
+            let gone = device.make(OWNER, people([gone(None)]));
+            assert_eq!(device.list(gone, B), Some(vec![1]));
+        }
     }
 
     #[test]
@@ -1203,6 +1558,38 @@ mod tests {
         assert!(roots.is_open(&by_b));
     }
 
+    #[test]
+    fn plan_that_does_not_come_true_is_noticed() {
+        let device = Device::new();
+        let other = device.signed(B, set(Nobody, W)).view;
+        let refused = device.draft(B, Wish::default(), |mut draft| {
+            draft.view = other;
+            draft.sign()
+        });
+        assert_eq!(refused.err(), Some(Refusal::NotAsWanted));
+    }
+
+    #[test]
+    fn refusals_say_what_a_person_can_do() {
+        let says = |refusal: Refusal, words: &[&str]| {
+            let text = refusal.to_string();
+            assert!(words.iter().all(|one| text.contains(one)), "{text}");
+        };
+        let (one, other) = ("0101", "0202");
+        says(
+            Refusal::TooManyMembers { members: 257 },
+            &["257", "can be 256"],
+        );
+        says(Refusal::Mark(vec![]), &["somebody who may write"]);
+        says(Refusal::Mark(vec![[1; 32]]), &[one, "able to write"]);
+        says(
+            Refusal::Mark(vec![[1; 32], [2; 32]]),
+            &["one person", "not 2"],
+        );
+        says(Refusal::Unread([2; 32]), &[other, "try again"]);
+        says(Refusal::NotOpen([2; 32]), &[other, "handed on"]);
+    }
+
     /// If this program or the memory fails, nothing is given out.
     #[test]
     fn change_that_is_not_as_planned_is_not_given_out() {
@@ -1220,7 +1607,7 @@ mod tests {
                 } = draft;
                 let file = spoil(&mut new).unwrap_or_else(|| new.leave_unsigned(by).0);
                 let change = file.trust_own_copy(&KeyRing::default()).unwrap();
-                Ok(read_back(&known, &view, by, &file, &change).is_some())
+                Ok(read_back(known, &view, by, &file, &change).is_some())
             });
             is_given_out.unwrap()
         };

@@ -18,8 +18,8 @@ use std::{
 use clatra_core::{
     identity::Identity,
     people::{
-        Change, ChangeFile, Draft, Facts, FileRef, Id, Known, Made, NewEntry, PublicKeys, Refusal,
-        Role, Roots, View, Wish, first_change, open_roots,
+        Change, ChangeFile, Draft, Facts, FileRef, Headers, Id, Known, Made, NewEntry, PublicKeys,
+        Refusal, Role, Roots, View, Wish, first_change, open_roots,
     },
     types::Secret,
 };
@@ -187,10 +187,9 @@ impl World {
         hash
     }
 
-    fn open(&self, view: &View, changes: &BTreeMap<Id, Change>, me: &[usize]) -> Roots {
-        let me: Vec<&Identity> = me.iter().map(|who| &PERSONS[*who].identity).collect();
+    fn open(&self, view: &View, changes: &BTreeMap<Id, Change>, who: usize) -> Roots {
         let read = |change: &Id| Some(self.changes[change].bytes.clone());
-        let roots = open_roots(view, changes, &me, read);
+        let roots = open_roots(view, changes, &[&PERSONS[who].identity], read);
         // Nobody makes anything that does not open.
         assert!(roots.locked().is_empty() && roots.unread().is_empty());
         roots
@@ -210,7 +209,7 @@ impl World {
         let device = self.device(who);
         let facts = device.changes.values().map(Facts::from);
         let view = View::new(&self.storage_id, facts, &device.files).unwrap();
-        let roots = self.open(&view, &device.changes, &[who]);
+        let roots = self.open(&view, &device.changes, who);
 
         // What others think this member has, they have.
         let me = PERSONS[who].id;
@@ -238,16 +237,14 @@ impl World {
     /// The new change, unless this person waits for something.
     fn make(&mut self, at: usize, by: usize, mut wish: Wish) -> Option<Id> {
         let device = self.device(at);
-        let roots = self.open(&device.view, &device.changes, &[at, by]);
-        let known = Known {
-            changes: &device.changes,
-            files: &device.files,
-            roots: &roots,
-        };
+        let me = [at, by].map(|who| &PERSONS[who].identity);
+        let read = |change: &Id| Some(self.changes[change].bytes.clone());
+        let files = Headers::All(&device.files);
+        let known = Known::new(&device.changes, files, &[], &me, read).unwrap();
         wish.goes_on_without = device.without.clone();
         let wanted = wish.people.iter().map(|one| (*one.keys.id(), one.role));
         let wanted: Vec<(Id, Role)> = wanted.collect();
-        let made = Draft::new(known, &PERSONS[by].identity, wish).and_then(Draft::sign);
+        let made = Draft::new(&known, &PERSONS[by].identity, wish).and_then(Draft::sign);
         let made = match made {
             Ok(made) => made,
             Err(Refusal::SomethingMissing { .. }) => return None,
