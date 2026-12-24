@@ -96,14 +96,17 @@ impl<'a> State<'a> {
     }
 
     /// `None` if there is none.
-    fn open(local: &'a TestDisk, storage_id: &[u8; 16]) -> Option<State<'a>> {
+    fn open(local: &'a TestDisk, storage_id: &[u8; 16]) -> Result<Option<State<'a>>, Error> {
         let dir = HEXLOWER.encode(storage_id);
         let (log, records) = match Log::open(local, &dir, "state.log") {
-            Err(clatra_storage::Error::Io(e)) if e.kind() == ErrorKind::NotFound => return None,
+            Err(clatra_storage::Error::Io(e)) if e.kind() == ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(clatra_storage::Error::Io(e)) => return Err(e.into()),
             opened => opened.unwrap(),
         };
         let notes = Notes::restore(records.iter()).unwrap();
-        Some(State { log, notes })
+        Ok(Some(State { log, notes }))
     }
 }
 
@@ -172,7 +175,7 @@ impl Device {
     }
 
     fn open_to_look(&self, storage_id: &[u8; 16], key: &Key<'_>) -> Result<Session<'_>, Error> {
-        let mut state = match State::open(&self.local, storage_id) {
+        let mut state = match State::open(&self.local, storage_id)? {
             Some(state) => state,
             None => State::create(&self.local, storage_id, Notes::default())?,
         };
@@ -596,6 +599,11 @@ fn storage_is_not_made_where_there_is_a_part_of_one() {
     let old = (format!("config/1-{}.clc", "0".repeat(32)), vec![0; 40]);
     assert!(exists(refused(&vec![old], &nothing)));
 
+    // Nobody can tell what this one belongs to.
+    let unknown = (ways_file(&[1; 32]).path(), vec![0; 40]);
+    let refused_as = refused(&vec![unknown], &nothing);
+    assert!(matches!(refused_as, Some(Error::OnlyWays(ways)) if ways.len() == 1));
+
     let mut ways = ends_with(".clw");
     let last = ways.pop().unwrap();
     let Some(Error::OnlyWays(named)) = refused(&ways, &nothing) else {
@@ -876,11 +884,13 @@ fn who_signs_files_is_given_out_only_when_nothing_speaks_against_it() {
     assert_eq!(viewer.root(), Err(Wait::NotAWriter(Role::Viewer)));
     drop(viewer);
 
-    // The Admin removes somebody while the Owner makes an Editor of the Admin.
+    // The Admin removes one and adds another while the Owner makes an Editor of
+    // the Admin. Only the removal is to be seen before anything is written.
     let mut session = device.open(id, &daily).unwrap();
     let elsewhere = Device::new_with(&device.folder);
     let mut admin = elsewhere.open(id, &Key::Identity(who(ADMIN))).unwrap();
     admin.change(By::Me, &set(who(VIEWER), Role::Nobody));
+    admin.change(By::Me, &adds(OTHER, Role::Viewer, id));
     session.change(by_owner, &set(who(ADMIN), Role::Editor));
     send(&elsewhere.folder, &device.folder);
     session.refresh().unwrap();
@@ -966,7 +976,9 @@ fn who_was_locked_out_is_told_and_an_admin_makes_a_new_root() {
     session.put_change(&to_editor);
     let other = Device::new_with(&device.folder);
     let mut theirs = other.open(id, &Key::Identity(editor)).unwrap();
-    assert_eq!(locked(&theirs.people.take_news()), [(true, 0)]);
+    let news = theirs.people.take_news();
+    assert_eq!(locked(&news), [(true, 0)]);
+    assert!(!news.iter().any(|news| matches!(news, News::NoNewRoot(_))));
     let Err(Wait::NoRoot { can_make }) = theirs.root() else {
         panic!("{:?}", theirs.root());
     };
@@ -1033,13 +1045,18 @@ fn nothing_is_written_under_a_root_that_the_folder_has_not_got() {
     let mut session = device.open(&BASE.storage_id, &key).unwrap();
     let root = session.root().unwrap();
     let path = change_file(&root).path();
-    device.folder.remove_file(&path).unwrap();
-    device.folder.fail_after(0, Fault::ReadOnly);
-    session.refresh().unwrap();
-    assert_eq!(session.root(), Err(Wait::NotStored));
-    device.folder.resume();
-    session.refresh().unwrap();
-    assert_eq!(session.root(), Ok(root));
+    for content in [None, Some(b"damaged")] {
+        device.folder.remove_file(&path).unwrap();
+        if let Some(content) = content {
+            device.folder.create(&path, content).unwrap();
+        }
+        device.folder.fail_after(0, Fault::ReadOnly);
+        session.refresh().unwrap();
+        assert_eq!(session.root(), Err(Wait::NotStored));
+        device.folder.resume();
+        session.refresh().unwrap();
+        assert_eq!(session.root(), Ok(root));
+    }
     // The same for one that was just made, whichever root it is about.
     device.folder.fail_after(0, Fault::ReadOnly);
     let stored = session
@@ -1049,9 +1066,12 @@ fn nothing_is_written_under_a_root_that_the_folder_has_not_got() {
     assert!(stored.made.len() == 1 && stored.trouble.is_some());
     session.refresh().unwrap();
     assert_eq!(session.root(), Err(Wait::NotStored));
+    assert!(finished(&session.people.take_news()).is_empty());
     device.folder.resume();
     session.refresh().unwrap();
     assert_eq!(session.root(), Ok(stored.made[0].hash));
+    let news = finished(&session.people.take_news());
+    assert_eq!(news, [(stored.made[0], true)]);
 }
 
 /// It says why, and leaves nothing behind.
@@ -1143,6 +1163,8 @@ fn new_ways_replace_those_of_their_kind_alone() {
         assert_eq!(opens(&password(text)).unwrap(), me);
     }
     assert!(is_wrong(&password("first")));
+    // The other ways stay.
+    assert_eq!(opens(&Key::Recovery(&owners_key())).unwrap(), me);
     let [old, new] = [1, 7].map(|n| Secret::from_bytes([n; 32]));
     let new_key = recovery_key(7);
     for one in [NewWays::Recovery(&new_key), NewWays::NoRecovery] {
@@ -1213,7 +1235,11 @@ fn new_recovery_key_takes_the_place_of_the_old_one_everywhere() {
         let marked: BTreeSet<Id> = session.view().marked().collect();
         let stored = session.act(|people, desk| people.set_ways(desk, ways));
         let files = match stored {
-            Ok(stored) => hashes(stored),
+            Ok(stored) => {
+                // Nobody has another recovery key.
+                assert!(stored.older_key.is_empty());
+                hashes(stored)
+            }
             Err(e) => {
                 assert_eq!(opened_by(&session, 1), before);
                 assert!(opened_by(&session, 7).is_empty());
@@ -1408,6 +1434,33 @@ fn half_replaced_recovery_key_is_finished_or_the_identity_replaced() {
     assert!(opened_by(&session, 1).is_empty());
 }
 
+/// What the rest of the program asks about a file.
+#[test]
+fn files_count_as_the_changes_say() {
+    let device = BASE.device();
+    let key = Key::Identity(&BASE.daily);
+    let mut session = device.open(&BASE.storage_id, &key).unwrap();
+    let editor = who(EDITOR).id();
+    let root = session.root().unwrap();
+    session.write(1, who(EDITOR), root);
+    let counts = |session: &Session, who: &Id| {
+        [1, 2].map(|n| {
+            session
+                .people
+                .counts(who, &header(n, &BASE.daily, root).hash)
+        })
+    };
+    assert_eq!(counts(&session, &editor), [true, true]);
+    assert_eq!(counts(&session, &who(STRANGER).id()), [false, false]);
+    session.change(By::Me, &set(who(EDITOR), Role::Nobody));
+    assert_eq!(counts(&session, &editor), [true, false]);
+    assert!(session.people.keys_of(&editor).is_some());
+    assert!(session.people.keys_of(&who(STRANGER).id()).is_none());
+    // Older files stay readable.
+    let roots = [root, BASE.first(), UNKNOWN].map(|root| Access::root(&session.people, &root));
+    assert_eq!(roots.map(|root| root.is_some()), [true, true, false]);
+}
+
 /// If a key opens several, whoever can do more comes first, but the Owner last.
 #[test]
 fn key_that_opens_several_signs_in_as_the_one_for_every_day() {
@@ -1477,20 +1530,13 @@ fn offers_say_what_is_here_and_try_only_so_much() {
     // Without its first change it is only a part, and nobody can tell what the
     // key is worth.
     let first = change_file(&BASE.first()).path();
-    let is_part = |(path, _): &(String, Vec<u8>)| path.ends_with(".clw") || *path != first;
-    for part in [
-        BASE.folder
-            .iter()
-            .filter(|(path, _)| path.ends_with(".clw"))
-            .cloned()
-            .collect(),
-        BASE.folder
-            .iter()
-            .filter(|file| is_part(file))
-            .cloned()
-            .collect::<Files>(),
-    ] {
-        let part = Device::of(&part, &Vec::new());
+    let is_way = |path: &str| path.ends_with(".clw");
+    let parts: [&dyn Fn(&str) -> bool; 3] = [&is_way, &|path| *path != first, &|path| {
+        *path != first && !is_way(path)
+    }];
+    for is_there in parts {
+        let part = BASE.folder.iter().filter(|(path, _)| is_there(path));
+        let part = Device::of(&part.cloned().collect(), &Vec::new());
         let found = offers(&Store::new(&part.folder), &key, None, None);
         assert!(matches!(found.err(), Some(Error::NotComplete)));
     }

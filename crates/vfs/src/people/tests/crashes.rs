@@ -169,7 +169,9 @@ fn said(result: &Result<Stored, NotMade>, files: usize) -> Said {
         Ok(stored) => {
             let (made, not_made) = (stored.made.len(), stored.not_made.len());
             let unsure = files - made - not_made;
-            assert!(unsure == 0 || stored.trouble.is_some());
+            assert!(made == files || stored.trouble.is_some());
+            // Otherwise it is an error.
+            assert!(not_made < files);
             Said {
                 made,
                 not_made,
@@ -311,7 +313,11 @@ fn after_failures(steps: &[Step], fails: &[Fails]) {
                 let is_over = disk(&device).resume() && (fails != ONLY_READ || is_fine);
                 let is_done = (step.is_done)(&session);
                 let said = said(&result, is_done.len());
+                // This view has it already.
+                assert!(!is_fine || is_done.iter().all(|is_done| *is_done), "{at}");
                 session.refresh().unwrap();
+                // It was told with the error.
+                assert!(result.is_ok() || finished(&session.people.news).is_empty());
                 agrees(&said, &mut session, step, &mut tried, &at);
                 let done = (step.is_done)(&session);
                 drop(session);
@@ -480,30 +486,107 @@ fn power_can_go_again_while_the_program_finishes() {
     });
 }
 
-/// The disk has damaged the only copy of a change that is not in the folder yet.
+/// The disk has damaged the copy of a change before the program could finish.
 #[test]
-fn interrupted_change_with_a_damaged_copy_has_no_effect() {
+fn interrupted_change_with_a_damaged_copy_is_taken_from_the_folder() {
+    let key = Key::Identity(&BASE.daily);
+    for is_in_folder in [true, false] {
+        let device = BASE.device();
+        let mut session = device.open(&BASE.storage_id, &key).unwrap();
+        device.folder.fail_after(0, Fault::ReadOnly);
+        let stored = by_me(&mut session, &set(who(EDITOR), Role::Nobody)).unwrap();
+        device.folder.resume();
+        drop(session);
+        let file = stored.made[0];
+        let copy = format!("{}/{}", HEXLOWER.encode(&BASE.storage_id), file.path());
+        if is_in_folder {
+            let bytes = device.local.read(&copy, u64::MAX).unwrap();
+            let folder = Store::new(&device.folder);
+            folder.put_access_file(&file, &bytes).unwrap();
+        }
+        device.local.write_at(&copy, 100, b"other").unwrap();
+        let mut session = device.open(&BASE.storage_id, &key).unwrap();
+        let news = finished(&session.people.take_news());
+        assert_eq!(news, [(file, is_in_folder)]);
+        let is_gone = session.role(who(EDITOR)) == Role::Nobody;
+        assert_eq!(is_gone, is_in_folder);
+        if !is_in_folder {
+            // It was there once, and somebody can have it.
+            let Err(Wait::Missing(missing)) = session.root() else {
+                panic!("it is lost");
+            };
+            assert_eq!(missing[0].traces, [book::Trace::Lost]);
+            // It is to be decided first, not told as something that is only
+            // missing after the change.
+            let refused = by_me(&mut session, &Plan::default());
+            assert!(matches!(refused, Err(NotMade::Waits(Wait::Missing(_)))));
+            session.answer();
+        }
+        session.root().unwrap();
+    }
+}
+
+/// What the program calls made has a copy that a power loss leaves, also if it
+/// was a flush that had failed and the folder takes nothing.
+#[test]
+fn change_that_was_made_is_never_lost() {
+    let step = &STEPS[1];
+    let (folder, local) = before(step);
+    let key = Key::Identity((step.who)());
+    let mut made = 0;
+    for seed in 0..3 {
+        for n in 0.. {
+            let device = Device::of(&folder, &local);
+            let mut session = device.open(&BASE.storage_id, &key).unwrap();
+            device.folder.fail_after(0, Fault::ReadOnly);
+            device.local.fail_after(n, Fault::Once);
+            let result = (step.act)(&mut session);
+            drop(session);
+            let is_over = device.local.resume();
+            device.restart(seed + 3 * n as u64);
+            let session = device.open(&BASE.storage_id, &key).unwrap();
+            let is_done = (step.is_done)(&session)[0];
+            match result {
+                Ok(stored) if !stored.made.is_empty() => {
+                    assert!(is_done, "{n}, {seed}");
+                    made += 1;
+                }
+                Ok(stored) => assert!(stored.trouble.is_some()),
+                Err(_) => assert!(!is_done, "{n}, {seed}"),
+            }
+            if is_over {
+                break;
+            }
+        }
+    }
+    assert!(made > 3);
+}
+
+/// A root whose change could not be read is opened as soon as it can be.
+#[test]
+fn roots_that_could_not_be_read_are_opened_at_the_next_look() {
     let key = Key::Identity(&BASE.daily);
     let device = BASE.device();
     let mut session = device.open(&BASE.storage_id, &key).unwrap();
-    device.folder.fail_after(0, Fault::ReadOnly);
-    let stored = by_me(&mut session, &set(who(EDITOR), Role::Nobody)).unwrap();
-    device.folder.resume();
-    drop(session);
-    let copy = change_file(&stored.made[0].hash).path();
-    let copy = format!("{}/{copy}", HEXLOWER.encode(&BASE.storage_id));
-    device.local.write_at(&copy, 100, b"other").unwrap();
-    let mut session = device.open(&BASE.storage_id, &key).unwrap();
-    let news = finished(&session.people.take_news());
-    assert_eq!(news, [(stored.made[0], false)]);
-    assert_eq!(session.role(who(EDITOR)), Role::Editor);
-    // It was there once, and somebody can have it.
-    let Err(Wait::Missing(missing)) = session.root() else {
-        panic!("it is lost");
+    let old = session.root().unwrap();
+    let set_readable = |is_readable: bool| {
+        for disk in [&device.folder, &device.local] {
+            for (path, _) in disk.files() {
+                disk.set_readable(&path, is_readable || !path.ends_with(".clc"));
+            }
+        }
     };
-    assert_eq!(missing[0].traces, [book::Trace::Lost]);
-    session.answer();
-    session.root().unwrap();
+    set_readable(false);
+    // Its root is there, and hands on no other.
+    session.put_change(&by_admin(&session, Vec::new(), &[]));
+    for is_readable in [false, true] {
+        if is_readable {
+            set_readable(true);
+        }
+        session.act(|people, desk| people.look(desk)).unwrap();
+        let has_root = Access::root(&session.people, &old).is_some();
+        assert_eq!(has_root, is_readable);
+    }
 }
 
 /// The new recovery key is stored for three identities of the Owner's person: the
@@ -661,6 +744,12 @@ fn new_root_that_is_due_is_made_once() {
         failed += news.iter().filter(has_failed).count();
         device.local.resume();
         session.refresh().unwrap();
+        // Nothing is called made that is not there.
+        let is_there = |news: &News| match news {
+            News::NewRoot(change) => session.people.book().changes().contains_key(change),
+            _ => true,
+        };
+        assert!(news.iter().all(is_there));
         let changes = session.people.book().changes().len();
         assert_eq!(changes, there_were + 1, "{news:?}");
         only_members_open(&session, &session.root().unwrap());

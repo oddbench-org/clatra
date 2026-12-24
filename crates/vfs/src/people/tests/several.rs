@@ -167,6 +167,32 @@ fn new_roots_made_at_the_same_time_need_no_other() {
     }
 }
 
+/// A change that is missing can have removed somebody, who would get the root.
+#[test]
+fn no_new_root_is_made_while_something_is_missing() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    let elsewhere = Device::new_with(&device.folder);
+    let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    let mut admin = elsewhere.open(id, &Key::Identity(who(ADMIN))).unwrap();
+    session.change(By::Me, &set(who(EDITOR), Role::Nobody));
+    admin.change(By::Me, &set(who(VIEWER), Role::Nobody));
+    send(&elsewhere.folder, &device.folder);
+    let there = header(1, who(ADMIN), UNKNOWN);
+    session.act(|people, desk| people.saw(desk, [(place(1), Some(there))]));
+    session.people.take_news();
+    session.refresh().unwrap();
+    let news = session.people.take_news();
+    assert!(
+        news.iter().all(|news| matches!(news, News::Arrived(_))),
+        "{news:?}"
+    );
+    session.answer();
+    session.refresh().unwrap();
+    assert_eq!(new_roots(&session.people.take_news()), 1);
+    only_members_open(&session, &session.root().unwrap());
+}
+
 /// What happens between the last look and the signature.
 fn change_while(
     session: &mut Session,
@@ -288,6 +314,136 @@ fn change_after_the_end_of_an_office_has_no_effect() {
     assert_eq!(admin.role(who(EDITOR)), Role::Editor);
     assert!(admin.root().is_err());
     assert!(matches!(admin.refresh(), Err(Error::Revoked)));
+}
+
+/// What is new and cannot be noted can be lost again, so nothing may depend on
+/// it.
+#[test]
+fn nothing_is_signed_while_the_notes_cannot_be_saved() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    let elsewhere = Device::new_with(&device.folder);
+    let mut admin = elsewhere.open(id, &Key::Identity(who(ADMIN))).unwrap();
+    admin.change(By::Me, &Plan::default());
+    let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    send(&elsewhere.folder, &device.folder);
+    device.local.fail_after(0, Fault::ReadOnly);
+    let before = device.folder.files();
+    for plan in [Plan::default(), set(who(EDITOR), Role::Nobody)] {
+        let refused = session.agree(By::Me, &plan);
+        assert!(
+            matches!(refused, Err(NotMade::Waits(Wait::NotSaved))),
+            "{refused:?}"
+        );
+    }
+    let ways = session.act(|people, desk| people.set_ways(desk, NewWays::NoRecovery));
+    assert!(matches!(ways, Err(NotMade::Waits(Wait::NotSaved))));
+    assert_eq!(session.root(), Err(Wait::NotSaved));
+    assert!(device.folder.files() == before);
+    device.local.resume();
+    session.change(By::Me, &set(who(EDITOR), Role::Nobody));
+}
+
+/// Ways that another device has made since the last look are replaced too.
+#[test]
+fn new_ways_replace_those_that_have_just_arrived() {
+    let id = &BASE.storage_id;
+    let devices = [(); 2].map(|()| Device::new_with(&BASE.device().folder));
+    let key = Key::Identity(who(EDITOR));
+    let [mut one, mut other] = [&devices[0], &devices[1]].map(|one| one.open(id, &key).unwrap());
+    let set = |session: &mut Session, n| {
+        let key = recovery_key(n);
+        let ways = NewWays::Recovery(&key);
+        only_one(
+            session
+                .act(|people, desk| people.set_ways(desk, ways))
+                .unwrap(),
+        );
+    };
+    set(&mut one, 7);
+    send(&devices[0].folder, &devices[1].folder);
+    set(&mut other, 8);
+    assert_eq!([7, 8].map(|n| opened_by(&other, n).len()), [0, 1]);
+}
+
+/// The everyday identity says that a later version is needed. The Owner takes
+/// the mark from it, and goes on without what it has said.
+#[test]
+fn owner_ends_the_announcement_of_a_later_version() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    let newer = next_version_change(&BASE.daily, id, b"new");
+    let hash: Id = Sha256::digest(&newer).into();
+    session
+        .store
+        .put_access_file(&change_file(&hash), &newer)
+        .unwrap();
+    session.refresh().unwrap();
+    assert!(matches!(session.root(), Err(Wait::Newer(_))));
+    let plan = Plan {
+        people: vec![
+            says(&BASE.daily, Role::Admin),
+            marked(who(ADMIN), Role::Admin),
+        ],
+        ..Plan::default()
+    };
+    let owners = owners_key();
+    let (stored, told) = session.agree(By::Owner(&owners), &plan).unwrap();
+    // It stays an Admin, and what it has signed can be a removal.
+    assert_eq!(told.ends, [BASE.daily.id()].into());
+    assert_eq!(told.missing, [What::Change(hash)].into());
+    assert_eq!(session.root(), Ok(only_one(stored)));
+}
+
+/// Whoever ends or has ended an office is told what was done in it, for the rest
+/// has no effect. Nobody but the Owner does that.
+#[test]
+fn owner_is_told_what_a_lowered_admin_has_done() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    let elsewhere = Device::new_with(&device.folder);
+    let mut admin = elsewhere.open(id, &Key::Identity(who(ADMIN))).unwrap();
+    let theirs = admin.change(By::Me, &Plan::default());
+    send(&elsewhere.folder, &device.folder);
+    let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    let owners = owners_key();
+    let by_owner = By::Owner(&owners);
+    let lowers = |session: &mut Session, by, plan: &Plan| {
+        let told = session.agree(by, plan).unwrap().1.lowers;
+        let told = told
+            .into_iter()
+            .map(|(who, theirs)| (who, Vec::from_iter(theirs)));
+        Vec::from_iter(told)
+    };
+    let admin = who(ADMIN).id();
+    // To give the mark to another, or to make somebody an Admin, lowers nobody.
+    let plan = Plan {
+        people: vec![
+            marked(&BASE.daily, Role::Admin),
+            says(who(ADMIN), Role::Admin),
+            says(who(VIEWER), Role::Admin),
+            says(who(EDITOR), Role::Viewer),
+        ],
+        ..Plan::default()
+    };
+    assert_eq!(lowers(&mut session, by_owner, &plan), []);
+    let again = || Device::of(&device.folder.files(), &device.local.files());
+    let copy = again();
+    let mut other = copy.open(id, &Key::Identity(&BASE.daily)).unwrap();
+    let take_back = Plan {
+        take_back: [theirs].into(),
+        ..set(who(ADMIN), Role::Editor)
+    };
+    assert_eq!(lowers(&mut other, by_owner, &take_back), [(admin, vec![])]);
+    for role in [Role::Editor, Role::Viewer] {
+        let told = lowers(&mut session, by_owner, &set(who(ADMIN), role));
+        assert_eq!(told, [(admin, vec![theirs])]);
+    }
+    assert_eq!(
+        lowers(&mut session, By::Me, &set(who(ADMIN), Role::Nobody)),
+        []
+    );
 }
 
 /// If the headers cannot be read at all, nothing has happened.

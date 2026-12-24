@@ -1770,7 +1770,7 @@ fn sources<D: Disk, L: Disk>(
 /// What there is of any storage in a folder. Nothing of it is proven.
 #[derive(Debug, Default)]
 pub(crate) struct Traces {
-    /// There is a change that says it is by the Owner of this storage.
+    /// There are changes that say they are for this storage.
     pub storages: BTreeSet<[u8; 16]>,
     /// There are changes, whatever they say and also if they cannot be read.
     pub has_changes: bool,
@@ -1796,8 +1796,7 @@ impl Traces {
                     traces.has_changes = true;
                     let starts = paths.filter_map(|path| store.start_at(path, Start::LEN).ok());
                     let starts = starts.filter_map(|bytes| Start::read(&bytes).ok());
-                    let by_owners = starts.filter(|one| is_owner(&one.signer, &one.storage_id));
-                    traces.storages.extend(by_owners.map(|one| one.storage_id));
+                    traces.storages.extend(starts.map(|one| one.storage_id));
                 }
                 AccessKind::Ways => {
                     let len = WaysFile::START_LEN;

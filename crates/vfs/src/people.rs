@@ -899,8 +899,8 @@ impl<L: Disk> People<L> {
     /// opens nobody.
     ///
     /// There can be nobody with mark 1, or several, if the Owner has made changes
-    /// on two devices at the same time. If one of them is closed to both keys and
-    /// has not opened the storage, nothing is done. Somebody else who is closed
+    /// on two devices at the same time. If one of them is closed to `now` and has
+    /// not opened the storage, nothing is done. Somebody else who is closed
     /// can be another person with a key of their own. Only if they had mark 1
     /// once they are put into `older_key`.
     fn owners_identities(
@@ -935,10 +935,7 @@ impl<L: Disk> People<L> {
             let had_mark = has_one && once.contains(&who);
             let identity = match who == self.me.id() && (has_mark || had_mark) {
                 true => Some(Arc::clone(&self.me)),
-                false => {
-                    let opened = self.opened(&who, now).or_else(|| self.opened(&who, new));
-                    opened.map(Arc::new)
-                }
+                false => self.opened(&who, now).map(Arc::new),
             };
             match identity {
                 Some(identity) => whose.push(identity),
@@ -1052,11 +1049,12 @@ impl<L: Disk> People<L> {
         if !to_tell.is_among(told) {
             return Err(NotMade::NotTold(Box::new(to_tell)));
         }
-        for what in &to_tell.missing {
-            desk.state.notes().go_on_without(*what);
+        let made = draft.sign(&told.effects)?;
+        // Saved before there is a copy of the change.
+        for what in to_tell.missing {
+            desk.state.notes().go_on_without(what);
         }
-        desk.state.save().map_err(Error::Io)?;
-        Ok(draft.sign(&told.effects)?)
+        Ok(made)
     }
 
     /// See [`ToTell::lowers`].
@@ -1101,7 +1099,7 @@ impl<L: Disk> People<L> {
         let files: Vec<AccessFile> = files.iter().map(|(file, _)| *file).collect();
         let mut stored = self.finish(desk, &files);
         if let Err(e) = made {
-            if stored.not_made == files {
+            if stored.not_made.len() == files.len() {
                 return Err(e.into());
             }
             stored.trouble = Some(e.into());
