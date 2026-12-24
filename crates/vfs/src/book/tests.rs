@@ -168,6 +168,10 @@ fn empty(folder: &TestDisk) {
     }
 }
 
+fn length_of(all: &[&Made]) -> usize {
+    all.iter().map(|made| made.bytes.len()).sum()
+}
+
 /// Whether these are in the folder, and nothing else.
 fn has_just(folder: &TestDisk, all: &[&Made]) -> bool {
     let files = all.iter().map(|one| (one.path(), one.bytes.clone()));
@@ -432,16 +436,17 @@ fn everything_is_copied_and_then_read_from_the_copies() {
     assert!(device.put_back(&folder).is_empty());
     assert!(has_just(&folder, &all));
 
-    // Nothing of the folder but names and lengths is needed any more.
+    // Nothing of the folder is needed any more. But to see whether it is
+    // damaged each file is read once at a look, as long as there are few.
     let before = folder.bytes_read();
     let looked = device.restart(&folder);
-    assert_eq!(folder.bytes_read(), before);
+    assert_eq!(folder.bytes_read(), before + length_of(&all));
     assert_eq!(device.view(), &view);
     assert!(looked.arrived.is_empty() && looked.are_others_kept);
     assert_eq!(device.book().ways().len(), 2);
     let looked = device.look(&folder);
     assert!(looked.arrived.is_empty() && !looked.are_others_kept);
-    assert_eq!(folder.bytes_read(), before);
+    assert_eq!(folder.bytes_read(), before + 2 * length_of(&all));
     let syncs = folder.syncs();
     assert!(device.put_back(&folder).is_empty());
     assert_eq!(folder.syncs(), syncs);
@@ -504,19 +509,13 @@ fn cut_longer_and_damaged_files_are_replaced() {
         let new = Device::with(&folder);
         assert_eq!(new.asks_about(), [change_of(all[1])]);
         assert!(!new.copies().contains(&all[1].file));
-        // Only whoever compares all of it sees this.
-        device.restart(&folder);
-        assert!(device.put_back(&folder).is_empty());
-        let compared = device.act(&folder, |book, shelf| {
-            book.as_mut().unwrap().compare_whole(shelf.store)
-        });
-        assert_eq!(compared, [all[1].file]);
         // What the system does not give is not damaged.
         folder.set_readable(&all[2].path(), false);
         let compared = device.act(&folder, |book, shelf| {
             book.as_mut().unwrap().compare_whole(shelf.store)
         });
-        assert_eq!(compared, []);
+        assert_eq!(compared, [all[1].file]);
+        device.look(&folder);
         folder.set_readable(&all[2].path(), true);
         let news = device.put_back(&folder);
         assert!(matches!(news[..], [News::PutBack(1)]), "{news:?}");
@@ -539,19 +538,116 @@ fn files_cut_short_later_are_replaced_too() {
     for made in &all {
         overwrite(&folder, &made.path(), &made.bytes[..100]);
     }
-    let mut count = 0;
-    for look in 0..2 {
+    for _ in 0..2 {
         device.look(&folder);
-        let news = device.put_back(&folder);
-        let [News::PutBack(some)] = news[..] else {
-            panic!("{look} {news:?}");
-        };
-        count += some;
+        device.put_back(&folder);
     }
-    assert_eq!(count, all.len());
     assert!(has_just(&folder, &all));
     device.look(&folder);
     assert!(device.put_back(&folder).is_empty());
+}
+
+fn damage(folder: &TestDisk, made: &Made, at: usize) {
+    let mut damaged = made.bytes.clone();
+    damaged[at] ^= 1;
+    overwrite(folder, &made.path(), &damaged);
+}
+
+/// Everybody who has no copy would not see such a change, and nobody would tell
+/// them.
+#[test]
+fn damage_that_leaves_the_length_as_it_was_is_found_by_every_device_with_a_copy() {
+    let all = some_files();
+    let all: Vec<&Made> = all.iter().collect();
+    let folder = folder_with(&all);
+    let mut device = Device::with(&folder);
+    for made in &all {
+        for at in [0, made.bytes.len() / 2, made.bytes.len() - 1] {
+            for restarts in [false, true] {
+                damage(&folder, made, at);
+                match restarts {
+                    true => device.restart(&folder),
+                    false => device.look(&folder),
+                };
+                let news = device.put_back(&folder);
+                assert!(matches!(news[..], [News::PutBack(1)]), "{news:?}");
+                assert!(has_just(&folder, &all));
+            }
+        }
+    }
+    // Whoever only checks the storage changes nothing.
+    damage(&folder, all[0], 9);
+    let syncs = folder.syncs();
+    let book = Book::look_only(&Store::new(&folder), &storage()).unwrap();
+    assert!(book.view().is_none());
+    assert_eq!(folder.syncs(), syncs);
+}
+
+#[test]
+fn every_file_has_its_turn_to_be_compared_whole() {
+    let first = first();
+    let known = [first.hash()];
+    let mut all = vec![first];
+    all.extend((0..80).map(|_| change(DAILY, vec![], &known)));
+    let all: Vec<&Made> = all.iter().collect();
+    let length = length_of(&all);
+    let most = usize::try_from(WHOLE).unwrap();
+    assert!(length > 2 * most, "{length}");
+    let folder = folder_with(&all);
+    let mut device = Device::with(&folder);
+    all.iter().for_each(|made| damage(&folder, made, 1000));
+    for _ in 0..length / most + 2 {
+        let before = folder.bytes_read();
+        device.look(&folder);
+        let read = folder.bytes_read() - before;
+        // The last one at a look has its turn only by chance.
+        assert!(read > most / 2 && read < most + 20_000, "{read}");
+    }
+    // One that was found is not forgotten if nothing could be put back then.
+    device.look(&folder);
+    let news = device.put_back(&folder);
+    let [News::PutBack(count)] = news[..] else {
+        panic!("{news:?}");
+    };
+    assert!(count > all.len() / 2, "{count}");
+
+    // Most programs look once and end.
+    all.iter().for_each(|made| damage(&folder, made, 1000));
+    let starts = (0..200).find(|_| {
+        device.restart(&folder);
+        device.put_back(&folder);
+        has_just(&folder, &all)
+    });
+    assert!(starts > Some(1), "{starts:?}");
+}
+
+/// It would take long before each write.
+#[test]
+fn large_file_is_compared_whole_only_now_and_then() {
+    let first = first();
+    let small = change(ADMIN, vec![], &[first.hash()]);
+    let names = (0..12_000_u32).map(|n| Sha256::digest(n.to_be_bytes()).into());
+    let names: Vec<Id> = names.chain([first.hash()]).collect();
+    let large = change(ADMIN, vec![], &names);
+    assert!(large.bytes.len() as u64 > WHOLE);
+    let folder = folder_with(&[&first, &small, &large]);
+    let mut device = Device::with(&folder);
+    let read = (0..40).map(|_| {
+        let before = folder.bytes_read();
+        device.look(&folder);
+        folder.bytes_read() - before
+    });
+    let count = read.filter(|read| *read >= large.bytes.len()).count();
+    assert!((1..40).contains(&count), "{count}");
+    for made in [&first, &small, &large] {
+        damage(&folder, made, 1000);
+    }
+    let looks = (0..200).find(|_| {
+        device.look(&folder);
+        device.put_back(&folder);
+        has_just(&folder, &[&first, &small, &large])
+    });
+    assert!(looks.is_some());
 }
 
 /// The names that a file can have instead of its own.
@@ -1084,7 +1180,8 @@ fn of_a_thousand_large_changes_by_a_stranger_only_the_first_bytes_are_read() {
         device.open(&folder);
         let read = folder.bytes_read() - before;
         // To be checked, for the copy, and once too early.
-        let own = |made: &&Made| 3 * made.bytes.len() + Start::LEN;
+        // And once more to see whether it is damaged.
+        let own = |made: &&Made| 4 * made.bytes.len() + Start::LEN;
         let own: usize = all.iter().map(own).sum();
         assert!(read <= 1000 * Start::LEN + own, "{read}");
         assert_eq!(device.view(), &at_once(&all, &[]));
@@ -1092,7 +1189,8 @@ fn of_a_thousand_large_changes_by_a_stranger_only_the_first_bytes_are_read() {
         assert_eq!(device.waits(), None);
         let before = folder.bytes_read();
         device.look(&folder);
-        assert!(folder.bytes_read() - before <= 1000 * Start::LEN);
+        let read = folder.bytes_read() - before;
+        assert!(read <= 1000 * Start::LEN + length_of(&all), "{read}");
     }
 }
 
@@ -1120,7 +1218,8 @@ fn question_about_the_first_bytes_is_asked_again() {
     device.look(&folder);
     let before = folder.bytes_read();
     device.look(&folder);
-    assert_eq!(folder.bytes_read(), before);
+    let compared = length_of(&[&first, &raised, &theirs]);
+    assert_eq!(folder.bytes_read(), before + compared);
     assert_eq!(device.view(), &at_once(&[&first, &raised, &theirs], &[]));
 }
 
@@ -1157,7 +1256,8 @@ fn content_that_arrives_under_a_name_that_was_there_is_found() {
     let looks = (1..10).find(|_| {
         let before = folder.bytes_read();
         device.look(&folder);
-        assert!(folder.bytes_read() - before < 200_000);
+        let read = folder.bytes_read() - before;
+        assert!(read < 200_000 + WHOLE as usize, "{read}");
         late.iter().all(|made| device.view().is_here(&made.hash()))
     });
     // At once it would take long before each write.

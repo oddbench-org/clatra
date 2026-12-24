@@ -22,7 +22,7 @@ use clatra_core::{
         Newer as LaterVersions, NewerChange, Role, Roots, Start, View, WaysFile, Wish, is_owner,
         open_roots, ways_in_use,
     },
-    types::FormatError,
+    types::{FormatError, Secret},
 };
 use clatra_storage::{
     Copies, Listing, Store,
@@ -46,6 +46,10 @@ const OPENING: usize = 4 << 10;
 /// Of so many files in the folder the length is compared again at each look, in
 /// turn.
 const LENGTHS: usize = 64;
+/// So much of the files in the folder is compared whole at each look, in turn.
+/// Damage that leaves the length as it was does no harm to this device, but it
+/// hides a change from everybody who has no copy.
+const WHOLE: u64 = 256 << 10;
 
 /// More files with ways to sign in are not read for one person. No program
 /// deletes any, so there are as many as they have changed their password, but
@@ -93,6 +97,8 @@ pub(crate) struct Book {
     again: BTreeMap<AccessKind, AccessFile>,
     /// Of which file the length was compared last, see [`LENGTHS`].
     compared: Option<AccessFile>,
+    /// The same for the whole content, see [`WHOLE`].
+    compared_whole: Option<AccessFile>,
     bytes_read: usize,
     /// What was kept when the caller was last told, and what has to be told now.
     kept: BTreeSet<Id>,
@@ -118,6 +124,8 @@ struct Copied {
     len: u64,
     /// It is in the folder under its own name, in the same length.
     is_in_place: bool,
+    /// But with another content, as was found when it was read last.
+    is_damaged: bool,
 }
 
 impl Copied {
@@ -126,6 +134,7 @@ impl Copied {
         Copied {
             len: content.len() as u64,
             is_in_place: false,
+            is_damaged: false,
         }
     }
 }
@@ -274,6 +283,7 @@ impl Book {
             copied: BTreeMap::new(),
             again: BTreeMap::new(),
             compared: None,
+            compared_whole: None,
             bytes_read: 0,
             kept: BTreeSet::new(),
             looked: Looked::default(),
@@ -348,6 +358,8 @@ impl Book {
         self.read_ways(&from);
         let are_saved = are_changes_saved.and(self.keep_ways(shelf));
         self.compare_places(shelf.store);
+        let in_turn = self.next_to_compare();
+        self.compare(shelf.store, &in_turn);
         self.note(shelf);
         self.tell_unread();
         Ok(self.take_looked(are_saved))
@@ -952,26 +964,61 @@ impl Book {
         }
     }
 
+    /// Which files are compared whole at this look. Most programs look once and
+    /// end, so the first look starts anywhere. A file that is larger than all
+    /// that can be read now has its turn only now and then.
+    fn next_to_compare(&mut self) -> Vec<AccessFile> {
+        let in_place = self.copied.iter().filter(|(_, copied)| copied.is_in_place);
+        let mut files: Vec<_> = in_place.map(|(file, copied)| (*file, copied.len)).collect();
+        if files.is_empty() {
+            return Vec::new();
+        }
+        let next = match &self.compared_whole {
+            Some(last) => files.partition_point(|(file, _)| file <= last),
+            None => usize::try_from(random_below(files.len() as u64)).expect("it is an index"),
+        };
+        files.rotate_left(next);
+        let mut due = Vec::new();
+        let mut left = WHOLE;
+        for (file, len) in files {
+            let costs = len.max(OPENING as u64);
+            if costs <= left || random_below(costs) < left {
+                due.push(file);
+            }
+            self.compared_whole = Some(file);
+            left = left.saturating_sub(costs);
+            if left == 0 {
+                break;
+            }
+        }
+        due
+    }
+
     /// Compares every file in the folder that is among the copies with the hash
     /// in its name, and gives back the ones that are damaged.
     /// [`Book::put_back`] replaces them.
     ///
     /// This reads all of them, so only a person who asks for it should wait for
-    /// it. Without it, damage that leaves the length as it was is not noticed.
-    /// It does no harm on this device, which uses its copies.
+    /// it. A look compares only some, see [`WHOLE`].
     pub fn compare_whole<D: Disk>(&mut self, store: &Store<D>) -> Vec<AccessFile> {
+        let in_place = self.copied.iter().filter(|(_, copied)| copied.is_in_place);
+        let in_place: Vec<AccessFile> = in_place.map(|(file, _)| *file).collect();
+        self.compare(store, &in_place);
+        let copied = self.copied.iter();
+        let damaged = copied.filter(|(_, copied)| copied.is_in_place && copied.is_damaged);
+        damaged.map(|(file, _)| *file).collect()
+    }
+
+    fn compare<D: Disk>(&mut self, store: &Store<D>, files: &[AccessFile]) {
         let from: Reader<D, D> = Reader {
             store,
             copies: None,
         };
-        let in_place = self.copied.iter_mut().filter(|(_, one)| one.is_in_place);
-        let damaged = in_place.filter_map(|(file, copied)| {
-            let source = Source::Folder(file.path());
-            let is_damaged = |e| !is_unread(&e);
-            copied.is_in_place = !from.whole(&source, file, 0).is_err_and(is_damaged);
-            (!copied.is_in_place).then_some(*file)
-        });
-        damaged.collect()
+        for file in files {
+            let read = from.whole(&Source::Folder(file.path()), file, 0);
+            let copied = self.copied.get_mut(file).expect("it is one of them");
+            copied.is_damaged = read.is_err_and(|e| !is_unread(&e));
+        }
     }
 
     /// The files that every device keeps and that are not in the folder as they
@@ -980,13 +1027,13 @@ impl Book {
         let in_use = self.ways_in_use();
         let absent = self.copied.iter().filter(|(file, copied)| {
             let is_wanted = file.kind == AccessKind::Change || in_use.contains(file);
-            is_wanted && !copied.is_in_place
+            is_wanted && (!copied.is_in_place || copied.is_damaged)
         });
         absent.map(|(file, _)| *file).collect()
     }
 
-    /// Puts back into the folder what is missing there, cut short or longer
-    /// than it should be, and gives names their case back. To be called after
+    /// Puts back into the folder what is missing there or damaged, and gives
+    /// names their case back. To be called after
     /// every look, also while this device may write nothing else, but not by
     /// somebody who only checks the storage.
     ///
@@ -1015,6 +1062,7 @@ impl Book {
                 Ok(is_other) => {
                     let copied = self.copied.get_mut(file).expect("it is absent");
                     copied.is_in_place = true;
+                    copied.is_damaged = false;
                     count += usize::from(is_other);
                 }
                 Err(e) if is_in_the_way(&e) => {
@@ -1470,6 +1518,11 @@ fn note_files(files: &BTreeMap<Place, FileRef>, view: &View, notes: &mut Notes) 
             notes.file_names_missing(at, file);
         }
     }
+}
+
+/// Not exact for large numbers, and nothing depends on that.
+fn random_below(limit: u64) -> u64 {
+    u64::from_be_bytes(*Secret::random().expose()) % limit
 }
 
 /// The files of somebody who was removed name nothing any more, unless they are
