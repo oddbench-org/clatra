@@ -7,7 +7,7 @@
 
 use clatra_core::{
     access::Access,
-    people::{Id, Locked, View},
+    people::{Id, Locked, Role},
 };
 
 use super::*;
@@ -153,16 +153,31 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     fn check_changes(&self, scan: &mut Scan, missing: &[Missing]) {
         let book = self.people.book();
         let counts = |change: &Id| book.view().is_some_and(|view| view.counts(change));
-        let unheard = book.view().map_or(&[][..], View::unheard);
+        let unseen = match self.people.has_seen_removals(&self.state.notes) {
+            Err(Wait::Unseen(unseen)) => unseen,
+            _ => Vec::new(),
+        };
         for (hash, change) in book.changes().iter().filter(|(hash, _)| !counts(hash)) {
-            let is_unheard = unheard.iter().any(|one| one.changes.contains(hash));
-            let more = match is_unheard {
-                true => "; `clatra decide list` says what it would have done",
-                false => "",
+            let said = change.people.iter().map(|about| {
+                let who = self.shown(&about.who);
+                match about.role {
+                    Role::Owner | Role::Admin => format!("made {who} an Admin"),
+                    Role::Editor => format!("made {who} an Editor"),
+                    Role::Viewer => format!("made {who} a Viewer"),
+                    Role::Nobody => format!("removed {who}"),
+                }
+            });
+            let mut would = match few(said) {
+                said if said.is_empty() => String::new(),
+                said => format!(". It would have {said}"),
             };
+            if unseen.iter().any(|one| one.changes.contains(hash)) {
+                would += ". This device writes nothing until you have seen that with `clatra \
+                          decide list`";
+            }
             let detail = format!(
                 "a change to who has access by {}, made outside their time as an Admin; it does \
-                 not count{more}",
+                 not count{would}",
                 self.shown(&change.signer)
             );
             scan.add(Kind::ChangeVoid, None, change_file(hash).path(), detail);
@@ -257,14 +272,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                  than can be told one by one"
             }
         };
-        let others = knew.len().saturating_sub(MOST_NAMED);
-        let mut by: Vec<String> = knew.into_iter().take(MOST_NAMED).collect();
-        if others > 0 {
-            by.push(format!("{others} more"));
-        }
-        let how = match by.is_empty() {
+        let how = match knew.is_empty() {
             true => "; this device had it, and its own copy is gone or damaged".into(),
-            false => format!("; known to {}", by.join(", ")),
+            false => format!("; known to {}", few(knew)),
         };
         (Kind::ChangeMissing, format!("{what}{how}; {decided}"))
     }
@@ -301,6 +311,17 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             fingerprint_groups(&name)
         })
     }
+}
+
+/// The first few of them, and how many more there are.
+fn few(all: impl IntoIterator<Item = String>) -> String {
+    let mut all = all.into_iter();
+    let mut told: Vec<String> = all.by_ref().take(MOST_NAMED).collect();
+    match all.count() {
+        0 => {}
+        more => told.push(format!("{more} more")),
+    }
+    told.join(", ")
 }
 
 fn no_admin(by: &str) -> String {
@@ -511,6 +532,14 @@ mod tests {
             .unwrap();
         // She does not know that her office has ended.
         let late = change_by(&world, &carol, vec![removal_of(&bob)], &before);
+        let erin = Person::new();
+        let adds = NewEntry {
+            role: Role::Editor,
+            files: None,
+            ..removal_of(&erin)
+        };
+        let gives = change_by(&world, &carol, vec![adds], &before);
+        let nothing = change_by(&world, &carol, vec![], &before);
         // An Editor never had one, and a stranger is not known at all.
         let by_bob = change_by(&world, &bob, vec![], &known(&a));
         let by_dan = change_by(&world, &dan, vec![], &before);
@@ -525,12 +554,13 @@ mod tests {
         let report = a.check(false).unwrap();
         let [bobs, carols] = [&bob, &carol].map(shown);
         let kind = Kind::ChangeVoid;
+        let removes = format!("would have removed {bobs}");
         is(
             &report,
             &late,
             kind,
             true,
-            &[&carols, "outside their time", "decide list"],
+            &[&carols, "outside their time", &removes, "decide list"],
         );
         is(&report, &by_bob, kind, true, &[&bobs, "no Admin as far as"]);
         is(
@@ -548,8 +578,23 @@ mod tests {
             true,
             &["not signed by whom"],
         );
-        assert_eq!(report.findings.len(), 5, "{report:#?}");
+        assert_eq!(report.findings.len(), 7, "{report:#?}");
         assert!(report.is_complete);
+        // What nobody is asked to look at says all of it here.
+        let adds = format!("would have made {} an Editor", shown(&erin));
+        is(&report, &gives, kind, true, &[&adds]);
+        let Some(Wait::Unseen(unseen)) = a.unseen_removals().map(|waiting| waiting.why) else {
+            panic!("the removal is one");
+        };
+        a.saw_removals(&unseen).unwrap();
+        let report = a.check(false).unwrap();
+        is(&report, &late, kind, true, &[&removes]);
+        for change in [late, gives, nothing] {
+            let found = at(&report, &change).unwrap();
+            assert!(!found.detail.contains("decide list"), "{found:?}");
+        }
+        let found = at(&report, &nothing).unwrap();
+        assert!(found.detail.ends_with("does not count"), "{found:?}");
     }
 
     /// An Admin can leave somebody out so that nobody else can see it.
