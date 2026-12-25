@@ -51,7 +51,8 @@ pub enum Via {
 pub enum Outcome {
     /// Finished. The entry is the new one.
     Applied { dir_id: [u8; 16], name: String },
-    /// Another device has changed or removed the entry meanwhile. Its version
+    /// Another device has changed or removed the entry meanwhile, or whoever
+    /// signed the new version may not write any more. What is in the storage
     /// stays; the sealed data is kept in `path`, and nothing reads it.
     Lost {
         dir_id: [u8; 16],
@@ -138,10 +139,15 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     /// fails, nothing is lost: call it again, for example when the storage is
     /// connected. One that `done` has refused is then made and passed again.
     ///
+    /// `counts` is asked about each header that is not in the storage yet: whoever
+    /// signed it may have lost the right to write files since. Then the version
+    /// in the storage stays, and this one is [`Outcome::Lost`].
+    ///
     /// The program can stop before it has shown the outcomes, so show also
     /// what [`Changes::kept`] returns. `Busy` while anything is being changed.
     pub fn recover<E: From<Error>>(
         &self,
+        counts: impl Fn(&[u8]) -> bool,
         mut done: impl FnMut([u8; 16], Outcome) -> Result<(), E>,
     ) -> Result<(), E> {
         let _claim = self.claim_all()?;
@@ -150,7 +156,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
             self.journal.flush_names().map_err(Error::Io)?;
         }
         for file_id in sealed {
-            let outcome = self.apply(&file_id)?;
+            let outcome = self.apply(&file_id, &counts)?;
             let is_applied = matches!(outcome, Outcome::Applied { .. });
             done(file_id, outcome)?;
             if is_applied {
@@ -367,7 +373,8 @@ impl<D: Disk, L: Disk> Changes<D, L> {
 
     /// Makes the change from a sealed journal and clears it.
     fn finish(&self, file_id: &[u8; 16]) -> Result<Outcome, Error> {
-        let outcome = self.apply(file_id)?;
+        // Signed a moment ago.
+        let outcome = self.apply(file_id, &|_: &[u8]| true)?;
         if let Outcome::Applied { .. } = outcome {
             self.journal.remove(file_id);
         }
@@ -376,7 +383,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
 
     /// Makes the change from a sealed journal, which stays. Everything is done
     /// again, even if it seems done: it may not have been flushed.
-    fn apply(&self, file_id: &[u8; 16]) -> Result<Outcome, Error> {
+    fn apply(&self, file_id: &[u8; 16], counts: &impl Fn(&[u8]) -> bool) -> Result<Outcome, Error> {
         let journal = self.journal.sealed_path(file_id);
         let loaded = match self.journal.load(&journal) {
             Ok(loaded) if loaded.record.file_id == *file_id => loaded,
@@ -403,7 +410,8 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         // is a repetition, the file may have been cut already.
         let needed = loaded.record.signed_len.min(loaded.record.blocks_len);
         let is_whole = self.stored_len(&blocks)? >= needed;
-        if !has_directory || !is_whole || !(is_new || current == loaded.record.replaces) {
+        let may_replace = current == loaded.record.replaces && counts(&loaded.record.entry);
+        if !has_directory || !is_whole || !(is_new || may_replace) {
             let path = self.journal.set_aside(file_id)?;
             let name = name.clone();
             return Ok(Outcome::Lost { dir_id, name, path });
@@ -557,7 +565,8 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     /// [`Changes::recover`] with all outcomes at the end.
     pub(crate) fn recover_all(&self) -> Result<Vec<([u8; 16], Outcome)>, Error> {
         let mut outcomes = Vec::new();
-        self.recover(|file_id, outcome| {
+        let counts = |_: &[u8]| true;
+        self.recover(counts, |file_id, outcome| {
             outcomes.push((file_id, outcome));
             Ok::<_, Error>(())
         })?;

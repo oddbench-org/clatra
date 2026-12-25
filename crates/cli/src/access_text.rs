@@ -249,7 +249,8 @@ fn outcome_text(outcome: &Outcome, path: Option<&str>) -> String {
     match outcome {
         Outcome::Applied { name, .. } => format!("finished ({})", escape(path.unwrap_or(name))),
         Outcome::Lost { name, path, .. } => format!(
-            "'{}' was changed elsewhere meanwhile; the data of this device is kept in {path}",
+            "'{}' was changed elsewhere meanwhile, or whoever made this change may not write any \
+             more. The version in the storage stays; the data of the change is kept in {path}",
             escape(name)
         ),
         Outcome::Damaged { path } => format!("a damaged journal is kept in {path}"),

@@ -665,9 +665,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             let (path, detail) = match outcome {
                 Outcome::Lost { dir_id, name, path } => {
                     let detail = format!(
-                        "a change of this device to {}, which something else has overtaken. It \
-                         was not stored, and no command reads it: if you still have what you \
-                         wrote, store it again. After that nothing needs this file",
+                        "a change of this device to {} that was interrupted. The file was \
+                         changed elsewhere before it could be finished, or whoever made the \
+                         change may not write any more. So it was not stored, and no command \
+                         reads it: if you still have what you wrote, store it again. After that \
+                         nothing needs this file",
                         layout::entry_path(&dir_id, &name)
                     );
                     (path, detail)

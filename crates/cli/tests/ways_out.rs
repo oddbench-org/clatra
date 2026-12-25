@@ -1237,6 +1237,67 @@ fn change_finished_after_a_removal_says_who_can_read_it() {
     assert!(told > 0);
 }
 
+/// Bob's program ends while it changes a file, and he is removed. Then Carol uses his
+/// device. His version would replace the good one and count for nobody.
+#[test]
+fn change_of_whoever_was_removed_is_kept_and_not_finished() {
+    let place = Place::new();
+    let bob = place.add("bob");
+    place.add("carol");
+    let carol = clatra_core::fingerprint::fingerprint_link(&place.print("carol", &[]));
+    place.put("alice", "plan", b"the old plan");
+    let id = storage_in(&place.path("bob"));
+    let all = ["storage", "alice", "bob"];
+    for dir in all {
+        copy_dir(&place.path(dir), &place.path("before").join(dir));
+    }
+    let mut intact = 0;
+    for step in 1.. {
+        for dir in all {
+            fs::remove_dir_all(place.path(dir)).unwrap();
+            copy_dir(&place.path("before").join(dir), &place.path(dir));
+        }
+        let changes_left = Rc::new(Cell::new(usize::MAX));
+        let on = |dir: &str| Dying::new(&place.path(dir), &changes_left);
+        let password = "the own one of bob";
+        let mut storage = common::open_on(on("storage"), on("bob"), &id, password);
+        let root = storage.root();
+        let item = storage.get(&root, "plan").unwrap();
+        let mut edit = storage.edit_file(&root, &item).unwrap();
+        storage.write(&mut edit, 0, b"the new plan").unwrap();
+        changes_left.set(step);
+        let stored = storage.commit(&mut edit, 1, u64::MAX);
+        drop(storage);
+        if stored.is_ok() {
+            break;
+        }
+        place.owner().remove(&bob);
+
+        let look = || place.run_in("storage", "bob", "carol", &["ls", "--member", &carol]);
+        let why = text(&look().stderr);
+        // Before he had begun, or when his version was in its place already.
+        if !why.contains("an interrupted change: ") || why.contains(": finished (") {
+            continue;
+        }
+        for said in [
+            "or whoever made this change may not write any more. The version in the storage stays",
+            "the data of the change is kept in ",
+        ] {
+            assert!(why.contains(said), "{step}: {why}");
+        }
+        // It is told as long as it is there.
+        let again = text(&look().stderr);
+        assert!(again.contains("a change of this device was not stored: "));
+        // The program can have ended when a part of the file was overwritten already.
+        let out = place.run("alice", &["cat", "plan"]);
+        if out.status.success() {
+            assert_eq!(out.stdout, b"the old plan");
+            intact += 1;
+        }
+    }
+    assert!(intact > 0);
+}
+
 /// Alice's device knows that Carol was removed. Its memory is damaged, and Carol
 /// turns the folder back to before. After `state reset` the removal comes back from
 /// the copies on the device; an older version of a file does not stand out any more,

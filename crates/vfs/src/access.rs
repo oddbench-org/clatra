@@ -8,7 +8,7 @@ use std::{
 
 use clatra_core::{
     access::{Access, Writer},
-    entry::{EntryMeta, open_entry},
+    entry::{EntryFile, EntryMeta, open_entry},
     fingerprint::FINGERPRINT_LEN,
     identity::Identity,
     people::{Id, PublicKeys, Role},
@@ -534,8 +534,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             let root = entry.header.root;
             Ok::<_, Error>(Some(Opens { name, root }))
         };
+        // It can be the change of somebody else who used this device before.
+        let counts = |header: &[u8]| {
+            let entry = EntryFile::decode(header);
+            entry.is_ok_and(|entry| people.counts(&entry.header.signer, &entry.header.hash()))
+        };
         // Each is saved before its journal is gone.
-        changes.recover(|file_id, outcome| {
+        changes.recover(counts, |file_id, outcome| {
             let mut found = None;
             if let Outcome::Applied { dir_id, name } = &outcome {
                 found = look(state, dir_id, name, true)?;
@@ -954,6 +959,36 @@ mod tests {
         assert!(matches!(opened.err(), Some(Error::Revoked)));
         assert!(world.disk.files() == before);
         assert_eq!(load(&mut a, &root, "a"), b"old");
+    }
+
+    #[test]
+    fn change_of_somebody_who_was_removed_is_not_finished_for_another() {
+        let world = World::new();
+        let (bob, carol) = (Person::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        save(&mut a, &root, "a", b"old").unwrap();
+        drop(carol.join(&world, &mut a));
+        let mut b = bob.join(&world, &mut a);
+        world.disk.fail_after(0, Fault::ReadOnly);
+        let result = save(&mut b, &root, "a", b"new");
+        assert!(matches!(
+            result,
+            Err(Error::Storage(clatra_storage::Error::Pending(_)))
+        ));
+        world.disk.resume();
+        drop(b);
+        a.revoke(&[bob.id()]).unwrap();
+        // She uses the device now.
+        let mut c = open_on(&world, &bob.local, &Key::Identity(&carol.identity)).unwrap();
+        let lost = |notice: &Notice| match notice {
+            Notice::Recovered { outcome, .. } => matches!(outcome, Outcome::Lost { .. }),
+            _ => false,
+        };
+        assert!(c.take_notices().iter().any(lost));
+        assert_eq!(c.kept().unwrap().len(), 1);
+        assert_eq!(load(&mut a, &root, "a"), b"old");
+        assert_eq!(load(&mut c, &root, "a"), b"old");
     }
 
     /// How many steps a group of two files takes up to the point where it gives the
