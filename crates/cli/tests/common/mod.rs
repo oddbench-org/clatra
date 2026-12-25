@@ -6,13 +6,16 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
     rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
+    thread,
+    time::Duration,
 };
 
 use clatra_core::{
@@ -21,7 +24,7 @@ use clatra_core::{
     types::Secret,
 };
 use clatra_storage::disk::{Disk, Lock, NodeKind, RealDisk};
-use clatra_vfs::{By, Founding, Key, NotMade, Plan, Storage, ToTell, USUAL_ATTEMPTS};
+use clatra_vfs::{By, Error, Founding, Key, NotMade, Plan, Storage, ToTell, USUAL_ATTEMPTS, state};
 use data_encoding::{BASE32_NOPAD, HEXLOWER};
 
 pub type Open = Storage<RealDisk, RealDisk>;
@@ -164,7 +167,7 @@ fn first_opening(folder: &Path, state: &Path, key: &Key<'_>, id: Option<&[u8; 16
     fs::create_dir_all(state).unwrap();
     let disk = || RealDisk::new(folder);
     let offers = Open::offers(disk(), key, id, None).unwrap();
-    Open::accept_offer(disk(), RealDisk::new(state), &offers.open[0]).unwrap();
+    patiently(|| Open::accept_offer(disk(), RealDisk::new(state), &offers.open[0]));
 }
 
 pub fn password_key(password: &str) -> Key<'_> {
@@ -216,7 +219,42 @@ pub fn open(folder: &Path, state: &Path, id: &[u8; 16], password: &str) -> Open 
 
 pub fn open_on<D: Disk + Clone>(disk: D, local: D, id: &[u8; 16], password: &str) -> Storage<D, D> {
     let key = password_key(password);
-    Storage::open(disk, local, id, &key, None, &mut Vec::new()).unwrap()
+    patiently(|| {
+        let (disk, local) = (disk.clone(), local.clone());
+        Storage::open(disk, local, id, &key, None, &mut Vec::new())
+    })
+}
+
+/// How often something is tried while the storage is in use. A lock that this process
+/// has given back is held for a moment longer by the program that another test is
+/// starting just then: it has every open file until it runs.
+const PATIENCE: u32 = 200;
+
+fn patiently<T>(mut open: impl FnMut() -> Result<T, Error>) -> T {
+    for _ in 0..PATIENCE {
+        match open() {
+            Err(Error::State(state::Error::InUse)) => thread::sleep(Duration::from_millis(20)),
+            opened => return opened.unwrap(),
+        }
+    }
+    panic!("the storage stays in use");
+}
+
+/// Runs the program with this input, see [`PATIENCE`].
+pub fn output(command: &mut Command, input: &[u8]) -> Output {
+    let in_use = state::Error::InUse.to_string();
+    for _ in 0..PATIENCE {
+        let command = command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+        // It can end without reading it.
+        let _ = child.stdin.take().unwrap().write_all(input);
+        let output = child.wait_with_output().unwrap();
+        if !String::from_utf8_lossy(&output.stderr).contains(&in_use) {
+            return output;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the storage stays in use");
 }
 
 /// The only one that a state directory knows.

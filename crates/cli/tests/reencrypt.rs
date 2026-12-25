@@ -79,8 +79,7 @@ impl Place {
         command.args(rest);
         command.arg("--state-dir").arg(self.path(state));
         command.env_remove("CLATRA_STATE_DIR");
-        command.stdin(Stdio::null());
-        command.output().unwrap()
+        common::output(&mut command, b"")
     }
 
     fn put(&self, who: &str, name: &str, content: &[u8]) {

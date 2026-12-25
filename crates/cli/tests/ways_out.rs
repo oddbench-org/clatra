@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
     rc::Rc,
     sync::atomic::{AtomicU32, Ordering},
 };
@@ -84,8 +84,7 @@ impl Place {
         command.args(rest);
         command.arg("--state-dir").arg(self.path(state));
         command.env_remove("CLATRA_STATE_DIR");
-        command.stdin(Stdio::null());
-        command.output().unwrap()
+        common::output(&mut command, b"")
     }
 
     fn put(&self, who: &str, name: &str, content: &[u8]) {
@@ -539,8 +538,7 @@ fn damaged_local_state_is_put_aside_with_consent() {
         command.args(more);
         command.arg("--state-dir").arg(place.path("alice"));
         command.env_remove("CLATRA_STATE_DIR");
-        command.stdin(Stdio::null());
-        command.output().unwrap()
+        common::output(&mut command, b"")
     };
     // Nothing to do while it is whole.
     let (_, why) = refused(reset(&["--yes"]));
@@ -593,8 +591,7 @@ fn lost_local_state_is_not_made_anew_without_consent() {
         command.args(more);
         command.arg("--state-dir").arg(place.path("alice"));
         command.env_remove("CLATRA_STATE_DIR");
-        command.stdin(Stdio::null());
-        command.output().unwrap()
+        common::output(&mut command, b"")
     };
     let log = || {
         let all = files_in(&place.path("alice"));
@@ -1100,7 +1097,7 @@ fn state_reset_does_not_bring_a_removed_member_back() {
         .arg("--storage")
         .arg(place.path("storage"));
     command.arg("--state-dir").arg(place.path("alice"));
-    let told = said(command.stdin(Stdio::null()).output().unwrap());
+    let told = said(common::output(&mut command, b""));
     assert!(told.contains("will NOT be noticed"), "{told}");
     assert!(told.contains("nobody who was removed comes back"), "{told}");
 

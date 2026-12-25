@@ -68,7 +68,7 @@ impl Place {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.command("password", args).output().unwrap()
+        common::output(&mut self.command("password", args), b"")
     }
 
     fn create(&self, args: &[&str]) -> Output {
@@ -184,7 +184,7 @@ fn interrupted_creation_has_made_a_storage_or_leaves_room_for_one() {
             }
             assert!(!text(&place.run(&["ls"]).stderr).contains(after_all));
             let mut recovery = place.command("key", &["ls", "--recovery"]);
-            ok(recovery.output().unwrap());
+            ok(common::output(&mut recovery, b""));
             let (_, why) = refused(place.create(&["--no-recovery-key", "--yes"]));
             assert!(why.contains("a storage here already"), "{step}: {why}");
             continue;

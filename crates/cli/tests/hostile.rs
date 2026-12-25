@@ -2,9 +2,8 @@
 
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -44,14 +43,7 @@ impl Place {
         command.args(rest);
         command.arg("--state-dir").arg(self.path("state"));
         command.env_remove("CLATRA_STATE_DIR");
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(input).unwrap();
-        child.wait_with_output().unwrap()
+        common::output(&mut command, input)
     }
 
     fn create(&self, storage: &str) {
