@@ -1171,3 +1171,24 @@ fn owner_with_a_password_alone_has_no_ways() {
     let is_right = matches!(refused, Err(NotMade::Failed(Error::OwnerHasNoWays)));
     assert!(is_right, "{refused:?}");
 }
+
+/// Whoever has removed them can have put their password on their own identity.
+#[test]
+fn whoever_was_removed_is_not_made_somebody_else_on_a_new_device() {
+    let device = BASE.device();
+    for n in [ADMIN, EDITOR] {
+        gives_ways(&device, n, &[with_password("shared", COST)]);
+    }
+    let mut admin = device
+        .open(&BASE.storage_id, &Key::Identity(who(ADMIN)))
+        .unwrap();
+    admin.change(By::Me, &set(who(EDITOR), Role::Nobody));
+    let new = Device::new_with(&device.folder);
+    let key = tries("shared", COST.m_kib, 9);
+    let opened = new.open_as(&BASE.storage_id, &key, None).map(|_| ());
+    let Err(Error::WhichMember { members, others }) = opened else {
+        panic!("{opened:?}");
+    };
+    assert_eq!(members, [(fingerprint(ADMIN), Role::Admin)]);
+    assert!(matches!(others.as_deref(), Some(Error::Revoked)));
+}

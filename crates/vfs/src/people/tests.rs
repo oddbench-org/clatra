@@ -1637,7 +1637,12 @@ fn half_replaced_recovery_key_is_finished_or_the_identity_replaced() {
     };
     session.change(By::Owner(&new), &plan);
     let theirs = Device::new_with(&device.folder);
-    let session = theirs.open(id, &Key::Keyfile(&[OTHER; 32])).unwrap();
+    let key = Key::Keyfile(&[OTHER; 32]);
+    // Somebody was removed, so a new device asks.
+    let asks = theirs.open(id, &key).map(|_| ());
+    assert!(matches!(asks, Err(Error::WhichMember { .. })), "{asks:?}");
+    let session = theirs.open_as(id, &key, Some(&PublicKeys::of(who(OTHER)).fingerprint()));
+    let session = session.unwrap();
     session.root().unwrap();
     assert!(opened_by(&session, 1).is_empty());
 }

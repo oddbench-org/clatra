@@ -690,14 +690,26 @@ fn sign_in(book: &Book, key: &Key<'_>, whose: Whose<'_>, share: u32) -> Result<F
     if is_of_one {
         opened.truncate(1);
     }
-    let is_clear = matches!(whose, Whose::Only(_)) || is_of_one || !book.is_in_part();
+    // It can have been the key of somebody whom the one it opens now has removed.
+    // Whether it was cannot be found out: anybody can delete the file with their
+    // ways, but not the change. With `AllBut` it is asked in any case.
+    let is_nobody = |keys: &PublicKeys| view.role(keys.id()) == Role::Nobody;
+    let has_former = || {
+        let mut known = book.changes().values().flat_map(|change| &change.keys);
+        matches!(whose, Whose::Everybody) && known.any(|keys| is_nobody(keys))
+    };
+    let doubt = match matches!(whose, Whose::Only(_)) || is_of_one {
+        true => None,
+        false if book.is_in_part() => Some(Error::NotComplete),
+        false => has_former().then_some(Error::Revoked),
+    };
     let members = opened.into_iter().map(|(_, me)| {
         let role = view.role(&me.id());
         (me, role)
     });
     Ok(Found {
         members: members.collect(),
-        others: not_tried.or((!is_clear).then_some(Error::NotComplete)),
+        others: not_tried.or(doubt),
     })
 }
 
