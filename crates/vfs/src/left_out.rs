@@ -288,6 +288,16 @@ fn nobody_is_named_because_a_file_could_not_be_read() {
     set_readable(true);
     b.prepare_to_write().unwrap();
     b.get(&root, "f").unwrap();
+
+    // Of one that has not arrived it is known why its key is not here.
+    a.revoke(&[]).unwrap();
+    save(&mut a, &root, "later");
+    let later = change_file(&a.root_in_use()).path();
+    world.disk.remove_file(&later).unwrap();
+    set_readable(false);
+    open_again(&mut b);
+    let got = b.get(&root, "later").unwrap_err();
+    assert!(matches!(got, Error::NewerConfig), "{got:?}");
 }
 
 /// Whoever comes in with the same change lacks the keys before it, which everybody can
