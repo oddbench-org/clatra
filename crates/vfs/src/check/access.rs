@@ -138,13 +138,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         self.check_changes(scan, &missing);
         for locked in self.people.locked(self.changes.store()) {
-            let detail = self.said_of_locked(&locked);
-            scan.add(
-                Kind::RootLocked,
-                None,
-                change_file(&locked.change).path(),
-                detail,
-            );
+            let (is_open, detail) = self.said_of_locked(&locked);
+            let path = change_file(&locked.change).path();
+            // No device ever deletes the change, so nothing would end it.
+            scan.add(Kind::RootLocked, None, path, detail).is_note = is_open;
         }
     }
 
@@ -279,7 +276,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         (Kind::ChangeMissing, format!("{what}{how}; {decided}"))
     }
 
-    fn said_of_locked(&self, locked: &Locked) -> String {
+    /// Whether this device has every key from elsewhere that the change should have
+    /// given it, and the text.
+    fn said_of_locked(&self, locked: &Locked) -> (bool, String) {
         let mut what = Vec::new();
         if !locked.closed_to.is_empty() {
             what.push("the key in it that is meant for you does not open".to_owned());
@@ -290,19 +289,27 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 "of the older keys that it hands on {count} are not the right ones"
             ));
         }
-        let has_it = match self.people.root(&locked.change).is_some() {
-            true => "You have got its own key from another change",
+        let changes = self.people.book().changes();
+        let older = changes.get(&locked.change).into_iter();
+        let mut older = older.flat_map(|change| change.older.iter());
+        let has = |change: &Id| self.people.root(change).is_some();
+        // Which of the older ones are wrong is not known.
+        let has_older = older.all(|older| has(older) || !changes.contains_key(older));
+        let is_open = has(&locked.change) && (locked.wrong_older == 0 || has_older);
+        let has_it = match is_open {
+            true => "You have got what it does not give you from other changes",
             false => {
                 "What is written with a key that you have not got does not open here. Another \
                  Admin can give it to you, with any change to who has access"
             }
         };
-        format!(
+        let detail = format!(
             "a change to who has access by {}: {}. Their program is faulty, or they mean it. \
              {has_it}",
             self.shown(&locked.by),
             what.join(", and ")
-        )
+        );
+        (is_open, detail)
     }
 
     fn shown(&self, who: &Id) -> String {
@@ -599,7 +606,7 @@ mod tests {
 
     /// An Admin can leave somebody out so that nobody else can see it.
     #[test]
-    fn key_that_does_not_open_is_told_as_long_as_the_change_is_here() {
+    fn key_that_does_not_open_is_a_note_once_it_has_come_from_elsewhere() {
         let (world, bob, carol) = (World::new(), Person::new(), Person::new());
         let mut a = world.create();
         bob.add(&mut a).unwrap();
@@ -624,8 +631,8 @@ mod tests {
             &report,
             &wrong,
             Kind::RootLocked,
-            false,
-            &[&carols, is_not_right, "You have got"],
+            true,
+            &[&carols, is_not_right, "from other changes"],
         );
         assert_eq!(report.findings.len(), 1);
         let closed = leaves(&me, &[], &[&bob.identity, &carol.identity]);
@@ -637,17 +644,27 @@ mod tests {
             false,
             &[&carols, "does not open", "Another"],
         );
-        // Another Admin has the key and makes a new one for all.
+        // One that hands on another key than the one that this member has never got.
+        let (by, id) = (&carol.identity, world.id());
+        let without_me = any_change(by, &id, vec![], &known(&a), &[by]).0;
+        let without_me = world.leave(&without_me);
+        let to = [&me, by];
+        let all = known(&a);
+        let (bytes, _) = change_closed_to(&bob.identity, by, &id, vec![], &all, &[without_me], &to);
+        let older = world.leave(&bytes);
+        let report = a.check(false).unwrap();
+        let said = [&*carols, is_not_right, "you have not got", "Another"];
+        is(&report, &older, Kind::RootLocked, false, &said);
+        assert_eq!(report.findings.len(), 3);
+        // An Admin who has the keys makes a new one for all. The changes stay for good, and
+        // there is nothing to do about them any more.
         c.revoke(&[]).unwrap();
         let report = a.check(false).unwrap();
-        is(
-            &report,
-            &closed,
-            Kind::RootLocked,
-            false,
-            &[&carols, "You have got"],
-        );
-        assert_eq!(report.findings.len(), 2);
+        for change in [wrong, closed, older] {
+            let said = [&*carols, "from other changes"];
+            is(&report, &change, Kind::RootLocked, true, &said);
+        }
+        assert_eq!(report.findings.len(), 3);
         assert!(a.prepare_to_write().is_ok());
     }
 
