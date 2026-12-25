@@ -396,6 +396,9 @@ fn viewer_reads_and_changes_nothing() {
         let told = "You may read this storage, but not change it.";
         assert_eq!(why.matches(told).count(), 1, "{why}");
     }
+    // That is said before anything else is looked at.
+    let (_, why) = refused(run(&["import", "/there/is/no/such/directory"]));
+    assert!(why.contains("not change it"), "{why}");
     // The password is theirs.
     place.secret("new", "another one of bob");
     let new = place.path("new");
@@ -745,6 +748,12 @@ fn storage_that_is_meant_can_be_named() {
         fs::copy(file.path(), to).unwrap();
     }
     ok(place.run(&["ls", "--storage-id", &id]));
+    // The other one does not open with this password, and that is no question.
+    let out = place.run_as("without options", "password", &["ls"]);
+    let told = text(&out.stderr);
+    ok(out);
+    let closed = format!("There is more here that does not open:\n  storage {strange}: wrong");
+    assert!(told.contains(&closed), "{told}");
     ok(place.run_as("new device", "password", &["ls", "--storage-id", &id]));
     let (_, said) = refused(place.run(&["ls", "--storage-id", &"ab".repeat(16)]));
     assert!(said.contains(&id) && said.contains(&strange), "{said}");

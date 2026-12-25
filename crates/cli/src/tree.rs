@@ -608,6 +608,43 @@ mod tests {
         );
     }
 
+    /// Bob may only read any more once a part of his import is stored. It stops there,
+    /// with one reason and not with one for each file.
+    #[test]
+    fn import_stops_when_nothing_more_can_be_written() {
+        for is_large in [false, true] {
+            let place = Place::new();
+            let owner = place.owner();
+            let state = place.path("bob");
+            let bob = owner.add(&state, "bob's", Role::Editor);
+            let [first, rest] = ["first", "rest"].map(|name| place.path(name));
+            for dir in [&first, &rest] {
+                fs::create_dir(dir).unwrap();
+            }
+            fs::write(first.join("a"), "stored").unwrap();
+            let len = if is_large {
+                MOST_GROUPED as usize + 1
+            } else {
+                1
+            };
+            fs::write(rest.join("b"), vec![7; len]).unwrap();
+            fs::write(rest.join("c"), "small").unwrap();
+
+            let id = storage_in(&state);
+            let mut storage = open(&place.path("storage"), &state, &id, "bob's");
+            let root = storage.root();
+            let mut import = Importing::new(&mut storage).unwrap();
+            import.dir(&first, &root).unwrap();
+            import.store_group();
+            owner.set_role(&bob, Role::Viewer);
+            import.dir(&rest, &root).unwrap();
+            assert!(import.failed.is_empty(), "{:?}", import.failed);
+            let stopped = import.finish(Ok(())).unwrap_err().to_string();
+            assert!(stopped.starts_with("the import stopped"), "{stopped}");
+            assert!(stopped.contains("You may read this storage"), "{stopped}");
+        }
+    }
+
     fn import_again(storage: &mut Open, args: &Import) {
         import(storage, args).unwrap();
     }
