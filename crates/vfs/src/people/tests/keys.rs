@@ -53,7 +53,7 @@ fn opens_as(
 ) -> Result<Id, Error> {
     let id = &BASE.storage_id;
     let local = TestDisk::new();
-    let mut state = State::create_with(&local, id, Notes::default())?;
+    let mut state = State::create(&local, id, Notes::default())?;
     let mut desk = Desk {
         store: &Store::new(&device.folder),
         state: &mut state,

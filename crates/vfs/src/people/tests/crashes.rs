@@ -502,7 +502,7 @@ fn storage_without_a_copy_of_its_first_change_was_not_made() {
     };
     let store = Store::new(&device.folder);
     let made = create(&store, &device.local, &founding, |storage_id, notes| {
-        let state = State::create_with(&device.local, storage_id, notes);
+        let state = State::create(&device.local, storage_id, notes);
         device.local.fail_after(0, Fault::Once);
         Ok(state?)
     });

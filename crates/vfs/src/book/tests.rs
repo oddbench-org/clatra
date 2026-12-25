@@ -552,7 +552,8 @@ fn cut_longer_and_damaged_files_are_replaced() {
         let compared = device.act(&folder, |book, shelf| {
             book.as_mut().unwrap().compare_whole(shelf.store)
         });
-        assert_eq!(compared, [all[1].file]);
+        assert_eq!(compared.damaged, [all[1].file]);
+        assert_eq!(compared.unread, [all[2].file]);
         device.look(&folder);
         folder.set_readable(&all[2].path(), true);
         let news = device.put_back(&folder);
@@ -1315,7 +1316,7 @@ fn only_a_storage_that_is_there_is_opened() {
     let [first, second, _, ways, _] = some_files();
     put(&folder, &[&ways]);
     device.open(&folder);
-    assert!(device.book().is_only_started() && device.book().view().is_none());
+    assert!(device.book().view().is_none());
     assert_eq!(device.waits(), Some(Wait::NotComplete));
     assert!(device.copies().is_empty());
     assert!(device.put_back(&folder).is_empty());
@@ -1328,7 +1329,6 @@ fn only_a_storage_that_is_there_is_opened() {
     assert_eq!(device.look(&folder).arrived.len(), 2);
     put(&folder, &[&ways_of(STRANGER, &[])]);
     device.look(&folder);
-    assert!(!device.book().is_only_started());
     assert_eq!(device.waits(), None);
     assert_eq!(device.copies(), files_of(&[&ways, &first, &second]));
 }

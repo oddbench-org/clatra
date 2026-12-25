@@ -8,26 +8,26 @@ use std::{
 };
 
 use clatra_core::{
-    access::{Access, verify_file},
+    access::verify_file,
     blocks::BLOCK_SIZE,
-    config::Config,
     entry::{EntryFile, EntryKind, EntryMeta, open_entry},
     fingerprint::fingerprint_groups,
     names::shorten,
-    request::open_request,
-    update::find_update,
+    people::Request,
 };
 use clatra_storage::{
-    BlockFile, MAX_CONFIG_LEN, MAX_ENTRY_LEN, MAX_REQUEST_LEN, Outcome,
+    BlockFile, MAX_ENTRY_LEN, MAX_REQUEST_LEN, Outcome,
     disk::{Disk, NodeKind},
-    layout::{self, ConfigName},
+    layout::{self, AccessFile, AccessKind},
 };
 use data_encoding::BASE64URL_NOPAD;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Dir, Error, Item, Problem, Storage, Why,
+    Dir, Error, Item, Notice, Problem, Storage, Why,
+    book::Unused,
     copies::{Beside, Signer, Version, files_in_name},
+    headers::is_signed,
     requests::Asks,
     state::{Ignorable, State},
     write::{sealed_len, stored_len},
@@ -89,9 +89,9 @@ pub enum Kind {
     /// Not a file of the format, and nothing in it says that it was one.
     Foreign,
     /// A copy that a sync client has put beside a file of the storage: a
-    /// header that a member has signed, blocks, or a version of the
-    /// configuration. When two devices change a file at once, it is what is
-    /// left of one of the two versions.
+    /// header that a member has signed, blocks, or a file of `config/`. When two
+    /// devices change a file at once, it is what is left of one of the two
+    /// versions.
     ConflictCopy,
     /// A file or folder of the format but for the case of its name. Where
     /// the file system ignores case it still serves.
@@ -113,16 +113,12 @@ pub enum Kind {
     /// What a human has looked at and decided to leave, see
     /// [`Storage::ignore`]. It is used no more than before.
     Ignored,
-    /// An entry that is damaged, forged or not signed by a member.
+    /// An entry that is damaged or forged.
     Invalid,
-    /// An entry signed by a former member.
+    /// An entry signed by somebody who may not write files, or not any more.
     FormerMember,
-    /// An entry written with a configuration that has not arrived yet, or
-    /// that is not used here, see [`Storage::is_split`].
+    /// An entry by somebody, or under a root, that no change here gives.
     NewerConfig,
-    /// A version of the configuration beside those in use, signed by somebody
-    /// who was removed since. It is not counted.
-    FormerConfig,
     /// A directory whose folder is not here yet.
     NotHere,
     /// Something the disk did not give.
@@ -170,7 +166,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 32] = [
+    pub const ALL: [Kind; 31] = [
         Kind::Tmp,
         Kind::Foreign,
         Kind::ConflictCopy,
@@ -184,7 +180,6 @@ impl Kind {
         Kind::Invalid,
         Kind::FormerMember,
         Kind::NewerConfig,
-        Kind::FormerConfig,
         Kind::NotHere,
         Kind::Unreadable,
         Kind::Unfinished,
@@ -221,7 +216,6 @@ impl Kind {
             Kind::Invalid => "invalid",
             Kind::FormerMember => "former-member",
             Kind::NewerConfig => "newer-config",
-            Kind::FormerConfig => "former-config",
             Kind::NotHere => "not-here",
             Kind::Unreadable => "unreadable",
             Kind::Unfinished => "unfinished",
@@ -265,7 +259,6 @@ impl Kind {
             Kind::Unreadable,
             Kind::Unfinished,
             // What a human may want to know.
-            Kind::FormerConfig,
             Kind::Missing,
             Kind::Ignored,
             Kind::Kept,
@@ -563,10 +556,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// file. Nothing is changed, in the storage or in what this device
     /// remembers of entries: one seen only here is as new to the next listing
     /// as it was before. It only writes down that something that was ignored
-    /// is in order again, see [`Storage::ignore`].
+    /// is in order again, see [`Storage::ignore`], and what is new about who has
+    /// access.
     ///
     /// While syncing goes on, much of what is found is only late.
     pub fn check(&mut self, read_data: bool) -> Result<Report, Error> {
+        // And puts nothing back that is missing.
+        self.look()?;
         // Entries are judged as in a listing, by those seen before them, but
         // only for the time of the check.
         let report = Trial::begin(self).storage.look_over(read_data)?;
@@ -582,13 +578,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if self.is_unfinished {
             // Blocks and headers can be halfway between two versions.
             scan.blind += 1;
-            let journal = format!("{}/journal", State::<L>::dir(self.access.storage_id()));
-            let detail = match self.is_split() {
-                true => {
+            let journal = format!("{}/journal", State::<L>::dir(self.id()));
+            let detail = match self.may_write() {
+                Err(_) => {
                     "changes of this device were interrupted and are not finished. They wait \
-                     while access is changed on two devices, see `clatra status`"
+                     until it may write again, see `clatra status`"
                 }
-                false => {
+                Ok(_) => {
                     "changes of this device were interrupted and are not finished yet. To look \
                      does not finish them, the next opening for anything else does; that is best \
                      done when syncing is over"
@@ -598,19 +594,17 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         let top = self.changes.store().top()?;
         self.others(&mut scan, top);
-        let configs = self.changes.store().configs()?;
-        self.others(&mut scan, configs.other);
-        // With none under its name there is nothing beside them either.
-        let available = match crate::access::configs(self.changes.store()) {
-            Err(Error::NoStorage) => Vec::new(),
-            found => found?,
-        };
-        for ignored in find_update(&self.config, &available).ignored {
-            let path = ConfigName::new(ignored.seq, &ignored.hash()).path();
-            let detail = "a version of the configuration signed by somebody who was removed \
-                          since; it is not counted";
-            scan.add(Kind::FormerConfig, None, path, detail.into());
+        let access = self.changes.store().access_files()?;
+        let mut others = access.other;
+        for old in self.changes.store().configs()?.items {
+            let path = old.path();
+            others.retain(|other| *other != path);
+            let detail = "a file of a storage made by an earlier test version, which cannot be \
+                          opened any more";
+            scan.add(Kind::Foreign, None, path, detail.into());
         }
+        self.others(&mut scan, others);
+        self.check_access(&mut scan);
         let requests = self.changes.store().requests()?;
         self.others(&mut scan, requests.other);
         for stem in requests.items {
@@ -696,6 +690,38 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             findings: scan.findings,
             is_complete: scan.blind == scan.ignored,
         })
+    }
+
+    /// The files with who has access that do not have the content which their names
+    /// say, or cannot be read.
+    fn check_access(&mut self, scan: &mut Scan) {
+        let compared = self.people.compare_whole(self.changes.store());
+        let mut tell = |file: &AccessFile, kind, why| {
+            let what = match file.kind {
+                AccessKind::Change => "a change to who has access",
+                AccessKind::Ways => "a file with ways to sign in",
+            };
+            scan.add(kind, None, file.path(), format!("{what}, {why}"));
+        };
+        let unread = "which the disk did not give";
+        let damaged = "damaged or not whole. This device has a copy and puts it back the next \
+                       time that it writes something";
+        for file in &compared.damaged {
+            tell(file, Kind::Foreign, damaged);
+        }
+        for file in &compared.unread {
+            tell(file, Kind::Unreadable, unread);
+        }
+        for (file, why) in self.people.book().unused() {
+            match why {
+                Unused::Partial => {
+                    let why = "damaged or not whole yet; it is not used";
+                    tell(file, Kind::Foreign, why);
+                }
+                Unused::Unread { .. } => tell(file, Kind::Unreadable, unread),
+                _ => {}
+            }
+        }
     }
 
     /// Entries that this device knows and has not deleted, and that no listing
@@ -985,9 +1011,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     format!("{what}, or a copy of a header of which only a part has arrived"),
                 ),
             },
-            ["config", name] if name.contains(".clc") => {
-                let detail = "named like a version of the configuration, with something added; it \
-                              can be the only copy of that version";
+            ["config", name] if name.contains(".clc") || name.contains(".clw") => {
+                let detail = "named like a file that says who has access or how somebody signs \
+                              in, with something added; it can be the only copy of that file";
                 scan.add(Kind::ConflictCopy, None, path, detail.into());
                 return;
             }
@@ -1087,15 +1113,19 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         };
         let mut hash = None;
         let is_proven = match right.split('/').collect::<Vec<_>>()[..] {
+            // By its content alone: the name is the hash of that.
             ["config", _] => {
-                let config = disk.read(&path, MAX_CONFIG_LEN).ok();
-                let config = config.and_then(|bytes| Config::decode(&bytes).ok());
-                config.is_some_and(|c| ConfigName::new(c.seq, &c.hash()).path() == right)
+                let file = layout::misnamed_access_file(&path);
+                file.is_some_and(|file| {
+                    let store = self.changes.store();
+                    let bytes = store.read_access_at(&path, file.kind, 0);
+                    bytes.is_ok_and(|bytes| Sha256::digest(bytes)[..] == file.hash)
+                })
             }
             ["request", file] => {
                 let stem = file.strip_suffix(".clq").expect("it fits the format");
                 let bytes = disk.read(&path, MAX_REQUEST_LEN).unwrap_or_default();
-                open_request(&bytes, self.access.storage_id(), stem).is_ok()
+                Request::read(&bytes, self.id(), stem).is_ok()
             }
             // By what is in it, itself perhaps in another case.
             ["d" | "b", _] => {
@@ -1198,16 +1228,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
             bytes => bytes?,
         };
-        let request = match open_request(&bytes, self.access.storage_id(), &stem) {
+        let request = match Request::read(&bytes, self.id(), &stem) {
             Ok(request) => request,
             Err(clatra_core::FormatError::UnknownVersion(version)) => {
                 let detail = format!("a request of version {version}, which a newer program reads");
                 scan.add(Kind::NewerRequest, None, path, detail);
-                return Ok(());
-            }
-            // Until the switch: the present form is shorter than what is read.
-            Err(clatra_core::FormatError::TooLarge) => {
-                scan.add(Kind::Foreign, None, path, too_long.into());
                 return Ok(());
             }
             // It can be a request of which only a part has arrived.
@@ -1225,7 +1250,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
         };
         let fingerprint = fingerprint_groups(&request.fingerprint());
-        match self.asks(&request.member_id()) {
+        match self.asks(request.keys.id()) {
             Asks::Answered => {
                 let detail = format!("its keys, {fingerprint}, belong to a member by now");
                 scan.add(Kind::AnsweredRequest, None, path, detail);
@@ -1244,7 +1269,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             Asks::Unknown => {
                 let detail = format!(
                     "somebody asks to be invited, with the keys {fingerprint}; it may be a \
-                     former member, since not every version of the configuration is here"
+                     former member, since a change to who has access is missing"
                 );
                 scan.add(Kind::PendingRequest, None, path, detail);
             }
@@ -1274,7 +1299,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     fn signed_for(&self, dir_id: &[u8; 16], bytes: &[u8]) -> Option<EntryFile> {
         let entry = EntryFile::decode(bytes).ok()?;
         let h = &entry.header;
-        let is_signed = verify_file(&self.access, h, &entry.signature).is_ok();
+        let is_signed = verify_file(&self.people, h, &entry.signature).is_ok();
         (is_signed && h.parent_dir_id == *dir_id).then_some(entry)
     }
 
@@ -1308,7 +1333,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let Some(name) = name.filter(|name| name.eq_ignore_ascii_case(stem)) else {
             return Named::Unrelated;
         };
-        match open_entry(&self.access, dir_id, &name, bytes) {
+        match open_entry(&self.people, dir_id, &name, bytes) {
             Ok((_, _, meta)) => Named::Right {
                 name,
                 dir_id: match meta {
@@ -1378,6 +1403,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             scan.listed.insert(*dir.id(), path.into());
         }
         for problem in listing.problems {
+            let problem = self.judge_place(dir, problem);
             let named = problem.name.as_deref().map(|name| join(path, name));
             let disk_path = layout::entry_path(dir.id(), &problem.disk_name);
             let (kind, detail) = match &problem.why {
@@ -1394,27 +1420,18 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     continue;
                 }
                 Why::Alarm(alarm) => (Kind::Alarm, Error::Alarm(*alarm).to_string()),
-                Why::Invalid(e) => (
-                    Kind::Invalid,
-                    format!("damaged, forged or not by a member ({e:?})"),
-                ),
+                Why::Invalid(e) => (Kind::Invalid, format!("damaged or forged ({e:?})")),
                 Why::NewerConfig => (Kind::NewerConfig, Error::NewerConfig.to_string()),
-                Why::Unsettled => (
-                    Kind::NewerConfig,
-                    "written under a version of the configuration that is not used here, see \
-                     `clatra status`"
-                        .into(),
-                ),
                 Why::FormerMember { is_known: true } => (
                     Kind::FormerMember,
-                    "signed by a former member before the revocation; it is not used, and this \
-                     version of the program cannot take it over"
+                    "signed by somebody who may not write here, or not any more. This device had \
+                     accepted it before; it is not used now, and this version of the program \
+                     cannot take it over"
                         .into(),
                 ),
                 Why::FormerMember { is_known: false } => (
                     Kind::FormerMember,
-                    "signed by a former member, and not seen here before the revocation; it is \
-                     not used"
+                    "signed by somebody who may not write here, or not any more; it is not used"
                         .into(),
                 ),
                 Why::Io(e) => (Kind::Unreadable, e.to_string()),
@@ -1426,7 +1443,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 continue;
             }
             let is_signed = !matches!(problem.why, Why::Invalid(_) | Why::Io(_));
-            if matches!(problem.why, Why::NewerConfig | Why::Unsettled) {
+            if matches!(problem.why, Why::NewerConfig) {
                 scan.blind += 1;
             }
             let ignorable = self.ignorable(dir, &problem);
@@ -1483,6 +1500,23 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
         }
         Ok(())
+    }
+
+    /// An entry that waits for a change says already where it belongs. If that is
+    /// somewhere else, somebody has put it here, and waiting does not help.
+    fn judge_place(&self, dir: &Dir, mut problem: Problem) -> Problem {
+        let store = self.changes.store();
+        if matches!(problem.why, Why::NewerConfig)
+            && let Ok(bytes) = store.read_entry(dir.id(), &problem.disk_name)
+            && let Ok(entry) = EntryFile::decode(&bytes)
+            && let Err(e) = entry.check_place(dir.id(), &problem.disk_name)
+            && is_signed(&self.people, &entry)
+        {
+            problem.why = Why::Invalid(e);
+            let ignorable = self.ignorable(dir, &problem);
+            problem.is_ignored = ignorable.is_some_and(|what| self.state.is_ignored(&what));
+        }
+        problem
     }
 
     /// An entry that does not open under the name it was found: whether it is
@@ -1559,7 +1593,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 // Nothing leads into it until it has its name back.
                 scan.held.extend(dir_id);
                 let right = layout::entry_path(dir.id(), &name);
-                let plain = open_entry(&self.access, dir.id(), &name, &bytes);
+                let plain = open_entry(&self.people, dir.id(), &name, &bytes);
                 let named = plain.ok().map(|(_, plain, _)| join(path, &plain));
                 if let Some(other) = store.in_the_way(&disk_path, &right)? {
                     let detail = format!(
@@ -1594,9 +1628,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     fn open_any(&self, dir: &Dir, disk_name: &str, bytes: &[u8]) -> Option<(String, EntryMeta)> {
         let found = match self.find(dir, disk_name) {
             Ok(Some(found)) => found,
-            Err(Error::FormerMember) => self.open_former(dir, disk_name, bytes).ok()?.0,
+            Err(Error::FormerMember) => self.open_former(dir, disk_name, bytes).ok()?,
             _ => {
-                let opened = open_entry(&self.access, dir.id(), disk_name, bytes);
+                let opened = open_entry(&self.people, dir.id(), disk_name, bytes);
                 let (_, name, meta) = opened.ok()?;
                 return Some((name, meta));
             }
@@ -1850,9 +1884,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     pub fn repair(&mut self, finding: &Finding) -> Result<(), Error> {
         // Not `may_write`: this writes no content and only gives a name
         // back, perhaps to the very file that something waits for.
-        if self.is_split() {
-            return Err(Error::Unsettled);
-        }
         let Some(RightName { path, hash }) = &finding.right_name else {
             return Err(invalid_input("nothing can be repaired here"));
         };
@@ -1917,8 +1948,13 @@ impl<'a, D: Disk, L: Disk> Trial<'a, D, L> {
 impl<D: Disk, L: Disk> Drop for Trial<'_, D, L> {
     fn drop(&mut self) {
         self.storage.state.end_trial();
-        // They belong to what was remembered only for the trial.
-        self.storage.notices.truncate(self.notices);
+        // They belong to what was remembered only for the trial. What was found out
+        // about who has access stays, and is told only once.
+        let mut index = 0;
+        self.storage.notices.retain(|notice| {
+            index += 1;
+            index <= self.notices || !matches!(notice, Notice::Reused { .. })
+        });
     }
 }
 
@@ -1928,10 +1964,7 @@ mod tests {
     use clatra_storage::testing::TestDisk;
 
     use super::*;
-    use crate::{
-        Key,
-        testing::{Person, Test, World, put_dir_at, put_dir_with_id},
-    };
+    use crate::testing::{Person, Test, World, put_dir_at, put_dir_with_id};
 
     fn save(s: &mut Test<'_>, dir: &Dir, name: &str, content: &[u8]) -> Item {
         let mut edit = s.create_file(dir, name).unwrap();
@@ -1945,9 +1978,7 @@ mod tests {
     }
 
     fn second<'a>(world: &'a World, local: &'a TestDisk) -> Test<'a> {
-        let key = world.identity();
-        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key), None);
-        Storage::accept_offer(&world.disk, local, offers.unwrap().remove(0)).unwrap()
+        world.second(local)
     }
 
     fn kinds(report: &Report) -> Vec<Kind> {
@@ -2322,7 +2353,7 @@ mod tests {
                     upper,
                 ),
             ];
-            let config = s.changes.store().configs().unwrap().items[0].path();
+            let config = world.access_files().into_keys().next().unwrap();
             changed.push(rename_last(&world, &config, upper));
             let folder = layout::directory_path(docs.id());
             let first = folder.rsplit_once('/').unwrap().0.to_string();
@@ -2625,7 +2656,8 @@ mod tests {
         assert!(!report.is_complete);
     }
 
-    /// Whatever it is that cannot be read, the check is not a clean one.
+    /// Whatever it is that cannot be read, the check is not a clean one. Most of it
+    /// is read twice, so one failure alone can do no harm.
     #[test]
     fn failing_read_is_never_a_clean_check() {
         let world = World::new();
@@ -2633,19 +2665,29 @@ mod tests {
         let root = s.root();
         let dir = mkdir(&mut s, &root, "dir");
         save(&mut s, &dir, "file", &[3; 70_000]);
-        for read_data in [false, true] {
-            for count in 0.. {
-                world.disk.fail_read_after(count);
-                let report = s.check(read_data);
-                if world.disk.resume() {
-                    assert!(count > 3);
-                    break;
-                }
-                let is_clean =
-                    report.is_ok_and(|r| r.is_complete && r.findings.iter().all(|f| f.is_note));
-                assert!(!is_clean, "read {count}, {read_data}");
-            }
+        let is_clean = |report: Result<Report, Error>| {
+            report.is_ok_and(|r| r.is_complete && r.findings.iter().all(|f| f.is_note))
+        };
+        assert!(is_clean(s.check(true)));
+        let files = world.disk.files().into_iter().map(|(path, _)| path);
+        let mut paths = BTreeSet::from([String::new()]);
+        for path in files {
+            let folders = path
+                .match_indices('/')
+                .map(|(at, _)| path[..at].to_string());
+            paths.extend(folders);
+            paths.insert(path);
         }
+        assert!(paths.len() > 12, "{paths:?}");
+        for path in paths {
+            world.disk.set_readable(&path, false);
+            assert!(!is_clean(s.check(true)), "{path}");
+            // Which bytes are in the blocks is not asked in the other case.
+            let is_content = path.ends_with(".clb");
+            assert_eq!(is_clean(s.check(false)), is_content, "{path}");
+            world.disk.set_readable(&path, true);
+        }
+        assert!(is_clean(s.check(true)));
     }
 
     #[test]
@@ -2815,7 +2857,12 @@ mod tests {
         let root = s.root();
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let trial = Trial::begin(&mut s);
-            trial.storage.notices.push(crate::Notice::StateWasCut);
+            let name = "f".to_string();
+            let reused = crate::Notice::Reused {
+                dir: root.clone(),
+                name,
+            };
+            trial.storage.notices.push(reused);
             panic!("in the middle of a check");
         }));
         assert!(caught.is_err());

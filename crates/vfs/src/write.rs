@@ -13,7 +13,6 @@ use clatra_core::{
     file::{File, Target, WriteMode},
     memory::Alarm,
     names::encrypt_name,
-    types::FormatError,
 };
 use clatra_storage::{BlockFile, Outcome, Place, Signed, Via, disk::Disk};
 use sha2::{Digest, Sha256};
@@ -63,7 +62,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// A new file, which does not exist until the first commit.
     pub fn create_file(&mut self, dir: &Dir, name: &str) -> Result<Edit, Error> {
         let spot = self.free_spot(dir, name)?;
-        let file = File::create(&self.access, &self.may_write()?)?;
+        let file = File::create(&self.people, &self.may_write()?)?;
         let blocks = BlockFile {
             file_id: *file.file_id(),
             sealed_len: sealed_len(),
@@ -140,7 +139,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             self.check_current(&file_id, hash)?;
         }
         let target = Target {
-            access: &self.access,
+            access: &self.people,
             writer: self.may_write()?,
             dir_id: *edit.dir.id(),
             enc_name: &edit.enc_name,
@@ -302,8 +301,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             replaced = self.blocks_of(old)?;
         }
         let target = self.target(&file_id, to, &spot, mtime_ms)?;
-        let moved = relocate(&target, &item.entry);
-        let (entry, meta) = moved.map_err(FormatError::in_present_words)?;
+        let (entry, meta) = relocate(&target, &item.entry)?;
         self.state.reserve(&entry)?;
         let old_place = place_of(from, item);
         let new_place = Place {
@@ -422,7 +420,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     /// The directory and those around it as last seen; the path in `dir` can
     /// be older.
-    fn ancestors(&self, dir: &Dir) -> Vec<[u8; 16]> {
+    pub(crate) fn ancestors(&self, dir: &Dir) -> Vec<[u8; 16]> {
         let mut ids = vec![*dir.id()];
         while let Some(parent) = self.state.memory().parent_of(&ids[ids.len() - 1]) {
             if ids.contains(&parent) {
@@ -445,7 +443,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// For an entry that gets this name now. One there that cannot be trusted
     /// is an error: it is not overwritten.
     pub(crate) fn spot(&mut self, dir: &Dir, name: &str) -> Result<Spot, Error> {
-        let enc_name = match encrypt_name(self.access.name_key(), dir.id(), name) {
+        let enc_name = match encrypt_name(self.people.name_key(), dir.id(), name) {
             Ok(enc_name) => enc_name,
             // It is not a new name if an entry has it already.
             Err(e) => match self.get(dir, name) {
@@ -461,6 +459,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             version: 0,
             item: None,
         };
+        self.see(dir.id(), &spot.disk_name);
         let found = self.find(dir, &spot.disk_name).map_err(unusable)?;
         let Some(found) = found else {
             return Ok(spot);
@@ -484,10 +483,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     fn clear_traces(&mut self, dir: &Dir) -> Result<(), Error> {
         let names = match self.changes.store().entries(dir.id()) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Err(Error::DirectoryMissing),
-            names => names?.items,
+            names => names?,
         };
+        self.see_all_in(dir.id(), &names);
         let mut traces = Vec::new();
-        for disk_name in names {
+        for disk_name in names.items {
             let found = match self.find(dir, &disk_name) {
                 Ok(Some(found)) => found,
                 Ok(None) => continue,
@@ -533,7 +533,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     ) -> Result<Target<'a>, Error> {
         let used = self.used_version(file_id, dir, &spot.enc_name);
         Ok(Target {
-            access: &self.access,
+            access: &self.people,
             writer: self.may_write()?,
             dir_id: *dir.id(),
             enc_name: &spot.enc_name,
@@ -551,7 +551,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         mtime_ms: i64,
     ) -> Result<Target<'a>, Error> {
         Ok(Target {
-            access: &self.access,
+            access: &self.people,
             writer: self.may_write()?,
             dir_id: *dir.id(),
             enc_name,
@@ -617,13 +617,13 @@ pub(crate) fn stored_len(blocks: &BlockFile, plain_len: u64) -> u64 {
 mod tests {
     use std::collections::BTreeMap;
 
-    use clatra_core::{access::change_of_epoch, config::rotate, slots::Identity};
+    use clatra_core::{identity::Identity, types::FormatError};
     use clatra_storage::testing::{Fault, TestDisk};
 
     use super::*;
     use crate::{
         Key, Notice, Why, state,
-        testing::{Person, Test, World, put_dir, put_file},
+        testing::{Person, Test, World, open_on, put_dir, put_file},
     };
 
     const MAX: u64 = u64::MAX;
@@ -662,9 +662,7 @@ mod tests {
     }
 
     fn second<'a>(world: &'a World, local: &'a TestDisk) -> Test<'a> {
-        let key = world.identity();
-        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key), None);
-        Storage::accept_offer(&world.disk, local, offers.unwrap().remove(0)).unwrap()
+        world.second(local)
     }
 
     #[test]
@@ -796,8 +794,7 @@ mod tests {
         s.resize(&mut edit, BLOCK as u64).unwrap();
         s.commit(&mut edit, 1, BLOCK as u64).unwrap();
         // Everything is written again with a new key.
-        let (next, root_key) = rotate(&s.config, &s.me, &[]).unwrap();
-        s.use_config(next, root_key);
+        s.revoke(&[]).unwrap();
         let item = s.get(&root, "a").unwrap();
         let mut edit = s.edit_file(&root, &item).unwrap();
         let result = s.commit(&mut edit, 1, BLOCK as u64 - 1);
@@ -806,30 +803,31 @@ mod tests {
     }
 
     #[test]
-    fn renamed_file_of_a_past_epoch_gets_a_new_key_with_new_content() {
+    fn renamed_file_under_an_older_root_gets_a_new_key_with_new_content() {
         let world = World::new();
         let mut s = world.create();
         let root = s.root();
+        let first = s.root_in_use();
         let old = save(&mut s, &root, "a", b"old").unwrap();
         let dir = s.create_dir(&root, "d", 3).unwrap();
-        let (next, root_key) = rotate(&s.config, &s.me, &[]).unwrap();
-        s.use_config(next, root_key);
+        s.revoke(&[]).unwrap();
         let moved = s.rename(&root, &old, &root, "b", 9).unwrap();
         let (before, after) = (&old.entry.header, &moved.entry.header);
-        assert_eq!(after.root, change_of_epoch(0));
+        assert_eq!(after.root, first);
+        assert_ne!(s.root_in_use(), first);
         assert_eq!(after.meta_enc, before.meta_enc);
         assert_eq!(moved.meta, old.meta);
         assert_eq!(after.wrapped_file_key, before.wrapped_file_key);
         assert_eq!(load(&mut s, &root, "b").unwrap(), b"old");
         let changed = save(&mut s, &root, "b", b"old and new").unwrap();
-        assert_eq!(changed.entry.header.root, change_of_epoch(1));
+        assert_eq!(changed.entry.header.root, s.root_in_use());
         assert_ne!(
             changed.entry.header.wrapped_file_key,
             before.wrapped_file_key
         );
         assert_eq!(load(&mut s, &root, "b").unwrap(), b"old and new");
         let dir = s.rename(&root, &dir, &root, "e", 9).unwrap();
-        assert_eq!(dir.entry.header.root, change_of_epoch(1));
+        assert_eq!(dir.entry.header.root, s.root_in_use());
         assert!(matches!(dir.meta, EntryMeta::Directory { mtime_ms: 9, .. }));
     }
 
@@ -839,14 +837,16 @@ mod tests {
         let (world, bob) = (World::new(), Person::new());
         let mut s = world.create();
         let root = s.root();
-        for epoch in 0..2 {
-            if epoch == 1 {
+        let first = s.root_in_use();
+        for round in 0..2 {
+            if round == 1 {
                 drop(bob.join(&world, &mut s));
                 s.revoke(&[bob.id()]).unwrap();
+                let holders = s.people.book().view().unwrap().holders(&s.root_in_use());
+                assert!(!holders.contains(&bob.id()));
             }
-            let current = change_of_epoch(epoch);
-            assert_eq!(s.access.current_root().change, current);
-            let name = |what: &str| format!("{what} {epoch}");
+            let current = s.root_in_use();
+            let name = |what: &str| format!("{what} {round}");
             let file = save(&mut s, &root, &name("file"), b"1").unwrap();
             // One from before the removal, with new content.
             let again = save(&mut s, &root, "file 0", b"more").unwrap();
@@ -859,9 +859,9 @@ mod tests {
         }
         // What was there keeps its root until it is written again.
         let old = s.get(&root, "dir 0").unwrap();
-        assert_eq!(old.entry.header.root, change_of_epoch(0));
+        assert_eq!(old.entry.header.root, first);
         let moved = s.rename(&root, &old, &root, "dir", 1).unwrap();
-        assert_eq!(moved.entry.header.root, change_of_epoch(1));
+        assert_eq!(moved.entry.header.root, s.root_in_use());
     }
 
     #[test]
@@ -1480,8 +1480,7 @@ mod tests {
                 let [a, b] = devices;
                 let (old, other) = if device == 0 { (a, b) } else { (b, a) };
                 drop(old);
-                let new = Storage::open(&world.disk, disk, &world.id(), &Key::Identity(&key));
-                let new = new.unwrap();
+                let new = open_on(&world, disk, &Key::Identity(&key)).unwrap();
                 devices = if device == 0 {
                     [new, other]
                 } else {

@@ -1,22 +1,24 @@
-//! Entries that are not encrypted under the current root.
+//! Entries that somebody can read who is no member any more.
 
 use std::collections::BTreeMap;
 
 use clatra_core::{
     change::reseal,
     entry::{EntryKind, EntryMeta},
+    people::{Id, Role},
 };
 use clatra_storage::{Place, disk::Disk};
 
 use crate::{
     Dir, Error, Item, Storage, Why,
+    access::{Fingerprint, name_in},
     write::{check_parent, new_item},
 };
 
-/// What is not encrypted under the current root, see [`Storage::old_entries`].
+/// What a former member can read, see [`Storage::old_entries`].
 #[derive(Debug, Default)]
 pub struct OldEntries {
-    /// Readable, but under keys that a former member can know. See
+    /// Readable, but under a root that a former member has. See
     /// [`Storage::reencrypt`].
     pub past: Vec<(Dir, Item)>,
     /// Directories that could not be entered and entries waiting for a
@@ -31,11 +33,14 @@ pub struct OldEntries {
 }
 
 impl<D: Disk, L: Disk> Storage<D, L> {
-    /// Walks the whole tree for entries that are not encrypted under the
-    /// current root, and counts what it cannot look into. It reads every
+    /// Walks the whole tree for entries under a root that somebody has who is no
+    /// member now, and counts what it cannot look into. It reads every
     /// directory, so it takes a while.
+    ///
+    /// An older root is no sign of that: everybody who is added brings a new one.
     pub fn old_entries(&mut self) -> Result<OldEntries, Error> {
         let mut found = OldEntries::default();
+        let mut roots = BTreeMap::new();
         let mut dirs = vec![(self.root(), String::new())];
         while let Some((dir, path)) = dirs.pop() {
             if found.paths.contains_key(dir.id()) {
@@ -49,7 +54,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                         Err(_) => found.unread += 1,
                     }
                 }
-                if !self.is_under_current_root(&item) {
+                let root = item.entry.header.root;
+                let is_open = roots
+                    .entry(root)
+                    .or_insert_with(|| self.is_open_to_former(&root));
+                if *is_open {
                     if item.meta.kind() == EntryKind::File {
                         found.bytes += item.entry.header.plain_len;
                     }
@@ -61,7 +70,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                     Why::Alarm(_)
                     | Why::FormerMember { .. }
                     | Why::NewerConfig
-                    | Why::Unsettled
                     | Why::Io(_)
                     | Why::NotHere => found.unread += 1,
                     Why::Invalid(_) | Why::Foreign => {}
@@ -72,11 +80,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(found)
     }
 
-    /// Encrypts an entry under an older root again, with a new key under the
-    /// current one. A file is written anew, see [`Storage::commit`] for `max_bytes`;
-    /// it keeps its time.
+    /// Encrypts an entry again that a former member can read, with a new key under
+    /// the root in use. A file is written anew, see [`Storage::commit`] for
+    /// `max_bytes`; it keeps its time.
     pub fn reencrypt(&mut self, dir: &Dir, item: &Item, max_bytes: u64) -> Result<Item, Error> {
-        if self.is_under_current_root(item) {
+        if !self.is_open_to_former(&item.entry.header.root) {
             return Ok(item.clone());
         }
         if let EntryMeta::File { mtime_ms, .. } = item.meta {
@@ -109,15 +117,24 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         ))
     }
 
-    fn is_under_current_root(&self, item: &Item) -> bool {
-        item.entry.header.root == self.access.current_root().change
+    fn is_open_to_former(&self, root: &Id) -> bool {
+        !self.former_holders(root).is_empty()
+    }
+
+    /// Who has this root and is nobody any more.
+    pub(crate) fn former_holders(&self, root: &Id) -> Vec<Fingerprint> {
+        let book = self.people.book();
+        let Some(view) = book.view() else {
+            return Vec::new();
+        };
+        let holders = view.holders(root).into_iter();
+        let former = holders.filter(|who| view.role(who) == Role::Nobody);
+        former.filter_map(|who| name_in(book, &who)).collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use clatra_core::access::change_of_epoch;
-
     use super::*;
     use crate::testing::{Person, Test, World};
 
@@ -137,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn entries_of_a_past_epoch_are_encrypted_again() {
+    fn entries_that_a_former_member_can_read_are_encrypted_again() {
         let (world, bob) = (World::new(), Person::new());
         let mut a = world.create();
         let root = a.root();
@@ -147,6 +164,8 @@ mod tests {
         let inner = a.enter(&root, &dir).unwrap();
         write(&mut a, &inner, "inner", b"x");
         drop(bob.join(&world, &mut a));
+        // He has brought a new root. That alone is no reason.
+        assert!(a.old_entries().unwrap().past.is_empty());
         a.revoke(&[bob.id()]).unwrap();
 
         let old = a.old_entries().unwrap();
@@ -154,7 +173,7 @@ mod tests {
         assert_eq!(old.bytes, 8);
         for (dir, item) in &old.past {
             let new = a.reencrypt(dir, item, u64::MAX).unwrap();
-            assert_eq!(new.entry.header.root, change_of_epoch(1));
+            assert_eq!(new.entry.header.root, a.root_in_use());
             assert_eq!(new.entry.header.file_id, item.entry.header.file_id);
             assert_eq!(new.meta, item.meta);
             // Nothing to do any more.

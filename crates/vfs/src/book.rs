@@ -13,6 +13,7 @@ use std::{
     io::{self, ErrorKind},
     mem,
     ops::Bound::{Excluded, Unbounded},
+    sync::Arc,
 };
 
 use clatra_core::{
@@ -159,6 +160,15 @@ enum Outcome {
     },
 }
 
+/// Files in the folder of which this device has copies.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Compared {
+    /// The content does not fit the name.
+    pub damaged: Vec<AccessFile>,
+    /// The system does not give what is in them.
+    pub unread: Vec<AccessFile>,
+}
+
 /// Why a file in the folder is not used.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Unused {
@@ -198,7 +208,7 @@ pub(crate) struct Looked {
 /// Something about the files that a person should know. Each is told once as
 /// long as the storage is open.
 #[derive(Debug)]
-pub(crate) enum News {
+pub enum News {
     /// So many files were missing in the folder, or damaged.
     PutBack(usize),
     /// So many files are missing in the folder, and this device may not write
@@ -220,7 +230,7 @@ pub(crate) enum News {
 
 /// Why this device may not write.
 #[derive(Debug, PartialEq)]
-pub(crate) enum Wait {
+pub enum Wait {
     /// There is no first change, so nobody has access. It is still on its way,
     /// or somebody was interrupted while making the storage.
     NotComplete,
@@ -244,13 +254,13 @@ pub(crate) enum Wait {
     /// the folder. A file under its root would name what nobody else has.
     NotStored,
     /// There is no root that all members have and nobody else. One of these can
-    /// make it, and for the Owner that takes the recovery key.
-    NoRoot { can_make: Vec<Id> },
+    /// make it. If nobody is an Admin, the Owner has to, with the recovery key.
+    NoRoot { admins: Vec<Id> },
 }
 
 /// A change that is not here, or several.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Missing {
+pub struct Missing {
     pub what: What,
     pub since_ms: Option<i64>,
     /// The person goes on without it.
@@ -271,7 +281,7 @@ pub(crate) struct Basis<'a> {
 
 /// How this device knows that a change is missing.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Trace {
+pub enum Trace {
     /// This change names it.
     Change(Id),
     /// The file at this place names it.
@@ -390,7 +400,7 @@ impl Book {
         let are_saved = are_changes_saved.and(self.keep_ways(shelf));
         self.compare_places(shelf.store);
         let in_turn = self.next_to_compare();
-        self.compare(shelf.store, &in_turn);
+        let _ = self.compare(shelf.store, &in_turn);
         self.note(shelf);
         self.tell_unread();
         Ok(self.take_looked(are_saved))
@@ -445,6 +455,7 @@ impl Book {
     }
 
     /// The headers that were seen and are still there, as far as is known.
+    #[cfg(test)]
     pub fn files(&self) -> impl Iterator<Item = (&Place, &FileRef)> {
         self.files.iter()
     }
@@ -452,13 +463,6 @@ impl Book {
     /// The files of `config/` that are of no use, and why.
     pub fn unused(&self) -> impl Iterator<Item = (&AccessFile, &Unused)> {
         self.unused.iter().map(|(file, (_, why))| (file, why))
-    }
-
-    /// There are ways to sign in to this storage, but no first change: making
-    /// it was interrupted, or the rest is still arriving.
-    pub fn is_only_started(&self) -> bool {
-        let is_waiting = |(_, why): (_, &Unused)| matches!(why, Unused::NoKeys { .. });
-        self.view.is_none() && self.unused().any(is_waiting)
     }
 
     /// Something is known to be on its way, or cannot be read, that can make a
@@ -1105,30 +1109,38 @@ impl Book {
     }
 
     /// Compares every file in the folder that is among the copies with the hash
-    /// in its name, and gives back the ones that are damaged.
-    /// [`Book::put_back`] replaces them.
+    /// in its name. [`Book::put_back`] replaces the damaged ones.
     ///
     /// This reads all of them, so only a person who asks for it should wait for
     /// it. A look compares only some, see [`WHOLE`].
-    pub fn compare_whole<D: Disk>(&mut self, store: &Store<D>) -> Vec<AccessFile> {
+    pub fn compare_whole<D: Disk>(&mut self, store: &Store<D>) -> Compared {
         let in_place = self.copied.iter().filter(|(_, copied)| copied.is_in_place);
         let in_place: Vec<AccessFile> = in_place.map(|(file, _)| *file).collect();
-        self.compare(store, &in_place);
+        let unread = self.compare(store, &in_place);
         let copied = self.copied.iter();
         let damaged = copied.filter(|(_, copied)| copied.is_in_place && copied.is_damaged);
-        damaged.map(|(file, _)| *file).collect()
+        Compared {
+            damaged: damaged.map(|(file, _)| *file).collect(),
+            unread,
+        }
     }
 
-    fn compare<D: Disk>(&mut self, store: &Store<D>, files: &[AccessFile]) {
+    /// Gives back the ones that the system does not give.
+    fn compare<D: Disk>(&mut self, store: &Store<D>, files: &[AccessFile]) -> Vec<AccessFile> {
         let from: Reader<D, D> = Reader {
             store,
             copies: None,
         };
+        let mut unread = Vec::new();
         for file in files {
             let read = from.whole(&Source::Folder(file.path()), file, 0);
             let copied = self.copied.get_mut(file).expect("it is one of them");
-            copied.is_damaged = read.is_err_and(|e| !is_unread(&e));
+            copied.is_damaged = read.as_ref().is_err_and(|e| !is_unread(e));
+            if read.is_err() && !copied.is_damaged {
+                unread.push(*file);
+            }
         }
+        unread
     }
 
     /// The files that every device keeps and that are not in the folder as they
@@ -1458,6 +1470,11 @@ impl Book {
         self.goes_on_without_unread = unread.is_some_and(|unread| unread.is_subset(told));
     }
 
+    /// The header that was seen at this place the last time.
+    pub fn seen_at(&self, at: &Place) -> Option<&FileRef> {
+        self.files.get(at)
+    }
+
     /// The names under which a header was seen in this directory, whatever a sync
     /// client has called it. Those that are not there any more have to be told to
     /// [`Book::saw`].
@@ -1666,6 +1683,7 @@ impl Book {
     /// one: it can have removed them.
     ///
     /// For a person who is asked. It looks at all changes several times.
+    #[cfg_attr(not(test), expect(dead_code, reason = "nobody is asked yet"))]
     pub fn left_out(&self, missing: &Missing) -> BTreeSet<Id> {
         let Some(view) = &self.view else {
             return BTreeSet::new();
@@ -1812,7 +1830,7 @@ fn sources<D: Disk, L: Disk>(
 
 /// What there is of any storage in a folder. Nothing of it is proven.
 #[derive(Debug, Default)]
-pub(crate) struct Traces {
+pub struct Traces {
     /// There are changes that say they are for these storages.
     pub storages: BTreeSet<[u8; 16]>,
     /// There are ways to sign in for these, and no change: the rest is still
@@ -1869,6 +1887,44 @@ impl Traces {
         traces.parts = &traces.parts - &traces.storages;
         Ok(traces)
     }
+}
+
+/// Whose storages are in a folder, by the changes of their Owners. Other files are
+/// not read, so also many storages of strangers take little time. The id of a
+/// storage is a part of its Owner's, so nobody else can sign for them.
+pub(crate) fn owners<D: Disk>(
+    store: &Store<D>,
+) -> Result<BTreeMap<[u8; 16], Arc<PublicKeys>>, Error> {
+    let from: Reader<D, D> = Reader {
+        store,
+        copies: None,
+    };
+    let mut owners = BTreeMap::new();
+    for (file, sources) in sources(&from)? {
+        for source in &sources {
+            let (AccessKind::Change, Source::Folder(path)) = (file.kind, source) else {
+                continue;
+            };
+            let start = store.start_at(path, Start::LEN).ok();
+            let Some(start) = start.and_then(|bytes| Start::read(&bytes).ok()) else {
+                continue;
+            };
+            let id = start.storage_id;
+            if !is_owner(&start.signer, &id) || owners.contains_key(&id) {
+                continue;
+            }
+            let buffer = from.read(source, &file, ChangeFile::ROOM_IN_FRONT);
+            let whole = buffer.map(|buffer| ChangeFile::read(buffer, &file.hash, &id));
+            // Only the first change has the keys of the Owner.
+            if let Ok(Ok(mut whole)) = whole
+                && let Ok(Checked::Change(change)) = whole.check(&KeyRing::default())
+                && let Some(keys) = change.keys.iter().find(|keys| *keys.id() == start.signer)
+            {
+                owners.insert(id, Arc::clone(keys));
+            }
+        }
+    }
+    Ok(owners)
 }
 
 fn in_folder<D: Disk>(store: &Store<D>) -> Result<Listing<AccessFile>, Error> {

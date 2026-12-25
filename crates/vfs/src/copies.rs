@@ -103,8 +103,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// Whoever is or was a member and has signed this header.
     fn signer_of(&self, entry: &EntryFile) -> Option<Signer> {
         let h = &entry.header;
-        let key = self.access.keys_of(&h.signer)?;
-        verify_header(h, self.access.storage_id(), &entry.signature, key).ok()?;
+        let key = self.people.keys_of(&h.signer)?;
+        verify_header(h, self.people.storage_id(), &entry.signature, key).ok()?;
         Some(match self.does_count(entry) {
             true => Signer::Member,
             false => Signer::Former,
@@ -145,11 +145,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     ) -> Option<(String, EntryMeta)> {
         let dir_id = entry.header.parent_dir_id;
         let dir = Dir { ids: vec![dir_id] };
-        if let Ok((_, name, meta)) = open_entry(&self.access, &dir_id, stem, bytes) {
+        if let Ok((_, name, meta)) = open_entry(&self.people, &dir_id, stem, bytes) {
             return Some((name, meta));
         }
         let found = self.open_former(&dir, stem, bytes);
-        found.ok().map(|((_, name, meta, _), _)| (name, meta))
+        found.ok().map(|(_, name, meta, _)| (name, meta))
     }
 }
 

@@ -148,7 +148,7 @@ impl Device {
     ) -> Result<Session<'_>, Error> {
         let mut state = match open_state(&self.local, storage_id)? {
             Some(state) => state,
-            None => State::create_with(&self.local, storage_id, Notes::default())?,
+            None => State::create(&self.local, storage_id, Notes::default())?,
         };
         let store = Store::new(&self.folder);
         let mut news = Vec::new();
@@ -412,7 +412,7 @@ fn found_in_spite_of<'a>(
     };
     let store = Store::new(&device.folder);
     create(&store, &device.local, &founding, |storage_id, notes| {
-        Ok(State::create_with(&device.local, storage_id, notes)?)
+        Ok(State::create(&device.local, storage_id, notes)?)
     })
 }
 
@@ -511,7 +511,7 @@ fn new_storage_opens_with_every_way_of_its_owner() {
         };
         let store = Store::new(&device.folder);
         let founded = create(&store, &device.local, &founding, |storage_id, notes| {
-            Ok(State::create_with(&device.local, storage_id, notes)?)
+            Ok(State::create(&device.local, storage_id, notes)?)
         });
         let Founded {
             storage_id,
@@ -607,7 +607,7 @@ fn state_that_was_saved_and_has_failed_makes_no_storage() {
     let mut saved = None;
     let made = create(&store, &device.local, &founding, |storage_id, notes| {
         saved = Some(*storage_id);
-        State::create_with(&device.local, storage_id, notes)?;
+        State::create(&device.local, storage_id, notes)?;
         Err::<State, _>(Error::Io(io::Error::other("no")))
     });
     assert!(matches!(made.err(), Some(Error::Io(_))));
@@ -623,7 +623,7 @@ fn state_that_was_saved_and_has_failed_makes_no_storage() {
     };
     founding.in_spite_of = &left;
     let made = create(&store, &device.local, &founding, |storage_id, notes| {
-        Ok(State::create_with(&device.local, storage_id, notes)?)
+        Ok(State::create(&device.local, storage_id, notes)?)
     });
     let id = made.unwrap().storage_id;
     assert!(matches!(
@@ -739,7 +739,8 @@ fn storage_is_not_made_where_there_is_a_part_of_one() {
     }
     // It can also be of an older version of the program, or damaged.
     let old = (format!("config/1-{}.clc", "0".repeat(32)), vec![0; 40]);
-    assert!(exists(refused(&vec![old], &nothing)));
+    let is_old = |e| matches!(e, Some(Error::OldStorage));
+    assert!(is_old(refused(&vec![old], &nothing)));
 
     // Nobody can tell what this one belongs to.
     let unknown = (ways_file(&[1; 32]).path(), vec![0; 40]);
@@ -1170,13 +1171,10 @@ fn who_was_locked_out_is_told_and_an_admin_makes_a_new_root() {
     let news = theirs.take_news();
     assert_eq!(locked(&news), [(true, 0)]);
     assert!(!news.iter().any(|news| matches!(news, News::NoNewRoot(_))));
-    let Err(Wait::NoRoot { can_make }) = theirs.root() else {
+    let Err(Wait::NoRoot { admins }) = theirs.root() else {
         panic!("{:?}", theirs.root());
     };
-    assert_eq!(
-        BTreeSet::from_iter(can_make),
-        [daily.id(), admin.id()].into()
-    );
+    assert_eq!(BTreeSet::from_iter(admins), [daily.id(), admin.id()].into());
     // Told once.
     theirs.refresh().unwrap();
     assert!(locked(&theirs.take_news()).is_empty());
@@ -1311,8 +1309,8 @@ fn owner_makes_the_new_root_where_nobody_is_an_admin() {
     );
     session.put_change(&closed);
     session.refresh().unwrap();
-    let can_make = vec![owner.id()];
-    assert_eq!(session.root(), Err(Wait::NoRoot { can_make }));
+    let admins = Vec::new();
+    assert_eq!(session.root(), Err(Wait::NoRoot { admins }));
     let made = session.change(By::Owner(&owners), &Plan::default());
     assert_eq!(session.root(), Ok(made));
 
@@ -1719,9 +1717,8 @@ fn new_recovery_key_brings_the_root_that_is_due() {
     elsewhere.change(By::Owner(&owners), &set(who(VIEWER), Role::Nobody));
     send(&other.folder, &device.folder);
     session.refresh().unwrap();
-    let owner = session.people.identity(By::Owner(&owners)).unwrap().id();
-    let can_make = vec![owner];
-    assert_eq!(session.root(), Err(Wait::NoRoot { can_make }));
+    let admins = Vec::new();
+    assert_eq!(session.root(), Err(Wait::NoRoot { admins }));
 
     let new = &recovery_key(7);
     let ways = NewWays::OfTheOwner { now: &owners, new };

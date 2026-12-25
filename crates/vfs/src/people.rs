@@ -41,7 +41,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Error, Key,
-    book::{self, Book, Looked, Missing, Shelf, Traces, Unused, Wait, change_file, ways_file},
+    book::{
+        self, Book, Compared, Looked, Missing, Shelf, Traces, Unused, Wait, change_file, ways_file,
+    },
     notes::{Notes, Place, What},
 };
 
@@ -84,7 +86,7 @@ pub(crate) struct People<L> {
 
 /// Whose word a change is.
 #[derive(Clone, Copy)]
-pub(crate) enum By<'a> {
+pub enum By<'a> {
     /// Of whoever has opened the storage.
     Me,
     /// The Owner's, whose keys this opens. They are in memory only as long as
@@ -94,7 +96,7 @@ pub(crate) enum By<'a> {
 
 /// What a person wants to change. With nothing in it, it is a new root for all.
 #[derive(Clone, Default)]
-pub(crate) struct Plan {
+pub struct Plan {
     /// As in [`Wish::people`].
     pub people: Vec<NewEntry>,
     /// As in [`Wish::take_back`].
@@ -109,7 +111,7 @@ pub(crate) struct Plan {
 /// What a person has to see before a change is signed. As long as nothing is in
 /// it, there is nothing to say but what they wanted themselves.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct ToTell {
+pub struct ToTell {
     pub effects: Effects,
     /// These people name changes that are missing, or have announced a later
     /// version, and nothing that they say about that counts after this change.
@@ -137,7 +139,7 @@ pub(crate) struct AllHeaders {
 
 /// Why nothing was made. Then nothing has happened.
 #[derive(Debug)]
-pub(crate) enum NotMade {
+pub enum NotMade {
     Waits(Wait),
     /// The person has not seen all of this. If they agree, the same operation
     /// with this is what they have agreed to.
@@ -164,7 +166,7 @@ pub(crate) enum NotMade {
 /// Which files were made, each by the hash in its name.
 #[derive(Debug, Default)]
 #[must_use = "a part can have failed"]
-pub(crate) struct Stored {
+pub struct Stored {
     /// They hold from now on, see also `has_no_effect`.
     pub made: Vec<AccessFile>,
     pub not_made: Vec<AccessFile>,
@@ -198,7 +200,7 @@ pub(crate) struct Stored {
 /// Something that a person should know. What has happened is told once, and what
 /// has failed each time.
 #[derive(Debug)]
-pub(crate) enum News {
+pub enum News {
     Book(book::News),
     /// Copies of these changes were made. Those that this device has made are not
     /// among them.
@@ -230,7 +232,7 @@ pub(crate) enum News {
 
 /// How a person signs in from now on. Their other ways stay.
 #[derive(Clone, Copy)]
-pub(crate) enum NewWays<'a> {
+pub enum NewWays<'a> {
     /// In place of every password.
     Password {
         text: &'a str,
@@ -254,10 +256,10 @@ pub(crate) enum NewWays<'a> {
 /// is no help: whoever keeps the old file with ways still gets in with the old
 /// password, and only new keys end that.
 #[derive(Clone, Copy)]
-pub(crate) struct NobodyElseKnowsIt;
+pub struct NobodyElseKnowsIt;
 
 /// A storage that is to be made.
-pub(crate) struct Founding<'a> {
+pub struct Founding<'a> {
     /// It opens the Owner and the everyday identity. `None` if the person has
     /// refused it. Then nobody can ever be made an Admin.
     pub recovery_key: Option<&'a RecoveryKey>,
@@ -278,14 +280,15 @@ pub(crate) struct Founded<S> {
     pub me: Opened,
     pub state: S,
     /// The first change is not in the folder yet: [`People::settle`] puts it
-    /// there.
+    /// there, or says again what is wrong.
+    #[cfg_attr(not(test), expect(dead_code, reason = "that is told by settling"))]
     pub trouble: Option<Error>,
 }
 
 /// The keys of somebody whom a password or another key has opened, or who was just
 /// made. They open the storage, and that is all: who signs files is given out by
 /// [`People::may_write`] alone.
-pub(crate) struct Opened(Identity);
+pub struct Opened(Identity);
 
 impl Opened {
     pub fn key(&self) -> Key<'_> {
@@ -303,7 +306,7 @@ impl Opened {
 }
 
 /// Somebody who can sign in to a storage in this folder with a key.
-pub(crate) struct Offer {
+pub struct Offer {
     pub storage_id: [u8; 16],
     /// To be shown: whoever knows a shared password can leave a storage of their
     /// own.
@@ -313,7 +316,7 @@ pub(crate) struct Offer {
 }
 
 /// What a key opens in a folder on a device that knows none of its storages.
-pub(crate) struct Offers {
+pub struct Offers {
     /// If there are several, a person chooses, also between two in one storage.
     pub open: Vec<Offer>,
     /// The storages in which it opens nobody, each with the reason. They have to
@@ -332,7 +335,8 @@ pub(crate) struct Offers {
 /// [`People::settle`] finishes it. A state without the copy opens nothing.
 ///
 /// - `StorageExists`: there is something of one here, perhaps only a part, or
-///   only files that were stored in one.
+///   only files that were stored in one. `OldStorage` if it is one of an earlier
+///   test version.
 /// - `OnlyWays`: ways to sign in are here, see [`Founding::in_spite_of`].
 /// - `Unfinished`: the disk does not say whether there is one now, or this device
 ///   has begun one here before. Then no other is made, or both could be finished.
@@ -345,22 +349,7 @@ pub(crate) fn create<D: Disk, L: Disk, S: Keeper>(
     founding: &Founding<'_>,
     state: impl FnOnce(&[u8; 16], Notes) -> Result<S, Error>,
 ) -> Result<Founded<S>, Error> {
-    let traces = match Traces::read(store) {
-        Err(Error::NoStorage) => Traces::default(),
-        traces => traces?,
-    };
-    let is_old = store.configs().is_ok_and(|found| !found.items.is_empty());
-    if traces.has_changes || is_old || has_files(store)? {
-        return Err(Error::StorageExists);
-    }
-    for storage_id in traces.parts.union(&traces.directories) {
-        if has_a_change(&Copies::new(&local, storage_id))? {
-            return Err(Error::Unfinished(*storage_id));
-        }
-    }
-    if !traces.ways.is_subset(founding.in_spite_of) {
-        return Err(Error::OnlyWays(traces.ways));
-    }
+    is_free(store, &local, founding.in_spite_of)?;
 
     let [owner, me] = [(); 2].map(|()| Identity::generate());
     let daily = NewEntry {
@@ -422,6 +411,35 @@ pub(crate) fn create<D: Disk, L: Disk, S: Keeper>(
         state,
         trouble: stored.trouble,
     })
+}
+
+/// Whether a storage can be made here; if not, the errors are those of [`create`].
+/// So a person is asked to keep a recovery key only for one that can.
+pub(crate) fn is_free<D: Disk, L: Disk>(
+    store: &Store<D>,
+    local: &L,
+    in_spite_of: &BTreeSet<AccessFile>,
+) -> Result<(), Error> {
+    let traces = match Traces::read(store) {
+        Err(Error::NoStorage) => Traces::default(),
+        traces => traces?,
+    };
+    let is_old = store.configs().is_ok_and(|found| !found.items.is_empty());
+    if is_old && !traces.has_changes && traces.ways.is_empty() {
+        return Err(Error::OldStorage);
+    }
+    if traces.has_changes || is_old || has_files(store)? {
+        return Err(Error::StorageExists);
+    }
+    for storage_id in traces.parts.union(&traces.directories) {
+        if has_a_change(&Copies::new(local, storage_id))? {
+            return Err(Error::Unfinished(*storage_id));
+        }
+    }
+    match traces.ways.is_subset(in_spite_of) {
+        true => Ok(()),
+        false => Err(Error::OnlyWays(traces.ways)),
+    }
 }
 
 /// Whether anything encrypted is here. Empty directories can be left where making
@@ -915,6 +933,11 @@ impl<L: Disk> People<L> {
         self.renew(desk, &me);
     }
 
+    /// See [`Book::compare_whole`].
+    pub fn compare_whole<D: Disk>(&mut self, store: &Store<D>) -> Compared {
+        self.book.compare_whole(store)
+    }
+
     /// See [`Book::saw`].
     pub fn saw<D: Disk>(
         &mut self,
@@ -984,16 +1007,9 @@ impl<L: Disk> People<L> {
         self.has_seen_removals(notes)?;
         let root = view.root_to_write(|change| self.roots.is_open(change));
         let Some(root) = root.and_then(|change| self.roots.keys(&change)) else {
-            let who_is = |role| {
-                let members = view.members().filter(move |(_, theirs)| *theirs == role);
-                members.map(|(who, _)| who).collect::<Vec<Id>>()
-            };
-            let admins = who_is(Role::Admin);
-            let can_make = match admins.is_empty() {
-                true => who_is(Role::Owner),
-                false => admins,
-            };
-            return Err(Wait::NoRoot { can_make });
+            let admins = view.members().filter(|(_, role)| *role == Role::Admin);
+            let admins = admins.map(|(who, _)| who).collect();
+            return Err(Wait::NoRoot { admins });
         };
         let mut making = notes.making();
         let is_making_a_change = making.any(|file| file.kind == AccessKind::Change);
@@ -1001,6 +1017,21 @@ impl<L: Disk> People<L> {
             return Err(Wait::NotStored);
         }
         Ok(Writer::new(&self.me, root))
+    }
+
+    /// Writes under the root that this device takes for the one in use, also when
+    /// [`People::may_write`] refuses.
+    #[cfg(test)]
+    #[expect(clippy::disallowed_methods)]
+    pub fn writer_anyway(&self) -> Writer<'_> {
+        let is_open = |change: &Id| self.roots.is_open(change);
+        let root = self
+            .book
+            .view()
+            .and_then(|view| view.root_to_write(is_open));
+        let root = root.or_else(|| self.roots.changes().next().copied());
+        let root = root.and_then(|change| self.roots.keys(&change));
+        Writer::new(&self.me, root.expect("one is open"))
     }
 
     /// Whether the person has seen every removal that has no effect.

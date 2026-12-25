@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use clatra_core::{entry::EntryFile, memory::Acceptance};
+use clatra_core::{entry::EntryFile, memory::Acceptance, people::Role};
 use clatra_storage::{
     disk::{Disk, NodeKind},
     layout,
@@ -12,10 +12,10 @@ use clatra_storage::{
 };
 
 use crate::{
-    Dir, Error, Finding, Fix, Group, Item, Key, Kind, Report, Storage, UNFINISHED, Why,
+    By, Dir, Error, Finding, Fix, Group, Item, Key, Kind, Report, Storage, UNFINISHED, Why,
     check::NOT_IN_PLACE,
     state::State,
-    testing::{Person, Test, World},
+    testing::{Person, Test, World, open_on, owners_key},
 };
 
 fn save(s: &mut Test<'_>, dir: &Dir, name: &str, content: &[u8]) -> Item {
@@ -46,15 +46,12 @@ fn mkdir(s: &mut Test<'_>, dir: &Dir, name: &str) -> Dir {
 }
 
 fn second<'a>(world: &'a World, local: &'a TestDisk) -> Test<'a> {
-    let key = world.identity();
-    let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key), None);
-    Storage::accept_offer(&world.disk, local, offers.unwrap().remove(0)).unwrap()
+    world.second(local)
 }
 
 /// Another run of the program.
 fn reopen<'a>(world: &'a World, local: &'a TestDisk) -> Test<'a> {
-    let key = world.identity();
-    Storage::open(&world.disk, local, &world.id(), &Key::Identity(&key)).unwrap()
+    open_on(world, local, &Key::Identity(&world.identity())).unwrap()
 }
 
 fn header_path(dir: &Dir, item: &Item) -> String {
@@ -275,24 +272,25 @@ fn what_comes_before_its_header_is_a_note() {
 /// The configuration that made somebody a member can come after their files.
 /// To ignore one does not keep it from being used then.
 #[test]
-fn ignored_file_of_a_member_who_is_not_known_yet_is_used_later() {
+fn ignored_file_of_an_editor_who_is_not_known_as_one_yet_is_used_later() {
     let (world, bob) = (World::new(), Person::new());
     let mut a = world.create();
     let root = a.root();
     let local = TestDisk::new();
     let mut c = second(&world, &local);
-    let before = a.changes.store().configs().unwrap().items;
-    let mut b = bob.join(&world, &mut a);
+    // Known as somebody who may only read. That he is an Editor by now has not
+    // arrived.
+    let mut b = bob.join_as(Role::Viewer, &world, &mut a);
+    c.refresh().unwrap();
+    let before = world.access_files();
+    a.set_role(By::Me, &[bob.id()], Role::Editor).unwrap();
     let file = save(&mut b, &root, "from bob", b"hello");
-    let after = a.changes.store().configs().unwrap().items;
-    let new = after.iter().find(|name| !before.contains(name)).unwrap();
-    let config = read(&world, &new.path());
-    world.disk.remove_file(&new.path()).unwrap();
+    let new = world.hold_back(&before);
 
     let report = look(&world, &mut c);
     c.ignore(at(&report, &header_path(&root, &file))).unwrap();
     assert_eq!(kinds(&look(&world, &mut c)), [Kind::Ignored]);
-    bring(&world, &new.path(), &config);
+    world.bring(&new);
     c.refresh().unwrap();
     assert_eq!(load(&mut c, &root, "from bob").unwrap(), b"hello");
 }
@@ -306,7 +304,7 @@ fn placeholders_are_on_their_way_for_good() {
         let mut a = world.create();
         let root = a.root();
         let file = save(&mut a, &root, "thesis", b"years of work");
-        let config = a.changes.store().configs().unwrap().items[0].path();
+        let config = world.access_files().into_keys().next().unwrap();
         Person::new().add(&mut a).unwrap();
         world.disk.create_dir("request").unwrap();
         let request = layout::request_path(&"ab".repeat(16));
@@ -455,15 +453,15 @@ fn copies_are_known_whatever_is_added_to_the_name() {
     }
 }
 
-/// Nothing is lost with a copy of a header that is there. Contents and
-/// configurations are not compared, so a human has to look at their copies.
+/// Nothing is lost with a copy of a header that is there. Contents and files of
+/// `config/` are not compared, so a human has to look at their copies.
 #[test]
 fn copy_of_a_header_in_place_is_a_note() {
     let world = World::new();
     let mut a = world.create();
     let root = a.root();
     let file = save(&mut a, &root, "f", &[7; 70_000]);
-    let config = a.changes.store().configs().unwrap().items[0].path();
+    let config = world.access_files().into_keys().next().unwrap();
     let paths = [header_path(&root, &file), blocks_path(&file), config];
     for path in &paths {
         bring(&world, &conflicted(path), &read(&world, path));
@@ -477,19 +475,23 @@ fn copy_of_a_header_in_place_is_a_note() {
     assert!(header.contains(&format!("the same as {}", paths[0])));
 }
 
-/// Without a version of the configuration nobody gets past it.
+/// Without them a new device does not know who has access, or cannot be opened.
 #[test]
-fn only_copy_of_a_configuration_is_told() {
+fn only_copies_of_what_says_who_has_access_are_told() {
     let world = World::new();
     let mut a = world.create();
     Person::new().add(&mut a).unwrap();
-    let names = a.changes.store().configs().unwrap().items;
-    let path = names.iter().find(|name| name.seq == 0).unwrap().path();
-    let copy = conflicted(&path);
-    world.disk.rename(&path, &copy).unwrap();
+    let copies: Vec<_> = world.access_files().into_keys().collect();
+    let of_ways = copies.iter().filter(|path| path.ends_with(".clw")).count();
+    assert_eq!((copies.len(), of_ways), (5, 3));
+    for path in &copies {
+        world.disk.rename(path, &conflicted(path)).unwrap();
+    }
     let report = look(&world, &mut a);
-    let found = at(&report, &copy);
-    assert_eq!((found.kind, found.is_note), (Kind::ConflictCopy, false));
+    for path in &copies {
+        let found = at(&report, &conflicted(path));
+        assert_eq!((found.kind, found.is_note), (Kind::ConflictCopy, false));
+    }
 }
 
 /// The same directory made on two devices: the one that did not win still
@@ -531,9 +533,13 @@ fn copy_signed_after_a_revocation_is_not_called_that_of_a_member() {
     let mut b = bob.join(&world, &mut a);
     let item = b.get(&root, "report").unwrap();
     let paths = [header_path(&root, &item), blocks_path(&item)];
+    // It has not reached his program yet, or he sees to that.
+    let before = world.access_files();
     a.revoke(&[bob.id()]).unwrap();
+    let removal = world.hold_back(&before);
     let good = paths.each_ref().map(|path| read(&world, path));
     save(&mut b, &root, "report", b"forged by bob");
+    world.bring(&removal);
     for (path, good) in paths.iter().zip(&good) {
         let bad = read(&world, path);
         bring(&world, path, good);
@@ -807,7 +813,8 @@ fn nothing_is_missing_after_a_revocation() {
     }
 }
 
-/// What was written on the other side is told as what it is, not as gone.
+/// Two Admins, of whom one removes somebody while the other adds somebody. Nothing
+/// of what they write meanwhile is told as gone, by either of them.
 #[test]
 fn nothing_is_missing_after_two_changes_at_once() {
     let (world, bob, carol) = (World::new(), Person::new(), Person::new());
@@ -815,40 +822,39 @@ fn nothing_is_missing_after_two_changes_at_once() {
     let root = a.root();
     carol.add(&mut a).unwrap();
     let mut b = bob.join(&world, &mut a);
+    let owner = owners_key();
+    let by_owner = By::Owner(owner.secret());
+    a.set_role(by_owner, &[bob.id()], Role::Admin).unwrap();
     save(&mut a, &root, "before", b"0");
+    b.refresh().unwrap();
     b.list(&root).unwrap();
-    // Two versions of the configuration at once.
-    let configs = || {
-        let paths = files(&world).into_iter();
-        let configs = paths.filter(|(path, _)| path.starts_with("config/"));
-        configs.collect::<BTreeMap<_, _>>()
-    };
-    let base = configs();
+
+    let base = world.access_files();
     a.revoke(&[carol.id()]).unwrap();
-    let mut of_a = configs();
-    of_a.retain(|path, _| !base.contains_key(path));
-    for path in of_a.keys() {
-        world.disk.remove_file(path).unwrap();
-    }
+    let item = save(&mut a, &root, "by a", b"1");
+    // Nothing of it has arrived while Bob writes.
+    let of_a = world.hold_back(&base);
+    let path = header_path(&root, &item);
+    let header = read(&world, &path);
+    world.disk.remove_file(&path).unwrap();
     Person::new().add(&mut b).unwrap();
-    save(&mut b, &root, "by bob", b"1");
-    for (path, bytes) in &of_a {
-        bring(&world, path, bytes);
-    }
-    save(&mut a, &root, "by the owner", b"2");
-    let _ = a.refresh();
-    let _ = b.refresh();
-    assert!(a.is_split() && b.is_split());
-    let check = |s: &mut Test<'_>| {
+    save(&mut b, &root, "by bob", b"2");
+    world.bring(&of_a);
+    bring(&world, &path, &header);
+    for s in [&mut a, &mut b] {
         let report = look(&world, s);
-        let is_missing = |f: &&Finding| [Kind::Missing, Kind::HeaderMissing].contains(&f.kind);
         assert!(
-            !report.findings.iter().any(|f| is_missing(&f)),
+            report.is_complete && report.findings.is_empty(),
             "{report:#?}"
         );
-    };
-    check(&mut a);
-    check(&mut b);
+    }
+    // Neither root is known to everybody who is left, so there is a new one.
+    for s in [&mut a, &mut b] {
+        s.refresh().unwrap();
+        assert_eq!(load(s, &root, "by a").unwrap(), b"1");
+        assert_eq!(load(s, &root, "by bob").unwrap(), b"2");
+    }
+    assert_eq!(a.root_in_use(), b.root_in_use());
 }
 
 /// `check` is no way to accept what nobody has looked at, so to a device that
@@ -932,10 +938,10 @@ fn header_under_the_name_of_a_temporary_file_is_missed_in_its_place() {
     }
 }
 
-/// A device that has not got the new configuration, and somebody who uses that
-/// to put one file in the place of another.
+/// A device that has not got the last change to who has access, and somebody who
+/// uses that to put one file in the place of another.
 #[test]
-fn what_waits_for_a_configuration_leaves_the_check_incomplete() {
+fn what_waits_for_a_change_leaves_the_check_incomplete() {
     // Whether the search for the right name comes to an end depends on how many
     // letters are in the name on the disk.
     for _ in 0..8 {
@@ -948,15 +954,12 @@ fn what_waits_for_a_configuration_leaves_the_check_incomplete() {
         let two = save(&mut a, &root, "two", b"2");
         let three = save(&mut a, &root, "three", b"3");
         c.list(&root).unwrap();
-        let before = a.changes.store().configs().unwrap().items;
+        let before = world.access_files();
         a.revoke(&[bob.id()]).unwrap();
-        let after = a.changes.store().configs().unwrap().items;
         save(&mut a, &root, "one", b"1 new");
         a.remove(&root, &three).unwrap();
         let other = save(&mut a, &root, "three", b"another file");
-        for name in after.iter().filter(|name| !before.contains(name)) {
-            world.disk.remove_file(&name.path()).unwrap();
-        }
+        world.hold_back(&before);
         // By itself that is a note, but not all was seen.
         let report = look(&world, &mut c);
         assert!(!report.is_complete);
@@ -1011,8 +1014,9 @@ fn opening_to_look_finishes_no_change() {
         let before = files(&world);
         let key = world.identity();
         let key = Key::Identity(&key);
+        let told = &mut Vec::new();
         let mut b: Test<'_> =
-            Storage::open_to_look(&world.disk, &local, &world.id(), &key).unwrap();
+            Storage::open_to_look(&world.disk, &local, &world.id(), &key, None, told).unwrap();
         let report = look(&world, &mut b);
         assert!(files(&world) == before);
         let waits = report.findings.iter().any(|f| f.kind == Kind::Unfinished);
@@ -1417,6 +1421,8 @@ fn known<'a>(
     let between = read(world, &from);
     let renamed = |s: &mut Test<'_>, name: &str, mtime: i64| {
         bring(world, &from, &between);
+        // Somebody was added since.
+        s.refresh().unwrap();
         let item = s.get(&root, "z").unwrap();
         let item = s.rename(&root, &item, &root, name, mtime).unwrap();
         let path = header_path(&root, &item);
@@ -1837,8 +1843,8 @@ fn ignored_entry_does_not_hide_a_directory() {
     }
 }
 
-/// What nobody known has signed can turn out to contradict what is known, once
-/// its configuration is here. That is something else to decide.
+/// What somebody has signed who may not write can turn out to contradict what is
+/// known, once it is here that they may. That is something else to decide.
 #[test]
 fn ignoring_ends_when_the_reason_is_another() {
     let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
@@ -1848,23 +1854,22 @@ fn ignoring_ends_when_the_reason_is_another() {
     let file = save(&mut a, &root, "f", b"0");
     let paths = [header_path(&root, &file), blocks_path(&file)];
     let base = paths.each_ref().map(|path| read(&world, path));
-    let before = a.changes.store().configs().unwrap().items;
-    let mut b = bob.join(&world, &mut a);
-    let after = a.changes.store().configs().unwrap().items;
+    let mut b = bob.join_as(Role::Viewer, &world, &mut a);
+    c.refresh().unwrap();
+    let before = world.access_files();
+    a.set_role(By::Me, &[bob.id()], Role::Editor).unwrap();
     save(&mut b, &root, "f", b"of bob");
     let of_b = read(&world, &paths[0]);
     for (path, bytes) in paths.iter().zip(&base) {
         bring(&world, path, bytes);
     }
+    let new = world.hold_back(&before);
     save(&mut c, &root, "f", b"mine!!");
-    let new = after.iter().find(|name| !before.contains(name)).unwrap();
-    let config = read(&world, &new.path());
-    world.disk.remove_file(&new.path()).unwrap();
     bring(&world, &paths[0], &of_b);
     let report = c.check(false).unwrap();
-    assert_eq!(kinds(&report), [Kind::Invalid, Kind::HeaderMissing]);
+    assert_eq!(kinds(&report), [Kind::FormerMember, Kind::HeaderMissing]);
     c.ignore(&report.findings[0]).unwrap();
-    bring(&world, &new.path(), &config);
+    world.bring(&new);
     c.refresh().unwrap();
     assert_eq!(kinds(&c.check(false).unwrap()), [Kind::Alarm]);
 }
@@ -1949,5 +1954,75 @@ fn content_without_its_header_can_be_ignored_until_that_is_back() {
             bring(&world, path, bytes);
         }
         assert!(a.check(false).unwrap().findings.is_empty());
+    }
+}
+
+/// Whoever is known says with their signature where an entry belongs. Of anybody
+/// else nothing is known until the change arrives that adds them.
+#[test]
+fn entry_in_a_wrong_place_waits_only_if_nobody_knows_its_signer() {
+    let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+    let mut a = world.create();
+    let root = a.root();
+    let dir = mkdir(&mut a, &root, "dir");
+    let mut c = second(&world, &local);
+    c.list(&root).unwrap();
+    let before = world.access_files();
+    let mut b = bob.join(&world, &mut a);
+    let by_a = save(&mut a, &root, "by a", b"1");
+    let by_bob = save(&mut b, &root, "by bob", b"2");
+    world.hold_back(&before);
+    let moved = [by_a, by_bob].map(|item| {
+        let to = header_path(&dir, &item);
+        bring(&world, &to, &read(&world, &header_path(&root, &item)));
+        to
+    });
+    let report = look(&world, &mut c);
+    let kinds = moved.map(|path| at(&report, &path).kind);
+    assert_eq!(kinds, [Kind::Invalid, Kind::NewerConfig]);
+}
+
+/// The names of the files about who has access are the hashes of what is in them.
+#[test]
+fn file_about_access_that_does_not_fit_its_name_is_told() {
+    let (world, bob) = (World::new(), Person::new());
+    let mut a = world.create();
+    // One that has a copy of the first files only, for each of all.
+    let locals: [TestDisk; 5] = std::array::from_fn(|_| TestDisk::new());
+    let devices = locals.each_ref().map(|local| second(&world, local));
+    let before = world.access_files();
+    bob.add(&mut a).unwrap();
+    let all = world.access_files();
+    assert_eq!((before.len(), all.len()), (3, 5));
+    for ((path, good), mut c) in all.iter().zip(devices) {
+        let is_known = before.contains_key(path);
+        let mut bad = good.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        bring(&world, path, &bad);
+        let report = c.check(false).unwrap();
+        let found = at(&report, path);
+        assert_eq!(found.kind, Kind::Foreign);
+        let of_the_copy = found.detail.contains("has a copy and puts it back");
+        assert_eq!(of_the_copy, is_known, "{}", found.detail);
+        assert!(is_known || found.detail.contains("it is not used"));
+        world.disk.set_readable(path, false);
+        let report = c.check(false).unwrap();
+        assert_eq!(at(&report, path).kind, Kind::Unreadable, "{path}");
+        world.disk.set_readable(path, true);
+        bring(&world, path, good);
+
+        // Under its name but for the case, which only the right content proves.
+        let name = path.strip_prefix("config/").unwrap();
+        let upper = format!("config/{}", name.to_uppercase());
+        world.disk.remove_file(path).unwrap();
+        for (bytes, fix) in [(&bad, Fix::None), (good, Fix::Safe)] {
+            bring(&world, &upper, bytes);
+            let report = c.check(false).unwrap();
+            let found = at(&report, &upper);
+            assert_eq!((found.kind, found.fix()), (Kind::WrongCase, fix));
+        }
+        world.disk.remove_file(&upper).unwrap();
+        bring(&world, path, good);
+        assert!(c.check(false).unwrap().findings.is_empty());
     }
 }
