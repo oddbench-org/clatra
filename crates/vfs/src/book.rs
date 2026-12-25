@@ -1846,9 +1846,19 @@ pub struct Traces {
     /// The system does not give something, or it is not downloaded yet. So there
     /// can be other storages.
     pub has_unread: bool,
+    /// There are files of a storage made by an earlier test version.
+    pub has_old: bool,
 }
 
 impl Traces {
+    /// Whether there is only a storage that this program cannot open any more. To a
+    /// device with a copy of a change of the storage that belongs here it says
+    /// nothing, nor beside anything of the present form: anybody can leave a file
+    /// with such a name.
+    pub fn is_only_old(&self) -> bool {
+        self.has_old && !self.has_changes && self.ways.is_empty()
+    }
+
     pub fn read<D: Disk>(store: &Store<D>) -> Result<Traces, Error> {
         let from: Reader<D, D> = Reader {
             store,
@@ -1883,6 +1893,10 @@ impl Traces {
         match store.directories() {
             Ok(found) => traces.directories.extend(found.items),
             Err(_) => traces.has_unread = true,
+        }
+        match store.configs() {
+            Ok(found) => traces.has_old = !found.items.is_empty(),
+            Err(e) => traces.has_unread |= is_unread(&e),
         }
         traces.parts = &traces.parts - &traces.storages;
         Ok(traces)

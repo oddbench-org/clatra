@@ -425,17 +425,24 @@ pub(crate) fn is_free<D: Disk, L: Disk>(
         Err(Error::NoStorage) => Traces::default(),
         traces => traces?,
     };
-    let is_old = store.configs().is_ok_and(|found| !found.items.is_empty());
-    if is_old && !traces.has_changes && traces.ways.is_empty() {
-        return Err(Error::OldStorage);
-    }
-    if traces.has_changes || is_old || has_files(store)? {
+    if traces.has_changes {
         return Err(Error::StorageExists);
     }
+    let mut known = None;
     for storage_id in traces.parts.union(&traces.directories) {
         if has_a_change(&Copies::new(local, storage_id))? {
-            return Err(Error::Unfinished(*storage_id));
+            known = Some(*storage_id);
+            break;
         }
+    }
+    if known.is_none() && traces.is_only_old() {
+        return Err(Error::OldStorage);
+    }
+    if (known.is_none() && traces.has_old) || has_files(store)? {
+        return Err(Error::StorageExists);
+    }
+    if let Some(storage_id) = known {
+        return Err(Error::Unfinished(storage_id));
     }
     match traces.ways.is_subset(in_spite_of) {
         true => Ok(()),
@@ -456,7 +463,7 @@ fn has_files<D: Disk>(store: &Store<D>) -> Result<bool, Error> {
 
 /// Whether this device has a whole copy of any change. Whoever opens the storage
 /// with it puts it into the folder.
-fn has_a_change<L: Disk>(copies: &Copies<L>) -> io::Result<bool> {
+pub(crate) fn has_a_change<L: Disk>(copies: &Copies<L>) -> io::Result<bool> {
     for file in copies.files()?.items {
         let is_whole = |bytes: Vec<u8>| Sha256::digest(bytes)[..] == file.hash;
         if file.kind == AccessKind::Change && is_whole(copies.read(&file, 0)?) {

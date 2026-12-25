@@ -373,6 +373,69 @@ fn storage_without_a_recovery_key_has_no_way_to_its_owner() {
     assert_eq!(code, 3, "{why}");
 }
 
+/// Somebody has emptied `config/` and left a file in it that looks like one of an
+/// earlier test version. This device has copies of what was there.
+#[test]
+fn file_of_an_earlier_version_locks_nobody_out() {
+    let place = Place::new();
+    ok(place.create(&["--no-recovery-key"]));
+    fs::write(place.path("content"), "text").unwrap();
+    let content = place.path("content");
+    ok(place.run(&["put", "x", content.to_str().unwrap()]));
+    let config = place.path("storage/config");
+    let empty = || {
+        fs::remove_dir_all(&config).unwrap();
+        fs::create_dir(&config).unwrap();
+        fs::write(config.join(format!("0-{}.clc", "ab".repeat(16))), "left").unwrap();
+    };
+    empty();
+    let make = ["create", "--argon-memory", "64", "--no-recovery-key"];
+    let (_, why) = refused(place.run(&make));
+    assert!(why.contains("there is a storage here already"), "{why}");
+    ok(place.run(&["cat", "x"]));
+    assert!(fs::read_dir(&config).unwrap().count() > 1);
+    // One that has never seen it can do nothing.
+    empty();
+    let state = |name: &str| place.path(name);
+    fs::rename(state("state"), state("other")).unwrap();
+    let (_, why) = refused(place.run(&["cat", "x"]));
+    assert!(why.contains("made by an earlier test version"), "{why}");
+    let _ = fs::remove_dir_all(state("state"));
+    fs::rename(state("other"), state("state")).unwrap();
+    // The storage is known by the place of its folder, also if nothing else is here,
+    let entries = place.path("storage/d");
+    fs::rename(&entries, place.path("d")).unwrap();
+    let (_, why) = refused(place.run(&["cat", "x"]));
+    assert!(why.contains("not synced yet"), "{why}");
+    fs::rename(place.path("d"), &entries).unwrap();
+    // and in another place by what is in it.
+    fs::rename(place.path("storage"), place.path("moved")).unwrap();
+    let mut elsewhere = Command::new(env!("CARGO_BIN_EXE_clatra"));
+    elsewhere
+        .args(["cat", "x", "--storage"])
+        .arg(place.path("moved"));
+    elsewhere.arg("--password-file").arg(place.path("password"));
+    elsewhere.arg("--state-dir").arg(place.path("state"));
+    ok(common::output(&mut elsewhere, b""));
+    fs::rename(place.path("moved"), place.path("storage")).unwrap();
+
+    // Its way out of a damaged state is not taken away either.
+    empty();
+    let state = files_in(&place.path("state")).into_keys();
+    let log = state.into_iter().find(|path| path.ends_with("state.log"));
+    fs::write(log.unwrap(), b"damaged").unwrap();
+    let mut reset = Command::new(env!("CARGO_BIN_EXE_clatra"));
+    reset.args(["state", "reset", "--yes", "--storage"]);
+    reset.arg(place.path("storage"));
+    reset.arg("--state-dir").arg(place.path("state"));
+    let out = reset.stdin(Stdio::null()).output().unwrap();
+    assert!(
+        text(&out.stderr).contains("starts anew, once"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
 /// The files of an earlier test version, on a device that knew that storage. Nothing
 /// can bring it back, so nothing is said of a reset or of damage.
 #[test]
@@ -386,6 +449,8 @@ fn storage_of_an_earlier_version_is_said_to_be_one() {
     fs::create_dir(place.path("storage/config")).unwrap();
     let old = place.path(&format!("storage/config/1-{}.clc", "ab".repeat(16)));
     fs::write(old, b"CLATRACF of before").unwrap();
+    // That version kept no copies of changes.
+    fs::remove_dir_all(place.path(&format!("state/{id}/config"))).unwrap();
     let log = place.path(&format!("state/{id}/state.log"));
     for state in [&b"not a record of this version"[..], b""] {
         fs::write(&log, state).unwrap();

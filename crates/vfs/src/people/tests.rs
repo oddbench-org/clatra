@@ -740,7 +740,7 @@ fn storage_is_not_made_where_there_is_a_part_of_one() {
     // It can also be of an older version of the program, or damaged.
     let old = (format!("config/1-{}.clc", "0".repeat(32)), vec![0; 40]);
     let is_old = |e| matches!(e, Some(Error::OldStorage));
-    assert!(is_old(refused(&vec![old], &nothing)));
+    assert!(is_old(refused(&vec![old.clone()], &nothing)));
 
     // Nobody can tell what this one belongs to.
     let unknown = (ways_file(&[1; 32]).path(), vec![0; 40]);
@@ -754,6 +754,10 @@ fn storage_is_not_made_where_there_is_a_part_of_one() {
     };
     assert_eq!(named.len(), ways.len());
     assert!(refused(&ways, &named).is_none());
+    // Beside something else there is no such question.
+    let mut both: Files = ways.iter().cloned().chain([old]).collect();
+    both.sort();
+    assert!(exists(refused(&both, &named)));
     // Nobody was asked about the one that has arrived since.
     ways.push(last);
     let refused = refused(&ways, &named);

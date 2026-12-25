@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::ErrorKind,
+    io::{self, ErrorKind},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -14,7 +14,7 @@ use clatra_core::{
     people::{Id, PublicKeys, Role},
     types::Secret,
 };
-use clatra_storage::{Changes, Outcome, Store, disk::Disk, layout::AccessFile};
+use clatra_storage::{Changes, Copies, Outcome, Store, disk::Disk, layout::AccessFile};
 
 use crate::{
     Dir, Error,
@@ -157,12 +157,9 @@ struct Start<'a> {
 /// What there is of any storage in a folder. Nothing of it is proven: it only says
 /// which state of this device to use.
 ///
-/// `NoStorage` if there is nothing of one, `OldStorage` if there is only one of
-/// which this program cannot open any.
+/// `NoStorage` if there is nothing of one. See also [`Traces::is_only_old`].
 pub fn traces<D: Disk>(disk: D) -> Result<Traces, Error> {
-    let store = Store::new(disk);
-    refuse_old(&store)?;
-    Traces::read(&store)
+    Traces::read(&Store::new(disk))
 }
 
 /// The Owner of each storage in a folder whose first change is here. That is what
@@ -182,12 +179,14 @@ pub fn can_be_made<D: Disk, L: Disk>(
     people::is_free(&Store::new(disk), local, in_spite_of)
 }
 
-/// `OldStorage` if everything here is of an earlier test version. Beside a storage
-/// of the present form its files are nothing: anybody can leave one.
-fn refuse_old<D: Disk>(store: &Store<D>) -> Result<(), Error> {
+/// `OldStorage` if [`Traces::is_only_old`], unless this device `knows` the storage by
+/// a copy of a change: then it can put back what was here.
+fn refuse_old<D: Disk>(
+    store: &Store<D>,
+    knows: impl FnOnce() -> io::Result<bool>,
+) -> Result<(), Error> {
     let has_old = store.configs().is_ok_and(|found| !found.items.is_empty());
-    let is_new = |traces: Traces| traces.has_changes || !traces.ways.is_empty();
-    match has_old && !Traces::read(store).is_ok_and(is_new) {
+    match has_old && !knows()? && Traces::read(store)?.is_only_old() {
         true => Err(Error::OldStorage),
         false => Ok(()),
     }
@@ -272,7 +271,8 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         let store = Store::new(disk);
         // First: a state of such a storage is of an earlier version as well, and
         // nothing that could be said about it would help.
-        refuse_old(&store)?;
+        let copies = Copies::new(local.clone(), start.id);
+        refuse_old(&store, || people::has_a_change(&copies))?;
         let state = State::open(local.clone(), start.id)?;
         Storage::start(store, local, state, start, told)
     }
@@ -287,7 +287,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         member: Option<&Fingerprint>,
     ) -> Result<Offers, Error> {
         let store = Store::new(disk);
-        refuse_old(&store)?;
+        refuse_old(&store, || Ok(false))?;
         people::offers(&store, key, storage, member)
     }
 
@@ -774,8 +774,7 @@ mod tests {
         ));
     }
 
-    /// Whatever else is there would not help: neither that this device knows it
-    /// nor that it does not.
+    /// Whatever else is there would not help, unless this device can put it back.
     #[test]
     fn storage_of_an_earlier_version_is_said_to_be_one() {
         let world = World::new();
@@ -785,7 +784,7 @@ mod tests {
         let key = Identity::generate();
         let key = Key::Identity(&key);
         let is_old = |error: Option<Error>| matches!(error, Some(Error::OldStorage));
-        assert!(is_old(traces(&world.disk).err()));
+        assert!(traces(&world.disk).unwrap().is_only_old());
         assert!(is_old(offers(&world, &key).err()));
         assert!(is_old(world.try_open_with(&key).err()));
         let place = can_be_made(&world.disk, &&world.local, &BTreeSet::new());
@@ -796,15 +795,91 @@ mod tests {
         drop(world.create());
         Store::new(&world.disk).put_config(&old, b"left").unwrap();
         world.open();
-        assert_eq!(traces(&world.disk).unwrap().storages, [world.id()].into());
+        let found = traces(&world.disk).unwrap();
+        assert_eq!(found.storages, [world.id()].into());
+        assert!(found.has_old && !found.is_only_old());
+        let new = offers(&world, &Key::Identity(&world.identity())).unwrap();
+        assert_eq!(new.open.len(), 1);
         // One is on its way as long as there is any part of it.
-        for path in world.access_files().into_keys() {
-            if path.ends_with(".clc") && path != old.path() {
-                world.disk.remove_file(&path).unwrap();
+        let (changes, ways): (Vec<_>, Vec<_>) = world
+            .access_files()
+            .into_iter()
+            .filter(|(path, _)| *path != old.path())
+            .partition(|(path, _)| path.ends_with(".clc"));
+        assert!(!changes.is_empty() && !ways.is_empty());
+        for part in [&ways, &changes] {
+            for (path, _) in part {
+                world.disk.remove_file(path).unwrap();
             }
+            assert!(!traces(&world.disk).unwrap().is_only_old());
+            for (path, bytes) in part {
+                world.disk.create(path, bytes).unwrap();
+            }
+        }
+        for (path, _) in &changes {
+            world.disk.remove_file(path).unwrap();
         }
         let error = world.try_open_with(&key).err();
         assert!(error.is_some() && !is_old(error));
+    }
+
+    /// Whoever can write to the folder can empty `config/` and leave such a file.
+    #[test]
+    fn file_of_an_earlier_version_stops_no_device_with_copies() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        drop(bob.join(&world, &mut a));
+        save(&mut a, &root, "file", b"content").unwrap();
+        drop(a);
+        let config = world.access_files();
+        for path in config.keys() {
+            world.disk.remove_file(path).unwrap();
+        }
+        let old = ConfigName::new(0, &[7; 32]);
+        Store::new(&world.disk).put_config(&old, b"left").unwrap();
+        assert!(traces(&world.disk).unwrap().is_only_old());
+        let is_old = |error: Option<Error>| matches!(error, Some(Error::OldStorage));
+        // Not for one that never had the storage.
+        let new = Key::Identity(&bob.identity);
+        assert!(is_old(offers(&world, &new).err()));
+
+        // Whoever only looks puts nothing back.
+        let (id, key) = (world.id(), world.identity());
+        let key = Key::Identity(&key);
+        let local = &world.local;
+        let look = Storage::open_to_look(&world.disk, local, &id, &key, None, &mut Vec::new());
+        assert_eq!(load(&mut look.unwrap(), &root, "file"), b"content");
+        assert!(is_old(offers(&world, &new).err()));
+        let place = can_be_made(&world.disk, &local, &BTreeSet::new());
+        assert!(matches!(place.err(), Some(Error::StorageExists)));
+
+        assert_eq!(load(&mut world.open(), &root, "file"), b"content");
+        let there = world.access_files();
+        assert!(
+            config
+                .iter()
+                .all(|(path, bytes)| there.get(path) == Some(bytes))
+        );
+        assert_eq!(offers(&world, &new).unwrap().open.len(), 1);
+    }
+
+    /// One that this device has begun to make is told apart, whatever lies beside it.
+    #[test]
+    fn unfinished_storage_is_found_beside_a_file_of_an_earlier_version() {
+        let world = World::new();
+        drop(world.create());
+        for (path, _) in world.disk.files() {
+            if !path.ends_with(".clw") {
+                world.disk.remove_file(&path).unwrap();
+            }
+        }
+        let place = || can_be_made(&world.disk, &&world.local, &BTreeSet::new()).err();
+        let is_begun = |e| matches!(e, Some(Error::Unfinished(id)) if id == world.id());
+        assert!(is_begun(place()));
+        let old = ConfigName::new(0, &[7; 32]);
+        Store::new(&world.disk).put_config(&old, b"left").unwrap();
+        assert!(is_begun(place()));
     }
 
     /// Whoever can write to the folder can put more storages there.

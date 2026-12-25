@@ -331,6 +331,9 @@ impl Opening {
             traces => traces?,
         };
         let (bound, _) = place::bound(state, &self.storage)?;
+        if is_old(state, &traces, bound.as_ref()) {
+            return Err(Error::OldStorage.into());
+        }
         let parts = traces.parts.union(&traces.directories);
         let parts = parts.filter(|id| bound.as_ref() == Some(*id) || has_state(state, id));
         let mut ids: BTreeSet<_> = traces.storages.iter().chain(parts).copied().collect();
@@ -814,6 +817,13 @@ fn has_copy_of_a_change(state: &Path, id: &[u8; 16]) -> bool {
     })
 }
 
+/// Whether there is only a storage of an earlier test version, see
+/// [`Traces::is_only_old`]. `bound` is the one that was in the folder the last time.
+fn is_old(state: &Path, traces: &Traces, bound: Option<&[u8; 16]>) -> bool {
+    let mut ids = traces.directories.iter().chain(bound);
+    traces.is_only_old() && !ids.any(|id| has_copy_of_a_change(state, id))
+}
+
 /// Puts the damaged memory of a storage aside, see [`State::set_aside`].
 pub fn reset_state(
     state: &Path,
@@ -823,15 +833,17 @@ pub fn reset_state(
 ) -> Result<(), Failure> {
     place::prepare(state, folder)?;
     let traces = traces(RealDisk::new(folder));
-    // No reset helps such a storage.
-    if let Err(e @ Error::OldStorage) = traces {
-        return Err(e.into());
-    }
     let (bound, _) = place::bound(state, folder)?;
-    let id = match (given, bound) {
-        (Some(given), _) => parse_id(given)?,
-        (None, Some(id)) => id,
-        (None, None) => {
+    let meant = given.map(parse_id).transpose()?.or(bound);
+    // No reset helps such a storage.
+    if let Ok(traces) = &traces
+        && is_old(state, traces, meant.as_ref())
+    {
+        return Err(Error::OldStorage.into());
+    }
+    let id = match meant {
+        Some(id) => id,
+        None => {
             let traces = traces?;
             let ids = traces.storages.union(&traces.parts);
             let mut known = ids.filter(|id| state_dir(state, id).exists());
