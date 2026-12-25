@@ -47,7 +47,7 @@ pub use make::{
 };
 pub use request::{MAX_REQUEST_LEN, MAX_REQUEST_NAME_LEN, Request};
 pub use ring::KeyRing;
-pub use roots::{Locked, Roots, open_roots};
+pub use roots::{Locked, Roots, open_roots, open_roots_of_all};
 pub use rules::{Facts, FileRef, Knowledge, Unheard, View};
 #[cfg(any(test, feature = "testing"))]
 pub use ways::any_ways;

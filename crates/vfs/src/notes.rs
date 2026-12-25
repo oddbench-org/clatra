@@ -1,7 +1,7 @@
 //! What a device remembers about who has access, besides its copies of the
-//! files: what is missing and since when, what its person has decided to go on
-//! without, which changes of a later version were seen, when each change
-//! arrived, and which files of its own it has begun to make.
+//! files: what is missing and since when, which changes of a later version were
+//! seen, when each change arrived, which files of its own it has begun to make,
+//! and for everybody who signs in here what they have decided and seen.
 //!
 //! It is a list of events. What is new goes into the next record of the state,
 //! and all that still matters into the first one. The caller saves it before
@@ -23,6 +23,9 @@ pub(crate) const MOST_ONE_BY_ONE: usize = 64;
 /// Of the files by one person that name the same missing change so many are
 /// remembered. There can be a hundred thousand.
 const MOST_PLACES: usize = 4;
+
+/// By the fingerprint.
+pub(crate) type Member = [u8; FINGERPRINT_LEN];
 
 /// What a person can decide to go on without.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -52,6 +55,24 @@ pub(crate) struct Naming {
     pub and_more: bool,
 }
 
+/// What one person has decided here and what they have seen. It holds for nobody else:
+/// whoever was removed by what is missing can still have a password that opens, and
+/// could answer at any device that is left alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Decided {
+    /// What they go on without.
+    without: BTreeSet<What>,
+    /// The removals without effect that they have seen: the former Admin, whom they
+    /// had removed, and the change that had ended their office.
+    unheard_seen: BTreeSet<[Id; 3]>,
+    /// The same of those that named a change which was not here. They know that these
+    /// can still count.
+    open_seen: BTreeSet<[Id; 3]>,
+    /// The former Admins of whose removals without effect they want to hear no more,
+    /// each with a change that had ended their office.
+    hidden: BTreeSet<[Id; 2]>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Notes {
     /// Every change that was ever kept here, and when it arrived.
@@ -59,20 +80,28 @@ pub(crate) struct Notes {
     /// The copies that were flushed. A copy that is not among them is there,
     /// and can be gone after a power loss.
     copied: BTreeSet<AccessFile>,
-    missing: BTreeMap<What, i64>,
-    without: BTreeSet<What>,
+    missing: BTreeMap<What, Since>,
+    found_missing: u64,
     /// By the missing change and the one who signed the files.
     naming: BTreeMap<Id, BTreeMap<Id, Naming>>,
     newer: BTreeMap<Id, NewerChange>,
     /// Files of this device that may not be in the folder yet, in the order in
     /// which it has begun to make them.
     making: Vec<AccessFile>,
-    /// The removals without effect that the person has seen: the former Admin,
-    /// whom they had removed, and the change that had ended their office.
-    unheard_seen: BTreeSet<[Id; 3]>,
-    /// By the fingerprint.
-    member: Option<[u8; FINGERPRINT_LEN]>,
+    /// Everybody who has ever signed in here is among them. `None` is the Owner.
+    decided: BTreeMap<Option<Member>, Decided>,
+    /// Whose decisions count now, and who makes new ones: whoever has signed in last.
+    person: Option<Member>,
+    /// The same without the Owner.
+    member: Option<Member>,
     unsaved: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Since {
+    /// Counts what was found to be missing, for the clock can be wrong.
+    order: u64,
+    ms: i64,
 }
 
 /// It cannot be read. As with the rest of the state, nothing of it may be used
@@ -105,11 +134,26 @@ impl Notes {
         for file in &self.copied {
             write(Event::Copied(*file));
         }
-        for (what, since_ms) in &self.missing {
-            write(Event::Missing(*what, *since_ms));
+        let mut missing: Vec<_> = self.missing.iter().collect();
+        missing.sort_by_key(|(_, since)| since.order);
+        for (what, since) in missing {
+            write(Event::Missing(*what, since.ms));
         }
-        for what in &self.without {
-            write(Event::GoesOnWithout(*what));
+        // Before what files name, or each answer would end that for whoever comes later.
+        for (person, decided) in &self.decided {
+            write(person.map_or(Event::OwnerSignedIn, Event::SignedIn));
+            for what in &decided.without {
+                write(Event::GoesOnWithout(*what));
+            }
+            for seen in &decided.unheard_seen {
+                write(Event::SawUnheard(*seen));
+            }
+            for seen in &decided.open_seen {
+                write(Event::SawOpen(*seen));
+            }
+            for hidden in &decided.hidden {
+                write(Event::Hides(*hidden));
+            }
         }
         for (root, by_signer) in &self.naming {
             for (signer, naming) in by_signer {
@@ -132,11 +176,11 @@ impl Notes {
         for file in &self.making {
             write(Event::Making(*file));
         }
-        for seen in &self.unheard_seen {
-            write(Event::SawUnheard(*seen));
-        }
         if let Some(member) = self.member {
             write(Event::SignedIn(member));
+            if self.person.is_none() {
+                write(Event::OwnerSignedIn);
+            }
         }
         out
     }
@@ -161,7 +205,7 @@ impl Notes {
                 self.arrived.entry(change).or_insert(at_ms);
                 // If it is lost once more, that is something new to decide.
                 self.missing.remove(&What::Change(change));
-                self.without.remove(&What::Change(change));
+                self.nobody_goes_on_without(&change);
                 self.newer.remove(&change);
                 self.naming.remove(&change);
             }
@@ -171,21 +215,23 @@ impl Notes {
             Event::NoCopy(file) => {
                 self.copied.remove(&file);
             }
-            Event::Missing(what, since_ms) => {
-                self.missing.insert(what, since_ms);
+            Event::Missing(what, ms) => {
+                let order = self.found_missing;
+                self.missing.insert(what, Since { order, ms });
+                self.found_missing += 1;
             }
             Event::NotMissing(what) => {
                 self.missing.remove(&what);
             }
             Event::GoesOnWithout(what) => {
-                self.without.insert(what);
-                if let What::Change(change) = what {
+                self.mine_mut().without.insert(what);
+                if let What::Change(change) = what
+                    && self.everybody_goes_on_without(&what)
+                {
                     self.naming.remove(&change);
                 }
             }
-            Event::AsksAgain(change) => {
-                self.without.remove(&What::Change(change));
-            }
+            Event::AsksAgain(change) => self.nobody_goes_on_without(&change),
             Event::Names(at, file) => {
                 let by_signer = self.naming.entry(file.root).or_default();
                 let naming = by_signer.entry(file.signer).or_default();
@@ -213,12 +259,86 @@ impl Notes {
                 self.making.retain(|one| *one != file);
             }
             Event::SawUnheard(seen) => {
-                self.unheard_seen.insert(seen);
+                self.mine_mut().unheard_seen.insert(seen);
+            }
+            Event::SawOpen(seen) => {
+                self.mine_mut().open_seen.insert(seen);
             }
             Event::SignedIn(member) => {
+                self.person = Some(member);
                 self.member = Some(member);
+                self.mine_mut();
+            }
+            Event::OwnerSignedIn => {
+                self.person = None;
+                self.mine_mut();
+            }
+            Event::Hides(hidden) => {
+                self.mine_mut().hidden.insert(hidden);
+            }
+            Event::HidesNoMore(admin) => {
+                self.mine_mut().hidden.retain(|[one, _]| *one != admin);
             }
         }
+    }
+
+    // Who has decided it.
+
+    fn mine(&self) -> &Decided {
+        static NOTHING: Decided = Decided {
+            without: BTreeSet::new(),
+            unheard_seen: BTreeSet::new(),
+            open_seen: BTreeSet::new(),
+            hidden: BTreeSet::new(),
+        };
+        self.decided.get(&self.person).unwrap_or(&NOTHING)
+    }
+
+    fn mine_mut(&mut self) -> &mut Decided {
+        self.decided.entry(self.person).or_default()
+    }
+
+    fn nobody_goes_on_without(&mut self, change: &Id) {
+        for decided in self.decided.values_mut() {
+            decided.without.remove(&What::Change(*change));
+        }
+    }
+
+    fn somebody_goes_on_without(&self, change: &Id) -> bool {
+        let mut all = self.decided.values();
+        all.any(|decided| decided.without.contains(&What::Change(*change)))
+    }
+
+    /// Whether all have decided it who have ever signed in here.
+    pub fn everybody_goes_on_without(&self, what: &What) -> bool {
+        let mut all = self.decided.values();
+        !self.decided.is_empty() && all.all(|decided| decided.without.contains(what))
+    }
+
+    /// From now on it is this member who decides, and whom this device asks for the
+    /// next time.
+    pub fn signs_in(&mut self, member: &Member) {
+        if self.person.as_ref() != Some(member) {
+            self.record(Event::SignedIn(*member));
+        }
+    }
+
+    /// From now on it is the Owner who decides. The next time this device asks for the
+    /// same member as before.
+    pub fn owner_signs_in(&mut self) {
+        if self.person.is_some() || self.decided.is_empty() {
+            self.record(Event::OwnerSignedIn);
+        }
+    }
+
+    /// Who has signed in here as the last one, without the Owner.
+    pub fn member(&self) -> Option<&Member> {
+        self.member.as_ref()
+    }
+
+    /// Whoever decides now. `None` is the Owner.
+    pub fn person(&self) -> Option<&Member> {
+        self.person.as_ref()
     }
 
     // Changes.
@@ -228,7 +348,7 @@ impl Notes {
     pub fn arrive(&mut self, change: &Id, now_ms: i64) {
         let is_new = !self.arrived.contains_key(change)
             || self.missing.contains_key(&What::Change(*change))
-            || self.without.contains(&What::Change(*change))
+            || self.somebody_goes_on_without(change)
             || self.newer.contains_key(change)
             || self.naming.contains_key(change);
         if is_new {
@@ -283,7 +403,7 @@ impl Notes {
     pub fn saw_unheard(&mut self, admin: &Id, who: &Id, ended_by: &[Id]) {
         for by in ended_by {
             let seen = [*admin, *who, *by];
-            if !self.unheard_seen.contains(&seen) {
+            if !self.mine().unheard_seen.contains(&seen) {
                 self.record(Event::SawUnheard(seen));
             }
         }
@@ -292,20 +412,61 @@ impl Notes {
     /// Also if the former Admin has signed more of it since. What they did in
     /// another office has not been seen.
     pub fn has_seen_unheard(&self, admin: &Id, who: &Id, ended_by: &[Id]) -> bool {
-        let mut ended_by = ended_by.iter();
-        ended_by.all(|by| self.unheard_seen.contains(&[*admin, *who, *by]))
+        self.has_seen(|mine| &mine.unheard_seen, admin, who, ended_by)
     }
 
-    /// This device belongs to this member now, until another one signs in.
-    pub fn signs_in(&mut self, member: &[u8; FINGERPRINT_LEN]) {
-        if self.member.as_ref() != Some(member) {
-            self.record(Event::SignedIn(*member));
+    /// The person has seen besides that such a removal named a change which was not
+    /// here. That can have made them an Admin again, and then it counts once that
+    /// arrives.
+    pub fn saw_open(&mut self, admin: &Id, who: &Id, ended_by: &[Id]) {
+        for by in ended_by {
+            let seen = [*admin, *who, *by];
+            if !self.mine().open_seen.contains(&seen) {
+                self.record(Event::SawOpen(seen));
+            }
         }
     }
 
-    /// Who has signed in here as the last one.
-    pub fn member(&self) -> Option<&[u8; FINGERPRINT_LEN]> {
-        self.member.as_ref()
+    /// As [`Notes::has_seen_unheard`]. So whatever the former Admin signs, it is told
+    /// twice at the most.
+    pub fn has_seen_open(&self, admin: &Id, who: &Id, ended_by: &[Id]) -> bool {
+        self.has_seen(|mine| &mine.open_seen, admin, who, ended_by)
+    }
+
+    fn has_seen(
+        &self,
+        seen: fn(&Decided) -> &BTreeSet<[Id; 3]>,
+        admin: &Id,
+        who: &Id,
+        ended_by: &[Id],
+    ) -> bool {
+        let mine = self.mine();
+        let mut ended_by = ended_by.iter();
+        ended_by.all(|by| {
+            seen(mine).contains(&[*admin, *who, *by]) || mine.hidden.contains(&[*admin, *by])
+        })
+    }
+
+    /// The person wants to hear no more of what this former Admin had removed
+    /// without effect, whomever, because these changes had ended their office.
+    pub fn hide(&mut self, admin: &Id, ended_by: &[Id]) {
+        for by in ended_by {
+            let hidden = [*admin, *by];
+            if !self.mine().hidden.contains(&hidden) {
+                self.record(Event::Hides(hidden));
+            }
+        }
+    }
+
+    pub fn hide_no_more(&mut self, admin: &Id) {
+        if self.hidden().any(|hidden| hidden == admin) {
+            self.record(Event::HidesNoMore(*admin));
+        }
+    }
+
+    /// Those of whom the person wants to hear no more, some more than once.
+    pub fn hidden(&self) -> impl Iterator<Item = &Id> {
+        self.mine().hidden.iter().map(|[admin, _]| admin)
     }
 
     // What is missing.
@@ -330,36 +491,43 @@ impl Notes {
 
     /// Since when, by the clock of this device.
     pub fn missing_since(&self, what: &What) -> Option<i64> {
-        self.missing.get(what).copied()
+        self.missing.get(what).map(|since| since.ms)
+    }
+
+    /// Whatever was found to be missing earlier comes before it, whatever the clock
+    /// said.
+    pub fn place_in_missing(&self, what: &What) -> u64 {
+        self.missing.get(what).map_or(u64::MAX, |since| since.order)
     }
 
     /// The person has decided it, or it follows from what they have decided.
     pub fn go_on_without(&mut self, what: What) {
-        if !self.without.contains(&what) {
+        if !self.goes_on_without(&what) {
             self.record(Event::GoesOnWithout(what));
         }
     }
 
     pub fn goes_on_without(&self, what: &What) -> bool {
-        self.without.contains(what)
+        self.mine().without.contains(what)
     }
 
     pub fn without(&self) -> impl Iterator<Item = &What> {
-        self.without.iter()
+        self.mine().without.iter()
     }
 
     /// The changes of which the person goes on without all that they name.
     pub fn without_all_named_by(&self) -> impl Iterator<Item = &Id> {
-        let many = self.without.range(What::AllNamedBy([0; 32])..);
+        let mine = &self.mine().without;
+        let many = mine.range(What::AllNamedBy([0; 32])..);
         many.filter_map(|what| match what {
             What::AllNamedBy(by) => Some(by),
             What::Change(_) => None,
         })
     }
 
-    /// The answer has ended.
+    /// The answer has ended, whoever has given one.
     pub fn ask_again(&mut self, change: &Id) {
-        if self.without.contains(&What::Change(*change)) {
+        if self.somebody_goes_on_without(change) {
             self.record(Event::AsksAgain(*change));
         }
     }
@@ -368,9 +536,10 @@ impl Notes {
     // so without this the device would forget what it waits for.
 
     /// The file with this header counts, and the change that it names is not
-    /// here. If the person goes on without that, nothing has to be remembered.
+    /// here. If everybody goes on without that who has ever signed in here, nothing has
+    /// to be remembered.
     pub fn file_names_missing(&mut self, at: &Place, file: &FileRef) {
-        if self.goes_on_without(&What::Change(file.root)) {
+        if self.everybody_goes_on_without(&What::Change(file.root)) {
             return;
         }
         let by_signer = self.naming.get(&file.root);
@@ -442,7 +611,16 @@ enum Event {
     MakesNoMore(AccessFile),
     /// The former Admin, whom they had removed, and what had ended the office.
     SawUnheard([Id; 3]),
-    SignedIn([u8; FINGERPRINT_LEN]),
+    /// What is decided and seen after this is so by this member.
+    SignedIn(Member),
+    /// The former Admin, and what had ended the office.
+    Hides([Id; 2]),
+    HidesNoMore(Id),
+    /// As [`Event::SawUnheard`].
+    SawOpen([Id; 3]),
+    /// What is decided and seen after this is so by the Owner, as before the first
+    /// [`Event::SignedIn`].
+    OwnerSignedIn,
 }
 
 impl Event {
@@ -488,6 +666,10 @@ impl Event {
             Event::MakesNoMore(file) => put(&[&[13, kind(file)], &file.hash]),
             Event::SawUnheard([admin, who, by]) => put(&[&[14], admin, who, by]),
             Event::SignedIn(member) => put(&[&[15], member]),
+            Event::Hides([admin, by]) => put(&[&[16], admin, by]),
+            Event::HidesNoMore(admin) => put(&[&[17], admin]),
+            Event::SawOpen([admin, who, by]) => put(&[&[18], admin, who, by]),
+            Event::OwnerSignedIn => put(&[&[19]]),
         }
     }
 
@@ -521,6 +703,10 @@ impl Event {
             13 => Event::MakesNoMore(fields.file()?),
             14 => Event::SawUnheard([fields.take()?, fields.take()?, fields.take()?]),
             15 => Event::SignedIn(fields.take()?),
+            16 => Event::Hides([fields.take()?, fields.take()?]),
+            17 => Event::HidesNoMore(fields.take()?),
+            18 => Event::SawOpen([fields.take()?, fields.take()?, fields.take()?]),
+            19 => Event::OwnerSignedIn,
             _ => return None,
         })
     }
@@ -611,6 +797,13 @@ mod tests {
     fn content(notes: &Notes) -> Notes {
         let mut notes = notes.clone();
         notes.mark_saved();
+        // Of how often something was found to be missing only the order matters.
+        let mut missing: Vec<&mut Since> = notes.missing.values_mut().collect();
+        missing.sort_by_key(|since| since.order);
+        for (at, since) in (0..).zip(missing) {
+            since.order = at;
+        }
+        notes.found_missing = 0;
         notes
     }
 
@@ -646,7 +839,19 @@ mod tests {
             |notes| notes.makes_no_more(&copy(2)),
             |notes| notes.saw_unheard(&id(7), &id(8), &[id(1), id(2)]),
             |notes| notes.signs_in(&[1; 20]),
+            |notes| notes.go_on_without(What::Change(id(6))),
             |notes| notes.signs_in(&[2; 20]),
+            |notes| notes.go_on_without(What::Change(id(6))),
+            |notes| notes.go_on_without(What::AllNamedBy(id(6))),
+            |notes| notes.hide(&id(7), &[id(1), id(2)]),
+            |notes| notes.hide(&id(8), &[id(1)]),
+            |notes| notes.hide_no_more(&id(7)),
+            |notes| notes.saw_open(&id(7), &id(8), &[id(1), id(2)]),
+            |notes| notes.owner_signs_in(),
+            |notes| notes.file_names_missing(&at(9), &file(9, 7, 6)),
+            |notes| notes.hide(&id(8), &[id(1)]),
+            |notes| notes.signs_in(&[2; 20]),
+            |notes| notes.owner_signs_in(),
         ]
     }
 
@@ -670,6 +875,21 @@ mod tests {
         }
     }
 
+    /// The clock can go back, and the hash says nothing about it.
+    #[test]
+    fn what_was_missing_first_stays_first() {
+        let mut notes = Notes::default();
+        let [first, second] = [9, 3].map(|n| What::Change(id(n)));
+        notes.is_missing(first, 5);
+        notes.is_missing(second, 1);
+        let saved = notes.changes().unwrap().to_vec();
+        for saved in [saved, notes.encode()] {
+            let notes = Notes::restore([&*saved]).unwrap();
+            let place = |what| notes.place_in_missing(&what);
+            assert!(place(first) < place(second));
+        }
+    }
+
     /// A look comes before every write, so whatever is known already must not
     /// make the state longer.
     #[test]
@@ -690,8 +910,11 @@ mod tests {
             notes.set_missing(&missing, now_ms);
             notes.makes(&copy(3));
             notes.makes_no_more(&copy(2));
-            notes.saw_unheard(&id(7), &id(8), &[id(1), id(2)]);
             notes.signs_in(&[1; 20]);
+            notes.saw_unheard(&id(7), &id(8), &[id(1), id(2)]);
+            notes.saw_open(&id(7), &id(8), &[id(1), id(2)]);
+            notes.hide(&id(9), &[id(1), id(2)]);
+            notes.hide_no_more(&id(8));
         };
         look(&mut notes, 1);
         notes.mark_saved();
@@ -707,6 +930,14 @@ mod tests {
         assert!(has_seen(7, 8, &[1]) && has_seen(7, 8, &[1, 2]));
         assert!(!has_seen(7, 9, &[1]) && !has_seen(8, 8, &[1]));
         assert!(!has_seen(7, 8, &[3]) && !has_seen(7, 8, &[1, 3]));
+        // Whomever they had removed, but not in another office.
+        assert!(has_seen(9, 7, &[1, 2]) && has_seen(9, 8, &[2]));
+        assert!(!has_seen(9, 8, &[3]) && !has_seen(9, 8, &[1, 3]));
+        // To hear of one again changes nothing about another.
+        notes.hide(&id(8), &[id(1)]);
+        notes.hide_no_more(&id(9));
+        let has_seen = |admin| notes.has_seen_unheard(&id(admin), &id(7), &[id(1)]);
+        assert!(has_seen(8) && !has_seen(9));
 
         notes.go_on_without(What::Change(id(2)));
         notes.mark_saved();
@@ -716,6 +947,107 @@ mod tests {
         assert_eq!(notes.naming().count(), 0);
         notes.file_names_missing(&at(1), &file(1, 7, 2));
         assert_eq!(notes.changes(), None);
+    }
+
+    /// Whoever was removed can sit down at the device of somebody else.
+    #[test]
+    fn nobody_decides_or_sees_anything_for_somebody_else() {
+        let missing = What::Change(id(2));
+        let all = What::AllNamedBy(id(3));
+        let [alice, bob]: [fn(&mut Notes); 2] = [
+            |notes| notes.signs_in(&[1; 20]),
+            |notes| notes.signs_in(&[2; 20]),
+        ];
+        let owner: fn(&mut Notes) = |notes| notes.owner_signs_in();
+        // What this person has said: that they go on, have seen both, and hide one.
+        let says = |notes: &Notes| {
+            let has_seen = notes.has_seen_unheard(&id(7), &id(8), &[id(1)]);
+            let said = [
+                notes.goes_on_without(&missing),
+                notes.goes_on_without(&all),
+                notes.without().count() == 2,
+                notes.without_all_named_by().count() == 1,
+                has_seen,
+                notes.has_seen_open(&id(7), &id(8), &[id(1)]),
+                notes.has_seen_unheard(&id(9), &id(8), &[id(1)]),
+                notes.has_seen_open(&id(9), &id(8), &[id(1)]),
+                notes.hidden().count() == 1,
+            ];
+            assert_eq!(said, [has_seen; 9]);
+            has_seen
+        };
+        let everybody = [alice, bob, owner];
+        for (who, signs_in) in everybody.iter().enumerate() {
+            let mut notes = Notes::default();
+            everybody.iter().for_each(|signs_in| signs_in(&mut notes));
+            notes.file_names_missing(&at(1), &file(1, 7, 2));
+            signs_in(&mut notes);
+            notes.go_on_without(missing);
+            notes.go_on_without(all);
+            notes.saw_unheard(&id(7), &id(8), &[id(1)]);
+            notes.saw_open(&id(7), &id(8), &[id(1)]);
+            notes.hide(&id(9), &[id(1)]);
+            let saved = Notes::restore([&*notes.encode()]).unwrap();
+            assert!(says(&notes) && says(&saved));
+            for mut notes in [notes, saved] {
+                // The others are still asked, so it stays known what names it.
+                assert_eq!(notes.naming().count(), 1);
+                for (other, signs_in) in everybody.iter().enumerate() {
+                    signs_in(&mut notes);
+                    assert_eq!(says(&notes), other == who);
+                    // Nor do they end it for the one who has said so.
+                    notes.hide_no_more(&id(9));
+                    if other == who {
+                        notes.hide(&id(9), &[id(1)]);
+                    }
+                }
+                // What is gone ends for all of them.
+                let mut again = notes.clone();
+                again.ask_again(&id(2));
+                notes.arrive(&id(2), 5);
+                for mut notes in [notes, again] {
+                    signs_in(&mut notes);
+                    assert!(!notes.goes_on_without(&missing));
+                    assert!(notes.goes_on_without(&all));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_files_name_is_remembered_until_all_who_sign_in_have_answered() {
+        let missing = What::Change(id(2));
+        let mut notes = Notes::default();
+        let names = |notes: &mut Notes, n| {
+            notes.file_names_missing(&at(n), &file(n, 7, 2));
+            let files = notes.naming().map(|(.., naming)| naming.files.len());
+            files.sum::<usize>()
+        };
+        notes.owner_signs_in();
+        assert_eq!(names(&mut notes, 1), 1);
+        notes.signs_in(&[1; 20]);
+        notes.go_on_without(missing);
+        assert_eq!(names(&mut notes, 2), 2);
+        notes.owner_signs_in();
+        notes.go_on_without(missing);
+        assert_eq!(names(&mut notes, 3), 0);
+        // For whoever comes later it is as on a new device.
+        notes.signs_in(&[2; 20]);
+        assert_eq!(names(&mut notes, 4), 1);
+    }
+
+    /// The Owner signs in for a few things only, and not to stay.
+    #[test]
+    fn next_time_it_asks_for_the_last_one_who_was_not_the_owner() {
+        let mut notes = Notes::default();
+        notes.owner_signs_in();
+        assert_eq!(notes.member(), None);
+        notes.signs_in(&[1; 20]);
+        notes.signs_in(&[2; 20]);
+        notes.owner_signs_in();
+        for notes in [Notes::restore([&*notes.encode()]).unwrap(), notes] {
+            assert_eq!(notes.member(), Some(&[2; 20]));
+        }
     }
 
     #[test]
@@ -753,10 +1085,18 @@ mod tests {
 
         // Each of these alone ends too when it arrives once more.
         let mut arrived = Notes::default();
+        arrived.signs_in(&[2; 20]);
+        arrived.signs_in(&[1; 20]);
         arrived.arrive(&id(2), 1);
-        let ways: [fn(&mut Notes); 4] = [
+        let ways: [fn(&mut Notes); 5] = [
             |notes| notes.is_missing(What::Change(id(2)), 1),
             |notes| notes.go_on_without(What::Change(id(2))),
+            // Also what somebody else has decided.
+            |notes| {
+                notes.signs_in(&[2; 20]);
+                notes.go_on_without(What::Change(id(2)));
+                notes.signs_in(&[1; 20]);
+            },
             |notes| notes.file_names_missing(&at(1), &file(1, 7, 2)),
             |notes| notes.saw_newer(&newer(2)),
         ];

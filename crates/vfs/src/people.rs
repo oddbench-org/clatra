@@ -884,16 +884,17 @@ impl<L: Disk> People<L> {
             told_locked: BTreeSet::new(),
         };
         people.take(desk, false);
-        if !is_owner(&people.me(), storage_id) {
-            let notes = desk.state.notes();
-            // Otherwise it was told already that they cannot be saved.
-            let was_saved = notes.changes().is_none();
-            notes.signs_in(&PublicKeys::of(&people.me).fingerprint());
-            if let Err(e) = desk.state.save()
-                && was_saved
-            {
-                (desk.tell)(News::Book(book::News::NotSaved(e)));
-            }
+        let notes = desk.state.notes();
+        // Otherwise it was told already that they cannot be saved.
+        let was_saved = notes.changes().is_none();
+        match is_owner(&people.me(), storage_id) {
+            true => notes.owner_signs_in(),
+            false => notes.signs_in(&PublicKeys::of(&people.me).fingerprint()),
+        }
+        if let Err(e) = desk.state.save()
+            && was_saved
+        {
+            (desk.tell)(News::Book(book::News::NotSaved(e)));
         }
         Ok(people)
     }
@@ -944,6 +945,13 @@ impl<L: Disk> People<L> {
     /// See [`Book::compare_whole`].
     pub fn compare_whole<D: Disk>(&mut self, store: &Store<D>) -> Compared {
         self.book.compare_whole(store)
+    }
+
+    /// What does not open of all that is there for this member, also what they have
+    /// got from other changes. It reads all these files, for a check.
+    pub fn locked<D: Disk>(&self, store: &Store<D>) -> Vec<Locked> {
+        let roots = self.book.roots_of_all(store, &self.copies, &[&self.me]);
+        roots.locked().to_vec()
     }
 
     /// See [`Book::saw`].
@@ -1015,9 +1023,13 @@ impl<L: Disk> People<L> {
         self.has_seen_removals(notes)?;
         let root = view.root_to_write(|change| self.roots.is_open(change));
         let Some(root) = root.and_then(|change| self.roots.keys(&change)) else {
+            if !self.has_read_roots() {
+                return Err(Wait::NotRead);
+            }
             let admins = view.members().filter(|(_, role)| *role == Role::Admin);
             let admins = admins.map(|(who, _)| who).collect();
-            return Err(Wait::NoRoot { admins });
+            let closed_by = self.closed().map(|change| change.signer);
+            return Err(Wait::NoRoot { admins, closed_by });
         };
         let mut making = notes.making();
         let is_making_a_change = making.any(|file| file.kind == AccessKind::Change);
@@ -1025,6 +1037,35 @@ impl<L: Disk> People<L> {
             return Err(Wait::NotStored);
         }
         Ok(Writer::new(&self.me, root))
+    }
+
+    /// Whether every file was read that can have a root for this device. If not, that
+    /// it lacks one says nothing about whoever has made the change. The next look tries
+    /// again.
+    pub fn has_read_roots(&self) -> bool {
+        self.roots.unread().is_empty()
+    }
+
+    /// The change under whose root everybody else writes, if this device has not got
+    /// that one, see [`Wait::NoRoot`].
+    pub fn closed(&self) -> Option<&Change> {
+        let view = self.book.view()?;
+        let is_open = |change: &Id| self.roots.is_open(change);
+        let can_write = view.root_to_write(is_open).is_some();
+        if can_write || !self.has_read_roots() || view.needs_new_root(|_| true) {
+            return None;
+        }
+        self.book.changes().get(&view.root_to_write(|_| true)?)
+    }
+
+    /// The members who have not got the root that this device writes under now. It is
+    /// so after the person has decided to go on without a change that its maker
+    /// knew, which can have removed them. An Admin makes a new root for all with any
+    /// change to who has access, and no device does it by itself.
+    pub fn without_root_in_use(&self, notes: &Notes) -> BTreeSet<Id> {
+        let writer = self.may_write(notes);
+        let in_use = writer.map(|writer| writer.root().change);
+        in_use.map_or(BTreeSet::new(), |change| self.book.left_out([&change]))
     }
 
     /// Writes under the root that this device takes for the one in use, also when
@@ -1042,12 +1083,22 @@ impl<L: Disk> People<L> {
         Writer::new(&self.me, root.expect("one is open"))
     }
 
-    /// Whether the person has seen every removal that has no effect.
-    fn has_seen_removals(&self, notes: &Notes) -> Result<(), Wait> {
+    /// As when other changes are kept than before.
+    #[cfg(test)]
+    pub fn open_roots_again<D: Disk>(&mut self, desk: &mut Desk<'_, D>) {
+        self.take(desk, true);
+    }
+
+    /// Whether the person has seen every removal that has no effect, and of those that
+    /// can still have one also that.
+    pub fn has_seen_removals(&self, notes: &Notes) -> Result<(), Wait> {
         let unheard = self.book.view().into_iter().flat_map(View::unheard);
         let removals = unheard.filter(|one| one.wanted < one.now);
-        let unseen =
-            removals.filter(|one| !notes.has_seen_unheard(&one.admin, &one.who, &one.ended_by));
+        let has_seen = |one: &&Unheard| {
+            notes.has_seen_unheard(&one.admin, &one.who, &one.ended_by)
+                && (!one.names_missing || notes.has_seen_open(&one.admin, &one.who, &one.ended_by))
+        };
+        let unseen = removals.filter(|one| !has_seen(one));
         let unseen: Vec<Unheard> = unseen.cloned().collect();
         match unseen.is_empty() {
             true => Ok(()),
@@ -1079,6 +1130,37 @@ impl<L: Disk> People<L> {
         for unheard in shown {
             let notes = desk.state.notes();
             notes.saw_unheard(&unheard.admin, &unheard.who, &unheard.ended_by);
+            if unheard.names_missing {
+                notes.saw_open(&unheard.admin, &unheard.who, &unheard.ended_by);
+            }
+        }
+        Ok(desk.state.save()?)
+    }
+
+    /// The person wants to hear nothing any more of what this former Admin had
+    /// removed without effect, or wants it again. It holds for every office of
+    /// theirs that has ended up to now.
+    ///
+    /// `NotFound` if they never were an Admin whose office has ended, as far as
+    /// this device knows, or if nothing was hidden.
+    pub fn hide<D: Disk>(
+        &mut self,
+        desk: &mut Desk<'_, D>,
+        admin: &Id,
+        is_hidden: bool,
+    ) -> Result<(), Error> {
+        let notes = desk.state.notes();
+        if is_hidden {
+            let ended_by = self.book.ends_of_office(admin);
+            if ended_by.is_empty() {
+                return Err(Error::NotFound);
+            }
+            notes.hide(admin, &ended_by);
+        } else {
+            if !notes.hidden().any(|hidden| hidden == admin) {
+                return Err(Error::NotFound);
+            }
+            notes.hide_no_more(admin);
         }
         Ok(desk.state.save()?)
     }

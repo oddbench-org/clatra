@@ -33,6 +33,11 @@ pub struct Start {
 }
 
 impl Start {
+    /// It says that only a later version of this program can read the rest.
+    pub fn is_newer(&self) -> bool {
+        self.version > VERSION
+    }
+
     /// The most bytes it takes: the array, the version, two strings.
     pub const LEN: usize = 1 + 3 + (1 + 16) + (2 + 32);
 

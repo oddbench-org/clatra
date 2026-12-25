@@ -17,7 +17,6 @@ use clatra_storage::{Place, disk::Disk};
 use crate::{
     Dir, Error, Problem, Storage,
     access::{Fingerprint, name_in},
-    book::Missing,
     headers::all_headers,
     people::{By, NewWays, NotMade, Plan, Stored, ToTell},
     read::Found,
@@ -106,12 +105,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// or from a copy of it, still gets the keys.
     pub fn set_ways(&mut self, ways: NewWays<'_>) -> Result<Stored, NotMade> {
         self.with_people(|people, desk| people.set_ways(desk, ways))
-    }
-
-    /// The person was asked about these, which [`crate::Wait::Missing`] has named,
-    /// and goes on without them.
-    pub fn go_on_without(&mut self, asked: &[Missing]) -> Result<(), Error> {
-        self.with_people(|people, desk| people.go_on_without(desk, asked))
     }
 
     /// The person has seen these, which [`crate::Wait::Unseen`] has named.

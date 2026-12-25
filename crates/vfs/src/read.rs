@@ -1,6 +1,6 @@
 //! Directories and the content of files.
 
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 
 use clatra_core::{
     access::Access,
@@ -17,7 +17,9 @@ use clatra_core::{
 use clatra_storage::{BlockFile, Store, disk::Disk};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Notice, Storage, state::Ignorable, write::sealed_len};
+use crate::{
+    Error, Fingerprint, Notice, Storage, access::name_in, state::Ignorable, write::sealed_len,
+};
 
 /// A directory and the way to it.
 #[derive(Clone, Debug)]
@@ -133,6 +135,10 @@ pub enum Why {
     Invalid(FormatError),
     /// See [`Error::NewerConfig`].
     NewerConfig,
+    /// See [`Error::NoKey`].
+    NoKey {
+        by: Option<Fingerprint>,
+    },
     /// See [`Error::FormerMember`]. `is_known` if this device had accepted exactly
     /// this entry before. That says when it was here, and not that it was made
     /// before its signer lost the right: this device can have heard of that late.
@@ -274,6 +280,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 // Deleted meanwhile.
                 Ok(None) => continue,
                 Err(Error::NewerConfig) => (None, Why::NewerConfig),
+                Err(Error::NoKey { by }) => (None, Why::NoKey { by }),
                 Err(Error::FormerMember) => {
                     let store = self.changes.store();
                     // It was there a moment ago.
@@ -499,12 +506,29 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             Err(FormatError::DoesNotCount) => {
                 return self.judge_former(dir, disk_name, &bytes).map(Some);
             }
+            Err(FormatError::UnknownRoot) => return Err(self.without_root(&bytes)),
             Err(e) => return Err(e.into()),
         };
         if let EntryMeta::Directory { dir_id, .. } = &meta {
             check_directory(dir_id, &dir.ids)?;
         }
         Ok(Some((entry, name, meta, Sha256::digest(bytes).into())))
+    }
+
+    /// What to say of an entry whose root this device does not have.
+    fn without_root(&self, bytes: &[u8]) -> Error {
+        let book = self.people.book();
+        let entry = EntryFile::decode(bytes).ok();
+        let change = entry.and_then(|entry| book.changes().get(&entry.header.root));
+        match change {
+            None => Error::NewerConfig,
+            Some(_) if !self.people.has_read_roots() => Error::Io(io::Error::other(
+                "the key for it is in a file that could not be read just now",
+            )),
+            Some(change) => Error::NoKey {
+                by: name_in(book, &change.signer),
+            },
+        }
     }
 
     /// Whether this is an entry by somebody whose entries are used.

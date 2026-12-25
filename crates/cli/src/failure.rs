@@ -107,7 +107,7 @@ impl fmt::Display for Failure {
 /// failure like any other.
 fn code_of(waiting: &Waiting) -> u8 {
     match waiting.why {
-        Wait::NotAWriter(_) | Wait::NotSaved => GENERAL,
+        Wait::NotAWriter(_) | Wait::NotSaved | Wait::NotRead => GENERAL,
         Wait::NotComplete
         | Wait::Newer(_)
         | Wait::Missing(_)
@@ -212,7 +212,9 @@ impl From<Error> for Failure {
             Error::Waits(waiting) => format!("{} Nothing was written.", waiting_text(waiting)),
             Error::DirectoryMissing => "the folder of this directory has not arrived yet, so \
                                         nobody knows what is in it. Nothing was written. Wait \
-                                        until syncing is over"
+                                        until syncing is over. If it does not come then, the \
+                                        directory is empty, and `clatra repair --folders` makes \
+                                        its folder"
                 .into(),
             Error::WasAway => format!("{WAS_AWAY}. Nothing was written"),
             _ => error.to_string(),

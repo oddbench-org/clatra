@@ -3,11 +3,11 @@
 
 use std::io::{self, Write};
 
-use clatra_vfs::{Finding, Fix, Kind, Report};
+use clatra_vfs::{Finding, Fix, Kind, Report, Wait};
 use data_encoding::HEXLOWER;
 
 use crate::{
-    failure::{Failure, NOT_FOUND, USAGE},
+    failure::{ALARM, Failure, NOT_FOUND, USAGE},
     names::{escape, is_deceptive},
     secret::Consent,
     session::Open,
@@ -36,11 +36,12 @@ pub fn check(storage: &mut Open, json: bool, data: bool) -> Result<(), Failure> 
         }
     }
     out.flush()?;
-    verdict(report.findings.iter(), report.is_complete)
+    verdict(storage, &report.findings, report.is_complete)
 }
 
-/// `agreed` is what `--yes` was given, which is not taken any more.
-pub fn repair(storage: &mut Open, agreed: &[String]) -> Result<(), Failure> {
+/// With `folders` a person says that no directory is still on its way. `agreed` is what
+/// `--yes` was given, which is not taken any more.
+pub fn repair(storage: &mut Open, folders: bool, agreed: &[String]) -> Result<(), Failure> {
     if !agreed.is_empty() {
         let mut failure = Failure::new(
             "`repair` deletes nothing any more, so there is nothing to agree to, and nothing was \
@@ -77,11 +78,35 @@ pub fn repair(storage: &mut Open, agreed: &[String]) -> Result<(), Failure> {
         }
         report = storage.check(false)?;
     }
+    let mut made = Ok(());
+    if folders {
+        let mut is_made = false;
+        for finding in report.findings.iter().filter(|f| f.fix() == Fix::Folder) {
+            made = storage.make_folder(finding);
+            // What keeps one from being made keeps all.
+            if made.is_err() {
+                break;
+            }
+            println!("made      {}", line(finding));
+            is_made = true;
+        }
+        if is_made {
+            report = storage.check(false)?;
+        }
+    }
     // A name that could not be given back was told above.
     for finding in &report.findings {
         println!("left      {}", line(finding));
     }
-    verdict(report.findings.iter(), report.is_complete)
+    let verdict = verdict(storage, &report.findings, report.is_complete);
+    match (made, verdict) {
+        (Err(e), Err(alarm)) if alarm.code() == ALARM => {
+            eprintln!("! {}", Failure::from(e));
+            Err(alarm)
+        }
+        (Err(e), _) => Err(e.into()),
+        (Ok(()), verdict) => verdict,
+    }
 }
 
 /// Has this device tell something as ignored from now on, by the ids that
@@ -93,9 +118,10 @@ pub fn ignore(storage: &mut Open, ids: &[String], consent: Consent) -> Result<()
     }
     eprintln!(
         "This device will leave exactly this alone, until what it knows, or something newer, is \
-         there again. Nothing is deleted, and what was refused is not used. Other devices are \
-         not told. If the version that this device knows is not there, `check` goes on telling \
-         that by itself. `clatra ignore --undo ID` takes it back."
+         there again. Nothing is deleted, and what was refused is not used. That goes for you: \
+         whoever else signs in here is told as before, and so are other devices. If the version \
+         that this device knows is not there, `check` goes on telling that by itself. `clatra \
+         ignore --undo ID` takes it back."
     );
     consent.ask("Type yes to ignore it:", "nothing was ignored")?;
     for finding in &chosen {
@@ -149,16 +175,15 @@ const MOST_ROUNDS: usize = 5;
 /// The exit code says the worst of what is there, or is left. A report that
 /// is not complete is never a clean one: the human is told, also beside the
 /// output for a script.
-fn verdict<'a>(
-    findings: impl Iterator<Item = &'a Finding>,
-    is_complete: bool,
-) -> Result<(), Failure> {
-    let found: Vec<_> = findings.filter(|f| !f.is_note).collect();
+fn verdict(storage: &Open, findings: &[Finding], is_complete: bool) -> Result<(), Failure> {
+    let has_no_folder = findings.iter().any(|f| f.fix() == Fix::Folder);
+    let found: Vec<_> = findings.iter().filter(|f| !f.is_note).collect();
     let alarms = found.iter().filter(|f| f.kind == Kind::Alarm).count();
     // One that was accepted here before has no id, so `ignore`
     // cannot take it.
     let is_open = |f: &&&Finding| f.kind == Kind::FormerMember && f.id().is_some();
     let former = found.iter().filter(is_open).count();
+    let waits = storage.waits_for_changes();
     if !is_complete {
         eprintln!(
             "warning: not everything could be read, so what looks unused or unreachable may \
@@ -176,6 +201,19 @@ fn verdict<'a>(
         eprintln!(
             "What a former member has signed is not used. If you do not expect it there, \
              `clatra ignore ID` has this device leave it alone."
+        );
+    }
+    if matches!(waits, Some(Wait::Missing(_))) {
+        eprintln!(
+            "As long as a change to who has access is missing, or cannot be read, this device \
+             does not write. `clatra decide list` says what is known about it, and `clatra decide \
+             yes ID` goes on without it."
+        );
+    }
+    if has_no_folder {
+        eprintln!(
+            "A directory without its folder is empty or still arriving. If syncing is over, \
+             `clatra repair --folders` makes the folder."
         );
     }
     match (found.len(), alarms) {
@@ -230,6 +268,7 @@ fn finding_json(finding: &Finding) -> String {
     let repair = match finding.fix() {
         Fix::None => "none",
         Fix::Safe => "auto",
+        Fix::Folder => "folders",
     };
     let id = id_of(finding).map_or("null".into(), |id| quote(&id));
     format!(

@@ -15,7 +15,7 @@ use crate::{
     By, Dir, Error, Finding, Fix, Group, Item, Key, Kind, Report, Storage, UNFINISHED, Why,
     check::NOT_IN_PLACE,
     state::State,
-    testing::{Person, Test, World, open_on, owners_key},
+    testing::{Person, Test, World, open_on, owner_of, owners_key},
 };
 
 fn save(s: &mut Test<'_>, dir: &Dir, name: &str, content: &[u8]) -> Item {
@@ -710,6 +710,42 @@ fn folder_of_a_known_directory_is_missing_its_entry() {
     assert_eq!((found.kind, found.is_note), (Kind::HeaderMissing, false));
 }
 
+/// Nobody can tell whether it is empty or still arriving, so only a person can say
+/// that nothing comes any more.
+#[test]
+fn directory_without_a_folder_gets_one_if_a_person_agrees() {
+    let (world, bob) = (World::new(), Person::new());
+    let mut a = world.create();
+    let root = a.root();
+    let dir = mkdir(&mut a, &root, "empty");
+    let mut b = bob.join_as(Role::Viewer, &world, &mut a);
+    let folder = layout::directory_path(dir.id());
+    world.disk.remove_dir(&folder).unwrap();
+    let report = look(&world, &mut a);
+    assert_eq!(kinds(&report), [Kind::NotHere]);
+    let found = report.findings[0].clone();
+    assert_eq!((found.fix(), found.is_note), (Fix::Folder, true));
+    assert!(!report.is_complete);
+    assert!(!a.is_here(&dir).unwrap());
+
+    let refused = b.make_folder(&found);
+    assert!(matches!(refused, Err(Error::Waits(_))), "{refused:?}");
+    assert!(world.disk.list(&folder).is_err());
+    a.make_folder(&found).unwrap();
+    assert!(a.is_here(&dir).unwrap());
+    assert!(is_clean(&look(&world, &mut a)));
+    let file = save(&mut a, &dir, "f", b"x");
+    // It is there by now, which is what was wished for.
+    a.make_folder(&found).unwrap();
+    assert_eq!(load(&mut a, &dir, "f").unwrap(), b"x");
+    // Nothing else has one.
+    world.disk.remove_file(&blocks_path(&file)).unwrap();
+    let report = look(&world, &mut a);
+    let found = &report.findings[0];
+    assert_eq!(found.fix(), Fix::None);
+    assert!(matches!(a.make_folder(found), Err(Error::Io(_))));
+}
+
 /// Somebody takes a file away and leaves a header that names it, under any
 /// name. Nobody has signed it, so the file is as missing as without it.
 #[test]
@@ -1182,6 +1218,48 @@ fn ignored_version_is_not_trusted() {
         bring(&world, path, bytes);
     }
     assert_eq!(kinds(&b.check(false).unwrap()), [Kind::Alarm]);
+}
+
+/// Whoever has put an old version back can use the device of somebody else, with
+/// their own password.
+#[test]
+fn nobody_ignores_anything_for_somebody_else_who_uses_the_device() {
+    let (world, bob) = (World::new(), Person::new());
+    let mut a = world.create();
+    bob.add_as(Role::Viewer, &mut a).unwrap();
+    let (root, the_owner) = (a.root(), owner_of(&a));
+    let path = header_path(&root, &save(&mut a, &root, "f", b"old"));
+    let old = read(&world, &path);
+    save(&mut a, &root, "f", b"new");
+    let new = read(&world, &path);
+    drop(a);
+
+    let me = world.identity();
+    let everybody = [&me, &bob.identity, &the_owner];
+    let at_the_device = |who| open_on(&world, &world.local, &Key::Identity(who)).unwrap();
+    // Of the file itself. That the known one is not in its place is told by itself.
+    let told = |who| {
+        let report = at_the_device(who).check(false).unwrap();
+        kinds(&report).into_iter().next()
+    };
+    for who in everybody {
+        bring(&world, &path, &old);
+        for one in everybody {
+            assert_eq!(told(one), Some(Kind::Alarm));
+        }
+        let mut s = at_the_device(who);
+        let report = s.check(false).unwrap();
+        s.ignore(&report.findings[0]).unwrap();
+        drop(s);
+        for one in everybody {
+            let is_it = one.id() == who.id();
+            let expected = if is_it { Kind::Ignored } else { Kind::Alarm };
+            assert_eq!(told(one), Some(expected));
+        }
+        // What this device knows is there again.
+        bring(&world, &path, &new);
+        assert_eq!(told(&me), None);
+    }
 }
 
 /// A file was moved and its entry at the new place is gone: that one coming

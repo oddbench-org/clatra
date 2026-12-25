@@ -313,7 +313,9 @@ pub fn remember(storage: &Open, state: &Path, keys: &dyn KeyStore) -> Result<(),
          into a new storage, and stop using this one.\n\
          - The recovery key, which makes you the owner, is never kept on a device.\n\
          - They are not copied to your other devices.\n\
-         - Changing your password still asks for the present one or the recovery key.\n\
+         - Changing your password still asks for the present one or the recovery key. So \
+         does whatever changes what this device takes for true, such as accepting what was \
+         refused, or going on without a change to who has access.\n\
          - Deleting the state directory does not remove them: run `forget` first.\n\
          `clatra forget` removes them; --no-remembered opens with the password once.",
         HEXLOWER.encode(&id)

@@ -8,6 +8,7 @@ mod alarm;
 mod check;
 mod commands;
 mod create;
+mod decide;
 mod failure;
 mod keys;
 mod names;
@@ -30,7 +31,7 @@ use crate::{
     failure::Failure,
     keys::KeyStore,
     secret::Consent,
-    session::{Open, Opening, prepare_to_write},
+    session::{AtTerminal, Opening},
 };
 
 #[derive(Parser)]
@@ -160,6 +161,12 @@ enum Command {
     Repair {
         #[command(flatten)]
         open: Opening,
+        /// Also make the folder of each directory that has none, so that it can be
+        /// written to. Do that when syncing is over: nobody can tell an empty
+        /// directory from one that is still arriving, and some services do not carry
+        /// empty folders.
+        #[arg(long)]
+        folders: bool,
         /// Not taken any more.
         #[arg(long, value_name = "KIND", hide = true)]
         yes: Vec<String>,
@@ -196,6 +203,12 @@ enum Command {
     Alarm {
         #[command(subcommand)]
         command: alarm::Command,
+    },
+    /// What waits for you: whether to go on without a change to who has access that
+    /// does not arrive, and what former Admins have removed without effect.
+    Decide {
+        #[command(subcommand)]
+        command: decide::Command,
     },
     /// Keeps your keys for this storage in the key store of this device,
     /// so that it opens without the password here. They are guarded by
@@ -257,12 +270,11 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
     let state = place::state_dir(cli.state_dir)?;
     secret::trust_owner_of(&state);
     let open = |open: &Opening| open.storage(&state, keys);
-    // To a person it is enough to show some things, see `prepare_to_write`.
+    // Whoever reads what is said at the terminal, if somebody does.
     let is_terminal = std::io::stderr().is_terminal();
-    let ready = |how: &Opening, storage: &mut Open| {
-        let mut show = |text: String| eprintln!("{text}");
+    let person = |how: &Opening| {
         let is_read = how.source.is_read_by_a_person(is_terminal);
-        prepare_to_write(storage, if is_read { Some(&mut show) } else { None })
+        is_read.then_some(AtTerminal)
     };
     match cli.command {
         Command::Licenses => unreachable!("handled above"),
@@ -276,26 +288,23 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             open: how,
             path,
             null,
-        } => open(&how)?.run(|storage| commands::ls(storage, &path, null)),
+        } => open(&how)?.run_to_show(|storage| commands::ls(storage, &path, null)),
         Command::Cat { open: how, path } => {
-            open(&how)?.run(|storage| commands::cat(storage, &path))
+            open(&how)?.run_to_show(|storage| commands::cat(storage, &path))
         }
         Command::Put {
             open: how,
             path,
             file,
-        } => open(&how)?.run(|storage| {
-            ready(&how, storage)?;
+        } => open(&how)?.run_to_write(person(&how), |storage| {
             commands::put(storage, &path, file.as_deref())
         }),
-        Command::Mkdir { open: how, path } => open(&how)?.run(|storage| {
-            ready(&how, storage)?;
-            commands::mkdir(storage, &path)
-        }),
-        Command::Rm { open: how, path } => open(&how)?.run(|storage| {
-            ready(&how, storage)?;
-            commands::rm(storage, &path)
-        }),
+        Command::Mkdir { open: how, path } => {
+            open(&how)?.run_to_write(person(&how), |storage| commands::mkdir(storage, &path))
+        }
+        Command::Rm { open: how, path } => {
+            open(&how)?.run_to_write(person(&how), |storage| commands::rm(storage, &path))
+        }
         Command::Mv {
             open: how,
             from,
@@ -303,8 +312,7 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             yes,
         } => {
             let consent = Consent::of(&how.source, yes);
-            open(&how)?.run(|storage| {
-                ready(&how, storage)?;
+            open(&how)?.run_to_write(person(&how), |storage| {
                 commands::mv(storage, &from, &to, consent)
             })
         }
@@ -313,8 +321,14 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             json,
             data,
         } => open(&how.only_looking())?.run(|storage| check::check(storage, json, data)),
-        Command::Repair { open: how, yes } => {
-            open(&how.only_looking())?.run(|storage| check::repair(storage, &yes))
+        Command::Repair {
+            open: how,
+            folders,
+            yes,
+        } => {
+            // Whoever sits down at this device can do that too: a name that is given
+            // back and an empty folder change nothing of what it takes for true.
+            open(&how.only_looking())?.run(|storage| check::repair(storage, folders, &yes))
         }
         // An alarm is not silenced by whoever sits down at this device.
         Command::Ignore {
@@ -348,10 +362,10 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
         }
         Command::Alarm { command } => match command {
             alarm::Command::Show { open: how, path } => {
-                open(&how)?.run(|storage| alarm::show(storage, &path))
+                open(&how)?.run_to_show(|storage| alarm::show(storage, &path))
             }
             alarm::Command::Cat { open: how, path } => {
-                open(&how)?.run(|storage| alarm::cat(storage, &path))
+                open(&how)?.run_to_show(|storage| alarm::cat(storage, &path))
             }
             // What this device takes for true is not changed by whoever
             // sits down at it.
@@ -373,12 +387,35 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
                 open: how,
                 json,
                 words,
-            } => open(&how)?.run(|storage| access::list(storage, json, words)),
+            } => open(&how)?.run_to_show(|storage| access::list(storage, json, words)),
             access::Members::Fingerprint {
                 open: how,
                 of_owner,
                 qr,
-            } => open(&how)?.run(|storage| access::fingerprint(storage, of_owner, qr)),
+            } => open(&how)?.run_to_show(|storage| access::fingerprint(storage, of_owner, qr)),
+        },
+        Command::Decide { command } => match command {
+            decide::Command::List { open: how, json } => {
+                open(&how.only_looking())?.run(|storage| decide::list(storage, json))
+            }
+            // Going on without a removal is to write for whoever was removed, and
+            // nobody is told again of what is hidden. Both are for the person, not for
+            // whoever sits down at this device.
+            decide::Command::Yes { open: how, ids } => {
+                let session = how.storage_by_secret(&state)?;
+                session.run(|storage| decide::answer(storage, &ids, true))
+            }
+            decide::Command::No { open: how, ids } => {
+                open(&how)?.run(|storage| decide::answer(storage, &ids, false))
+            }
+            decide::Command::Hide {
+                open: how,
+                admin,
+                undo,
+            } => {
+                let session = how.storage_by_secret(&state)?;
+                session.run(|storage| decide::hide(storage, &admin, undo, person(&how)))
+            }
         },
         Command::Remember { open: how } => {
             open(&how)?.run(|storage| access::remember(storage, &state, keys))
@@ -388,15 +425,16 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             let session = args.open.storage_by_secret(&state)?;
             session.run(|storage| access::password(storage, &args))
         }
-        Command::Reencrypt { open: how, path } => how.storage_by_secret(&state)?.run(|storage| {
-            ready(&how, storage)?;
-            reencrypt::reencrypt(storage, path.as_deref())
-        }),
-        Command::Import(args) => open(&args.open)?.run(|storage| {
-            ready(&args.open, storage)?;
-            tree::import(storage, &args)
-        }),
-        Command::Export(args) => open(&args.open)?.run(|storage| tree::export(storage, &args)),
+        Command::Reencrypt { open: how, path } => how
+            .storage_by_secret(&state)?
+            .run_to_write(person(&how), |storage| {
+                reencrypt::reencrypt(storage, path.as_deref())
+            }),
+        Command::Import(args) => open(&args.open)?
+            .run_to_write(person(&args.open), |storage| tree::import(storage, &args)),
+        Command::Export(args) => {
+            open(&args.open)?.run_to_show(|storage| tree::export(storage, &args))
+        }
     }
 }
 
@@ -408,10 +446,19 @@ mod tests {
         sync::atomic::{AtomicU32, Ordering},
     };
 
-    use clatra_core::{fingerprint::fingerprint_groups, identity::Identity, people::Role};
+    use clatra_core::{
+        fingerprint::fingerprint_groups,
+        identity::Identity,
+        people::{Role, any_change},
+    };
+    use data_encoding::HEXLOWER;
 
     use super::*;
-    use crate::{failure::WRONG_KEY, keys::testing::Memory};
+    use crate::{
+        failure::{WAITS, WRONG_KEY},
+        keys::testing::Memory,
+        session::Person,
+    };
 
     /// A folder for a storage, a state and password files, and a key store
     /// in memory.
@@ -462,7 +509,7 @@ mod tests {
         /// The program with this storage, state and key store.
         fn run(&self, password: &str, args: &[&str]) -> Result<(), Failure> {
             let words = match args[0] {
-                "members" => 2,
+                "members" | "decide" => 2,
                 _ => 1,
             };
             let (storage, state, password) = (
@@ -648,11 +695,15 @@ mod tests {
         run(Cli::try_parse_from(all).unwrap(), &device.keys)
     }
 
-    /// Makes Bob an Editor. Returns the id of the first person, and Bob.
-    fn add_bob(device: &Device) -> ([u8; 32], Identity) {
+    fn owner_of(device: &Device) -> common::Owner {
         let key = fs::read_to_string(device.path("owner key")).unwrap();
         let (folder, state) = (device.path("storage").into(), device.path("state").into());
-        let owner = common::Owner::new(folder, state, "correct horse", &key);
+        common::Owner::new(folder, state, "correct horse", &key)
+    }
+
+    /// Makes Bob an Editor. Returns the id of the first person, and Bob.
+    fn add_bob(device: &Device) -> ([u8; 32], Identity) {
+        let owner = owner_of(device);
         let bob = owner.add(device.path("bob").as_ref(), "bob's own", Role::Editor);
         device.secret("bob password", "bob's own");
         (owner.open().own_id(), bob)
@@ -741,6 +792,196 @@ mod tests {
         assert_eq!(device.keys.items.borrow().len(), 1);
         device.run("wrong", &["ls"]).unwrap();
         assert!(as_bob(&device, &["ls"]).is_ok(), "his password still opens");
+    }
+
+    /// Goes on without whatever is missing.
+    struct Goes<'a> {
+        asked: &'a mut usize,
+    }
+
+    impl Person for Goes<'_> {
+        fn reads(&mut self, _: String) {}
+
+        fn answers(&mut self, _: &str) -> Result<Option<String>, Failure> {
+            *self.asked += 1;
+            Ok(Some("go".into()))
+        }
+    }
+
+    /// Whoever sits down at the device could have it write for somebody who was
+    /// removed, and nobody would be told.
+    #[test]
+    fn remembered_keys_decide_nothing() {
+        let device = Device::new();
+        let (_, bob) = add_bob(&device);
+        let owner = owner_of(&device);
+        let carol = owner.add(device.path("carol").as_ref(), "carol's own", Role::Editor);
+        owner.set_role(&bob, Role::Admin);
+        let id = *owner.open().id();
+        let config = PathBuf::from(device.path("storage")).join("config");
+        let known = || {
+            let files = common::files_in(&config).into_keys();
+            let changes = files.filter(|file| file.extension().is_some_and(|e| e == "clc"));
+            let hash = |file: PathBuf| HEXLOWER.decode(file.file_stem()?.to_str()?.as_bytes()).ok();
+            let hashes = changes.map(|file| hash(file).unwrap().try_into().unwrap());
+            hashes.collect::<Vec<[u8; 32]>>()
+        };
+        let leave = |people, known: &[[u8; 32]]| {
+            let (bytes, change) = any_change(&bob, &id, people, known, &[&bob]);
+            let name = HEXLOWER.encode(&change.hash);
+            fs::write(config.join(format!("{name}.clc")), bytes).unwrap();
+        };
+        device.run("password", &["remember"]).unwrap();
+        let names = |missing: u8| leave(vec![], &[&known()[..], &[[missing; 32]]].concat());
+        let question = || {
+            let questions = owner.open().open_questions();
+            questions.first().map(|one| HEXLOWER.encode(&one.id))
+        };
+
+        // It opens with the remembered keys, but not with this password.
+        let needs_password = |args: &[&str]| {
+            let why = device.run("wrong", args).unwrap_err().to_string();
+            assert!(why.contains("password or key"), "{why}");
+        };
+
+        names(7);
+        let asked = question().unwrap();
+        let yes = ["decide", "yes", &asked];
+        needs_password(&yes);
+        // These change nothing.
+        device.run("wrong", &["decide", "no", &asked]).unwrap();
+        device.run("wrong", &["decide", "list"]).unwrap();
+        assert_eq!(device.code("wrong", &["mkdir", "a"]), Some(WAITS));
+        assert_eq!(question().as_ref(), Some(&asked));
+        device.run("password", &yes).unwrap();
+        assert_eq!(question(), None);
+        device.run("wrong", &["mkdir", "a"]).unwrap();
+
+        // The same at a terminal.
+        names(8);
+        let (storage, state) = (device.path("storage"), device.path("state"));
+        let password = device.path("password");
+        let mut times = 0;
+        let mut write = |more: &[&str]| {
+            let line = [
+                "clatra",
+                "ls",
+                "--storage",
+                &storage,
+                "--password-file",
+                &password,
+            ];
+            let line = line.iter().chain(more);
+            let Command::Ls { open, .. } = Cli::try_parse_from(line).unwrap().command else {
+                unreachable!("it says so");
+            };
+            let session = open.storage(state.as_ref(), &device.keys).unwrap();
+            let person = Goes { asked: &mut times };
+            let done = session.run_to_write(Some(person), |_| Ok(()));
+            (done, times)
+        };
+        let (done, times) = write(&[]);
+        let why = done.unwrap_err();
+        let command = format!("`clatra decide yes {}`", question().unwrap());
+        assert!(
+            why.code() == WAITS && why.to_string().contains(&command),
+            "{why}"
+        );
+        assert_eq!(times, 0);
+        let (done, times) = write(&["--no-remembered"]);
+        done.unwrap();
+        assert_eq!((times, question()), (1, None));
+
+        // What was removed without effect can be shown to anybody, and that is all.
+        let before = known();
+        owner.set_role(&bob, Role::Editor);
+        leave(vec![common::entry(&carol, Role::Nobody)], &before);
+        assert_eq!(device.code("wrong", &["mkdir", "b"]), Some(WAITS));
+        device.run("wrong", &["decide", "list"]).unwrap();
+        device.run("wrong", &["mkdir", "b"]).unwrap();
+        let print = common::fingerprint(&bob);
+        let groups = fingerprint_groups(&print);
+        let hide = ["decide", "hide", &groups];
+        let undo = ["decide", "hide", &groups, "--undo"];
+        for (args, hidden) in [(&hide[..], vec![print]), (&undo, vec![])] {
+            let before = owner.open().hidden();
+            needs_password(args);
+            assert_eq!(owner.open().hidden(), before);
+            device.run("password", args).unwrap();
+            assert_eq!(owner.open().hidden(), hidden);
+        }
+    }
+
+    /// Bob is a member as far as this device knows. What is missing can have removed him,
+    /// and he can sit down here with his own password.
+    #[test]
+    fn password_of_another_member_decides_nothing_for_remembered_keys() {
+        let device = Device::new();
+        let (_, bob) = add_bob(&device);
+        let owner = owner_of(&device);
+        let carol = owner.add(device.path("carol").as_ref(), "carol's own", Role::Editor);
+        owner.set_role(&carol, Role::Admin);
+        let id = *owner.open().id();
+        let alice = owner.open().own_identity().unwrap();
+        let config = PathBuf::from(device.path("storage")).join("config");
+        let known = || -> Vec<[u8; 32]> {
+            let files = common::files_in(&config).into_keys();
+            let changes = files.filter(|file| file.extension().is_some_and(|e| e == "clc"));
+            let hash = |file: PathBuf| HEXLOWER.decode(file.file_stem()?.to_str()?.as_bytes()).ok();
+            let known = changes.map(|file| hash(file).unwrap().try_into().unwrap());
+            known.collect()
+        };
+        let leave = |people, known: &[[u8; 32]]| {
+            let (bytes, change) = any_change(&carol, &id, people, known, &[&carol, &alice]);
+            let name = HEXLOWER.encode(&change.hash);
+            fs::write(config.join(format!("{name}.clc")), bytes).unwrap();
+        };
+        device.run("password", &["remember"]).unwrap();
+        leave(vec![], &[&known()[..], &[[7; 32]]].concat());
+
+        let writes = || device.code("wrong", &["mkdir", "a"]);
+        assert_eq!(writes(), Some(WAITS));
+        let asked = HEXLOWER.encode(&owner.open().open_questions()[0].id);
+        let print = fingerprint_groups(&common::fingerprint(&bob));
+        let yes = ["decide", "yes", &asked, "--member", &print];
+        device.run("bob password", &yes).unwrap();
+        assert_eq!(writes(), Some(WAITS));
+        device.run("password", &["decide", "yes", &asked]).unwrap();
+        assert_eq!(writes(), None);
+
+        // Nor has she seen what he has seen, or hidden what he wants to hide.
+        let before = known();
+        owner.set_role(&carol, Role::Editor);
+        leave(vec![common::entry(&bob, Role::Nobody)], &before);
+        let writes = || device.code("wrong", &["mkdir", "b"]);
+        assert_eq!(writes(), Some(WAITS));
+        let of_carol = fingerprint_groups(&common::fingerprint(&carol));
+        for args in [&["decide", "list"][..], &["decide", "hide", &of_carol]] {
+            let args = [args, &["--member", &print]].concat();
+            device.run("bob password", &args).unwrap();
+            assert_eq!(writes(), Some(WAITS));
+        }
+        device.run("wrong", &["decide", "list"]).unwrap();
+        assert_eq!(writes(), None);
+        assert_eq!(owner.open().hidden(), [[0; 20]; 0]);
+    }
+
+    /// An empty folder says nothing about what is true.
+    #[test]
+    fn remembered_keys_give_a_directory_its_folder() {
+        let device = Device::new();
+        device.run("password", &["remember"]).unwrap();
+        device.run("wrong", &["mkdir", "a"]).unwrap();
+        let folders = || {
+            let first = fs::read_dir(device.path("storage/d")).unwrap();
+            let inner = first.flat_map(|dir| fs::read_dir(dir.unwrap().path()).unwrap());
+            inner.map(|dir| dir.unwrap().path()).collect::<Vec<_>>()
+        };
+        let all = folders().len();
+        let is_empty = |dir: &PathBuf| fs::read_dir(dir).unwrap().next().is_none();
+        fs::remove_dir(folders().into_iter().find(is_empty).unwrap()).unwrap();
+        device.run("wrong", &["repair", "--folders"]).unwrap();
+        assert_eq!(folders().len(), all);
     }
 
     #[test]

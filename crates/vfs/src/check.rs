@@ -26,14 +26,16 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::{
-    Dir, Error, Item, Notice, Problem, Storage, Why,
-    book::{Unused, is_in_the_way},
+    Dir, Error, Item, Notice, Problem, Storage, Wait, Why,
+    book::is_in_the_way,
     copies::{Beside, Signer, Version, files_in_name},
     headers::is_signed,
     requests::Asks,
     state::{Ignorable, State},
     write::{sealed_len, stored_len},
 };
+
+mod access;
 
 /// The start of the hidden name under which a client stores a large file in
 /// parts. One is left only if that was interrupted.
@@ -43,7 +45,7 @@ pub const UNFINISHED: &str = ".clatra-part-";
 /// it was found under in another case, if these are at most two to this
 /// power. Each letter doubles them, and each takes a hash: all of them take
 /// a few hundredths of a second, and a storage can hold many such entries.
-const MOST_LETTERS: u32 = 20;
+pub(crate) const MOST_LETTERS: u32 = 20;
 
 /// How many ways to write names one check tries at most, over all entries.
 /// Anybody who can write to the folder can put copies of signed headers
@@ -121,6 +123,18 @@ pub enum Kind {
     FormerMember,
     /// An entry by somebody, or under a root, that no change here gives.
     NewerConfig,
+    /// A change to who has access that does not count: it was not made in office,
+    /// or its maker is no Admin as far as this device knows.
+    ChangeVoid,
+    /// A change of a later version, there or gone. This device only reads, or asks
+    /// before it writes; by whoever has no say about that it is a note.
+    NewerChange,
+    /// A change that is not here and that something names which counts. Until it
+    /// arrives or the person decides, this device does not write.
+    ChangeMissing,
+    /// A key in a change that is there for this member and does not open, or is
+    /// another one than it says.
+    RootLocked,
     /// A directory whose folder is not here yet.
     NotHere,
     /// Something the disk did not give.
@@ -168,7 +182,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 31] = [
+    pub const ALL: [Kind; 35] = [
         Kind::Tmp,
         Kind::Foreign,
         Kind::ConflictCopy,
@@ -182,6 +196,10 @@ impl Kind {
         Kind::Invalid,
         Kind::FormerMember,
         Kind::NewerConfig,
+        Kind::ChangeVoid,
+        Kind::NewerChange,
+        Kind::ChangeMissing,
+        Kind::RootLocked,
         Kind::NotHere,
         Kind::Unreadable,
         Kind::Unfinished,
@@ -218,6 +236,10 @@ impl Kind {
             Kind::Invalid => "invalid",
             Kind::FormerMember => "former-member",
             Kind::NewerConfig => "newer-config",
+            Kind::ChangeVoid => "change-void",
+            Kind::NewerChange => "newer-change",
+            Kind::ChangeMissing => "change-missing",
+            Kind::RootLocked => "root-locked",
             Kind::NotHere => "not-here",
             Kind::Unreadable => "unreadable",
             Kind::Unfinished => "unfinished",
@@ -257,6 +279,7 @@ impl Kind {
         let kinds = [
             Kind::Foreign,
             Kind::ConflictCopy,
+            Kind::ChangeVoid,
             Kind::Detached,
             Kind::Unreached,
             Kind::LeftoverFolder,
@@ -277,6 +300,7 @@ impl Kind {
             Kind::Unreadable,
             Kind::Unfinished,
             // What a human may want to know.
+            Kind::ChangeVoid,
             Kind::Missing,
             Kind::Ignored,
             Kind::Kept,
@@ -306,6 +330,10 @@ pub enum Fix {
     /// It gives a name back that is proven to be the right one. Nothing is
     /// deleted or replaced, so nobody has to be asked.
     Safe,
+    /// [`Storage::make_folder`], for a directory that is not here. A person has to
+    /// agree: nobody can tell whether it is empty or its content is on its way. Some
+    /// services do not carry empty folders, and then it never comes.
+    Folder,
 }
 
 #[derive(Clone, Debug)]
@@ -324,14 +352,17 @@ pub struct Finding {
     /// a human may want to know.
     pub is_note: bool,
     right_name: Option<RightName>,
+    /// The directory that has no folder.
+    without_folder: Option<[u8; 16]>,
     ignorable: Option<Ignorable>,
 }
 
 impl Finding {
     pub fn fix(&self) -> Fix {
-        match self.right_name {
-            None => Fix::None,
-            Some(_) => Fix::Safe,
+        match (&self.right_name, self.without_folder) {
+            (Some(_), _) => Fix::Safe,
+            (None, Some(_)) => Fix::Folder,
+            (None, None) => Fix::None,
         }
     }
 
@@ -535,6 +566,7 @@ impl Scan {
             is_certain: true,
             is_note: kind.is_note(),
             right_name: None,
+            without_folder: None,
             ignorable: None,
         });
         self.findings.last_mut().expect("one was added")
@@ -610,14 +642,19 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             scan.blind += 1;
             let journal = format!("{}/journal", State::<L>::dir(self.id()));
             let detail = match self.may_write() {
-                Err(_) => {
-                    "changes of this device were interrupted and are not finished. They wait \
-                     until it may write again, see `clatra status`"
-                }
                 Ok(_) => {
                     "changes of this device were interrupted and are not finished yet. To look \
                      does not finish them, the next opening for anything else does; that is best \
                      done when syncing is over"
+                }
+                Err(Error::Waits(waiting)) if matches!(waiting.why, Wait::NotAWriter(_)) => {
+                    "changes of this device were interrupted, and you may not write any more. The \
+                     next opening for anything but a check or a repair, for example by `clatra \
+                     status`, sets them aside on this device"
+                }
+                Err(_) => {
+                    "changes of this device were interrupted and are not finished. They wait \
+                     until it may write again, see `clatra status`"
                 }
             };
             scan.add(Kind::Unfinished, None, journal, detail.into());
@@ -759,48 +796,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             is_complete: !has_failed && scan.blind == scan.ignored,
             findings: scan.findings,
         })
-    }
-
-    /// The files with who has access that do not have the content which their names
-    /// say, cannot be read, or are gone while others are there.
-    fn check_access(&mut self, scan: &mut Scan) {
-        let compared = self.people.compare_whole(self.changes.store());
-        let mut tell = |file: &AccessFile, kind, why| {
-            let what = match file.kind {
-                AccessKind::Change => "a change to who has access",
-                AccessKind::Ways => "a file with ways to sign in",
-            };
-            let finding = scan.add(kind, None, file.path(), format!("{what}, {why}"));
-            // No device deletes one.
-            finding.is_note &= kind != Kind::Missing;
-        };
-        let unread = "which the disk did not give";
-        let damaged = "damaged or not whole. This device has a copy and puts it back the next \
-                       time that it writes something";
-        for file in &compared.damaged {
-            tell(file, Kind::Foreign, damaged);
-        }
-        for file in &compared.unread {
-            tell(file, Kind::Unreadable, unread);
-        }
-        let gone = "not here: it is still on its way, or somebody has taken it away. This \
-                    device has a copy and puts it back when the storage is opened for \
-                    anything but a look";
-        if self.changes.store().has_changes() {
-            for file in self.people.book().gone() {
-                tell(&file, Kind::Missing, gone);
-            }
-        }
-        for (file, why) in self.people.book().unused() {
-            match why {
-                Unused::Partial => {
-                    let why = "damaged or not whole yet; it is not used";
-                    tell(file, Kind::Foreign, why);
-                }
-                Unused::Unread { .. } => tell(file, Kind::Unreadable, unread),
-                _ => {}
-            }
-        }
     }
 
     /// Entries that this device knows and has not deleted, and that no listing
@@ -1498,14 +1493,18 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 Why::NotHere => {
                     // Whatever is in it is late too, with all its blocks.
                     scan.blind += 1;
-                    let detail = "the folder of this directory is not here yet";
+                    let detail = "the folder of this directory is not here: it is still on its \
+                                  way, or the directory is empty and your service does not \
+                                  carry empty folders";
                     let path = Some(path.into());
-                    scan.add(Kind::NotHere, path, folder.clone(), detail.into());
+                    let found = scan.add(Kind::NotHere, path, folder.clone(), detail.into());
+                    found.without_folder = Some(*dir.id());
                     continue;
                 }
                 Why::Alarm(alarm) => (Kind::Alarm, Error::Alarm(*alarm).to_string()),
                 Why::Invalid(e) => (Kind::Invalid, format!("damaged or forged ({e:?})")),
                 Why::NewerConfig => (Kind::NewerConfig, Error::NewerConfig.to_string()),
+                Why::NoKey { by } => (Kind::NewerConfig, Error::NoKey { by: *by }.to_string()),
                 Why::FormerMember { is_known: true } => (
                     Kind::FormerMember,
                     "signed by somebody who may not write here, or not any more. This device had \
@@ -1527,7 +1526,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 continue;
             }
             let is_signed = !matches!(problem.why, Why::Invalid(_) | Why::Io(_));
-            if matches!(problem.why, Why::NewerConfig) {
+            if kind == Kind::NewerConfig {
                 scan.blind += 1;
             }
             let ignorable = self.ignorable(dir, &problem);
@@ -1586,12 +1585,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(())
     }
 
-    /// An entry that waits for a change says already where it belongs. If that is
+    /// An entry that waits for a root says already where it belongs. If that is
     /// somewhere else, somebody has put it here, and waiting does not help. If only
     /// the case of its name has changed, [`Storage::misnamed`] says so.
     fn judge_place(&self, dir: &Dir, mut problem: Problem) -> Problem {
         let store = self.changes.store();
-        if matches!(problem.why, Why::NewerConfig)
+        if matches!(problem.why, Why::NewerConfig | Why::NoKey { .. })
             && let Ok(bytes) = store.read_entry(dir.id(), &problem.disk_name)
             && let Ok(entry) = EntryFile::decode(&bytes)
             && let Err(e) = entry.check_place(dir.id(), &problem.disk_name)
@@ -1996,13 +1995,25 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(store.restore_name(found, path)?)
     }
 
+    /// Makes the folder of a directory that has none, so that it is empty and can be
+    /// written to, after a person has said that nothing is on its way any more. What
+    /// arrives later is in it all the same. `InvalidInput` if the finding is about
+    /// something else, see [`Fix::Folder`].
+    pub fn make_folder(&mut self, finding: &Finding) -> Result<(), Error> {
+        self.finish_changes()?;
+        let dir_id = finding.without_folder;
+        let dir_id = dir_id.ok_or_else(|| invalid_input("this is no directory without a folder"));
+        Ok(self.changes.store().create_directory(&dir_id?)?)
+    }
+
     /// Has this device tell a refused entry, or one that is gone, as
     /// [`Kind::Ignored`] from now on, after a human has looked at it. Nothing
     /// else changes: what was refused stays refused, and stays in the folder.
     ///
-    /// It holds for exactly this version at this place, and until something
-    /// that is in order has been seen there. `InvalidInput` if the finding has
-    /// no [`Finding::id`] or is ignored already.
+    /// It holds for whoever has signed in, for exactly this version at this
+    /// place, and until something that is in order has been seen there.
+    /// `InvalidInput` if the finding has no [`Finding::id`] or is ignored
+    /// already.
     pub fn ignore(&mut self, finding: &Finding) -> Result<(), Error> {
         match &finding.ignorable {
             Some(what) if finding.kind != Kind::Ignored => self.state.ignore(what),
@@ -2487,8 +2498,9 @@ mod tests {
             assert!(more.is_none());
             b.repair(found).unwrap();
         }
-        // Now they wait like any other.
-        let report = b.check(true).unwrap();
+        // Now they wait like any other, and what they wait for is told by itself.
+        let mut report = b.check(true).unwrap();
+        report.findings.retain(|f| f.kind != Kind::ChangeMissing);
         assert!(report.findings.iter().all(|f| f.is_note), "{report:?}");
         world.bring(&late);
         b.refresh().unwrap();

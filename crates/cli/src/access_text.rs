@@ -8,13 +8,22 @@ use clatra_core::{
     people::{Id, Locked, Role, Unheard},
 };
 use clatra_storage::{Outcome, layout::AccessKind};
-use clatra_vfs::{BookNews, Fingerprint, Missing, News, NotMade, Notice, Trace, Wait, Waiting};
+use clatra_vfs::{
+    BookNews, Fingerprint, Missing, News, NotMade, Notice, Trace, Wait, Waiting, What,
+};
+use data_encoding::HEXLOWER;
 
 use crate::{access::can_open, alarm::time, failure::Failure, names::escape, session::Open};
 
 /// Of what there can be many, so much is listed. Of the rest only the number is
 /// said: anybody who can write to the folder can leave thousands of files.
 pub const MOST_SHOWN: usize = 3;
+
+/// A yes is about all the members whom the question names, so of these there are more.
+/// Only an Admin can make so many that this is not enough.
+const MOST_NAMED: usize = 20;
+
+const ONLY_READS: &str = "You may read this storage, but not change it.";
 
 /// The word for a role in lists and for scripts.
 pub fn role_word(role: Role) -> &'static str {
@@ -62,9 +71,88 @@ pub fn first(most: usize, all: impl IntoIterator<Item = String>, between: &str) 
 
 /// The same with whole sentences, before another one.
 fn few_sentences(all: impl IntoIterator<Item = String>) -> String {
+    first_sentences(MOST_SHOWN, all)
+}
+
+fn first_sentences(most: usize, all: impl IntoIterator<Item = String>) -> String {
     let all: Vec<String> = all.into_iter().collect();
-    let end = if all.len() > MOST_SHOWN { "." } else { "" };
-    few(all, " ") + end
+    let end = if all.len() > most { "." } else { "" };
+    first(most, all, " ") + end
+}
+
+/// The id of a question, as `decide` takes it.
+pub fn question_id(id: &[u8; 16]) -> String {
+    HEXLOWER.encode(id)
+}
+
+/// What is missing and what that can mean, without what can be done about it. Whoever
+/// goes on without it goes on without all of it, so everything that matters is here.
+pub fn missing_text(waiting: &Waiting, missing: &[Missing]) -> String {
+    // One of a later version is there, and waiting for it is of no use.
+    let is_there = |trace: &Trace| matches!(trace, Trace::Newer { is_there: true, .. });
+    let is_away = |one: &&Missing| !one.traces.iter().any(is_there);
+    let away = missing.iter().filter(is_away).count();
+    let is_many = |one: &Missing| matches!(one.what, What::AllNamedBy(_));
+    let mut told = match away {
+        _ if missing.iter().any(is_many) => "Many changes to who has access have not arrived: one \
+                                             that is here names more than can be told one by one."
+            .to_owned(),
+        0 => "Not every change to who has access can be read.".to_owned(),
+        1 => "A change to who has access has not arrived.".to_owned(),
+        n => format!("{n} changes to who has access have not arrived."),
+    };
+    // Anybody can leave files that cannot be read. So these come last, and hide nothing.
+    let traces = missing.iter().flat_map(|one| &one.traces);
+    let (unread, known): (Vec<&Trace>, Vec<&Trace>) =
+        traces.partition(|trace| matches!(trace, Trace::Unread { .. }));
+    let [known, unread] = [known, unread].map(|traces| -> BTreeSet<String> {
+        let texts = traces.into_iter().map(|trace| trace_text(waiting, trace));
+        texts.collect()
+    });
+    let is_all = known.len().max(waiting.left_out.len()) <= MOST_NAMED;
+    if !known.is_empty() {
+        told = format!("{told} {}", first_sentences(MOST_NAMED, known));
+    }
+    let since = missing.iter().filter(is_away);
+    let since = since.filter_map(|one| one.since_ms).min();
+    if let Some(since) = since.and_then(|ms| u64::try_from(ms).ok()) {
+        told = format!("{told} Missing here since {}.", time(since));
+    }
+    told += " It can be the removal of somebody who could then read what you write now.";
+    if !waiting.left_out.is_empty() {
+        let left_out = waiting.left_out.iter().map(fingerprint_groups);
+        told = format!(
+            "{told} Whoever knew it gave no new key to {}: it can be about them.",
+            first(MOST_NAMED, left_out, ", ")
+        );
+    }
+    if !is_all {
+        told += " `clatra decide list --json` names all of them.";
+    }
+    if !unread.is_empty() {
+        told = format!("{told} {}", few_sentences(unread));
+    }
+    if away < missing.len() {
+        told += " Update Clatra.";
+    }
+    if away > 0 {
+        told += " Usually syncing brings it within minutes.";
+    }
+    // To update alone is no end to it: even a program that could read it has not got it.
+    let is_gone = |trace: &Trace| {
+        matches!(
+            trace,
+            Trace::Newer {
+                is_there: false,
+                ..
+            }
+        )
+    };
+    let mut traces = missing.iter().flat_map(|one| &one.traces);
+    if traces.any(is_gone) {
+        told += " Once it is here again, update Clatra.";
+    }
+    told
 }
 
 /// Why nothing is written now, and who can do what about it.
@@ -80,40 +168,20 @@ pub fn waiting_text(waiting: &Waiting) -> String {
                 .into()
         }
         Wait::Missing(missing) => {
-            // One of a later version is there, and waiting for it is of no use.
-            let is_there = |trace: &Trace| matches!(trace, Trace::Newer { is_there: true, .. });
-            let is_away = |one: &&Missing| !one.traces.iter().any(is_there);
-            let away = missing.iter().filter(is_away).count();
-            let mut told = match away {
-                0 => "Not every change to who has access can be read.".to_owned(),
-                1 => "A change to who has access has not arrived.".to_owned(),
-                n => format!("{n} changes to who has access have not arrived."),
-            };
-            let traces: BTreeSet<String> = missing
-                .iter()
-                .flat_map(|one| &one.traces)
-                .map(|trace| trace_text(waiting, trace))
-                .collect();
-            told = format!("{told} {}", few_sentences(traces));
-            let since = missing.iter().filter(is_away);
-            let since = since.filter_map(|one| one.since_ms).min();
-            if let Some(since) = since.and_then(|ms| u64::try_from(ms).ok()) {
-                told = format!("{told} Missing here since {}.", time(since));
+            let told = missing_text(waiting, missing);
+            match &waiting.question {
+                Some(id) => {
+                    let id = question_id(id);
+                    format!("{told} To go on without it: `clatra decide yes {id}`.")
+                }
+                None => format!("{told} `clatra decide list` says what you can decide."),
             }
-            told += " It can be the removal of somebody who could then read what you write now.";
-            if away < missing.len() {
-                told += " Update Clatra.";
-            }
-            if away > 0 {
-                told += " Usually syncing brings it within minutes. This version of the program \
-                         cannot go on without it.";
-            }
-            told
         }
-        Wait::NotAWriter(_) => "You may read this storage, but not change it.".into(),
+        Wait::NotAWriter(_) => ONLY_READS.into(),
         Wait::Unseen(unseen) => format!(
-            "{} A command that writes tells this once and goes on, if it is run at a terminal \
-             without --password-file and --password-fd.",
+            "{} Nothing is written until you have seen this. `clatra decide list` shows all of \
+             it once, and so does a command that writes, if it is run at a terminal without \
+             --password-file and --password-fd.",
             few_sentences(unseen.iter().map(|one| unheard_text(waiting, one)))
         ),
         Wait::NotStored => {
@@ -121,7 +189,24 @@ pub fn waiting_text(waiting: &Waiting) -> String {
              there, or the disk is full."
                 .into()
         }
-        Wait::NoRoot { admins } => {
+        Wait::NoRoot {
+            admins,
+            closed_by: Some(by),
+        } => {
+            let others = admins.iter().filter(|admin| *admin != by).copied();
+            let others = named(&mut others.into_iter());
+            let who = match others.is_empty() {
+                true => "the owner of the storage".into(),
+                false => format!("another Admin ({others})"),
+            };
+            format!(
+                "The last change to who has access, by {}, gave you no key that works, and no \
+                 device makes a new one for that by itself. So nothing can be written here. Ask \
+                 {who} for any change to who has access: it gives you a new key.",
+                named(&mut [*by].into_iter())
+            )
+        }
+        Wait::NoRoot { admins, .. } => {
             let told = "Who has access was changed on two devices at the same time, so a new \
                         key is needed before anything can be written.";
             match admins.is_empty() {
@@ -136,6 +221,11 @@ pub fn waiting_text(waiting: &Waiting) -> String {
             }
         }
         Wait::NotComplete => "The storage is not complete yet.".into(),
+        Wait::NotRead => {
+            "A file about who has access could not be read just now, neither the copy on this \
+             device nor the one in the folder. Try again."
+                .into()
+        }
         Wait::NotSaved => {
             "What this device has just seen of who has access could not be saved on it. Is \
              there room on the disk of its state directory?"
@@ -155,9 +245,16 @@ pub fn unheard_text(waiting: &Waiting, unheard: &Unheard) -> String {
         Role::Nobody => format!("had removed {who}"),
         role => format!("had made {who} {}", a_role(role)),
     };
+    let later = match unheard.names_missing {
+        true => {
+            " They knew a change to who has access that is not here. Once it arrives, this can \
+             count after all."
+        }
+        false => "",
+    };
     format!(
         "{admin} {wanted}, but the owner had ended their time as an Admin and did not know of \
-         it. So it does not count: {who} is {} as before.",
+         it. So it does not count: {who} is {} as before.{later}",
         a_role(unheard.now)
     )
 }
@@ -181,6 +278,45 @@ fn trace_text(waiting: &Waiting, trace: &Trace) -> String {
         ),
         Trace::Lost => "This device had it, and its own copy is gone or damaged.".into(),
     }
+}
+
+/// For whoever may not write as far as this device knows: a decision would not help
+/// them.
+pub fn waiting_text_here(storage: &Open, waiting: &Waiting) -> String {
+    match &waiting.why {
+        Wait::Missing(missing) if storage.role_of(&storage.own_id()) < Role::Editor => {
+            let told = missing_text(waiting, missing);
+            format!("{told} As far as this device knows without it: {ONLY_READS}")
+        }
+        _ => waiting_text(waiting),
+    }
+}
+
+/// Said once after a command that only reads: what it has shown is what this device
+/// knows, and that can have changed.
+pub fn not_confirmed_text(storage: &Open) -> Option<&'static str> {
+    match storage.waits_for_changes()? {
+        Wait::Newer(_) => Some(
+            "Not confirmed: the owner of this storage uses a newer version of Clatra, which can \
+             say something about who has access that this one does not understand. Update Clatra.",
+        ),
+        _ => Some(
+            "Not confirmed: a change to who has access is missing. `clatra decide list` says \
+             more.",
+        ),
+    }
+}
+
+/// Said once before something is written, if not every member can read it.
+pub fn without_key_text(storage: &Open) -> Option<String> {
+    let without = storage.who_cannot_read_new_files();
+    let without = few(without.iter().map(fingerprint_groups), ", ");
+    (!without.is_empty()).then(|| {
+        format!(
+            "{without} cannot read what you write now: the last change to who has access gave \
+             them no key. It is so until an Admin makes any change to who has access."
+        )
+    })
 }
 
 /// Why a change to who has access was not made.
@@ -211,12 +347,14 @@ pub fn notice_text(storage: Option<&Open>, notice: Notice, is_new: bool) -> Opti
         Notice::Access(news) => return news_text(storage, news, is_new),
         Notice::Recovered {
             outcome,
+            by,
             path,
             open_to,
             ..
         } => {
             let told = outcome_text(&outcome, path.as_deref());
-            let told = format!("an interrupted change: {told}");
+            let by = by.map(|by| format!(" by {}", fingerprint_groups(&by)));
+            let told = format!("an interrupted change{}: {told}", by.unwrap_or_default());
             if open_to.is_empty() {
                 return Some(told);
             }
@@ -299,7 +437,8 @@ fn news_text(storage: Option<&Open>, news: News, is_new: bool) -> Option<String>
             format!(
                 "warning: a change to who has access by {by} does not give you {what}, so some \
                  files may not open here. Their program is faulty, or they mean it: tell the \
-                 owner of the storage"
+                 owner of the storage, and ask another Admin for any change to who has access, \
+                 which gives you every key that they have"
             )
         }
         News::Finished { file, is_made } => match (file.kind, is_made) {

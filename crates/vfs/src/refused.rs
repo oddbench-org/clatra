@@ -298,10 +298,31 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
         unchanged("write");
         a.resize(&mut other_edit, 70_000).unwrap();
         unchanged("resize");
-        a.go_on_without(&[]).unwrap();
-        unchanged("go_on_without");
         a.saw_removals(&[]).unwrap();
         unchanged("saw_removals");
+        assert!(a.unseen_removals().is_none());
+        unchanged("unseen_removals");
+        assert!(a.who_cannot_read_new_files().is_empty());
+        unchanged("who_cannot_read_new_files");
+        let is_missing = matches!(a.waits_for_changes(), Some(Wait::Missing(_)));
+        assert_eq!(is_missing, case == Case::Missing);
+        unchanged("waits_for_changes");
+        // Without an answer that would end the case.
+        let questions = a.open_questions();
+        assert_eq!(questions.len(), usize::from(case == Case::Missing));
+        unchanged("open_questions");
+        let answered = match questions.first() {
+            Some(question) => a.answer(&question.id, false),
+            None => a.answer(&[0; 16], true),
+        };
+        assert_eq!(answered.is_ok(), case == Case::Missing, "{answered:?}");
+        unchanged("answer");
+        // The Owner has made them less in the other cases.
+        let is_hidden = a.hide(&world.fingerprint(), true).is_ok();
+        assert_eq!(is_hidden, case != Case::Missing);
+        unchanged("hide");
+        assert_eq!(a.hidden().len(), usize::from(is_hidden));
+        unchanged("hidden");
 
         let mut refused = |name: &str, error: Option<Error>| {
             let is_refused = error.as_ref().is_some_and(|e| case.is_told_by(e));
@@ -312,6 +333,7 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
         refused("create_file", a.create_file(&root, "x").err());
         refused("commit", a.commit(&mut edit, 9, u64::MAX).err());
         refused("create_dir", a.create_dir(&root, "x", 9).err());
+        refused("make_folder", a.make_folder(&misnamed).err());
         refused("create_link", a.create_link(&root, "x", "f", 9).err());
         refused("rename", a.rename(&root, &f, &root, "x", 9).err());
         for item in [&new, &empty] {

@@ -21,7 +21,7 @@ use clatra_core::{
     people::{
         Change, ChangeFile, Checked, Facts, FileRef, Headers, Id, KeyRing, Known,
         Newer as LaterVersions, NewerChange, PublicKeys, Role, Roots, Start, Unheard, View,
-        WaysFile, Wish, is_owner, open_roots, ways_in_use,
+        WaysFile, Wish, is_owner, open_roots, open_roots_of_all, ways_in_use,
     },
     types::{FormatError, Secret},
 };
@@ -253,9 +253,19 @@ pub enum Wait {
     /// A change by this device, or the one whose root would be used, is not in
     /// the folder. A file under its root would name what nobody else has.
     NotStored,
+    /// A file with the root to write under was read before and cannot be read now,
+    /// neither the copy nor the one in the folder. The next look tries again.
+    NotRead,
     /// There is no root that all members have and nobody else. One of these can
     /// make it. If nobody is an Admin, the Owner has to, with the recovery key.
-    NoRoot { admins: Vec<Id> },
+    NoRoot {
+        admins: Vec<Id>,
+        /// Everybody else writes under the root of a change by this person, who gave
+        /// this device none that works: their program is faulty, they mean it, or
+        /// they knew a change that this device goes on without. No device makes a
+        /// new root for that by itself, so the member has to ask for it.
+        closed_by: Option<Id>,
+    },
 }
 
 /// A change that is not here, or several.
@@ -509,6 +519,25 @@ impl Book {
         };
         let read = |change: &Id| self.file_of(store, copies, change);
         open_roots(view, &self.changes, me, read)
+    }
+
+    /// The same, for a person who wants to know of every fault in them.
+    pub fn roots_of_all<D: Disk, L: Disk>(
+        &self,
+        store: &Store<D>,
+        copies: &Copies<L>,
+        me: &[&Identity],
+    ) -> Roots {
+        let read = |change: &Id| self.file_of(store, copies, change);
+        let view = self.view.iter();
+        let mut roots = view.map(|view| open_roots_of_all(view, &self.changes, me, read));
+        roots.next().unwrap_or_default()
+    }
+
+    /// Whether a later version by this person means that this device only reads.
+    pub fn announces(&self, who: &Id) -> bool {
+        let mut view = self.view.iter();
+        view.any(|view| announces(view, &self.storage_id, who))
     }
 
     /// What a new change is worked out from. Whoever makes one asks
@@ -1456,11 +1485,12 @@ impl Book {
         let is_all = unread.is_empty();
         self.unread = self.is_saved.then_some(unread);
         self.goes_on_without_unread = false;
-        // As long as a change is missing it is not certain whose files count.
+        // As long as a change is missing it is not certain whose files count, and
+        // whoever has decided to go on without it has decided that for nobody else.
         let mut missing = self.missing(shelf.notes).into_iter();
         if let Some(view) = &self.view
             && is_all
-            && missing.all(|missing| missing.is_answered)
+            && missing.all(|missing| shelf.notes.everybody_goes_on_without(&missing.what))
         {
             forget_what_does_not_count(view, shelf.notes);
         }
@@ -1690,24 +1720,37 @@ impl Book {
         there.filter(|newer| announces(view, &self.storage_id, &newer.signer))
     }
 
-    /// The members who have not got the root of a change that knows a missing
-    /// one: it can have removed them.
+    /// The members who have not got the root of one of these changes, which know
+    /// something that is missing: it can have removed them.
     ///
-    /// For a person who is asked. It looks at all changes several times.
-    #[cfg_attr(not(test), expect(dead_code, reason = "nobody is asked yet"))]
-    pub fn left_out(&self, missing: &Missing) -> BTreeSet<Id> {
+    /// For a person who is asked. It looks at all changes several times for each.
+    pub fn left_out<'a>(&self, by: impl IntoIterator<Item = &'a Id>) -> BTreeSet<Id> {
         let Some(view) = &self.view else {
             return BTreeSet::new();
         };
         let mut left_out = BTreeSet::new();
-        for trace in &missing.traces {
-            if let Trace::Change(by) = trace {
-                let holders = view.holders(by);
-                let members = view.members().map(|(who, _)| who);
-                left_out.extend(members.filter(|who| !holders.contains(who)));
-            }
+        for by in by {
+            let holders = view.holders(by);
+            let members = view.members().map(|(who, _)| who);
+            left_out.extend(members.filter(|who| !holders.contains(who)));
         }
         left_out
+    }
+
+    /// The changes by which the Owner has ended an office of this person as an
+    /// Admin, or can have: none if they never were one.
+    pub fn ends_of_office(&self, who: &Id) -> Vec<Id> {
+        let changes = self.changes.values();
+        let by_owner = changes.filter(|change| is_owner(&change.signer, &self.storage_id));
+        let said = by_owner.flat_map(|change| {
+            let about = change.people.iter().filter(|about| about.who == *who);
+            about.map(|about| (change.hash, about.role))
+        });
+        let (raised, lowered): (Vec<_>, Vec<_>) = said.partition(|(_, role)| *role >= Role::Admin);
+        match raised.is_empty() {
+            true => Vec::new(),
+            false => lowered.into_iter().map(|(change, _)| change).collect(),
+        }
     }
 }
 

@@ -13,7 +13,9 @@ use clatra_core::{
     header::{FileHeader, merkle_root, sign_header, wrap_file_key},
     identity::Identity,
     names::{encrypt_existing_name, shorten},
-    people::{Id, NewEntry, NewWay, PublicKeys, RecoveryKey, Role, replace_ways},
+    people::{
+        Id, NewEntry, NewWay, PublicKeys, RecoveryKey, Role, WayKey, replace_ways, ways_in_use,
+    },
     types::Secret,
 };
 use clatra_storage::{disk::Disk, testing::TestDisk};
@@ -21,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     By, Dir, Error, Fingerprint, Founding, Key, NotMade, Plan, Problem, Storage, Stored, ToTell,
-    Why, read::on_disk,
+    Why, book::change_file, read::on_disk,
 };
 
 pub type Test<'a> = Storage<&'a TestDisk, &'a TestDisk>;
@@ -127,6 +129,14 @@ impl World {
         new
     }
 
+    /// Somebody who keeps to no rule leaves this change. Gives its hash.
+    pub fn leave(&self, change: &[u8]) -> [u8; 32] {
+        let hash = Sha256::digest(change).into();
+        let path = change_file(&hash).path();
+        self.disk.create(&path, change).unwrap();
+        hash
+    }
+
     /// Now it has arrived.
     pub fn bring(&self, files: &BTreeMap<String, Vec<u8>>) {
         for (path, bytes) in files {
@@ -153,6 +163,17 @@ fn first_look<'a>(world: &'a World, local: &'a TestDisk, who: &Identity) -> Test
     let (key, id) = (Key::Identity(who), world.id());
     let offers = Storage::<_, &TestDisk>::offers(&world.disk, &key, Some(&id), None).unwrap();
     Storage::accept_offer(&world.disk, local, &offers.open[0]).unwrap()
+}
+
+/// The Owner, who is a member as well: a key that they do not get is not for all.
+pub fn owner_of(s: &Test<'_>) -> Identity {
+    let (key, book) = (owners_key(), s.people.book());
+    let mut members = book.view().unwrap().members();
+    let (owner, _) = members.find(|(_, role)| *role == Role::Owner).unwrap();
+    let ways = ways_in_use(book.ways(), &owner);
+    let mut ways = ways.iter().flat_map(|file| file.ways());
+    let opened = ways.find_map(|way| way.open(&WayKey::Recovery(key.secret()), 0).ok());
+    opened.unwrap()
 }
 
 /// What opens the Owner of every storage that is made here.
