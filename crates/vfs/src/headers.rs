@@ -298,6 +298,56 @@ mod tests {
         }
     }
 
+    /// Nobody is asked about a folder that is not one of headers, and somebody is
+    /// about one that is still on its way.
+    #[test]
+    fn only_folders_that_can_have_headers_are_told_before_a_change() {
+        let world = World::new();
+        let mut a = world.create();
+        for folder in ["photos", "b 2", "requests (conflicted copy)", ".stfolder"] {
+            world.disk.create_dir(folder).unwrap();
+            world.disk.create(&format!("{folder}/x"), b"").unwrap();
+        }
+        world.disk.create("d 2", b"a file").unwrap();
+        world.disk.create("d/x", b"a file").unwrap();
+        let made = a.change(By::Me, &Plan::default(), &Default::default());
+        assert!(made.unwrap().trouble.is_none());
+        world.disk.create("d/x.part", b"").unwrap();
+        let made = a.change(By::Me, &Plan::default(), &Default::default());
+        let Err(NotMade::NotTold(told)) = made else {
+            panic!("{made:?}");
+        };
+        let unread: Vec<_> = told.unread.iter().map(|at| &at.name[..]).collect();
+        assert_eq!(unread, ["d/x.part/"]);
+    }
+
+    /// After the removal of whoever has signed it, it is refused.
+    #[test]
+    fn what_cannot_be_read_is_told_before_a_change() {
+        for is_folder in [true, false] {
+            let world = World::new();
+            let mut a = world.create();
+            let root = a.root();
+            let item = a.create_dir(&root, "dir", 1).unwrap();
+            let dir = a.enter(&root, &item).unwrap();
+            let header = layout::entry_path(root.id(), item.disk_name());
+            let (path, dir_id, name) = match is_folder {
+                true => (layout::directory_path(dir.id()), *dir.id(), ""),
+                false => (header.clone(), *root.id(), file_name(&header)),
+            };
+            world.disk.set_readable(&path, false);
+            let made = a.change(By::Me, &Plan::default(), &Default::default());
+            let Err(NotMade::NotTold(told)) = made else {
+                panic!("{path}: {made:?}");
+            };
+            let name = name.into();
+            assert_eq!(told.unread, BTreeSet::from([Place { dir_id, name }]));
+            // The person can go on all the same.
+            let made = a.change(By::Me, &Plan::default(), &told).unwrap();
+            assert!(made.trouble.is_none(), "{path}: {made:?}");
+        }
+    }
+
     /// Bob has made a new root for all without Carol, and has written two files
     /// under it, at the moment when the Owner has ended his office. So his change
     /// does not count, and is only kept for these files.

@@ -906,6 +906,27 @@ mod tests {
         assert_eq!(names(&s.list(&root).unwrap()), ["a"]);
     }
 
+    /// A sync client can have given it another name.
+    #[test]
+    fn entry_under_a_root_to_come_waits_wherever_it_lies() {
+        let (world, local) = (World::new(), TestDisk::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut s = world.second(&local);
+        let before = world.access_files();
+        a.revoke(&[]).unwrap();
+        let bytes = put_file(&a, &root, "a", b"", 0).encode();
+        world.hold_back(&before);
+        let (_, name) = s.disk_name(&root, "b").unwrap();
+        let store = s.changes.store();
+        store.put_entry(root.id(), &name, &bytes).unwrap();
+        let problems = s.list(&root).unwrap().problems;
+        assert_eq!(problems.len(), 2);
+        for problem in problems {
+            assert!(matches!(problem.why, Why::NewerConfig), "{problem:?}");
+        }
+    }
+
     /// What a move has left is no alarm as long as the newer entry is there, also if
     /// its root has not arrived. But it has to be in its place: anybody can make a
     /// copy of it.

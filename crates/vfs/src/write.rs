@@ -1153,6 +1153,28 @@ mod tests {
         assert!(matches!(result, Err(Error::DirectoryMissing)));
     }
 
+    /// What is in a directory can be the only thing that names a removal, and to delete
+    /// the directory can be the first time that this device looks into it.
+    #[test]
+    fn deleting_a_directory_looks_at_the_headers_in_it() {
+        let (world, local, bob) = (World::new(), TestDisk::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        drop(bob.join(&world, &mut a));
+        let mut b = second(&world, &local);
+        let dir = mkdir(&mut a, &root, "dir");
+        let before = world.access_files();
+        a.revoke(&[bob.id()]).unwrap();
+        save(&mut a, &dir, "file", b"after the removal").unwrap();
+        world.hold_back(&before);
+
+        let item = b.get(&root, "dir").unwrap();
+        assert!(matches!(b.remove(&root, &item), Err(Error::NotEmpty)));
+        // Bob has the root under which it would write.
+        let result = b.prepare_to_write();
+        assert!(matches!(result, Err(Error::Waits(_))), "{result:?}");
+    }
+
     #[test]
     fn deleted_entry_put_back_is_noticed() {
         let world = World::new();
