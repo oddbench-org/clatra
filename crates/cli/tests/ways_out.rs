@@ -715,7 +715,7 @@ fn path_as_printed_is_refused_when_two_entries_are_printed_so() {
 #[test]
 fn access_changed_on_two_devices_at_once_holds_on_both() {
     let place = Place::new();
-    place.add("bob");
+    let bob = groups(&place.add("bob"));
     let carol = place.add("carol");
     place.put("alice", "plan", b"the plan");
     ok(place.run("bob", &["ls"]));
@@ -734,7 +734,8 @@ fn access_changed_on_two_devices_at_once_holds_on_both() {
         assert_eq!(place.cat(who, other), b"after both");
         assert_eq!(ok(place.run(who, &["check"])), "");
     }
-    ok(place.run_in("storage", "bob anew", "bob", &["ls"]));
+    let args = ["ls", "--member", &bob];
+    ok(place.run_in("storage", "bob anew", "bob", &args));
     let (_, why) = refused(place.run("carol", &["ls"]));
     assert!(why.contains("no longer a member"), "{why}");
 }
@@ -745,6 +746,7 @@ fn access_changed_on_two_devices_at_once_holds_on_both() {
 #[test]
 fn what_a_removed_member_plants_does_nothing() {
     let place = Place::new();
+    let alice = fingerprint_groups(&place.print("alice", &[]));
     let carol = place.add("carol");
     place.put("alice", "plan", b"the plan");
     ok(place.run("carol", &["ls"]));
@@ -771,6 +773,8 @@ fn what_a_removed_member_plants_does_nothing() {
     }
     assert_eq!(planted, 3, "ways, a header and the content");
 
+    let args = ["ls", "--member", &alice];
+    ok(place.run_in("storage", "alice new", "alice", &args));
     for state in ["alice", "alice new"] {
         let run = |args: &[&str]| place.run_in("storage", state, "alice", args);
         assert_eq!(ok(run(&["cat", "after"])), "not for carol");
@@ -991,6 +995,7 @@ fn change_finished_after_a_removal_says_who_can_read_it() {
 #[test]
 fn state_reset_does_not_bring_a_removed_member_back() {
     let place = Place::new();
+    let alice = fingerprint_groups(&place.print("alice", &[]));
     place.put("alice", "x", b"old");
     let carol = place.add("carol");
     copy_dir(&place.path("storage"), &place.path("before"));
@@ -1014,7 +1019,10 @@ fn state_reset_does_not_bring_a_removed_member_back() {
     assert!(told.contains("will NOT be noticed"), "{told}");
     assert!(told.contains("nobody who was removed comes back"), "{told}");
 
-    let out = place.run("alice", &["cat", "x"]);
+    // As on a new device: whoever types the password can be somebody who was removed.
+    let (_, why) = refused(place.run("alice", &["cat", "x"]));
+    assert!(why.contains(&alice) && why.contains("--member"), "{why}");
+    let out = place.run("alice", &["cat", "x", "--member", &alice]);
     let told = text(&out.stderr);
     assert_eq!(ok(out), "old");
     assert!(told.contains("no memory of storage"), "{told}");

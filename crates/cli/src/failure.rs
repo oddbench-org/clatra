@@ -100,6 +100,10 @@ fn code_of(waiting: &Waiting) -> u8 {
     }
 }
 
+/// The way out for somebody with a storage of an earlier test version.
+const ANOTHER_ONE: &str = "Only the program it was made with can read it. `clatra create` makes a \
+                           new storage in another folder";
+
 /// Whom a password or a key file opens, when it can open others too.
 pub fn opened_text(members: &[([u8; FINGERPRINT_LEN], Role)], others: Option<&Error>) -> String {
     let one = |(who, role): &([u8; FINGERPRINT_LEN], Role)| {
@@ -114,7 +118,9 @@ pub fn opened_text(members: &[([u8; FINGERPRINT_LEN], Role)], others: Option<&Er
         }
         Some(Error::WrongKey) => " It does not open the member whom this device knows.".into(),
         Some(Error::Revoked) => {
-            " The member whom this device knows is none any more: somebody has removed them.".into()
+            " Somebody was removed here, and it can have been their key. If that is you, you are \
+             no longer a member."
+                .into()
         }
         Some(Error::TooMuchMemory { needed_kib }) => format!(
             " Another password, which may be yours, needs {} MiB of memory, more than \
@@ -141,6 +147,8 @@ impl From<Error> for Failure {
                 "{error}: a password here needs {} MiB; allow it with --max-memory if you expect that",
                 needed_kib.div_ceil(1024)
             ),
+            Error::OldStorage => format!("{error} {ANOTHER_ONE}"),
+            Error::State(clatra_vfs::state::Error::Earlier) => format!("{error}. {ANOTHER_ONE}"),
             Error::State(clatra_vfs::state::Error::Damaged) => format!(
                 "{error}, so this device cannot tell what it has seen of the storage. If a \
                  backup of the state directory exists, put it back. Otherwise `clatra state \

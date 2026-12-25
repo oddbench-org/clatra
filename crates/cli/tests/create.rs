@@ -172,8 +172,13 @@ fn interrupted_creation_has_made_a_storage_or_leaves_room_for_one() {
             let after_all = "made after all. Your recovery key and password are in force";
             match told.contains(after_all) {
                 true => finished += 1,
-                // Only the end of the program is missing.
-                false => assert_eq!((told.as_str(), finished > 0), ("", true), "{step}"),
+                // Only the end of the program is missing. Perhaps the device does not
+                // remember yet who has signed in.
+                false => {
+                    let is_plain = told.is_empty() || told.starts_with("You are ");
+                    let is_right = is_plain && told.lines().count() < 2 && finished > 0;
+                    assert!(is_right, "{step}: {told}");
+                }
             }
             assert!(!text(&place.run(&["ls"]).stderr).contains(after_all));
             let mut recovery = place.command("key", &["ls", "--recovery"]);
@@ -328,6 +333,7 @@ fn storage_of_an_earlier_version_is_said_to_be_one() {
             assert_eq!(code, 1, "{why}");
             assert!(why.contains("made by an earlier test version"), "{why}");
             assert!(why.contains("cannot be opened any more"), "{why}");
+            assert!(why.contains("in another folder"), "{why}");
             for wrong in ["reset", "damaged", "backup"] {
                 assert!(!why.contains(wrong), "{wrong}: {why}");
             }

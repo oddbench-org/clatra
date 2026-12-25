@@ -665,6 +665,44 @@ fn only_one_whom_a_password_opens_is_not_taken_while_others_are_missing() {
     ok(place.run_as("owner anew", "key", &["ls", "--recovery"]));
 }
 
+/// An Admin who shares a password with somebody removes them. Whoever types it on a
+/// new device is not made the Admin unasked.
+#[test]
+fn password_of_somebody_who_was_removed_opens_nobody_else_unasked() {
+    let place = Place::new();
+    place.create();
+    let bob = place.add_bob(Role::Editor);
+    let owner = place.owner();
+    let state = place.path("dan");
+    let dan = owner.add(&state, "bob's own", Role::Admin);
+    let mut storage = common::open(
+        &place.path("storage"),
+        &state,
+        &common::storage_in(&state),
+        "bob's own",
+    );
+    let bobs = vec![common::entry(&bob, Role::Nobody)];
+    common::change(&mut storage, clatra_vfs::By::Me, bobs);
+    drop(storage);
+
+    let run = |args: &[&str]| place.run_as("new", "bob password", args);
+    let dan = fingerprint_groups(&common::fingerprint(&dan));
+    let (code, why) = refused(run(&["ls"]));
+    assert_eq!(code, 1, "{why}");
+    let told = format!(
+        "This opens {dan} (admin). Somebody was removed here, and it can have been their key. If \
+         that is you, you are no longer a member. Say who you are with --member FINGERPRINT. \
+         Nothing was opened"
+    );
+    assert!(why.contains(&told), "{why}");
+    let bob = fingerprint_groups(&common::fingerprint(&bob));
+    let (code, why) = refused(run(&["ls", "--member", &bob]));
+    assert!(code == 1 && why.contains("no longer a member"), "{why}");
+    ok(run(&["ls", "--member", &dan]));
+    // The device remembers it, and asks no more.
+    ok(run(&["ls"]));
+}
+
 #[test]
 fn storage_that_is_meant_can_be_named() {
     let (place, other) = (Place::new(), Place::new());

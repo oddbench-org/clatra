@@ -22,12 +22,12 @@ use clatra_vfs::{
 use data_encoding::HEXLOWER;
 
 use crate::{
-    access_text::{few, notice_text, role_word},
+    access_text::{few, notice_text, role_word, signed_in_text},
     failure::{Failure, WRONG_KEY, opened_text},
     keys::{self, KeyStore, Remembered},
     names::escape,
     place,
-    secret::{self, Consent, Source},
+    secret::{self, Consent, Source, Terminal},
 };
 
 pub type Open = Storage<RealDisk, RealDisk>;
@@ -180,6 +180,7 @@ impl Opening {
         id: &[u8; 16],
         key: &Key,
         member: Option<&Fingerprint>,
+        human: &mut dyn Terminal,
     ) -> Result<Open, Error> {
         let mut told = Vec::new();
         let mut open = |member| {
@@ -191,7 +192,7 @@ impl Opening {
         };
         let opened = match open(member) {
             Err(Error::WhichMember { members, others }) => {
-                match self.which_member(&members, others.as_deref()) {
+                match self.which_member(&members, others.as_deref(), human) {
                     Some(member) => open(Some(&member)),
                     None => Err(Error::WhichMember { members, others }),
                 }
@@ -219,6 +220,7 @@ impl Opening {
 
     fn open(&self, state: &Path, keys: Option<&dyn KeyStore>) -> Result<Session, Failure> {
         place::prepare(state, &self.storage)?;
+        let human = &mut secret::Real;
         let print = |text: &Option<String>| text.as_deref().map(parse_print).transpose();
         let meant = Meant {
             owner: print(&self.owner)?,
@@ -243,7 +245,7 @@ impl Opening {
             && !moved
             && !self.no_remembered
             && !self.recovery
-            && let Some(storage) = self.open_remembered(state, keys, id, &meant)?
+            && let Some(storage) = self.open_remembered(state, keys, id, &meant, human)?
         {
             return done(storage);
         }
@@ -262,17 +264,17 @@ impl Opening {
             }
         };
         let id = match known.as_slice() {
-            [] => return done(self.first_opening(state, &key, &meant, &folder.ids)?),
+            [] => return done(self.first_opening(state, &key, &meant, &folder.ids, human)?),
             [id] => *id,
             _ => {
                 eprintln!(
                     "This device knows several storages in this folder; somebody may have put \
                      another one here."
                 );
-                self.choose_storage(&known.iter().copied().collect())?
+                self.choose_storage(&known.iter().copied().collect(), human)?
             }
         };
-        match self.open_known(state, &id, &key, meant.member.as_ref()) {
+        match self.open_known(state, &id, &key, meant.member.as_ref(), human) {
             Ok(storage) => done(storage),
             // Only after `state reset`, where a human agreed to go on
             // without what this device had seen. A state that is gone
@@ -286,7 +288,7 @@ impl Opening {
                 );
                 // The new state is saved after it. Before that the mark stays, so
                 // that an interrupted run can be repeated.
-                done(self.first_opening(state, &key, &meant, &BTreeSet::from([id]))?)
+                done(self.first_opening(state, &key, &meant, &BTreeSet::from([id]), human)?)
             }
             Err(Error::Revoked) => Err(Failure::new(format!(
                 "{} Nothing was opened.",
@@ -338,11 +340,7 @@ impl Opening {
             let owners = owners(disk())?;
             ids.retain(|id| owners.get(id).is_none_or(|found| found == owner));
             if ids.is_empty() {
-                return Err(Failure::new(format!(
-                    "no storage here belongs to {}, or it has not arrived yet. Nothing was \
-                     opened",
-                    fingerprint_groups(owner)
-                )));
+                return Err(none_of(owner));
             }
         }
         Ok(Folder { traces, ids, bound })
@@ -402,6 +400,7 @@ impl Opening {
         keys: &dyn KeyStore,
         id: &[u8; 16],
         meant: &Meant,
+        human: &mut dyn Terminal,
     ) -> Result<Option<Open>, Failure> {
         let identity = match keys::remembered(keys, state, id) {
             Remembered::Nothing => return Ok(None),
@@ -418,7 +417,7 @@ impl Opening {
         if meant.member.is_some_and(|member| member != theirs) {
             return Ok(None);
         }
-        match self.open_known(state, id, &Key::Identity(&identity), None) {
+        match self.open_known(state, id, &Key::Identity(&identity), None, human) {
             Ok(storage) => Ok(Some(storage)),
             Err(Error::WrongKey | Error::Revoked) => {
                 eprintln!(
@@ -441,6 +440,7 @@ impl Opening {
         key: &Key,
         meant: &Meant,
         allowed: &BTreeSet<[u8; 16]>,
+        human: &mut dyn Terminal,
     ) -> Result<Open, Failure> {
         // The key is tried only on the storage that is meant, if that is
         // known: another one in the folder could be made to keep it busy.
@@ -453,6 +453,12 @@ impl Opening {
         offers
             .open
             .retain(|offer| allowed.contains(&offer.storage_id));
+        // That was asked before, but the folder can have changed since.
+        if let Some(owner) = &meant.owner
+            && offers.open.iter().any(|offer| offer.owner != *owner)
+        {
+            return Err(none_of(owner));
+        }
         offers.closed.retain(|(id, _)| allowed.contains(id));
         if offers.open.is_empty() {
             tell_closed(&offers);
@@ -466,8 +472,8 @@ impl Opening {
         let chosen = match offers.open.len() {
             // Only one person has a recovery key, and `member` says who it is.
             1 if self.recovery || meant.member.is_some() => 0,
-            1 => self.is_the_one(&offers)?,
-            _ => self.choose_offer(&offers)?,
+            1 => self.is_the_one(&offers, human)?,
+            _ => self.choose_offer(&offers, human)?,
         };
         let offer = &offers.open[chosen];
         eprintln!(
@@ -478,10 +484,7 @@ impl Opening {
             self.storage.display(),
             fingerprint_groups(&offer.owner)
         );
-        if offer.role != Role::Owner {
-            let me = fingerprint_groups(&offer.me.fingerprint());
-            eprintln!("You are {me} ({}).", role_word(offer.role));
-        }
+        eprintln!("{}", signed_in_text(&offer.me.fingerprint(), offer.role));
         let (disk, local) = (RealDisk::new(&self.storage), RealDisk::new(state));
         match Open::accept_offer(disk, local, offer) {
             // Of what was told as open the rest is on this device: it was removed.
@@ -497,14 +500,16 @@ impl Opening {
     /// is not here or was not tried that it could open too. Whoever knows a shared
     /// password can put it on an identity or a storage of their own, and hold the
     /// files of others back.
-    fn is_the_one(&self, offers: &Offers) -> Result<usize, Failure> {
+    fn is_the_one(&self, offers: &Offers, human: &mut dyn Terminal) -> Result<usize, Failure> {
         let offer = &offers.open[0];
-        // That a key does not open another storage says nothing about this one.
-        let is_unclear = |(_, why): &&([u8; 16], Error)| {
-            !matches!(
+        // That a key does not open another storage says nothing about this one. But in
+        // the same it can have been the key of somebody who was removed.
+        let is_unclear = |(id, why): &&([u8; 16], Error)| {
+            let is_plain = matches!(
                 why,
                 Error::WrongKey | Error::Revoked | Error::OwnerHasNoWays
-            )
+            );
+            *id == offer.storage_id || !is_plain
         };
         let why = offers.closed.iter().find(is_unclear).map(|(_, why)| why);
         // Of another storage that is not the one which was named nothing matters.
@@ -520,13 +525,18 @@ impl Opening {
             HEXLOWER.encode(&offer.storage_id),
             fingerprint_groups(&offer.owner)
         );
-        match self.which_member(&members, Some(why)) {
+        match self.which_member(&members, Some(why), human) {
             Some(_) => Ok(0),
-            None => Err(Failure::new(format!(
-                "{} Wait until everything has arrived, or say who you are with --member \
-                 FINGERPRINT. Nothing was opened",
-                opened_text(&members, Some(why))
-            ))),
+            None => {
+                let what = match can_end(why) {
+                    true => "Wait until everything has arrived, or say",
+                    false => "Say",
+                };
+                Err(Failure::new(format!(
+                    "{} {what} who you are with --member FINGERPRINT. Nothing was opened",
+                    opened_text(&members, Some(why))
+                )))
+            }
         }
     }
 
@@ -536,28 +546,34 @@ impl Opening {
         &self,
         members: &[(Fingerprint, Role)],
         others: Option<&Error>,
+        human: &mut dyn Terminal,
     ) -> Option<Fingerprint> {
         if !self.source.is_interactive() {
             return None;
         }
-        eprintln!("{}", opened_text(members, others));
+        let text = opened_text(members, others);
         if let [(member, _)] = members {
+            let or = match others.is_some_and(can_end) {
+                true => "wait",
+                false => "stop",
+            };
             let question = format!(
-                "Go on as {}? Type yes, or press Enter to wait:",
+                "{text}\nGo on as {}? Type yes, or press Enter to {or}:",
                 fingerprint_groups(member)
             );
-            let typed = secret::ask(&question).ok()??;
+            let typed = human.ask(&question).ok()??;
             return typed.eq_ignore_ascii_case("yes").then_some(*member);
         }
+        eprintln!("{text}");
         let lines = members
             .iter()
             .map(|(who, role)| format!("{} ({})", fingerprint_groups(who), role_word(*role)));
-        let chosen = choose(lines, "Type the number of yours:")?;
+        let chosen = choose(lines, "Type the number of yours:", human)?;
         Some(members[chosen].0)
     }
 
     /// Which of several people is meant.
-    fn choose_offer(&self, offers: &Offers) -> Result<usize, Failure> {
+    fn choose_offer(&self, offers: &Offers, human: &mut dyn Terminal) -> Result<usize, Failure> {
         let mut storages = offers.open.iter().map(|offer| offer.storage_id);
         let first = storages.next();
         if storages.all(|id| Some(id) == first) {
@@ -565,7 +581,7 @@ impl Opening {
             let members: Vec<_> = members
                 .map(|offer| (offer.me.fingerprint(), offer.role))
                 .collect();
-            let chosen = self.which_member(&members, None);
+            let chosen = self.which_member(&members, None, human);
             let chosen = members.iter().position(|(who, _)| Some(*who) == chosen);
             return chosen.ok_or_else(|| {
                 let others = None;
@@ -591,6 +607,7 @@ impl Opening {
             true => choose(
                 lines.iter().cloned(),
                 "Type the number of the one you mean:",
+                human,
             ),
             false => None,
         };
@@ -607,7 +624,11 @@ impl Opening {
 
     /// Lets the human say which of several storages is meant. Nothing in the
     /// folder can tell: whoever can write to it can put another one there.
-    fn choose_storage(&self, ids: &BTreeSet<[u8; 16]>) -> Result<[u8; 16], Failure> {
+    fn choose_storage(
+        &self,
+        ids: &BTreeSet<[u8; 16]>,
+        human: &mut dyn Terminal,
+    ) -> Result<[u8; 16], Failure> {
         let owners = owners(RealDisk::new(&self.storage))?;
         let ids: Vec<_> = ids.iter().copied().collect();
         let lines = ids.iter().map(|id| {
@@ -621,6 +642,7 @@ impl Opening {
             true => choose(
                 lines.iter().cloned(),
                 "Type the number of the one you mean:",
+                human,
             ),
             false => None,
         };
@@ -637,16 +659,32 @@ impl Opening {
     }
 }
 
+/// Whether it is over once everything has arrived that others can open too.
+fn can_end(why: &Error) -> bool {
+    matches!(why, Error::NotComplete)
+}
+
 /// The number that a human has typed, from 0. `None` for anything else.
-fn choose(lines: impl IntoIterator<Item = String>, question: &str) -> Option<usize> {
+fn choose(
+    lines: impl IntoIterator<Item = String>,
+    question: &str,
+    human: &mut dyn Terminal,
+) -> Option<usize> {
     let mut count = 0;
     for line in lines {
         count += 1;
         eprintln!("  {count}  {line}");
     }
-    let typed = secret::ask(question).ok()??;
+    let typed = human.ask(question).ok()??;
     let number: usize = typed.parse().ok()?;
     (1..=count).contains(&number).then(|| number - 1)
+}
+
+fn none_of(owner: &Fingerprint) -> Failure {
+    Failure::new(format!(
+        "no storage here belongs to {}, or it has not arrived yet. Nothing was opened",
+        fingerprint_groups(owner)
+    ))
 }
 
 fn not_complete() -> Failure {
@@ -865,8 +903,143 @@ fn list_ids(ids: &BTreeSet<[u8; 16]>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+    use zeroize::Zeroizing;
+
     use super::*;
-    use crate::common::{Place, change, entry, open, storage_in};
+    use crate::common::{Place, change, entry, fingerprint, open, password_key, storage_in};
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(flatten)]
+        open: Opening,
+    }
+
+    /// A person with one answer, and what they were asked.
+    struct Fake {
+        answer: String,
+        questions: Vec<String>,
+    }
+
+    impl Terminal for Fake {
+        fn ask(&mut self, question: &str) -> Result<Option<Zeroizing<String>>, Failure> {
+            self.questions.push(question.into());
+            Ok(Some(Zeroizing::new(self.answer.clone())))
+        }
+
+        fn clear(&mut self) -> Result<(), Failure> {
+            unreachable!("nothing here is secret")
+        }
+    }
+
+    /// Opens the storage of `place` with "shared" on a device that is new. Gives who
+    /// has signed in, and the only question if there was one.
+    fn first_time(place: &Place, state: &str, answer: &str) -> (Option<Fingerprint>, String) {
+        let (opened, asked) = first_time_of(place, state, answer, None);
+        let who = opened
+            .ok()
+            .and_then(|storage| storage.fingerprint_of(&storage.own_id()));
+        (who, asked)
+    }
+
+    fn first_time_of(
+        place: &Place,
+        state: &str,
+        answer: &str,
+        owner: Option<Fingerprint>,
+    ) -> (Result<Open, Failure>, String) {
+        let line = ["open", "--storage", place.path("storage").to_str().unwrap()].map(String::from);
+        let opening = Line::try_parse_from(line).unwrap().open;
+        let state = place.path(state);
+        fs::create_dir_all(&state).unwrap();
+        let mut human = Fake {
+            answer: answer.into(),
+            questions: Vec::new(),
+        };
+        let meant = Meant {
+            owner,
+            member: None,
+        };
+        let ids = BTreeSet::from([storage_in(&place.path("state"))]);
+        let key = password_key("shared");
+        let opened = opening.first_opening(&state, &key, &meant, &ids, &mut human);
+        if opened.is_err() {
+            assert_eq!(
+                fs::read_dir(&state).unwrap().count(),
+                0,
+                "it remembers something"
+            );
+        }
+        assert!(human.questions.len() < 2, "{:?}", human.questions);
+        (opened, human.questions.pop().unwrap_or_default())
+    }
+
+    /// An Admin can have put the password of somebody on their own identity, and
+    /// then have removed them.
+    #[test]
+    fn password_of_somebody_who_was_removed_makes_nobody_an_admin_unasked() {
+        let place = Place::new();
+        let owner = place.owner();
+        let add = |state: &str| owner.add(&place.path(state), "shared", Role::Editor);
+        let admin = add("admin");
+        owner.set_role(&admin, Role::Admin);
+        let (who, asked) = first_time(&place, "before", "");
+        assert_eq!((who, asked.as_str()), (Some(fingerprint(&admin)), ""));
+        let bob = add("bob");
+        let state = place.path("admin");
+        let mut storage = open(
+            &place.path("storage"),
+            &state,
+            &storage_in(&state),
+            "shared",
+        );
+        change(
+            &mut storage,
+            clatra_vfs::By::Me,
+            vec![entry(&bob, Role::Nobody)],
+        );
+        drop(storage);
+
+        let groups = fingerprint_groups(&fingerprint(&admin));
+        let question = format!(
+            "This opens {groups} (admin). Somebody was removed here, and it can have been their \
+             key. If that is you, you are no longer a member.\n\
+             Go on as {groups}? Type yes, or press Enter to stop:"
+        );
+        for answer in ["", "no", "1"] {
+            let (who, asked) = first_time(&place, "after", answer);
+            assert_eq!((who, asked.as_str()), (None, question.as_str()));
+        }
+        let (who, asked) = first_time(&place, "after", "yes");
+        assert_eq!((who, asked), (Some(fingerprint(&admin)), question));
+    }
+
+    /// Another storage can take the place of the one that was looked at.
+    #[test]
+    fn storage_of_somebody_else_than_the_owner_given_is_not_remembered() {
+        let place = Place::new();
+        let owner = place.owner();
+        owner.add(&place.path("bob"), "shared", Role::Editor);
+        let theirs = owner_of(&owner.open()).unwrap();
+        let (refused, _) = first_time_of(&place, "new", "", Some([1; 20]));
+        let why = refused.err().unwrap().to_string();
+        assert!(why.starts_with("no storage here belongs to"), "{why}");
+        first_time_of(&place, "new", "", Some(theirs)).0.unwrap();
+    }
+
+    #[test]
+    fn whoever_has_a_password_that_opens_two_says_which_one_they_are() {
+        let place = Place::new();
+        let owner = place.owner();
+        let add = |state: &str| owner.add(&place.path(state), "shared", Role::Editor);
+        let both = [add("bob"), add("carol")].map(|who| fingerprint(&who));
+        for answer in ["", "yes", "0", "3"] {
+            assert_eq!(first_time(&place, "new", answer).0, None, "{answer}");
+        }
+        let chosen = ["1", "2"].map(|answer| first_time(&place, answer, answer).0.unwrap());
+        assert_ne!(chosen[0], chosen[1]);
+        assert!(chosen.iter().all(|who| both.contains(who)));
+    }
 
     /// An Admin removes somebody while the owner ends their office. That does not
     /// count, and somebody has to know it before anything is written.

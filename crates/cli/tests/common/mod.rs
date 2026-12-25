@@ -167,7 +167,7 @@ fn first_opening(folder: &Path, state: &Path, key: &Key<'_>, id: Option<&[u8; 16
     Open::accept_offer(disk(), RealDisk::new(state), &offers.open[0]).unwrap();
 }
 
-fn password_key(password: &str) -> Key<'_> {
+pub fn password_key(password: &str) -> Key<'_> {
     Key::Password {
         password,
         keyfile: None,
