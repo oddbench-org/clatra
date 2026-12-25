@@ -465,6 +465,17 @@ impl Book {
         self.unused.iter().map(|(file, (_, why))| (file, why))
     }
 
+    /// The files of which this device has a copy, and the folder nothing, under no
+    /// name.
+    pub fn gone(&self) -> Vec<AccessFile> {
+        let mut gone = self.absent();
+        gone.retain(|file| {
+            let mut sources = self.sources.get(file).into_iter().flatten();
+            sources.all(|source| matches!(source, Source::Copy))
+        });
+        gone
+    }
+
     /// Something is known to be on its way, or cannot be read, that can make a
     /// member of somebody or be their way to sign in. Anybody can leave something
     /// that looks like it.

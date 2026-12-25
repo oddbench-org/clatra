@@ -762,7 +762,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     /// The files with who has access that do not have the content which their names
-    /// say, or cannot be read.
+    /// say, cannot be read, or are gone while others are there.
     fn check_access(&mut self, scan: &mut Scan) {
         let compared = self.people.compare_whole(self.changes.store());
         let mut tell = |file: &AccessFile, kind, why| {
@@ -770,7 +770,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 AccessKind::Change => "a change to who has access",
                 AccessKind::Ways => "a file with ways to sign in",
             };
-            scan.add(kind, None, file.path(), format!("{what}, {why}"));
+            let finding = scan.add(kind, None, file.path(), format!("{what}, {why}"));
+            // No device deletes one.
+            finding.is_note &= kind != Kind::Missing;
         };
         let unread = "which the disk did not give";
         let damaged = "damaged or not whole. This device has a copy and puts it back the next \
@@ -780,6 +782,14 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         for file in &compared.unread {
             tell(file, Kind::Unreadable, unread);
+        }
+        let gone = "not here: it is still on its way, or somebody has taken it away. This \
+                    device has a copy and puts it back when the storage is opened for \
+                    anything but a look";
+        if self.changes.store().has_changes() {
+            for file in self.people.book().gone() {
+                tell(&file, Kind::Missing, gone);
+            }
         }
         for (file, why) in self.people.book().unused() {
             match why {
@@ -2978,6 +2988,38 @@ mod tests {
             report.is_complete && report.findings.is_empty(),
             "{report:?}"
         );
+    }
+
+    /// A new device needs each of them, and this one could be the only one that has it.
+    #[test]
+    fn file_with_who_has_access_that_is_gone_is_told() {
+        let world = World::new();
+        let mut s = world.create();
+        drop(Person::new().join(&world, &mut s));
+        drop(s);
+        let (id, key) = (world.id(), world.identity());
+        let key = crate::Key::Identity(&key);
+        let look = || {
+            Storage::open_to_look(&world.disk, &world.local, &id, &key, None, &mut Vec::new())
+                .unwrap()
+        };
+        let all = world.access_files();
+        assert_eq!(all.len(), 5);
+        for (path, bytes) in &all {
+            world.disk.remove_file(path).unwrap();
+            let report = look().check(false).unwrap();
+            assert_eq!(kinds(&report), [Kind::Missing], "{report:?}");
+            assert_eq!(report.findings[0].disk_path, *path);
+            assert!(!report.findings[0].is_note && report.is_complete);
+            // In another case it is not gone.
+            let (dir, name) = path.split_once('/').unwrap();
+            let other = format!("{dir}/{}", name.to_uppercase());
+            world.disk.create(&other, bytes).unwrap();
+            let report = look().check(false).unwrap();
+            assert_eq!(kinds(&report), [Kind::WrongCase], "{report:?}");
+            world.disk.remove_file(&other).unwrap();
+            assert!(world.open().check(false).unwrap().findings.is_empty());
+        }
     }
 
     #[test]
