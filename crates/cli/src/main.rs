@@ -912,6 +912,60 @@ mod tests {
         }
     }
 
+    /// Bob is a member as far as this device knows. What is missing can have removed him,
+    /// and he can sit down here with his own password.
+    #[test]
+    fn password_of_another_member_decides_nothing_for_remembered_keys() {
+        let device = Device::new();
+        let (_, bob) = add_bob(&device);
+        let owner = owner_of(&device);
+        let carol = owner.add(device.path("carol").as_ref(), "carol's own", Role::Editor);
+        owner.set_role(&carol, Role::Admin);
+        let id = *owner.open().id();
+        let alice = owner.open().own_identity().unwrap();
+        let config = PathBuf::from(device.path("storage")).join("config");
+        let known = || -> Vec<[u8; 32]> {
+            let files = common::files_in(&config).into_keys();
+            let changes = files.filter(|file| file.extension().is_some_and(|e| e == "clc"));
+            let hash = |file: PathBuf| HEXLOWER.decode(file.file_stem()?.to_str()?.as_bytes()).ok();
+            let known = changes.map(|file| hash(file).unwrap().try_into().unwrap());
+            known.collect()
+        };
+        let leave = |people, known: &[[u8; 32]]| {
+            let (bytes, change) = any_change(&carol, &id, people, known, &[&carol, &alice]);
+            let name = HEXLOWER.encode(&change.hash);
+            fs::write(config.join(format!("{name}.clc")), bytes).unwrap();
+        };
+        device.run("password", &["remember"]).unwrap();
+        leave(vec![], &[&known()[..], &[[7; 32]]].concat());
+
+        let writes = || device.code("wrong", &["mkdir", "a"]);
+        assert_eq!(writes(), Some(WAITS));
+        let asked = HEXLOWER.encode(&owner.open().open_questions()[0].id);
+        let print = fingerprint_groups(&common::fingerprint(&bob));
+        let yes = ["decide", "yes", &asked, "--member", &print];
+        device.run("bob password", &yes).unwrap();
+        assert_eq!(writes(), Some(WAITS));
+        device.run("password", &["decide", "yes", &asked]).unwrap();
+        assert_eq!(writes(), None);
+
+        // Nor has she seen what he has seen, or hidden what he wants to hide.
+        let before = known();
+        owner.set_role(&carol, Role::Editor);
+        leave(vec![common::entry(&bob, Role::Nobody)], &before);
+        let writes = || device.code("wrong", &["mkdir", "b"]);
+        assert_eq!(writes(), Some(WAITS));
+        let of_carol = fingerprint_groups(&common::fingerprint(&carol));
+        for args in [&["decide", "list"][..], &["decide", "hide", &of_carol]] {
+            let args = [args, &["--member", &print]].concat();
+            device.run("bob password", &args).unwrap();
+            assert_eq!(writes(), Some(WAITS));
+        }
+        device.run("wrong", &["decide", "list"]).unwrap();
+        assert_eq!(writes(), None);
+        assert_eq!(owner.open().hidden(), [[0; 20]; 0]);
+    }
+
     /// An empty folder says nothing about what is true.
     #[test]
     fn remembered_keys_give_a_directory_its_folder() {

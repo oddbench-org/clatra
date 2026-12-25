@@ -884,16 +884,17 @@ impl<L: Disk> People<L> {
             told_locked: BTreeSet::new(),
         };
         people.take(desk, false);
-        if !is_owner(&people.me(), storage_id) {
-            let notes = desk.state.notes();
-            // Otherwise it was told already that they cannot be saved.
-            let was_saved = notes.changes().is_none();
-            notes.signs_in(&PublicKeys::of(&people.me).fingerprint());
-            if let Err(e) = desk.state.save()
-                && was_saved
-            {
-                (desk.tell)(News::Book(book::News::NotSaved(e)));
-            }
+        let notes = desk.state.notes();
+        // Otherwise it was told already that they cannot be saved.
+        let was_saved = notes.changes().is_none();
+        match is_owner(&people.me(), storage_id) {
+            true => notes.owner_signs_in(),
+            false => notes.signs_in(&PublicKeys::of(&people.me).fingerprint()),
+        }
+        if let Err(e) = desk.state.save()
+            && was_saved
+        {
+            (desk.tell)(News::Book(book::News::NotSaved(e)));
         }
         Ok(people)
     }

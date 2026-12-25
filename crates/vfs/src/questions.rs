@@ -1,7 +1,9 @@
 //! What only a person can decide, and what they have answered.
 //!
 //! Anybody who can write to the folder can bring a question about, so there is one
-//! for all that is missing, and an answer to it holds for good.
+//! for all that is missing, and an answer to it holds for good. It holds for the one
+//! who has given it, as does what they have seen or hidden: whoever else signs in on
+//! this device is asked too.
 //!
 //! Between the question and the answer everything can change, and nobody answers
 //! what they have not seen. So the id of a question stands for all in it that
@@ -270,6 +272,11 @@ mod tests {
         s.with_people(|people, desk| people.saw(desk, named));
     }
 
+    /// Whoever uses the device of the first Admin now.
+    fn at_the_device<'a>(world: &'a World, who: &Identity) -> Test<'a> {
+        open_on(world, &world.local, &crate::Key::Identity(who)).unwrap()
+    }
+
     fn only(s: &Test<'_>) -> Question {
         let mut questions = s.open_questions();
         assert_eq!(questions.len(), 1, "{questions:?}");
@@ -360,6 +367,39 @@ mod tests {
         all[0].what = What::AllNamedBy([10; 32]);
         let other = ids(b.people.book(), &all).last();
         assert!(other.is_some_and(|other| other != second.id));
+    }
+
+    /// Whoever was removed by what is missing still has a password that opens, and can
+    /// sit down at the device of somebody else.
+    #[test]
+    fn nobody_decides_for_somebody_else_who_uses_the_device() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let [mut a, _b] = storage_of(&world, &bob, &carol);
+        // An Admin knew one of them. Of the other only a file says so.
+        let all = [&known(&a)[..], &[[7; 32]]].concat();
+        leaves(&world, &carol, vec![], &all);
+        invents(&mut a, &carol, 1..2);
+        a.refresh().unwrap();
+        let asked = only(&a);
+        assert_eq!(missing(&asked).len(), 2);
+        assert!(asked.about.left_out.contains(&bob.fingerprint()));
+        let the_owner = owner_of(&a);
+        drop(a);
+
+        let me = world.identity();
+        let all = [&bob.identity, &the_owner, &me];
+        for who in all {
+            let mut s = at_the_device(&world, who);
+            assert_eq!(only(&s), asked);
+            assert_eq!(refused(&mut s), Some(asked.id));
+            s.answer(&asked.id, true).unwrap();
+            assert_eq!((s.open_questions(), refused(&mut s)), (vec![], None));
+        }
+        // Each of them once.
+        for who in all {
+            let mut s = at_the_device(&world, who);
+            assert_eq!((s.open_questions(), refused(&mut s)), (vec![], None));
+        }
     }
 
     /// The same changes are missing, and what was said about them is not true any
@@ -646,6 +686,43 @@ mod tests {
         assert_eq!((a.open_questions(), refused(&mut a)), (vec![], None));
         invents(&mut a, &bob, 20_000..20_010);
         assert_eq!((a.open_questions(), refused(&mut a)), (vec![], None));
+    }
+
+    /// Whoever was removed can have a reason why others should not hear of it.
+    #[test]
+    fn nobody_sees_or_hides_anything_for_somebody_else_who_uses_the_device() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let [mut a, _b] = storage_of(&world, &bob, &carol);
+        let before = known(&a);
+        let owner = owners_key();
+        let by = By::Owner(owner.secret());
+        a.set_role(by, &[carol.id()], Role::Editor).unwrap();
+        leaves(&world, &carol, vec![says(&bob, Role::Nobody)], &before);
+        let the_owner = owner_of(&a);
+        drop(a);
+
+        let (me, carols) = (world.identity(), carol.fingerprint());
+        let sees = |s: &mut Test<'_>| {
+            let waiting = s.unseen_removals().expect("it was not shown to them");
+            assert!(s.prepare_to_write().is_err() && s.hidden().is_empty());
+            let Wait::Unseen(unseen) = &waiting.why else {
+                panic!("{waiting:?}");
+            };
+            s.saw_removals(unseen).unwrap();
+            assert!(s.prepare_to_write().is_ok());
+        };
+        for who in [&bob.identity, &the_owner] {
+            let mut s = at_the_device(&world, who);
+            sees(&mut s);
+            s.hide(&carols, true).unwrap();
+        }
+        sees(&mut at_the_device(&world, &me));
+        // Each of them once.
+        for (who, hidden) in [(&bob.identity, vec![carols]), (&me, vec![])] {
+            let mut s = at_the_device(&world, who);
+            assert!(s.unseen_removals().is_none() && s.prepare_to_write().is_ok());
+            assert_eq!(s.hidden(), hidden);
+        }
     }
 
     /// Their program can go on leaving removals that do not count.

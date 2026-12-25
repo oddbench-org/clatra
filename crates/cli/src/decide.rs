@@ -30,8 +30,9 @@ pub enum Command {
         json: bool,
     },
     /// Goes on without what is missing: this device writes again, also if somebody was
-    /// removed by what never arrived. You are not asked about it again. It always takes
-    /// the password or the recovery key, also if this device remembers your keys.
+    /// removed by what never arrived. You are not asked about it again, but whoever else
+    /// uses this device is. It always takes the password or the recovery key, also if this
+    /// device remembers your keys.
     Yes {
         #[command(flatten)]
         open: Opening,
@@ -49,7 +50,7 @@ pub enum Command {
         #[arg(value_name = "ID", required = true)]
         ids: Vec<String>,
     },
-    /// Shows nothing more of what a former Admin has removed without effect. If the
+    /// Shows you nothing more of what a former Admin has removed without effect. If the
     /// owner makes them an Admin again and ends that too, it is shown again. It always
     /// takes the password or the recovery key, also if this device remembers your keys.
     Hide {
@@ -143,7 +144,7 @@ pub fn answer(storage: &mut Open, ids: &[String], yes: bool) -> Result<(), Failu
     if let Some((_, text, id)) = longest {
         storage.answer(id, true).map_err(|e| about(text, e))?;
     }
-    eprintln!("This device goes on without it.");
+    eprintln!("This device goes on without it when you use it.");
     if !storage.open_questions().is_empty() {
         eprintln!("Something else is missing too: `clatra decide list` shows it.");
     }
