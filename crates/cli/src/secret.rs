@@ -5,7 +5,7 @@ use std::{
     cell::RefCell,
     env,
     fs::{File, OpenOptions},
-    io::{self, BufRead, BufReader, IsTerminal, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -19,7 +19,7 @@ use crate::failure::Failure;
 
 const RECOVERY_CHECK: &str = "clatra/v1/recovery-check";
 /// Longer than any real password, so that a wrong file is not read whole.
-const MAX_LEN: u64 = 4096;
+const MAX_LEN: usize = 4096;
 
 /// Where a password comes from if not from the terminal.
 #[derive(Args, Clone)]
@@ -219,11 +219,12 @@ fn open_fd(_: u32) -> io::Result<File> {
     ))
 }
 
-/// One byte at a time: a buffer would take what follows, and keep a copy.
+/// One byte at a time: a buffer would take what follows, and keep a copy. So would a
+/// list that has to grow.
 #[expect(clippy::unbuffered_bytes, reason = "a buffer would read past the line")]
-fn first_line(from: impl Read) -> Result<Zeroizing<String>, Failure> {
-    let mut bytes = Zeroizing::new(Vec::new());
-    for byte in from.take(MAX_LEN).bytes() {
+pub fn first_line(from: impl Read) -> Result<Zeroizing<String>, Failure> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_LEN));
+    for byte in from.take(MAX_LEN as u64).bytes() {
         match byte? {
             b'\n' => break,
             byte => bytes.push(byte),
@@ -286,9 +287,27 @@ pub fn ask(question: &str) -> Result<Option<Zeroizing<String>>, Failure> {
     };
     write!(output, "{question} ")?;
     output.flush()?;
-    let mut answer = Zeroizing::new(String::new());
-    let len = input.read_line(&mut answer)?;
-    Ok((len > 0).then(|| Zeroizing::new(answer.trim().to_owned())))
+    Ok(typed_line(&mut input)?)
+}
+
+/// A line from a terminal without the spaces around it, or `None` if the input ends
+/// before there is anything. It can be a recovery key, so no copy of it is left. What
+/// is too long is cut, and is no answer to anything.
+pub fn typed_line(input: &mut impl Read) -> io::Result<Option<Zeroizing<String>>> {
+    let mut line = Zeroizing::new([0; MAX_LEN]);
+    let mut len = 0;
+    while len < MAX_LEN && !line[..len].contains(&b'\n') {
+        match input.read(&mut line[len..]) {
+            Ok(0) => break,
+            Ok(more) => len += more,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let first = line[..len].split(|byte| *byte == b'\n').next();
+    let text = std::str::from_utf8(first.unwrap_or_default())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "what was typed is not UTF-8"))?;
+    Ok((len > 0).then(|| Zeroizing::new(text.trim().to_owned())))
 }
 
 /// Where the human sits. Another one in tests.
@@ -347,52 +366,57 @@ impl Terminal for Real {
 }
 
 #[cfg(unix)]
-fn terminal() -> Option<(BufReader<File>, File)> {
+fn terminal() -> Option<(File, File)> {
     let tty = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
         .ok()?;
-    Some((BufReader::new(tty.try_clone().ok()?), tty))
+    Some((tty.try_clone().ok()?, tty))
 }
 
 #[cfg(windows)]
-fn terminal() -> Option<(BufReader<File>, File)> {
+fn terminal() -> Option<(File, File)> {
     let input = OpenOptions::new()
         .read(true)
         .write(true)
         .open("CONIN$")
         .ok()?;
     let output = OpenOptions::new().write(true).open("CONOUT$").ok()?;
-    Some((BufReader::new(input), output))
+    Some((input, output))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn terminal() -> Option<(BufReader<File>, File)> {
+fn terminal() -> Option<(File, File)> {
     None
 }
 
+/// Digits of a recovery key: 52 of the key, and a check group.
+const DIGITS: usize = 56;
+
 /// The recovery key as people write it down: base32 of the key and a check
-/// group, in groups of four.
+/// group, in groups of four. Every text here has its room from the start: one
+/// that grows leaves a copy behind.
 pub fn format_recovery(key: &Secret<32>) -> Zeroizing<String> {
-    let mut text = Zeroizing::new(BASE32_NOPAD.encode(key.expose()));
-    text.push_str(&check_group(key));
-    let groups = text
-        .as_bytes()
-        .chunks(4)
-        .map(|g| std::str::from_utf8(g).expect("ASCII"));
-    Zeroizing::new(groups.collect::<Vec<_>>().join(" "))
+    let mut digits = Zeroizing::new(String::with_capacity(DIGITS));
+    BASE32_NOPAD.encode_append(key.expose(), &mut digits);
+    digits.push_str(&check_group(key));
+    let mut text = Zeroizing::new(String::with_capacity(DIGITS / 4 * 5));
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && at % 4 == 0 {
+            text.push(' ');
+        }
+        text.push(digit);
+    }
+    text
 }
 
 /// Spaces, dashes and case do not matter.
 pub fn parse_recovery(text: &str) -> Option<Secret<32>> {
-    let clean: Zeroizing<String> = Zeroizing::new(
-        text.chars()
-            .filter(|c| !c.is_whitespace() && *c != '-')
-            .map(|c| c.to_ascii_uppercase())
-            .collect(),
-    );
-    if clean.len() != 56 {
+    let mut clean = Zeroizing::new(String::with_capacity(text.len()));
+    let digits = text.chars().filter(|c| !c.is_whitespace() && *c != '-');
+    digits.for_each(|c| clean.push(c.to_ascii_uppercase()));
+    if clean.len() != DIGITS || !clean.is_ascii() {
         return None;
     }
     let bytes = Zeroizing::new(BASE32_NOPAD.decode(clean[..52].as_bytes()).ok()?);
@@ -430,6 +454,9 @@ mod tests {
         let typo = format!("{other}{}", &text[1..]);
         assert!(parse_recovery(&typo).is_none());
         assert!(parse_recovery(&text[..text.len() - 1]).is_none());
+        // As long in bytes, with a letter where the check group begins.
+        let digits = text.replace(' ', "");
+        assert!(parse_recovery(&format!("{}é{}", &digits[..51], &digits[53..])).is_none());
     }
 
     /// What is typed at the prompts, and what the human is told.
@@ -469,6 +496,42 @@ mod tests {
         let (password, told) = typing(&["one", "two", "one", "one"], true);
         assert_eq!(password.as_deref(), Some("one"));
         assert_eq!(told, ["They differ; try again."]);
+    }
+
+    /// Gives what a person types piece by piece.
+    struct Typing<'a>(Vec<&'a [u8]>);
+
+    impl Read for Typing<'_> {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            let piece = self.0.remove(0);
+            into[..piece.len()].copy_from_slice(piece);
+            Ok(piece.len())
+        }
+    }
+
+    #[test]
+    fn line_from_the_terminal_ends_where_the_person_ends_it() {
+        let line = |pieces: &[&[u8]]| {
+            let line = typed_line(&mut Typing(pieces.to_vec())).unwrap();
+            line.map(|line| line.to_string())
+        };
+        assert_eq!(line(&[b" yes \r\n"]).as_deref(), Some("yes"));
+        assert_eq!(
+            line(&[b"ABCD", b" EFGH\n", b"more\n"]).as_deref(),
+            Some("ABCD EFGH")
+        );
+        assert_eq!(line(&[b"one\ntwo\n"]).as_deref(), Some("one"));
+        // Enter, and the end of the input.
+        assert_eq!(line(&[b"\n"]).as_deref(), Some(""));
+        assert_eq!(line(&[]), None);
+        assert_eq!(line(&[b"yes"]).as_deref(), Some("yes"));
+        // Longer than any answer.
+        let long = [b'a'; MAX_LEN];
+        assert_eq!(line(&[&long, b"b\n"]).unwrap().len(), MAX_LEN);
+        assert!(typed_line(&mut Typing(vec![b"\xff\n"])).is_err());
     }
 
     #[test]

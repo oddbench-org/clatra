@@ -254,10 +254,17 @@ fn show(human: &mut dyn Terminal) -> Result<RecoveryKey, Failure> {
     let mut key = NewRecoveryKey::random();
     let text = secret::format_recovery(key.show());
     for _ in 0..TRIES {
-        let question = Zeroizing::new(format!(
-            "\n{WHAT_THE_KEY_IS}\n\n  {}\n\nType it again, all of it. You can paste it:",
-            *text
-        ));
+        // In one piece: a text that grows leaves a copy of the key behind.
+        let question = Zeroizing::new(
+            [
+                "\n",
+                WHAT_THE_KEY_IS,
+                "\n\n  ",
+                &text,
+                "\n\nType it again, all of it. You can paste it:",
+            ]
+            .concat(),
+        );
         let Some(typed) = human.ask(&question)? else {
             break;
         };
