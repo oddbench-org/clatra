@@ -171,43 +171,35 @@ pub(crate) fn sign(target: &Target<'_>, header: FileHeader, leaves: Vec<[u8; 32]
 mod tests {
     use super::*;
     use crate::{
-        access::{Access, RootKeys, Writer, change_of_epoch},
-        config::{Config, EpochAccess, Member, create_vault, rotate},
+        access::{
+            Access, RootKeys, Writer,
+            testing::{TestAccess, root_name},
+        },
         entry::open_entry,
         file::File,
+        identity::Identity,
         names::encrypt_name,
-        slots::{Identity, SlotPayload, seal_recipient_slot},
     };
 
-    fn vault() -> (Config, EpochAccess, SlotPayload) {
-        let me = SlotPayload {
-            root: Secret::random(),
-            identity: Identity::generate(),
-        };
-        let first = Member {
-            verifying_key: me.identity.signing.verifying_key(),
-            kem_public: me.identity.kem.public_key(),
-            slots: vec![seal_recipient_slot(&me.identity.kem.public_key(), &me.root)],
-        };
-        let cfg = create_vault(false, first, &me);
-        let access = EpochAccess::new(&cfg, &me.root).unwrap();
-        (cfg, access, me)
+    fn vault() -> (TestAccess, Identity) {
+        let me = Identity::generate();
+        (TestAccess::new(&me, false), me)
     }
 
-    fn enc_name(access: &EpochAccess, dir_id: &[u8; 16], name: &str) -> String {
+    fn enc_name(access: &TestAccess, dir_id: &[u8; 16], name: &str) -> String {
         encrypt_name(access.name_key(), dir_id, name).unwrap()
     }
 
     fn target<'a>(
-        access: &'a EpochAccess,
-        me: &'a SlotPayload,
+        access: &'a TestAccess,
+        me: &'a Identity,
         dir_id: [u8; 16],
         enc_name: &'a str,
         version_at_place: u64,
     ) -> Target<'a> {
         Target {
             access,
-            writer: Writer::new(&me.identity, access.current_root()),
+            writer: Writer::new(me, access.current_root()),
             dir_id,
             enc_name,
             mtime_ms: 7,
@@ -217,7 +209,7 @@ mod tests {
 
     #[test]
     fn links_and_directories_open_where_they_were_put() {
-        let (cfg, access, me) = vault();
+        let (mut access, me) = vault();
         let from = enc_name(&access, &[1; 16], "from");
         let (dir, dir_meta) = create_directory(&target(&access, &me, [1; 16], &from, 4)).unwrap();
         let (link, link_meta) =
@@ -232,14 +224,13 @@ mod tests {
         let last = create_directory(&target(&access, &me, [1; 16], &from, u64::MAX));
         assert_eq!(last.unwrap_err(), FormatError::Malformed);
 
-        let (cfg, root) = rotate(&cfg, &me, &[]).unwrap();
-        let access = EpochAccess::new(&cfg, &root).unwrap();
+        access.new_root();
         let to = enc_name(&access, &[2; 16], "to");
         for (version_at_place, version) in [(0, 6), (9, 10)] {
             let place = target(&access, &me, [2; 16], &to, version_at_place);
             let (moved, meta) = relocate(&place, &dir).unwrap();
             assert_eq!(moved.header.version, version);
-            assert_eq!(moved.header.root, change_of_epoch(1));
+            assert_eq!(moved.header.root, root_name(1));
             assert_eq!(
                 (moved.header.file_id, &meta),
                 (dir.header.file_id, &dir_meta)
@@ -252,9 +243,9 @@ mod tests {
         forged.header.version = 3;
         let result = relocate(&target(&access, &me, [2; 16], &to, 0), &forged);
         assert_eq!(result.unwrap_err(), FormatError::BadSignature);
-        let old_root = RootKeys::of(&me.root, &cfg.vault_id, change_of_epoch(1));
+        let wrong = RootKeys::of(&Secret::random(), access.storage_id(), root_name(1));
         let result = create_directory(&Target {
-            writer: Writer::new(&me.identity, &old_root),
+            writer: Writer::new(&me, &wrong),
             ..target(&access, &me, [2; 16], &to, 0)
         });
         assert_eq!(result.unwrap_err(), FormatError::AuthFailed);
@@ -262,27 +253,24 @@ mod tests {
 
     #[test]
     fn only_the_signature_and_the_version_change() {
-        let (_, access, me) = vault();
-        let bob = SlotPayload {
-            root: Secret::from_bytes(*me.root.expose()),
-            identity: Identity::generate(),
-        };
+        let (access, me) = vault();
+        let bob = Identity::generate();
         let name = enc_name(&access, &[1; 16], "name");
         let here = target(&access, &me, [1; 16], &name, 0);
         let by_bob = target(&access, &bob, [1; 16], &name, 2);
         let (old, _) = create_directory(&by_bob).unwrap();
-        let key = bob.identity.signing.verifying_key();
+        let key = bob.signing.verifying_key();
         let new = sign_again(&here, &old, &key).unwrap();
         assert_eq!(new, sign_again(&here, &old, &key).unwrap());
         assert!(verify_file(&access, &new.header, &new.signature).is_ok());
         let expected = FileHeader {
             version: 4,
-            signer: me.identity.id(),
+            signer: me.id(),
             ..old.header.clone()
         };
         assert_eq!(new.header, expected);
 
-        let wrong_key = me.identity.signing.verifying_key();
+        let wrong_key = me.signing.verifying_key();
         let result = sign_again(&here, &old, &wrong_key);
         assert_eq!(result.unwrap_err(), FormatError::BadSignature);
         let elsewhere = target(&access, &me, [2; 16], &name, 0);
@@ -297,7 +285,7 @@ mod tests {
     /// two devices must make the same header.
     #[test]
     fn renaming_and_signing_again_keep_what_is_sealed() {
-        let (cfg, access, me) = vault();
+        let (mut access, me) = vault();
         let name = enc_name(&access, &[1; 16], "name");
         let here = target(&access, &me, [1; 16], &name, 0);
         let mut file = File::create(&access, &here.writer).unwrap();
@@ -307,18 +295,17 @@ mod tests {
         let prepared = file.commit(&here, mode, none, |_, _| Ok(()));
         let old = prepared.unwrap().confirm();
 
-        let (cfg, root) = rotate(&cfg, &me, &[]).unwrap();
-        let access = EpochAccess::new(&cfg, &root).unwrap();
+        access.new_root();
         let other = enc_name(&access, &[2; 16], "other");
         let there = target(&access, &me, [2; 16], &other, 0);
         let (moved, _) = relocate(&there, &old).unwrap();
         let here = target(&access, &me, [1; 16], &name, 0);
-        let key = me.identity.signing.verifying_key();
+        let key = me.signing.verifying_key();
         let signed = sign_again(&here, &old, &key).unwrap();
         assert_ne!(here.writer.root().change, old.header.root);
         for new in [&moved, &signed] {
             let (new_h, old_h) = (&new.header, &old.header);
-            assert_eq!(new_h.root, change_of_epoch(0));
+            assert_eq!(new_h.root, root_name(0));
             assert_eq!(new_h.root, old_h.root);
             assert_eq!(new_h.wrapped_file_key, old_h.wrapped_file_key);
             assert_eq!(new_h.meta_enc, old_h.meta_enc);
@@ -336,7 +323,7 @@ mod tests {
     /// would notice.
     #[test]
     fn nothing_is_signed_for_a_root_that_is_not_known() {
-        let (cfg, access, me) = vault();
+        let (access, me) = vault();
         let name = enc_name(&access, &[1; 16], "name");
         let here = target(&access, &me, [1; 16], &name, 0);
         let (dir, _) = create_directory(&here).unwrap();
@@ -352,13 +339,13 @@ mod tests {
             ..h.clone()
         };
         let file = sign(&here, header, Vec::new());
-        let signer = me.identity.signing.verifying_key();
+        let signer = me.signing.verifying_key();
         assert!(relocate(&here, &file).is_ok());
         assert!(sign_again(&here, &file, &signer).is_ok());
 
-        let unknown = RootKeys::of(&Secret::random(), &cfg.vault_id, change_of_epoch(0));
+        let unknown = RootKeys::of(&Secret::random(), access.storage_id(), root_name(0));
         let here = Target {
-            writer: Writer::new(&me.identity, &unknown),
+            writer: Writer::new(&me, &unknown),
             ..here
         };
         let result = relocate(&here, &file);
@@ -369,7 +356,7 @@ mod tests {
 
     #[test]
     fn resealed_entry_keeps_its_id_and_meta_under_a_new_key() {
-        let (cfg, access, me) = vault();
+        let (access, me) = vault();
         let name = enc_name(&access, &[1; 16], "name");
         let here = target(&access, &me, [1; 16], &name, 3);
         let (old, meta) = create_directory(&here).unwrap();
@@ -377,15 +364,10 @@ mod tests {
         let h = &new.header;
         assert_eq!(
             (h.file_id, h.version, h.root),
-            (old.header.file_id, 5, change_of_epoch(cfg.epoch))
+            (old.header.file_id, 5, root_name(0))
         );
         assert_ne!(h.wrapped_file_key, old.header.wrapped_file_key);
-        let key = unwrap_file_key(
-            &RootKeys::of(&me.root, &cfg.vault_id, change_of_epoch(cfg.epoch)),
-            &h.file_id,
-            &h.wrapped_file_key,
-        )
-        .unwrap();
+        let key = unwrap_file_key(access.current_root(), &h.file_id, &h.wrapped_file_key).unwrap();
         assert_eq!(
             open_meta(&key, &h.file_id, h.kind, &h.meta_enc).unwrap(),
             meta

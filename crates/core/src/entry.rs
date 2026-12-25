@@ -253,7 +253,7 @@ pub fn open_entry(
 
 /// As [`open_entry`], also for an entry signed by a former member, which does
 /// not count. It proves little: after the revocation that person can still make
-/// entries of past epochs. Use it only to decide whether to sign the entry
+/// entries under older roots. Use it only to decide whether to sign the entry
 /// again, see [`crate::change::sign_again`].
 pub fn open_entry_of_former_member(
     access: &dyn Access,
@@ -330,12 +330,14 @@ pub fn check_size(size: u64, plain_len: u64, padding: bool) -> Result<(), Format
 mod tests {
     use super::*;
     use crate::{
-        access::{RootKeys, Writer, change_of_epoch},
+        access::{
+            Writer,
+            testing::{TestAccess, root_name},
+        },
         blocks::seal_block,
-        config::{EpochAccess, Member, create_vault},
         header::{leaf_hash, sign_header, wrap_file_key},
+        identity::Identity,
         names::encrypt_name,
-        slots::{Identity, SlotPayload, seal_recipient_slot},
     };
 
     const DIR: [u8; 16] = [2; 16];
@@ -369,7 +371,7 @@ mod tests {
         EntryFile {
             header: FileHeader {
                 kind: EntryKind::File,
-                root: change_of_epoch(0),
+                root: root_name(0),
                 file_id: [1; 16],
                 parent_dir_id: DIR,
                 enc_name_hash: Sha256::digest(enc).into(),
@@ -565,34 +567,24 @@ mod tests {
     }
 
     /// A storage with one member, and an entry in its root directory.
-    fn stored(meta: &EntryMeta, plain_len: u64) -> (EpochAccess, String, EntryFile) {
-        let identity = Identity::generate();
-        let root = Secret::random();
-        let kem = identity.kem.public_key();
-        let slot = seal_recipient_slot(&kem, &root);
-        let member = Member {
-            verifying_key: identity.signing.verifying_key(),
-            kem_public: kem,
-            slots: vec![slot],
-        };
-        let owner = SlotPayload { root, identity };
-        let cfg = create_vault(false, member, &owner);
-        let name_key = cfg.name_key(&owner.root).unwrap();
-        let enc = encrypt_name(&name_key, &cfg.vault_id, "name").unwrap();
-        let root = RootKeys::of(&owner.root, &cfg.vault_id, change_of_epoch(0));
-        let writer = Writer::new(&owner.identity, &root);
+    fn stored(meta: &EntryMeta, plain_len: u64) -> (TestAccess, String, EntryFile) {
+        let owner = Identity::generate();
+        let access = TestAccess::new(&owner, false);
+        let storage_id = *access.storage_id();
+        let enc = encrypt_name(access.name_key(), &storage_id, "name").unwrap();
+        let writer = Writer::new(&owner, access.current_root());
         let mut e = entry(&enc, 0);
         let h = &mut e.header;
         h.kind = meta.kind();
-        h.parent_dir_id = cfg.vault_id;
+        h.parent_dir_id = storage_id;
         h.plain_len = plain_len;
         e.leaves = vec![[0; 32]; plain_len.div_ceil(65_536) as usize];
         h.merkle_root = merkle_root(&e.leaves);
         h.meta_enc = seal_meta(&key(), &h.file_id, meta).unwrap();
         h.wrapped_file_key = wrap_file_key(&writer, &h.file_id, &key());
-        h.signer = owner.identity.id();
-        e.signature = sign_header(h, &cfg.vault_id, &writer);
-        (EpochAccess::new(&cfg, &owner.root).unwrap(), enc, e)
+        h.signer = owner.id();
+        e.signature = sign_header(h, &storage_id, &writer);
+        (access, enc, e)
     }
 
     #[test]
