@@ -165,7 +165,6 @@ fn first_look<'a>(world: &'a World, local: &'a TestDisk, who: &Identity) -> Test
     Storage::accept_offer(&world.disk, local, &offers.open[0]).unwrap()
 }
 
-/// What opens the Owner of every storage that is made here.
 /// The Owner, who is a member as well: a key that they do not get is not for all.
 pub fn owner_of(s: &Test<'_>) -> Identity {
     let (key, book) = (owners_key(), s.people.book());
@@ -177,6 +176,7 @@ pub fn owner_of(s: &Test<'_>) -> Identity {
     opened.unwrap()
 }
 
+/// What opens the Owner of every storage that is made here.
 pub fn owners_key() -> RecoveryKey {
     RecoveryKey::fixed([1; 32])
 }

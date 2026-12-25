@@ -695,13 +695,13 @@ mod tests {
         run(Cli::try_parse_from(all).unwrap(), &device.keys)
     }
 
-    /// Makes Bob an Editor. Returns the id of the first person, and Bob.
     fn owner_of(device: &Device) -> common::Owner {
         let key = fs::read_to_string(device.path("owner key")).unwrap();
         let (folder, state) = (device.path("storage").into(), device.path("state").into());
         common::Owner::new(folder, state, "correct horse", &key)
     }
 
+    /// Makes Bob an Editor. Returns the id of the first person, and Bob.
     fn add_bob(device: &Device) -> ([u8; 32], Identity) {
         let owner = owner_of(device);
         let bob = owner.add(device.path("bob").as_ref(), "bob's own", Role::Editor);
