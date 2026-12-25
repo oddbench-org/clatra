@@ -2175,8 +2175,12 @@ mod tests {
         assert_eq!(less(&|told| told.get_roots.clear()), not_told);
         let gets_none = |told: &mut Effects| told.get_roots.values_mut().for_each(BTreeSet::clear);
         assert_eq!(less(&gets_none), not_told);
+        let was_viewer = |told: &mut Effects| about_w(told, &|one| one.before = Viewer);
+        assert_eq!(less(&was_viewer), not_told);
         let as_viewer = |told: &mut Effects| about_w(told, &|one| one.after = Viewer);
         assert_eq!(less(&as_viewer), not_told);
+        let not_named = |told: &mut Effects| about_w(told, &|one| one.reason = Reason::NotNamed);
+        assert_eq!(less(&not_named), not_told);
         // Each file that comes in is told. Of those that go or stay out it is told
         // that there are some, for each kind.
         let files = |files: &[u8]| files.iter().copied().map(header).collect();
@@ -2580,11 +2584,19 @@ mod tests {
                     prop_assert!(one.role >= Editor || accepts == expected);
                 }
             }
+            // The person says that every file stays that can, also of those who go by
+            // what is taken back. Files that it had refused stay out otherwise.
+            let made = later.changes.values().find(|one| !device.changes.contains_key(&one.hash));
+            let others = made.unwrap().people.iter().filter_map(|one| {
+                let who = [B, C, W, X].into_iter().find(|who| id(*who) == one.who)?;
+                let is_wished = wish.people.iter().any(|wished| *wished.keys.id() == one.who);
+                (!is_wished).then(|| wanted(who, one.role))
+            });
             let all = |mut one: NewEntry| {
                 one.files = (one.role < Editor).then(|| (0..16).map(header).collect());
                 one
             };
-            let all = people().into_iter().map(all).collect();
+            let all = people().into_iter().chain(others).map(all).collect();
             let back = Wish { people: all, take_back: taken, ..Wish::default() };
             let back = after(&device, back).unwrap().view();
             for who in [B, C, W, X] {
