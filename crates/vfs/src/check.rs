@@ -8,6 +8,7 @@ use std::{
 };
 
 use clatra_core::{
+    FormatError,
     access::verify_file,
     blocks::BLOCK_SIZE,
     entry::{EntryFile, EntryKind, EntryMeta, open_entry},
@@ -355,12 +356,11 @@ enum Behind {
 
 /// What the header of an entry says about the name it was found under.
 enum Named {
-    /// It opens under this name, which differs from the one it was found
+    /// It belongs under this name, which differs from the one it was found
     /// under at most in case.
     Right {
         name: String,
-        /// Of the directory, if it is the entry of one.
-        dir_id: Option<[u8; 16]>,
+        behind: Behind,
     },
     /// A member has signed it for this directory, but its name was not
     /// looked for, and this is why.
@@ -469,6 +469,16 @@ struct Scan {
 }
 
 impl Scan {
+    /// Something is behind an entry that has to get its name back first. Until then
+    /// nothing leads there.
+    fn hold(&mut self, behind: &Behind) {
+        match behind {
+            Behind::Plain | Behind::Signed => {}
+            Behind::Folder(dir_id) => drop(self.held.insert(*dir_id)),
+            Behind::Unknown => self.blind += 1,
+        }
+    }
+
     fn new(searched: Searched) -> Scan {
         Scan {
             searched,
@@ -1152,9 +1162,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 match self.true_name(&mut scan.searched, &dir_id, stem, &bytes) {
                     // What is on the way has its right name but for the end.
                     Named::Right { name, .. } if kind == Kind::HalfRenamed && name != stem => false,
-                    Named::Right { name, dir_id: held } => {
+                    Named::Right { name, behind } => {
                         self.claim_header(scan, &bytes, &path);
-                        scan.held.extend(held);
+                        scan.hold(&behind);
                         right = layout::entry_path(&dir_id, &name);
                         hash = Some(Sha256::digest(&bytes).into());
                         true
@@ -1335,16 +1345,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let Some(name) = name.filter(|name| name.eq_ignore_ascii_case(stem)) else {
             return Named::Unrelated;
         };
-        match open_entry(&self.people, dir_id, &name, bytes) {
-            Ok((_, _, meta)) => Named::Right {
-                name,
-                dir_id: match meta {
-                    EntryMeta::Directory { dir_id, .. } => Some(dir_id),
-                    _ => None,
-                },
-            },
-            Err(_) => Named::Unrelated,
-        }
+        let behind = match open_entry(&self.people, dir_id, &name, bytes) {
+            Ok((_, _, EntryMeta::Directory { dir_id, .. })) => Behind::Folder(dir_id),
+            Ok(_) => Behind::Plain,
+            // Its root is on its way, but the name and the place are signed.
+            Err(FormatError::UnknownRoot) if entry.check_place(dir_id, &name).is_ok() => {
+                Behind::Unknown
+            }
+            Err(_) => return Named::Unrelated,
+        };
+        Named::Right { name, behind }
     }
 
     /// The header at `path`, if one can be there.
@@ -1505,7 +1515,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     /// An entry that waits for a change says already where it belongs. If that is
-    /// somewhere else, somebody has put it here, and waiting does not help.
+    /// somewhere else, somebody has put it here, and waiting does not help. If only
+    /// the case of its name has changed, [`Storage::misnamed`] says so.
     fn judge_place(&self, dir: &Dir, mut problem: Problem) -> Problem {
         let store = self.changes.store();
         if matches!(problem.why, Why::NewerConfig)
@@ -1590,10 +1601,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         match self.true_name(&mut scan.searched, dir.id(), &problem.disk_name, &bytes) {
             // Its name is right; something else is wrong with it.
             Named::Right { name, .. } if name == problem.disk_name => Ok(false),
-            Named::Right { name, dir_id } => {
+            Named::Right { name, behind } => {
                 self.claim_header(scan, &bytes, &disk_path);
-                // Nothing leads into it until it has its name back.
-                scan.held.extend(dir_id);
+                scan.hold(&behind);
                 let right = layout::entry_path(dir.id(), &name);
                 let plain = open_entry(&self.people, dir.id(), &name, &bytes);
                 let named = plain.ok().map(|(_, plain, _)| join(path, &plain));
@@ -2351,6 +2361,57 @@ mod tests {
         assert_eq!(found.detail, format!("its name is {path}"));
         s.repair(found).unwrap();
         assert!(s.check(true).unwrap().findings.is_empty());
+    }
+
+    /// That the change with its root is on its way does not make it damaged.
+    #[test]
+    fn name_in_another_case_under_a_root_to_come_can_be_told() {
+        let (world, local) = (World::new(), TestDisk::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = world.second(&local);
+        let before = world.access_files();
+        a.revoke(&[]).unwrap();
+        // Written in lower case one could be a name of the format, the other not.
+        let mut wanted = BTreeSet::from([true, false]);
+        let mut paths = Vec::new();
+        for n in 0..10_000 {
+            let name = n.to_string();
+            let (_, disk_name) = a.disk_name(&root, &name).unwrap();
+            let lower = disk_name.to_ascii_lowercase();
+            let is_fit = lower != disk_name && letters(&lower) <= MOST_LETTERS as usize;
+            let is_name = BASE64URL_NOPAD.decode(lower.as_bytes()).is_ok();
+            if is_fit && wanted.remove(&is_name) {
+                // Nobody can say what is in the second before its root is here.
+                match is_name {
+                    true => drop(save(&mut a, &root, &name, b"data")),
+                    false => drop(mkdir(&mut a, &root, &name)),
+                }
+                paths.push(layout::entry_path(root.id(), &disk_name));
+            }
+        }
+        assert!(wanted.is_empty());
+        let late = world.hold_back(&before);
+        let changed = paths.iter();
+        let changed = changed.map(|path| rename_last(&world, path, str::to_ascii_lowercase));
+        let changed: Vec<String> = changed.collect();
+
+        let report = b.check(true).unwrap();
+        assert!(!report.is_complete);
+        for (path, changed) in paths.iter().zip(&changed) {
+            let mut found = report.findings.iter().filter(|f| f.disk_path == *changed);
+            let (found, more) = (found.next().unwrap(), found.next());
+            assert_eq!((found.kind, found.fix()), (Kind::WrongCase, Fix::Safe));
+            assert_eq!(found.detail, format!("its name is {path}"));
+            assert!(more.is_none());
+            b.repair(found).unwrap();
+        }
+        // Now they wait like any other.
+        let report = b.check(true).unwrap();
+        assert!(report.findings.iter().all(|f| f.is_note), "{report:?}");
+        world.bring(&late);
+        b.refresh().unwrap();
+        assert!(b.check(true).unwrap().findings.is_empty());
     }
 
     #[test]
