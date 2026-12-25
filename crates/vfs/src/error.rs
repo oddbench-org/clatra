@@ -1,14 +1,18 @@
 use std::{collections::BTreeSet, fmt, io};
 
 use clatra_core::{
-    fingerprint::FINGERPRINT_LEN,
+    fingerprint::{FINGERPRINT_LEN, fingerprint_groups},
     memory::Alarm,
     people::{Refusal, Role},
     types::FormatError,
 };
 use clatra_storage::layout::AccessFile;
 
-use crate::{access::Waiting, book::Wait, state};
+use crate::{
+    access::{Fingerprint, Waiting},
+    book::Wait,
+    state,
+};
 
 #[derive(Debug)]
 pub enum Error {
@@ -82,6 +86,12 @@ pub enum Error {
     /// The entry is by somebody, or under a root, that no change here gives. That
     /// change has not arrived yet, or the entry is a forgery.
     NewerConfig,
+    /// The entry is under the root of a change that is here, by this person, and
+    /// this device has not got that root. So waiting does not help: an Admin who has
+    /// it can hand it on.
+    NoKey {
+        by: Option<Fingerprint>,
+    },
     /// Signed by somebody who may not write files, or not any more, and not among
     /// what stays valid. It can be from before they lost that right, or a forgery
     /// made since; somebody who may write has to sign it again.
@@ -138,6 +148,16 @@ impl fmt::Display for Error {
                 return write!(f, "the change needs {needed} bytes of free space");
             }
             Error::Waits(waiting) => return waiting.fmt(f),
+            Error::NoKey { by } => {
+                let by = by.as_ref().map(fingerprint_groups);
+                let by = by.unwrap_or_else(|| "somebody".into());
+                return write!(
+                    f,
+                    "written with a key that you have not got: the change to who has access by \
+                     {by} does not give it to you. Another Admin can, with any change to who has \
+                     access"
+                );
+            }
             Error::NoStorage => "there is no storage here",
             Error::OldStorage => {
                 "This folder holds a storage made by an earlier test version. It cannot be opened \

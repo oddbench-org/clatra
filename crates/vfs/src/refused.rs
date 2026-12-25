@@ -302,6 +302,11 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
         unchanged("saw_removals");
         assert!(a.unseen_removals().is_none());
         unchanged("unseen_removals");
+        assert!(a.who_cannot_read_new_files().is_empty());
+        unchanged("who_cannot_read_new_files");
+        let is_missing = matches!(a.waits_for_changes(), Some(Wait::Missing(_)));
+        assert_eq!(is_missing, case == Case::Missing);
+        unchanged("waits_for_changes");
         // Without an answer that would end the case.
         let questions = a.open_questions();
         assert_eq!(questions.len(), usize::from(case == Case::Missing));

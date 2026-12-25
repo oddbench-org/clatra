@@ -1175,10 +1175,12 @@ fn who_was_locked_out_is_told_and_an_admin_makes_a_new_root() {
     let news = theirs.take_news();
     assert_eq!(locked(&news), [(true, 0)]);
     assert!(!news.iter().any(|news| matches!(news, News::NoNewRoot(_))));
-    let Err(Wait::NoRoot { admins }) = theirs.root() else {
+    let Err(Wait::NoRoot { admins, closed_by }) = theirs.root() else {
         panic!("{:?}", theirs.root());
     };
     assert_eq!(BTreeSet::from_iter(admins), [daily.id(), admin.id()].into());
+    // No other device sees a reason to make a new one.
+    assert_eq!(closed_by, Some(admin.id()));
     // Told once.
     theirs.refresh().unwrap();
     assert!(locked(&theirs.take_news()).is_empty());
@@ -1313,8 +1315,8 @@ fn owner_makes_the_new_root_where_nobody_is_an_admin() {
     );
     session.put_change(&closed);
     session.refresh().unwrap();
-    let admins = Vec::new();
-    assert_eq!(session.root(), Err(Wait::NoRoot { admins }));
+    let (admins, closed_by) = (Vec::new(), Some(owner.id()));
+    assert_eq!(session.root(), Err(Wait::NoRoot { admins, closed_by }));
     let made = session.change(By::Owner(&owners), &Plan::default());
     assert_eq!(session.root(), Ok(made));
 
@@ -1721,8 +1723,8 @@ fn new_recovery_key_brings_the_root_that_is_due() {
     elsewhere.change(By::Owner(&owners), &set(who(VIEWER), Role::Nobody));
     send(&other.folder, &device.folder);
     session.refresh().unwrap();
-    let admins = Vec::new();
-    assert_eq!(session.root(), Err(Wait::NoRoot { admins }));
+    let (admins, closed_by) = (Vec::new(), None);
+    assert_eq!(session.root(), Err(Wait::NoRoot { admins, closed_by }));
 
     let new = &recovery_key(7);
     let ways = NewWays::OfTheOwner { now: &owners, new };

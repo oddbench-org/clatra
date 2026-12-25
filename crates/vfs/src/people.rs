@@ -1024,7 +1024,8 @@ impl<L: Disk> People<L> {
         let Some(root) = root.and_then(|change| self.roots.keys(&change)) else {
             let admins = view.members().filter(|(_, role)| *role == Role::Admin);
             let admins = admins.map(|(who, _)| who).collect();
-            return Err(Wait::NoRoot { admins });
+            let closed_by = self.closed_by(view);
+            return Err(Wait::NoRoot { admins, closed_by });
         };
         let mut making = notes.making();
         let is_making_a_change = making.any(|file| file.kind == AccessKind::Change);
@@ -1032,6 +1033,26 @@ impl<L: Disk> People<L> {
             return Err(Wait::NotStored);
         }
         Ok(Writer::new(&self.me, root))
+    }
+
+    /// See [`Wait::NoRoot`].
+    fn closed_by(&self, view: &View) -> Option<Id> {
+        if view.needs_new_root(|_| true) {
+            return None;
+        }
+        let in_use = view.root_to_write(|_| true)?;
+        let change = self.book.changes().get(&in_use);
+        change.map(|change| change.signer)
+    }
+
+    /// The members who have not got the root that this device writes under now. It is
+    /// so after the person has decided to go on without a change that its maker
+    /// knew, which can have removed them. An Admin makes a new root for all with any
+    /// change to who has access, and no device does it by itself.
+    pub fn without_root_in_use(&self, notes: &Notes) -> BTreeSet<Id> {
+        let writer = self.may_write(notes);
+        let in_use = writer.map(|writer| writer.root().change);
+        in_use.map_or(BTreeSet::new(), |change| self.book.left_out([&change]))
     }
 
     /// Writes under the root that this device takes for the one in use, also when

@@ -465,6 +465,18 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         writer.map_err(|why| self.waits(why))
     }
 
+    /// The members who cannot open what this device writes now: whoever has made its
+    /// key did not give it to them. After any change to who has access by an Admin
+    /// there is a new one for all. None if this device may not write.
+    pub fn who_cannot_read_new_files(&self) -> Vec<Fingerprint> {
+        let without = self.people.without_root_in_use(&self.state.notes);
+        let book = self.people.book();
+        without
+            .iter()
+            .filter_map(|who| name_in(book, who))
+            .collect()
+    }
+
     /// [`crate::NotMade::Waits`] as an error, with the names of all whom it is about.
     pub fn waits(&self, why: Wait) -> Error {
         match why {
@@ -492,7 +504,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
             Wait::Newer(newer) => newer.iter().map(|one| one.signer).collect(),
             Wait::Unseen(unseen) => unseen.iter().flat_map(|one| [one.admin, one.who]).collect(),
-            Wait::NoRoot { admins } => admins.clone(),
+            Wait::NoRoot { admins, closed_by } => admins.iter().chain(closed_by).copied().collect(),
             Wait::NotComplete | Wait::NotSaved | Wait::NotAWriter(_) | Wait::NotStored => {
                 Vec::new()
             }

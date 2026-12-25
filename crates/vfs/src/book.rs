@@ -255,7 +255,14 @@ pub enum Wait {
     NotStored,
     /// There is no root that all members have and nobody else. One of these can
     /// make it. If nobody is an Admin, the Owner has to, with the recovery key.
-    NoRoot { admins: Vec<Id> },
+    NoRoot {
+        admins: Vec<Id>,
+        /// Everybody else writes under the root of a change by this person, who gave
+        /// this device none that works: their program is faulty, they mean it, or
+        /// they knew a change that this device goes on without. No device makes a
+        /// new root for that by itself, so the member has to ask for it.
+        closed_by: Option<Id>,
+    },
 }
 
 /// A change that is not here, or several.

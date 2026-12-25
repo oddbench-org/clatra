@@ -175,6 +175,7 @@ pub fn why_text(why: &Why) -> String {
              access has not arrived"
                 .into()
         }
+        Why::NoKey { by } => Error::NoKey { by: *by }.to_string(),
         Why::FormerMember { is_known: true } => {
             "signed by a former member, or by somebody who may not write any more; this device \
              had accepted it before. It is not used, and this version of the program cannot take \

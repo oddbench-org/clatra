@@ -1493,6 +1493,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 Why::Alarm(alarm) => (Kind::Alarm, Error::Alarm(*alarm).to_string()),
                 Why::Invalid(e) => (Kind::Invalid, format!("damaged or forged ({e:?})")),
                 Why::NewerConfig => (Kind::NewerConfig, Error::NewerConfig.to_string()),
+                Why::NoKey { by } => (Kind::NewerConfig, Error::NoKey { by: *by }.to_string()),
                 Why::FormerMember { is_known: true } => (
                     Kind::FormerMember,
                     "signed by somebody who may not write here, or not any more. This device had \
@@ -1514,7 +1515,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 continue;
             }
             let is_signed = !matches!(problem.why, Why::Invalid(_) | Why::Io(_));
-            if matches!(problem.why, Why::NewerConfig) {
+            if kind == Kind::NewerConfig {
                 scan.blind += 1;
             }
             let ignorable = self.ignorable(dir, &problem);
@@ -1573,12 +1574,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(())
     }
 
-    /// An entry that waits for a change says already where it belongs. If that is
+    /// An entry that waits for a root says already where it belongs. If that is
     /// somewhere else, somebody has put it here, and waiting does not help. If only
     /// the case of its name has changed, [`Storage::misnamed`] says so.
     fn judge_place(&self, dir: &Dir, mut problem: Problem) -> Problem {
         let store = self.changes.store();
-        if matches!(problem.why, Why::NewerConfig)
+        if matches!(problem.why, Why::NewerConfig | Why::NoKey { .. })
             && let Ok(bytes) = store.read_entry(dir.id(), &problem.disk_name)
             && let Ok(entry) = EntryFile::decode(&bytes)
             && let Err(e) = entry.check_place(dir.id(), &problem.disk_name)

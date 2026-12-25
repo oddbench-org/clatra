@@ -10,6 +10,8 @@ mod group;
 mod headers;
 #[cfg(test)]
 mod late;
+#[cfg(test)]
+mod left_out;
 mod members;
 mod notes;
 mod people;

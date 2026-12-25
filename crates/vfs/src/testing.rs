@@ -13,7 +13,9 @@ use clatra_core::{
     header::{FileHeader, merkle_root, sign_header, wrap_file_key},
     identity::Identity,
     names::{encrypt_existing_name, shorten},
-    people::{Id, NewEntry, NewWay, PublicKeys, RecoveryKey, Role, replace_ways},
+    people::{
+        Id, NewEntry, NewWay, PublicKeys, RecoveryKey, Role, WayKey, replace_ways, ways_in_use,
+    },
     types::Secret,
 };
 use clatra_storage::{disk::Disk, testing::TestDisk};
@@ -164,6 +166,17 @@ fn first_look<'a>(world: &'a World, local: &'a TestDisk, who: &Identity) -> Test
 }
 
 /// What opens the Owner of every storage that is made here.
+/// The Owner, who is a member as well: a key that they do not get is not for all.
+pub fn owner_of(s: &Test<'_>) -> Identity {
+    let (key, book) = (owners_key(), s.people.book());
+    let mut members = book.view().unwrap().members();
+    let (owner, _) = members.find(|(_, role)| *role == Role::Owner).unwrap();
+    let ways = ways_in_use(book.ways(), &owner);
+    let mut ways = ways.iter().flat_map(|file| file.ways());
+    let opened = ways.find_map(|way| way.open(&WayKey::Recovery(key.secret()), 0).ok());
+    opened.unwrap()
+}
+
 pub fn owners_key() -> RecoveryKey {
     RecoveryKey::fixed([1; 32])
 }

@@ -118,6 +118,14 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         question.into_iter().collect()
     }
 
+    /// [`Wait::Missing`] or [`Wait::Newer`], if a change that is not here can say
+    /// something else about who has access than what this device shows. Also for
+    /// somebody who may not write anyway.
+    pub fn waits_for_changes(&self) -> Option<Wait> {
+        let waits = self.people.book().waits_for(&self.state.notes);
+        waits.filter(|why| matches!(why, Wait::Missing(_) | Wait::Newer(_)))
+    }
+
     /// Answers a question, after another look. Yes is to go on without what it has
     /// named as missing; no is to wait, and then nothing changes. If more is missing
     /// by now, that is the next question.
@@ -192,7 +200,7 @@ mod tests {
     use crate::{
         By, NotMade, Place, Plan, ToTell,
         book::change_file,
-        testing::{Person, Test, World, open_on, owners_key},
+        testing::{Person, Test, World, open_on, owner_of, owners_key},
     };
 
     /// A storage with an Editor and a second Admin.
@@ -550,6 +558,56 @@ mod tests {
             &[&known(&a)[..], &[[7; 32]]].concat(),
         );
         assert!(matches!(a.answer(&shown.id, true), Err(Error::NotFound)));
+    }
+
+    /// By the Owner or whoever signs for them every day it stops all writing, and no answer
+    /// helps as long as it is there. By an Admin it can be a removal, and by anybody else
+    /// it means nothing. Whoever can write to the folder can take each away and bring it
+    /// back.
+    #[test]
+    fn later_version_is_asked_about_only_if_it_can_matter() {
+        for by_owner in [true, false] {
+            let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+            let [mut a, _b] = storage_of(&world, &bob, &carol);
+            let newer = |by: &Identity| next_version_change(by, &world.id(), b"later");
+            let path = |bytes: &[u8]| change_file(&Sha256::digest(bytes).into()).path();
+            let announced = newer(&match by_owner {
+                true => owner_of(&a),
+                false => world.identity(),
+            });
+            world.leave(&announced);
+            for _ in 0..2 {
+                let result = a.prepare_to_write();
+                let Err(Error::Waits(waiting)) = result else {
+                    panic!("{result:?}");
+                };
+                assert!(matches!(waiting.why, Wait::Newer(_)), "{waiting:?}");
+                assert_eq!((waiting.question, a.open_questions()), (None, vec![]));
+                // Then it is missing, and can be decided about until it is back.
+                world.disk.remove_file(&path(&announced)).unwrap();
+                a.refresh().unwrap();
+                let gone = only(&a);
+                a.answer(&gone.id, true).unwrap();
+                assert_eq!(refused(&mut a), None);
+                world.leave(&announced);
+            }
+            // This device has not seen that it was back.
+            world.disk.remove_file(&path(&announced)).unwrap();
+            assert_eq!(refused(&mut a), None);
+
+            world.leave(&newer(&bob.identity));
+            assert_eq!(refused(&mut a), None);
+            let by_carol = newer(&carol.identity);
+            world.leave(&by_carol);
+            let id = refused(&mut a).expect("a question");
+            a.answer(&id, true).unwrap();
+            for _ in 0..2 {
+                assert_eq!(refused(&mut a), None);
+                world.disk.remove_file(&path(&by_carol)).unwrap();
+                assert_eq!(refused(&mut a), None);
+                world.leave(&by_carol);
+            }
+        }
     }
 
     /// An Editor can name what does not exist, and an Admin ends that.

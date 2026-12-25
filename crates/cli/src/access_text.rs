@@ -121,7 +121,24 @@ pub fn waiting_text(waiting: &Waiting) -> String {
              there, or the disk is full."
                 .into()
         }
-        Wait::NoRoot { admins } => {
+        Wait::NoRoot {
+            admins,
+            closed_by: Some(by),
+        } => {
+            let others = admins.iter().filter(|admin| *admin != by).copied();
+            let others = named(&mut others.into_iter());
+            let who = match others.is_empty() {
+                true => "the owner of the storage".into(),
+                false => format!("another Admin ({others})"),
+            };
+            format!(
+                "The last change to who has access, by {}, gave you no key that works, and no \
+                 device makes a new one for that by itself. So nothing can be written here. Ask \
+                 {who} for any change to who has access: it gives you a new key.",
+                named(&mut [*by].into_iter())
+            )
+        }
+        Wait::NoRoot { admins, .. } => {
             let told = "Who has access was changed on two devices at the same time, so a new \
                         key is needed before anything can be written.";
             match admins.is_empty() {
@@ -299,7 +316,8 @@ fn news_text(storage: Option<&Open>, news: News, is_new: bool) -> Option<String>
             format!(
                 "warning: a change to who has access by {by} does not give you {what}, so some \
                  files may not open here. Their program is faulty, or they mean it: tell the \
-                 owner of the storage"
+                 owner of the storage, and ask another Admin for any change to who has access, \
+                 which gives you every key that they have"
             )
         }
         News::Finished { file, is_made } => match (file.kind, is_made) {
