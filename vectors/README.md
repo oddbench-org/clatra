@@ -1,6 +1,6 @@
 # Test vectors
 
-Fixed inputs and the bytes that must come out of them, for anybody who writes a program for format version 1 of Clatra. `v1` is what a storage uses now. `next` is for the new form of who has access, which will replace what `config`, `slots` and `request` in `v1` show; no storage has it yet.
+Fixed inputs and the bytes that must come out of them, for anybody who writes a program for format version 1 of Clatra. For files and their names a storage uses what `v1` shows, for who has access and the keys derived from a root what `next` shows. `config`, `slots`, `request` and the cases of `keys` with an epoch in `v1` belong to the earlier form of who has access, as do the cases of `invalid` about them. No storage is made with it any more.
 
 Every file is a JSON array of cases `{name, inputs, expected}`. All together are about 9 MB, 1 MB of it `sets` and 0.7 MB `signed-sets`.
 
