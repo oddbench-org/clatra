@@ -1,0 +1,576 @@
+//! What only the Owner can do. Nothing but the recovery key opens the Owner, and
+//! their person signs in and writes files with another identity, the everyday one.
+
+use std::sync::Arc;
+
+use clatra_core::{
+    identity::Identity,
+    people::{Id, NewEntry, NewWay, RecoveryKey, Request, Role, replace_ways},
+    types::Secret,
+};
+use clatra_storage::disk::Disk;
+
+use crate::{
+    Error, Fingerprint, Storage,
+    access::now_ms,
+    book::Wait,
+    members::entry,
+    people::{By, NotMade, Plan, Stored, ToTell, opens_somebody},
+};
+
+/// The open storage in the hands of the Owner, see [`Storage::as_owner`].
+pub struct Owner<'a, D, L> {
+    storage: &'a mut Storage<D, L>,
+    /// Their identity is opened by each operation and is gone when it ends.
+    key: &'a Secret<32>,
+}
+
+/// An identity that is to become the everyday one of the Owner's person. Its keys are
+/// only here until a change names it. Not `Debug`: it is secret.
+pub struct NewDaily {
+    identity: Identity,
+    /// As anybody would ask to be added.
+    request: Request,
+}
+
+impl NewDaily {
+    /// To be shown: it is by whom others are invited from now on.
+    pub fn fingerprint(&self) -> Fingerprint {
+        self.request.fingerprint()
+    }
+}
+
+/// What becomes of the identity that the Owner's person has used until now, and of the
+/// password that others can know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedPassword {
+    /// Whoever knows it goes on reading and writing, and has no say about people.
+    GoesOn,
+    /// Nobody can use it any more. The files that were written with it stay valid.
+    Ends,
+}
+
+impl<D: Disk, L: Disk> Storage<D, L> {
+    /// Has `act` do what takes the Owner. `key` is the recovery key.
+    ///
+    /// Their identity is in memory only while something is signed: never longer than
+    /// `act` takes, also if that fails or panics. It is never given out, and this device
+    /// does not remember it. Whatever `act` gives back, afterwards a new root for all is
+    /// made if one is due: without an Admin nobody else can.
+    ///
+    /// `WrongKey` or `OwnerHasNoWays` if it does not open the Owner, before `act` is
+    /// called.
+    pub fn as_owner<T>(
+        &mut self,
+        key: &Secret<32>,
+        act: impl FnOnce(&mut Owner<'_, D, L>) -> T,
+    ) -> Result<T, Error> {
+        self.with_people(|people, desk| people.is_the_owners_key(desk, key))?;
+        let result = act(&mut Owner { storage: self, key });
+        self.see_if_away();
+        self.with_people(|people, desk| people.renew_by(desk, By::Owner(key)));
+        Ok(result)
+    }
+}
+
+impl<D: Disk, L: Disk> Owner<'_, D, L> {
+    /// The same as [`Storage::add`], also with the role of an Admin, or in place of one.
+    pub fn add(
+        &mut self,
+        request: &Request,
+        role: Role,
+        replaces: Option<&Id>,
+        told: &ToTell,
+    ) -> Result<Stored, NotMade> {
+        let by = By::Owner(self.key);
+        self.storage.add_by(by, request, role, replaces, told)
+    }
+
+    /// Makes an identity for [`Owner::invite_first`]. It takes as long as opening with a
+    /// password does, so it is made once, before the person is asked anything more.
+    ///
+    /// `ways` are those that only this person has. The recovery key that opens the Owner
+    /// opens it too. `OpensSomebody` for the shared password, or whoever knows that
+    /// would be an Admin; and the errors of [`replace_ways`].
+    pub fn new_daily(&self, ways: &[NewWay<'_>]) -> Result<NewDaily, Error> {
+        let (id, book) = (self.storage.id(), self.storage.people.book());
+        if ways.iter().any(|way| opens_somebody(book, way)) {
+            return Err(Error::OpensSomebody);
+        }
+        let key = Secret::from_bytes(*self.key.expose());
+        let recovery = RecoveryKey::in_use(key, book.ways()).ok_or(Error::WrongKey)?;
+        let mut all = ways.to_vec();
+        all.push(NewWay::Recovery(&recovery));
+        let identity = Identity::generate();
+        let ways = replace_ways(&identity, id, &[], |_| false, &all)?;
+        let now = u64::try_from(now_ms()).unwrap_or(0);
+        let (_, request) = Request::make(&identity, id, now, None, Some(&ways.bytes))?;
+        Ok(NewDaily { identity, request })
+    }
+
+    /// The first invitation. Until then one password is shared by everybody, and there is
+    /// no Admin. In one change the Owner's person gets an everyday identity of their own,
+    /// `daily`, which is an Admin, and whoever has left `request` is added with `role`.
+    /// The identity with the shared password is not the Owner's any more.
+    ///
+    /// If it is made, this device goes on as `daily`, and remembers them.
+    ///
+    /// `NotTheFirst` if they have an identity of their own already. If another device
+    /// does the same and neither knows of the other, there are two afterwards, and both
+    /// are shown as the Owner's.
+    ///
+    /// `request` and `told` as in [`Storage::add`].
+    pub fn invite_first(
+        &mut self,
+        daily: &NewDaily,
+        request: &Request,
+        role: Role,
+        shared: SharedPassword,
+        told: &ToTell,
+    ) -> Result<Stored, NotMade> {
+        let storage = &mut *self.storage;
+        storage.look()?;
+        let book = storage.people.book();
+        let view = book.view().ok_or(Wait::NotComplete)?;
+        let is_admin = |who: &Id| view.role(who) >= Role::Admin;
+        let own: Vec<Id> = view.marked().filter(is_admin).collect();
+        if !own.is_empty() {
+            return Err(NotMade::NotTheFirst(own));
+        }
+        let mut plan = Plan {
+            people: vec![
+                NewEntry {
+                    mark: true,
+                    ..entry(Arc::clone(&daily.request.keys), Role::Admin)
+                },
+                entry(Arc::clone(&request.keys), role),
+            ],
+            requests: vec![daily.request.clone(), request.clone()],
+            ..Plan::default()
+        };
+        for who in view.marked() {
+            let keys = book.shared_keys_of(&who).ok_or(Wait::NotComplete)?;
+            let role = match shared {
+                SharedPassword::GoesOn => view.role(&who),
+                SharedPassword::Ends => Role::Nobody,
+            };
+            plan.people.push(entry(Arc::clone(keys), role));
+        }
+        let stored = storage.change(By::Owner(self.key), &plan, told)?;
+        if storage.role_of(daily.request.keys.id()) > Role::Nobody {
+            storage.with_people(|people, desk| people.go_on_as(desk, &daily.identity));
+        }
+        Ok(stored)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, panic::AssertUnwindSafe};
+
+    use clatra_core::people::Refusal;
+    use clatra_storage::testing::{Fault, TestDisk};
+
+    use super::*;
+    use crate::{
+        Key, News, Notice, Wait,
+        people::opened_owners,
+        testing::{
+            Person, SHARED, Test, World, agreeing, all_made, first_opening, open_on, owner_of,
+            owners_key,
+        },
+    };
+
+    fn write(s: &mut Test<'_>, name: &str) -> Result<(), Error> {
+        let root = s.root();
+        let mut edit = s.create_file(&root, name)?;
+        s.write(&mut edit, 0, name.as_bytes())?;
+        s.commit(&mut edit, 1, u64::MAX).map(drop)
+    }
+
+    /// The names of all files that count, if there is nothing else.
+    fn names(s: &mut Test<'_>) -> Vec<String> {
+        let listing = s.list(&s.root()).unwrap();
+        assert!(listing.problems.is_empty(), "{:?}", listing.problems);
+        listing.items.into_iter().map(|item| item.name).collect()
+    }
+
+    fn roles(s: &Test<'_>) -> Vec<(Role, bool)> {
+        let members = s.members().into_iter();
+        members.map(|one| (one.role, one.is_owners)).collect()
+    }
+
+    /// The first invitation by a person who agrees to everything, with a key file of
+    /// their own.
+    fn invite<'a>(
+        s: &mut Test<'a>,
+        own: &[u8; 32],
+        request: &Request,
+        shared: SharedPassword,
+    ) -> Result<(Stored, ToTell), NotMade> {
+        s.as_owner(owners_key().secret(), |owner| {
+            let daily = owner.new_daily(&[NewWay::KeyFile(own)])?;
+            agreeing(|told| owner.invite_first(&daily, request, Role::Editor, shared, told))
+        })?
+    }
+
+    const OWN: [u8; 32] = [21; 32];
+
+    #[test]
+    fn first_invitation_gives_the_owner_an_identity_of_their_own() {
+        for shared in [SharedPassword::GoesOn, SharedPassword::Ends] {
+            let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+            let local = TestDisk::new();
+            let mut a = world.create_shared();
+            let old = a.own_id();
+            write(&mut a, "old").unwrap();
+            let mut other = first_opening(&world, &local, &Key::Keyfile(&SHARED)).unwrap();
+            assert_eq!(other.own_id(), old);
+            // Nobody here can add anybody.
+            let request = bob.ask(&world);
+            let refused = a.add(&request, Role::Editor, None, &ToTell::default());
+            assert!(
+                matches!(
+                    refused,
+                    Err(NotMade::Refused(Refusal::NotAllowed { needs: Role::Admin }))
+                ),
+                "{refused:?}"
+            );
+
+            all_made(invite(&mut a, &OWN, &request, shared).unwrap());
+            let me = a.own_id();
+            assert_ne!(me, old);
+            let mut expected = vec![
+                (Role::Owner, false),
+                (Role::Admin, true),
+                (Role::Editor, false),
+            ];
+            if shared == SharedPassword::GoesOn {
+                expected.push((Role::Editor, false));
+            }
+            assert_eq!(roles(&a), expected);
+            // Nothing is left to do for whoever was invited.
+            let mut b = bob.open(&world).unwrap();
+            assert_eq!(names(&mut b), ["old"]);
+            write(&mut b, "by bob").unwrap();
+            // Whoever knows the password.
+            let written = other.refresh().and_then(|()| write(&mut other, "shared"));
+            let mut files = vec!["by bob", "old"];
+            match shared {
+                SharedPassword::GoesOn => {
+                    written.unwrap();
+                    files.push("shared");
+                    assert_eq!(other.role_of(&old), Role::Editor);
+                }
+                SharedPassword::Ends => {
+                    assert!(matches!(written, Err(Error::Revoked)), "{written:?}");
+                    drop(other);
+                    let local = TestDisk::new();
+                    let opened = first_opening(&world, &local, &Key::Keyfile(&SHARED));
+                    assert!(opened.is_err());
+                }
+            }
+            // This device goes on as the new one, who needs no recovery key.
+            assert_eq!(names(&mut a), files);
+            let theirs = carol.ask(&world);
+            all_made(agreeing(|told| a.add(&theirs, Role::Viewer, None, told)).unwrap());
+            write(&mut a, "new").unwrap();
+            drop(a);
+            for key in [Key::Keyfile(&OWN), Key::Recovery(owners_key().secret())] {
+                let s = world.try_open_with(&key).unwrap();
+                assert_eq!(s.own_id(), me);
+                let s = first_opening(&world, &TestDisk::new(), &key).map(|s| s.own_id());
+                assert_eq!(s.unwrap(), me);
+            }
+            files.insert(1, "new");
+            let mut c = carol.open(&world).unwrap();
+            assert_eq!(names(&mut c), files);
+        }
+    }
+
+    /// Whoever knows the shared password would be an Admin otherwise.
+    #[test]
+    fn shared_password_is_not_somebodys_own() {
+        let world = World::new();
+        let mut a = world.create_shared();
+        let refused = a.as_owner(owners_key().secret(), |owner| {
+            owner.new_daily(&[NewWay::KeyFile(&SHARED)]).map(drop)
+        });
+        assert!(
+            matches!(refused, Ok(Err(Error::OpensSomebody))),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn there_is_only_one_first_invitation() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let local = TestDisk::new();
+        let mut a = world.create_shared();
+        let mut other = first_opening(&world, &local, &Key::Keyfile(&SHARED)).unwrap();
+        let (bobs, carols) = (bob.ask(&world), carol.ask(&world));
+        all_made(invite(&mut a, &OWN, &bobs, SharedPassword::GoesOn).unwrap());
+        let files = world.access_files();
+        for s in [&mut a, &mut other] {
+            let refused = invite(s, &[22; 32], &carols, SharedPassword::GoesOn);
+            let Err(NotMade::NotTheFirst(own)) = refused else {
+                panic!("{refused:?}");
+            };
+            assert_eq!(own.len(), 1);
+            assert!(
+                s.members()
+                    .iter()
+                    .any(|one| one.is_owners && one.id == own[0])
+            );
+        }
+        assert_eq!(world.access_files(), files);
+    }
+
+    #[test]
+    fn two_devices_make_the_first_invitation_at_once() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let local = TestDisk::new();
+        let mut a = world.create_shared();
+        let mut b = first_opening(&world, &local, &Key::Keyfile(&SHARED)).unwrap();
+        let (bobs, carols) = (bob.ask(&world), carol.ask(&world));
+        let before = world.access_files();
+        all_made(invite(&mut a, &OWN, &bobs, SharedPassword::GoesOn).unwrap());
+        let first = world.hold_back(&before);
+        all_made(invite(&mut b, &[22; 32], &carols, SharedPassword::Ends).unwrap());
+        world.bring(&first);
+        for s in [&mut a, &mut b] {
+            s.refresh().unwrap();
+            // Both are shown, until a person ends one.
+            let of_the_owner = s.members().into_iter().filter(|one| one.is_owners);
+            let admins = of_the_owner.map(|one| one.role).collect::<Vec<_>>();
+            assert_eq!(admins, [Role::Admin; 2]);
+        }
+        write(&mut a, "a").unwrap();
+        write(&mut b, "b").unwrap();
+        let ids = [a.own_id(), b.own_id()];
+        assert_ne!(ids[0], ids[1]);
+        for person in [&bob, &carol] {
+            let mut s = person.open(&world).unwrap();
+            assert_eq!(names(&mut s), ["a", "b"]);
+            write(&mut s, "x").unwrap();
+            let item = s.get(&s.root(), "x").unwrap();
+            s.remove(&s.root(), &item).unwrap();
+        }
+        // The Owner can still do everything else.
+        let dave = Person::new();
+        let request = dave.ask(&world);
+        let added = a.as_owner(owners_key().secret(), |owner| {
+            agreeing(|told| owner.add(&request, Role::Admin, None, told))
+        });
+        all_made(added.unwrap().unwrap());
+        assert_eq!(a.role_of(&dave.id()), Role::Admin);
+    }
+
+    #[test]
+    fn another_key_is_not_the_owners() {
+        let world = World::new();
+        let mut a = world.create_shared();
+        let before = world.disk.files();
+        let was_called = Cell::new(false);
+        for key in [[9; 32], *Secret::<32>::random().expose()] {
+            let key = Secret::from_bytes(key);
+            let refused = a.as_owner(&key, |_| was_called.set(true));
+            assert!(matches!(refused, Err(Error::WrongKey)), "{refused:?}");
+        }
+        assert!(!was_called.get());
+        assert_eq!(world.disk.files(), before);
+        assert_eq!(opened_owners::count(), (0, 0));
+    }
+
+    /// The bytes that open the Owner are nowhere on the disks, and nobody holds their
+    /// identity once the operation is over, however that ended.
+    #[test]
+    fn keys_of_the_owner_are_gone_whatever_happens() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create_shared();
+        let owner = owner_of(&a);
+        let key = owners_key();
+        let is_kept_nowhere = |s: &Test<'_>| {
+            let (opened, still_there) = opened_owners::count();
+            assert!(opened > 0);
+            assert_eq!(still_there, 0);
+            assert_ne!(s.own_id(), owner.id());
+            assert_ne!(s.own_identity().unwrap().id(), owner.id());
+            let seed = owner.seed();
+            for part in seed.expose().chunks(32) {
+                for (path, bytes) in [world.disk.files(), world.local.files()].concat() {
+                    assert!(!bytes.windows(32).any(|one| one == part), "{path}");
+                }
+            }
+        };
+        let requests = [&bob, &carol].map(|person| person.ask(&world));
+        opened_owners::count();
+
+        a.as_owner(key.secret(), |_| ()).unwrap();
+        is_kept_nowhere(&a);
+        // Nothing can be stored.
+        let result = a.as_owner(key.secret(), |owner| {
+            world.disk.fail_after(0, Fault::ReadOnly);
+            let result = agreeing(|told| owner.add(&requests[0], Role::Editor, None, told));
+            world.disk.resume();
+            result
+        });
+        assert!(result.unwrap().is_err());
+        is_kept_nowhere(&a);
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            a.as_owner(key.secret(), |owner| {
+                all_made(
+                    agreeing(|told| owner.add(&requests[0], Role::Editor, None, told)).unwrap(),
+                );
+                panic!("in the middle");
+            })
+        }));
+        assert!(result.is_err());
+        is_kept_nowhere(&a);
+        assert_eq!(a.role_of(&bob.id()), Role::Editor);
+        all_made(invite(&mut a, &OWN, &requests[1], SharedPassword::Ends).unwrap());
+        is_kept_nowhere(&a);
+        // Neither is it remembered who that was.
+        drop(a);
+        let a = world.try_open_with(&Key::Keyfile(&OWN)).unwrap();
+        assert_ne!(a.own_id(), owner.id());
+        assert_eq!(opened_owners::count(), (0, 0));
+    }
+
+    /// What was done before stays, and the same can be done again.
+    #[test]
+    fn act_that_fails_half_way() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create_shared();
+        let key = owners_key();
+        let requests = [&bob, &carol].map(|person| person.ask(&world));
+        let failed = a.as_owner(key.secret(), |owner| {
+            all_made(agreeing(|told| {
+                owner.add(&requests[0], Role::Editor, None, told)
+            })?);
+            world.disk.fail_after(0, Fault::ReadOnly);
+            agreeing(|told| owner.add(&requests[1], Role::Editor, None, told))
+        });
+        world.disk.resume();
+        assert!(matches!(failed, Ok(Err(NotMade::Failed(_)))), "{failed:?}");
+        let has = |s: &Test<'_>| [&bob, &carol].map(|one| s.role_of(&one.id()));
+        assert_eq!(has(&a), [Role::Editor, Role::Nobody]);
+        bob.open(&world).unwrap();
+        write(&mut a, "x").unwrap();
+        let done = a.as_owner(key.secret(), |owner| {
+            agreeing(|told| owner.add(&requests[1], Role::Editor, None, told))
+        });
+        all_made(done.unwrap().unwrap());
+        assert_eq!(has(&a), [Role::Editor; 2]);
+        carol.open(&world).unwrap();
+    }
+
+    /// Without an Admin nobody else can make it, and nobody could write.
+    #[test]
+    fn root_that_is_due_is_made_before_the_keys_are_gone() {
+        for fails in [false, true] {
+            let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+            let local = TestDisk::new();
+            let mut a = world.create_shared();
+            let key = owners_key();
+            for person in [&bob, &carol] {
+                let request = person.ask(&world);
+                let added = a.as_owner(key.secret(), |owner| {
+                    agreeing(|told| owner.add(&request, Role::Editor, None, told))
+                });
+                all_made(added.unwrap().unwrap());
+            }
+            let mut other = first_opening(&world, &local, &Key::Keyfile(&SHARED)).unwrap();
+            let before = world.access_files();
+            let by = By::Owner(key.secret());
+            a.set_role(by, &[bob.id()], Role::Nobody).unwrap();
+            let first = world.hold_back(&before);
+            other.set_role(by, &[carol.id()], Role::Nobody).unwrap();
+            world.bring(&first);
+            let waits = a.prepare_to_write();
+            assert!(
+                matches!(&waits, Err(Error::Waits(waiting))
+                    if matches!(waiting.why, Wait::NoRoot { .. })),
+                "{waits:?}"
+            );
+            a.take_notices();
+            let result = a.as_owner(key.secret(), |_| match fails {
+                true => Err(NotMade::NotForTheOwner),
+                false => Ok(()),
+            });
+            assert_eq!(result.unwrap().is_err(), fails);
+            let is_new_root = |one: &Notice| matches!(one, Notice::Access(News::NewRoot(_)));
+            assert!(a.take_notices().iter().any(is_new_root));
+            for s in [&mut a, &mut other] {
+                s.prepare_to_write().unwrap();
+            }
+        }
+    }
+
+    /// Nothing was done or everything, and then the first invitation can be made, or was.
+    #[test]
+    fn first_invitation_can_be_interrupted_at_every_step() {
+        let mut outcomes = [0; 2];
+        for (is_local, seed) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+            for n in 0.. {
+                let at = format!("step {n}, local {is_local}, seed {seed}");
+                let (world, bob) = (World::new(), Person::new());
+                let mut a = world.create_shared();
+                let old = a.own_id();
+                write(&mut a, "old").unwrap();
+                let request = bob.ask(&world);
+                world.disk.settle();
+                world.local.settle();
+                let disk = if is_local { &world.local } else { &world.disk };
+                disk.fail_after(n, Fault::PowerLoss);
+                let result = invite(&mut a, &OWN, &request, SharedPassword::Ends);
+                drop(a);
+                let is_over = disk.resume();
+                world.disk.restart(seed + 2 * n as u64);
+                world.local.restart(seed + 2 * n as u64 + 1);
+
+                let key = owners_key();
+                let mut a = world.try_open_with(&Key::Recovery(key.secret())).unwrap();
+                let is_made = a.own_id() != old;
+                outcomes[usize::from(is_made)] += 1;
+                assert_eq!(a.role_of(&bob.id()) == Role::Editor, is_made, "{at}");
+                assert_eq!(a.role_of(&old) == Role::Nobody, is_made, "{at}");
+                assert_eq!(bob.open(&world).is_ok(), is_made, "{at}");
+                let marked = a.members().into_iter().filter(|one| one.is_owners).count();
+                assert_eq!(marked, 1, "{at}");
+                match &result {
+                    Ok((stored, _)) => assert!(is_made || stored.made.is_empty(), "{at}"),
+                    Err(_) => assert!(!is_made, "{at}: {result:?}"),
+                }
+                if !is_made {
+                    let own = [23; 32];
+                    let again = invite(&mut a, &own, &request, SharedPassword::Ends);
+                    all_made(again.unwrap());
+                    bob.open(&world).unwrap();
+                }
+                write(&mut a, "new").unwrap();
+                assert_eq!(names(&mut a), ["new", "old"], "{at}");
+                if is_over {
+                    all_made(result.unwrap());
+                    break;
+                }
+            }
+        }
+        assert!(outcomes.iter().all(|count| *count > 0), "{outcomes:?}");
+    }
+
+    #[test]
+    fn everyday_identity_that_is_an_admin_needs_no_first_invitation() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let request = bob.ask(&world);
+        let refused = invite(&mut a, &OWN, &request, SharedPassword::GoesOn);
+        assert!(
+            matches!(refused, Err(NotMade::NotTheFirst(_))),
+            "{refused:?}"
+        );
+        let key = Key::Identity(&world.identity());
+        drop(a);
+        open_on(&world, &world.local, &key).unwrap();
+    }
+}

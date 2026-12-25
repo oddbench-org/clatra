@@ -26,11 +26,11 @@ use clatra_core::{
     identity::{Argon2Cost, Argon2Params, Identity},
     keys::name_key_of,
     people::{
-        Change, Draft, Effects, FileRef, Id, KeyRing, Locked, Made, NewEntry, NewFile, NewWay,
-        PublicKeys, RecoveryKey, Refusal, Role, Roots, Unheard, View, WayKey, WayKind, WayOf,
+        Change, Draft, Effects, FileRef, Id, KeyRing, Locked, Made, NewEntry, NewWay, PublicKeys,
+        RecoveryKey, Refusal, Request, Role, Roots, Unheard, View, WayKey, WayKind, WayOf,
         WaysFile, Wish, first_change, is_owner, replace_ways, ways_in_use,
     },
-    types::Secret,
+    types::{FormatError, Secret},
 };
 use clatra_storage::{
     Copies, Store,
@@ -82,6 +82,11 @@ pub(crate) struct People<L> {
     padding: bool,
     /// The changes with a closed root that the person was told about.
     told_locked: BTreeSet<Id>,
+    /// No change is in `config/`, and something was interrupted. So the storage can still
+    /// be on its way. Until there is one, that waits, nothing is put back and no change
+    /// goes there: afterwards nobody could tell any more that the rest may be missing
+    /// too.
+    pub is_away: bool,
 }
 
 /// Whose word a change is.
@@ -103,9 +108,10 @@ pub struct Plan {
     pub take_back: BTreeSet<Id>,
     /// As in [`Wish::hand_on`].
     pub hand_on: BTreeSet<Id>,
-    /// The files with the ways in which those sign in who are nobody yet and get
-    /// a role, see [`NotMade::NotNew`].
-    pub ways: Vec<NewFile>,
+    /// Of those in `people` who are nobody yet and get a role: what they have asked
+    /// with, see [`NotMade::NotNew`]. Their ways to sign in are stored with the change,
+    /// so nothing is left to do for them.
+    pub requests: Vec<Request>,
 }
 
 /// What a person has to see before a change is signed. As long as nothing is in
@@ -129,6 +135,10 @@ pub struct ToTell {
     /// far as it is here. Whatever else they have done loses its effect. When it
     /// arrived here the notes say.
     pub lowers: BTreeMap<Id, BTreeSet<Id>>,
+    /// These are added, and nobody can tell whether they were members before: this
+    /// device has never seen their keys, but a change is missing. Whoever was removed
+    /// can ask again under another name.
+    pub unknown: BTreeSet<Id>,
 }
 
 /// Every header in the storage, as [`Book::saw_all`] takes them.
@@ -146,10 +156,11 @@ pub enum NotMade {
     /// with this is what they have agreed to.
     NotTold(Box<ToTell>),
     Refused(Refusal),
-    /// This file in [`Plan::ways`] is not by anybody whom the plan adds. Perhaps
-    /// somebody else has just added them: then it has to be left out, and whoever
-    /// has a role already sets their ways themselves.
-    NotNew(AccessFile),
+    /// One of [`Plan::requests`] is not by anybody whom the plan adds. They have this
+    /// role already, perhaps because somebody else has just added them, or the plan
+    /// gives them none. Whoever has a role sets their ways themselves, and nobody
+    /// else puts any in, see also [`crate::Storage::bring_ways`].
+    NotNew(Role),
     /// One recovery key opens the Owner and their everyday identity. So for this
     /// person it takes [`NewWays::OfTheOwner`].
     OneKeyForBoth,
@@ -161,6 +172,9 @@ pub enum NotMade {
     /// Only a recovery key opens the Owner. A password is for the everyday
     /// identity, which has to open the storage for that.
     NotForTheOwner,
+    /// The Owner's person has an everyday identity of their own already, which is an
+    /// Admin: one of these. It adds people without the recovery key.
+    NotTheFirst(Vec<Id>),
     Failed(Error),
 }
 
@@ -902,21 +916,34 @@ impl<L: Disk> People<L> {
             roots,
             padding: false,
             told_locked: BTreeSet::new(),
+            is_away: false,
         };
         people.take(desk, false);
+        people.signs_in(desk);
+        Ok(people)
+    }
+
+    fn signs_in<D>(&self, desk: &mut Desk<'_, D>) {
         let notes = desk.state.notes();
         // Otherwise it was told already that they cannot be saved.
         let was_saved = notes.changes().is_none();
-        match is_owner(&people.me(), storage_id) {
+        match is_owner(&self.me(), &self.storage_id) {
             true => notes.owner_signs_in(),
-            false => notes.signs_in(&PublicKeys::of(&people.me).fingerprint()),
+            false => notes.signs_in(&PublicKeys::of(&self.me).fingerprint()),
         }
         if let Err(e) = desk.state.save()
             && was_saved
         {
             (desk.tell)(News::Book(book::News::NotSaved(e)));
         }
-        Ok(people)
+    }
+
+    /// The same person goes on with another identity, which this device remembers from
+    /// now on.
+    pub fn go_on_as<D: Disk>(&mut self, desk: &mut Desk<'_, D>, me: &Identity) {
+        self.me = Arc::new(Identity::from_seed(&me.seed()));
+        self.take(desk, true);
+        self.signs_in(desk);
     }
 
     pub fn book(&self) -> &Book {
@@ -1203,16 +1230,19 @@ impl<L: Disk> People<L> {
         told: &ToTell,
         all_headers: impl FnOnce(&People<L>) -> Result<AllHeaders, Error>,
     ) -> Result<Stored, NotMade> {
+        if self.is_away {
+            return Err(Error::WasAway.into());
+        }
         self.refresh(desk)?;
         self.has_seen_removals(desk.state.notes())?;
         let by = self.identity(by)?;
         let all = all_headers(self)?;
         self.saw_all(desk, all);
-        self.are_ways_of_new_ones(plan)?;
+        self.are_of_new_ones(plan)?;
         let made = self.sign(desk, &by, plan, Some(told))?;
         // Whoever is added can sign in as soon as the change is there. Ways of
         // somebody who is no member do nothing.
-        for ways in &plan.ways {
+        for ways in plan.requests.iter().filter_map(|one| one.ways.as_ref()) {
             let file = ways_file(&ways.hash);
             desk.store.put_access_file(&file, &ways.bytes)?;
         }
@@ -1225,14 +1255,27 @@ impl<L: Disk> People<L> {
     }
 
     /// See [`NotMade::NotNew`].
-    fn are_ways_of_new_ones(&self, plan: &Plan) -> Result<(), NotMade> {
-        let view = self.book.view();
-        let is_nobody = |who| view.is_none_or(|view| view.role(who) == Role::Nobody);
-        let added = plan.people.iter().filter(|new| is_nobody(new.keys.id()));
-        let ring = KeyRing::of_new(added);
-        for ways in &plan.ways {
-            if WaysFile::read(&ways.bytes, &ways.hash, &self.storage_id, &ring).is_err() {
-                return Err(NotMade::NotNew(ways_file(&ways.hash)));
+    fn are_of_new_ones(&self, plan: &Plan) -> Result<(), NotMade> {
+        let view = self.book.view().ok_or(Wait::NotComplete)?;
+        for request in &plan.requests {
+            let who = request.keys.id();
+            let role = view.role(who);
+            let is_added = |new: &NewEntry| new.keys.id() == who && new.role > Role::Nobody;
+            if role > Role::Nobody || !plan.people.iter().any(is_added) {
+                return Err(NotMade::NotNew(role));
+            }
+            let added = plan.people.iter().filter(|new| is_added(new));
+            let ring = KeyRing::of_new(added);
+            // It was checked when it was read, but anybody can have changed it since.
+            if request.storage_id != self.storage_id {
+                return Err(Error::Format(FormatError::AuthFailed).into());
+            }
+            if let Some(ways) = &request.ways {
+                let read = WaysFile::read(&ways.bytes, &ways.hash, &self.storage_id, &ring);
+                let is_theirs = read.is_ok_and(|ways| ways.member == *who);
+                if !is_theirs {
+                    return Err(Error::Format(FormatError::Malformed).into());
+                }
             }
         }
         Ok(())
@@ -1388,6 +1431,29 @@ impl<L: Disk> People<L> {
         is_owner(&me, &self.storage_id) || marked.any(|one| one == me)
     }
 
+    /// Whether this recovery key opens the Owner; the error says why not.
+    pub fn is_the_owners_key<D: Disk>(
+        &mut self,
+        desk: &mut Desk<'_, D>,
+        key: &Secret<32>,
+    ) -> Result<(), Error> {
+        self.refresh(desk)?;
+        self.identity(By::Owner(key)).map(drop)
+    }
+
+    /// What this person or the Owner looks at before their keys are gone: whether a new
+    /// root for all is due, which nobody else may be able to make.
+    pub fn renew_by<D: Disk>(&mut self, desk: &mut Desk<'_, D>, by: By<'_>) {
+        // If this fails, the next look does too, and tells it.
+        if self.refresh(desk).is_ok()
+            && let Ok(by) = self.identity(by)
+        {
+            self.renew(desk, &by);
+        }
+    }
+
+    /// The Owner's keys are in memory for as long as what this gives, and nothing that
+    /// outlives one operation keeps it.
     fn identity(&self, by: By<'_>) -> Result<Arc<Identity>, Error> {
         let By::Owner(key) = by else {
             return Ok(Arc::clone(&self.me));
@@ -1399,8 +1465,10 @@ impl<L: Disk> People<L> {
         if !ways.any(|way| way.kind() == WayKind::Recovery) {
             return Err(Error::OwnerHasNoWays);
         }
-        let owner = self.opened(&owner, key).ok_or(Error::WrongKey)?;
-        Ok(Arc::new(owner))
+        let owner = Arc::new(self.opened(&owner, key).ok_or(Error::WrongKey)?);
+        #[cfg(test)]
+        opened_owners::note(&owner);
+        Ok(owner)
     }
 
     /// The keys of this member, if this recovery key opens them.
@@ -1431,6 +1499,7 @@ impl<L: Disk> People<L> {
         let mut to_tell = ToTell {
             unread: unread.cloned().unwrap_or_default(),
             lowers: self.lowers(by, plan),
+            unknown: self.unknown(notes, plan),
             ..ToTell::default()
         };
         // It is a part of what is told.
@@ -1495,6 +1564,19 @@ impl<L: Disk> People<L> {
         Ok(made)
     }
 
+    /// See [`ToTell::unknown`]. An identity with mark 1 was made just now.
+    fn unknown(&self, notes: &Notes, plan: &Plan) -> BTreeSet<Id> {
+        let added = plan.people.iter();
+        let added = added.filter(|one| one.role > Role::Nobody && !one.mark);
+        let ids = added.map(|one| *one.keys.id());
+        let mut unknown: BTreeSet<Id> =
+            ids.filter(|who| self.book.keys_of(who).is_none()).collect();
+        if !unknown.is_empty() && self.book.missing(notes).is_empty() {
+            unknown.clear();
+        }
+        unknown
+    }
+
     /// See [`ToTell::lowers`].
     fn lowers(&self, by: &Identity, plan: &Plan) -> BTreeMap<Id, BTreeSet<Id>> {
         if !is_owner(&by.id(), &self.storage_id) {
@@ -1552,7 +1634,8 @@ impl<L: Disk> People<L> {
     /// What has become of `files`. Others that were left from before are news,
     /// once they are in the folder.
     fn finish<D: Disk>(&mut self, desk: &mut Desk<'_, D>, files: &[AccessFile]) -> Stored {
-        let making = self.still_making(desk);
+        let mut making = self.still_making(desk);
+        making.retain(|file| !self.is_away || file.kind == AccessKind::Ways);
         let mut stored = finish(desk, &self.copies, making);
         stored.unclear.retain(|file| files.contains(file));
         let making: BTreeSet<&AccessFile> = desk.state.notes().making().collect();
@@ -1612,7 +1695,8 @@ impl<L: Disk> People<L> {
     /// Makes a new root for all if one is due and this person can make it (R4).
     /// One is enough, whoever else makes another at the same time.
     fn renew<D: Disk>(&mut self, desk: &mut Desk<'_, D>, by: &Identity) {
-        if self.role_of(by) < Role::Admin || self.book.waits_for(desk.state.notes()).is_some() {
+        let waits = self.is_away || self.book.waits_for(desk.state.notes()).is_some();
+        if waits || self.role_of(by) < Role::Admin {
             return;
         }
         let roots = &[&*self.me, by];
@@ -1686,6 +1770,7 @@ impl ToTell {
             && self.ends.is_subset(&told.ends)
             && self.missing.is_subset(&told.missing)
             && self.unread.is_subset(&told.unread)
+            && self.unknown.is_subset(&told.unknown)
             && lowers.all(|(who, theirs)| {
                 let told = told.lowers.get(who);
                 told.is_some_and(|told| theirs.is_subset(told))
@@ -1714,6 +1799,33 @@ impl From<Error> for NotMade {
 impl From<io::Error> for NotMade {
     fn from(e: io::Error) -> NotMade {
         NotMade::Failed(e.into())
+    }
+}
+
+/// Whether the Owner's keys are still in memory, for tests.
+#[cfg(test)]
+pub(crate) mod opened_owners {
+    use std::{
+        cell::RefCell,
+        sync::{Arc, Weak},
+    };
+
+    use clatra_core::identity::Identity;
+
+    thread_local! {
+        static OPENED: RefCell<Vec<Weak<Identity>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn note(owner: &Arc<Identity>) {
+        OPENED.with_borrow_mut(|opened| opened.push(Arc::downgrade(owner)));
+    }
+
+    /// How often they were opened since the last call, and how many of those are still
+    /// there.
+    pub fn count() -> (usize, usize) {
+        let opened = OPENED.take();
+        let still = opened.iter().filter(|one| one.strong_count() > 0);
+        (opened.len(), still.count())
     }
 }
 

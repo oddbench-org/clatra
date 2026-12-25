@@ -9,11 +9,11 @@ use std::{
 
 use clatra_core::{
     access::{Access, Writer},
-    entry::{EntryFile, EntryMeta, open_entry},
+    entry::{EntryFile, EntryMeta, open_entry, open_entry_of_former_member},
     fingerprint::FINGERPRINT_LEN,
     identity::Identity,
     people::{Id, PublicKeys, Role},
-    types::Secret,
+    types::{FormatError, Secret},
 };
 use clatra_storage::{Changes, Copies, Outcome, Store, disk::Disk, layout::AccessFile};
 
@@ -132,10 +132,6 @@ pub struct Storage<D, L> {
     pub(crate) searched: crate::check::Searched,
     /// There can be changes that only [`Changes::recover`] can finish.
     pub(crate) is_unfinished: bool,
-    /// No change is in `config/`, and something was interrupted. So the storage can still
-    /// be on its way. Until there is one, that waits and nothing is put back: afterwards
-    /// nobody could tell any more that the rest may be missing too.
-    is_away: bool,
     /// Dropped last: it holds the lock.
     pub(crate) state: State<L>,
 }
@@ -373,7 +369,6 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             notices: Vec::new(),
             searched: Default::default(),
             is_unfinished: true,
-            is_away: false,
             state,
         };
         if !start.is_first && !is_remembered {
@@ -433,10 +428,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.with_people(|people, desk| people.look(desk))
     }
 
-    fn settle(&mut self) {
+    /// See [`People::is_away`]. To be called before anything about who has access is
+    /// written.
+    pub(crate) fn see_if_away(&mut self) {
         let has_changes = self.changes.store().has_changes();
-        self.is_away = !has_changes && self.changes.is_unfinished().unwrap_or(true);
-        if !self.is_away {
+        self.people.is_away = !has_changes && self.changes.is_unfinished().unwrap_or(true);
+    }
+
+    fn settle(&mut self) {
+        self.see_if_away();
+        if !self.people.is_away {
             self.with_people(|people, desk| people.settle(desk));
             self.put_ways_from_requests();
         }
@@ -551,9 +552,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.finish_files()
     }
 
-    /// See [`Storage::is_away`]. Who may not write anyway waits for something else.
+    /// See [`People::is_away`]. Who may not write anyway waits for something else.
     fn waits_for_the_rest(&self) -> bool {
-        self.is_away
+        self.people.is_away
             && match self.may_write() {
                 Ok(_) => true,
                 Err(Error::Waits(waiting)) => waiting.why == Wait::NotStored,
@@ -572,7 +573,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             Err(Error::Waits(waiting)) => matches!(waiting.why, Wait::NotAWriter(_)),
             Err(_) => false,
         };
-        (is_over && !self.is_away) || self.waits_for_the_rest()
+        (is_over && !self.people.is_away) || self.waits_for_the_rest()
     }
 
     fn finish_files(&mut self) -> Result<(), Error> {
@@ -711,6 +712,15 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// The names from the root to this directory, each with a `/` after it. `None`
     /// if this device does not know the way, or an entry on it does not open.
     pub(crate) fn path_to(&self, dir_id: &[u8; 16]) -> Option<String> {
+        self.path_by(dir_id, open_entry)
+    }
+
+    /// The same, also by directories of somebody who may not write any more.
+    pub(crate) fn path_with_former(&self, dir_id: &[u8; 16]) -> Option<String> {
+        self.path_by(dir_id, open_entry_of_former_member)
+    }
+
+    fn path_by(&self, dir_id: &[u8; 16], open: OpenEntry) -> Option<String> {
         let ids = self.ancestors(&Dir::of(vec![*dir_id]));
         if ids.last() != Some(self.id()) {
             return None;
@@ -722,8 +732,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             let names = store.entries(&dir).ok()?.items;
             let name = names.iter().find_map(|disk_name| {
                 let bytes = store.read_entry(&dir, disk_name).ok()?;
-                let opened = open_entry(&self.people, &dir, disk_name, &bytes).ok();
-                let (_, name, meta) = opened?;
+                let (_, name, meta) = open(&self.people, &dir, disk_name, &bytes).ok()?;
                 let is_it = matches!(meta, EntryMeta::Directory { dir_id, .. } if dir_id == inner);
                 is_it.then_some(name)
             });
@@ -732,6 +741,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Some(path)
     }
 }
+
+/// [`open_entry`] or one like it.
+type OpenEntry =
+    fn(&dyn Access, &[u8; 16], &str, &[u8]) -> Result<(EntryFile, String, EntryMeta), FormatError>;
 
 /// How this person is shown. `None` if no change that is here has their keys.
 pub(crate) fn name_in(book: &Book, who: &Id) -> Option<Fingerprint> {
@@ -776,7 +789,7 @@ pub(crate) fn now_ms() -> i64 {
 mod tests {
     use clatra_core::{
         identity::{Argon2Cost, Argon2Params},
-        people::NewWay,
+        people::{NewWay, Request},
     };
     use clatra_storage::{
         layout::{AccessFile, AccessKind, ConfigName},
@@ -785,7 +798,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        BookNews, By, Item, state,
+        BookNews, By, Item,
+        members::entry,
+        state,
         testing::{Person, Test, World, open_on, owners_key},
     };
 
@@ -1342,6 +1357,100 @@ mod tests {
             assert_eq!(load(&mut a, &root, "a"), old);
             save(&mut a, &root, "new", b"new").unwrap();
         }
+    }
+
+    /// A change that this device puts into `config/` would look as if the storage had
+    /// arrived, and what was interrupted would be finished on what is not there yet.
+    #[test]
+    fn who_has_access_is_not_changed_while_nothing_is_in_config() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let local = TestDisk::new();
+        let mut a = world.create();
+        for person in [&bob, &carol] {
+            person.add(&mut a).unwrap();
+        }
+        let mut other = world.second(&local);
+        let root = a.root();
+        save(&mut a, &root, "a", b"the good old one").unwrap();
+        world.disk.fail_after(0, Fault::ReadOnly);
+        assert!(save(&mut a, &root, "a", b"THE").is_err());
+        world.disk.resume();
+        // Two are removed at the same time, so a new root is due, and this device has a
+        // change besides that it could not store.
+        let before = world.access_files();
+        other.revoke(&[bob.id()]).unwrap();
+        let removal = world.hold_back(&before);
+        world.disk.fail_after(0, Fault::ReadOnly);
+        let gone = entry(PublicKeys::of(&carol.identity).into(), Role::Nobody);
+        let removes = crate::Plan {
+            people: vec![gone],
+            ..Default::default()
+        };
+        assert!(a.agree(By::Me, &removes).unwrap().trouble.is_some());
+        world.disk.resume();
+        drop(a);
+        world.bring(&removal);
+        let (id, key) = (world.id(), world.identity());
+        let look = || {
+            let (key, told) = (Key::Identity(&key), &mut Vec::new());
+            Storage::open_to_look(&world.disk, &world.local, &id, &key, None, told).unwrap()
+        };
+        drop(look());
+        let all = world.access_files();
+        for path in all.keys() {
+            world.disk.remove_file(path).unwrap();
+        }
+
+        let dave = Person::new();
+        let ways = NewWay::KeyFile(&[5; 32]);
+        let ways = clatra_core::people::replace_ways(&dave.identity, &id, &[], |_| false, &[ways]);
+        let ways = ways.unwrap().bytes;
+        let request = Request::make(&dave.identity, &id, 1, None, Some(&ways));
+        let request = request.unwrap().1;
+        let (owner, told) = (owners_key(), crate::ToTell::default());
+        type Act<'a> = &'a dyn Fn(&mut Test<'_>) -> Result<crate::Stored, crate::NotMade>;
+        let acts: [Act<'_>; 3] = [
+            &|a| a.change(By::Me, &crate::Plan::default(), &told),
+            &|a| a.add(&request, Role::Editor, None, &told),
+            &|a| {
+                let add =
+                    |owner: &mut crate::Owner<_, _>| owner.add(&request, Role::Editor, None, &told);
+                a.as_owner(owner.secret(), add).unwrap()
+            },
+        ];
+        // Also for somebody who has only looked so far.
+        for (act, only_looks) in acts.iter().flat_map(|act| [(act, false), (act, true)]) {
+            let mut a = if only_looks { look() } else { world.open() };
+            let refused = act(&mut a);
+            let is_waiting = matches!(refused, Err(crate::NotMade::Failed(Error::WasAway)));
+            assert!(is_waiting, "{refused:?}");
+            assert!(world.access_files().is_empty());
+        }
+        // A new password looks like nothing of the kind, and brings nothing else along.
+        let mut a = world.open();
+        let new = crate::NewWays::OfTheOwner {
+            now: owner.secret(),
+            new: &clatra_core::people::RecoveryKey::fixed([6; 32]),
+        };
+        let stored = a.set_ways(new).unwrap();
+        assert!(stored.trouble.is_none(), "{stored:?}");
+        let files = world.access_files();
+        assert!(files.len() == 2 && files.keys().all(|path| path.ends_with(".clw")));
+        assert!(save(&mut a, &root, "b", b"").is_err());
+        assert!(a.changes.is_unfinished().unwrap() && world.access_files() == files);
+
+        // Everything goes on once the storage is here.
+        world.bring(&all);
+        save(&mut a, &root, "b", b"").unwrap();
+        assert_eq!(load(&mut a, &root, "a"), b"THE good old one");
+        let is_new_root = |one: &Notice| matches!(one, Notice::Access(News::NewRoot(_)));
+        assert!(a.take_notices().iter().any(is_new_root));
+        act_is_made(acts[1](&mut a), &request);
+    }
+
+    fn act_is_made(result: Result<crate::Stored, crate::NotMade>, request: &Request) {
+        let stored = result.unwrap();
+        assert!(stored.trouble.is_none(), "{stored:?} {request:?}");
     }
 
     /// The blocks are overwritten in their place, so after an interruption the journal can

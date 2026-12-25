@@ -73,10 +73,20 @@ impl World {
     /// Whoever opens it is an Admin, as after the first invitation, and signs in
     /// with their keys or with [`owners_key`].
     pub fn create(&self) -> Test<'_> {
+        self.create_as(Role::Admin, &[])
+    }
+
+    /// As a person makes it: whoever has [`SHARED`] opens it as the same Editor, and
+    /// nobody is an Admin.
+    pub fn create_shared(&self) -> Test<'_> {
+        self.create_as(Role::Editor, &[NewWay::KeyFile(&SHARED)])
+    }
+
+    fn create_as(&self, role: Role, ways: &[NewWay<'_>]) -> Test<'_> {
         let founding = Founding {
             recovery_key: Some(&owners_key()),
-            ways: &[],
-            role: Role::Admin,
+            ways,
+            role,
             padding: false,
             in_spite_of: &BTreeSet::new(),
         };
@@ -156,6 +166,30 @@ impl World {
     }
 }
 
+/// In place of a password that several people know.
+pub const SHARED: [u8; 32] = [4; 32];
+
+/// Does this as a person who agrees to whatever they are told. Gives that back too.
+pub fn agreeing(
+    mut act: impl FnMut(&ToTell) -> Result<Stored, NotMade>,
+) -> Result<(Stored, ToTell), NotMade> {
+    let mut told = ToTell::default();
+    loop {
+        match act(&told) {
+            Err(NotMade::NotTold(more)) if *more != told => told = *more,
+            stored => return stored.map(|stored| (stored, told)),
+        }
+    }
+}
+
+/// Nothing has gone wrong. Gives what the person was told.
+pub fn all_made((stored, told): (Stored, ToTell)) -> ToTell {
+    let is_made = stored.not_made.is_empty() && stored.unclear.is_empty();
+    let is_fine = is_made && stored.trouble.is_none() && !stored.has_no_effect;
+    assert!(is_fine && !stored.made.is_empty(), "{stored:?}");
+    told
+}
+
 /// Opens the storage on a device that knows it.
 pub fn open_on<'a>(
     world: &'a World,
@@ -166,9 +200,21 @@ pub fn open_on<'a>(
 }
 
 fn first_look<'a>(world: &'a World, local: &'a TestDisk, who: &Identity) -> Test<'a> {
-    let (key, id) = (Key::Identity(who), world.id());
-    let offers = Storage::<_, &TestDisk>::offers(&world.disk, &key, Some(&id), None).unwrap();
-    Storage::accept_offer(&world.disk, local, &offers.open[0]).unwrap()
+    first_opening(world, local, &Key::Identity(who)).unwrap()
+}
+
+/// Opens the storage on a device that does not know it yet.
+pub fn first_opening<'a>(
+    world: &'a World,
+    local: &'a TestDisk,
+    key: &Key<'_>,
+) -> Result<Test<'a>, Error> {
+    let offers = Storage::<_, &TestDisk>::offers(&world.disk, key, Some(&world.id()), None)?;
+    let mut closed = offers.closed.into_iter().map(|(_, why)| why);
+    match offers.open.first() {
+        Some(offer) => Storage::accept_offer(&world.disk, local, offer),
+        None => Err(closed.next().unwrap_or(Error::WrongKey)),
+    }
 }
 
 /// The Owner, who is a member as well: a key that they do not get is not for all.
@@ -199,13 +245,7 @@ pub struct SignedAgain {
 impl<D: Disk, L: Disk> Storage<D, L> {
     /// Makes a change by a person who agrees to whatever they are told.
     pub fn agree(&mut self, by: By<'_>, plan: &Plan) -> Result<Stored, NotMade> {
-        let mut told = ToTell::default();
-        loop {
-            match self.change(by, plan, &told) {
-                Err(NotMade::NotTold(more)) if *more != told => told = *more,
-                stored => return stored,
-            }
-        }
+        agreeing(|told| self.change(by, plan, told)).map(|(stored, _)| stored)
     }
 
     /// Gives these people a role, or takes theirs away.
@@ -421,6 +461,11 @@ impl Person {
         leave_request(&world.disk, &asker, owner)
     }
 
+    /// Opens the storage on their device for the first time, after [`Person::ask`].
+    pub fn open<'a>(&'a self, world: &'a World) -> Result<Test<'a>, Error> {
+        first_opening(world, &self.local, &Key::Keyfile(&self.id()))
+    }
+
     pub fn join<'a>(&'a self, world: &'a World, by: &mut Test<'_>) -> Test<'a> {
         self.join_as(Role::Editor, world, by)
     }
@@ -438,7 +483,8 @@ impl Person {
     /// Gives this person a role, and a key file to sign in with.
     pub fn add_as(&self, role: Role, by: &mut Test<'_>) -> Result<(), NotMade> {
         let ways = [NewWay::KeyFile(&[7; 32])];
-        let ways = replace_ways(&self.identity, by.id(), &[], |_| false, &ways);
+        let ways = replace_ways(&self.identity, by.id(), &[], |_| false, &ways).unwrap();
+        let request = Request::make(&self.identity, by.id(), 1, None, Some(&ways.bytes));
         let plan = Plan {
             people: vec![NewEntry {
                 keys: Arc::new(PublicKeys::of(&self.identity)),
@@ -446,7 +492,7 @@ impl Person {
                 files: None,
                 mark: false,
             }],
-            ways: vec![ways.unwrap()],
+            requests: vec![request.unwrap().1],
             ..Plan::default()
         };
         let stored = by.agree(By::Me, &plan)?;

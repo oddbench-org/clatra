@@ -2,19 +2,58 @@
 //! names the change whose root it is under. So one can keep a change that does not
 //! count any more, and one can name a change that has not arrived.
 
-use std::{collections::BTreeSet, io::ErrorKind};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::ErrorKind,
+};
 
-use clatra_core::{access::Access, entry::EntryFile, header::verify_header, people::FileRef};
+use clatra_core::{
+    access::Access,
+    entry::{EntryFile, EntryMeta},
+    header::verify_header,
+    people::{FileRef, Id},
+};
 use clatra_storage::{Listing, MAX_ENTRY_LEN, Store, disk::Disk, layout};
+use sha2::{Digest, Sha256};
 
 use crate::{
-    Error, Storage,
+    Dir, Error, Storage,
     notes::Place,
-    people::{AllHeaders, Desk, People},
+    people::{AllHeaders, Desk, People, ToTell},
 };
 
 /// A header begins with this: an array of four.
 const FIRST_BYTE: u8 = 0x84;
+
+/// See [`Storage::read_all_headers`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Headers {
+    /// Each header that somebody known here has signed, by its hash. Whether it
+    /// counts is another matter.
+    pub by: BTreeMap<Id, Vec<Id>>,
+    /// So many cannot be read, or lie where nobody looks for them. Whose they are
+    /// nobody can tell.
+    pub unreadable: usize,
+}
+
+/// A file, a directory or a link by somebody who may not write files, or not any
+/// more. It is not one of those that stayed valid. Nobody can tell whether it was
+/// made before its signer lost the right.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Late {
+    /// The way to it by names, with a `/` at the end if it is not in the root. `None`
+    /// if this device has not seen the directory.
+    pub dir: Option<String>,
+    /// `None` if it does not open: this device has not got its root.
+    pub name: Option<String>,
+    /// By the clock of whoever has made it.
+    pub mtime_ms: Option<i64>,
+    /// Of its header, as in [`Headers::by`].
+    pub hash: Id,
+    pub signer: Id,
+    /// This device had accepted exactly this one before.
+    pub is_known: bool,
+}
 
 /// What is at a path where a header can be.
 enum Read {
@@ -38,6 +77,90 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let mut names: BTreeSet<String> = names_in(dir_id, found).collect();
         names.extend(self.people.book().seen_in(dir_id).map(String::from));
         self.see_files(dir_id, names);
+    }
+
+    /// Reads the header of every file in the storage, which can take a while. Each of
+    /// them can name a change that is missing, and [`Storage::change`] does the same
+    /// before it adds or removes somebody: this is for lists of files.
+    pub fn read_all_headers(&mut self) -> Result<Headers, Error> {
+        self.with_people(|people, desk| {
+            people.look(desk)?;
+            let all = all_headers(desk.store, people)?;
+            let mut headers = Headers {
+                by: BTreeMap::new(),
+                unreadable: all.unread.len(),
+            };
+            // A sync client can have made a copy of one.
+            let files = all.files.iter().map(|(_, file)| (file.signer, file.hash));
+            for (signer, hash) in files.collect::<BTreeSet<_>>() {
+                headers.by.entry(signer).or_default().push(hash);
+            }
+            people.saw_all(desk, all);
+            Ok(headers)
+        })
+    }
+
+    /// The files that begin to count if the person agrees to this, to be shown
+    /// before: whoever has signed them gets the right to write (again). Each of them
+    /// is in [`clatra_core::people::Effect::come_in`], and those that were deleted
+    /// since are left out.
+    pub fn files_that_return(&self, told: &ToTell) -> Result<Vec<Late>, Error> {
+        let effects = told.effects.people.values();
+        let wanted: BTreeSet<Id> = effects
+            .flat_map(|one| one.come_in.iter().copied())
+            .collect();
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all = all_headers(self.changes.store(), &self.people)?;
+        let mut dirs: BTreeMap<[u8; 16], Option<String>> = BTreeMap::new();
+        let mut late: BTreeMap<Id, Late> = BTreeMap::new();
+        for (at, file) in all.files {
+            // A sync client can have made a copy of it.
+            let has_name = |late: &Late| late.name.is_some();
+            if !wanted.contains(&file.hash) || late.get(&file.hash).is_some_and(has_name) {
+                continue;
+            }
+            let dir = dirs.entry(at.dir_id);
+            let dir = dir
+                .or_insert_with(|| self.path_with_former(&at.dir_id))
+                .clone();
+            late.insert(file.hash, self.late(dir, &at, &file));
+        }
+        let mut late: Vec<Late> = late.into_values().collect();
+        late.sort_by(|a, b| (&a.dir, &a.name, a.hash).cmp(&(&b.dir, &b.name, b.hash)));
+        Ok(late)
+    }
+
+    fn late(&self, dir: Option<String>, at: &Place, file: &FileRef) -> Late {
+        let mut late = Late {
+            dir,
+            name: None,
+            mtime_ms: None,
+            hash: file.hash,
+            signer: file.signer,
+            is_known: false,
+        };
+        let disk_name = at.name.strip_suffix(".clh").unwrap_or_default();
+        let Ok(bytes) = self.changes.store().read_entry(&at.dir_id, disk_name) else {
+            return late;
+        };
+        let entry = EntryFile::decode(&bytes).ok();
+        let Some(entry) = entry.filter(|entry| entry.header.hash() == file.hash) else {
+            return late;
+        };
+        let (file_id, hash) = (entry.header.file_id, Sha256::digest(&bytes).into());
+        late.is_known = self.state.memory().is_current(&file_id, &hash);
+        let dir = Dir::of(vec![at.dir_id]);
+        if let Ok((_, name, meta, _)) = self.open_former(&dir, disk_name, &bytes) {
+            late.name = Some(name);
+            late.mtime_ms = Some(match meta {
+                EntryMeta::File { mtime_ms, .. }
+                | EntryMeta::Directory { mtime_ms, .. }
+                | EntryMeta::Symlink { mtime_ms, .. } => mtime_ms,
+            });
+        }
+        late
     }
 
     fn see_files(&mut self, dir_id: &[u8; 16], mut names: BTreeSet<String>) {

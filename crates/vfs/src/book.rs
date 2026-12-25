@@ -443,7 +443,12 @@ impl Book {
 
     /// Of everybody about whom a change that is here says something.
     pub fn keys_of(&self, who: &Id) -> Option<&PublicKeys> {
-        self.ring.get(who).map(|keys| &**keys)
+        self.shared_keys_of(who).map(|keys| &**keys)
+    }
+
+    /// The same, to be named in a new change.
+    pub fn shared_keys_of(&self, who: &Id) -> Option<&Arc<PublicKeys>> {
+        self.ring.get(who)
     }
 
     /// Whether the folder has this change under its own name, as far as the last

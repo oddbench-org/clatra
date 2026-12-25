@@ -280,41 +280,59 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(store.remove_request(&Request::stem_of(who))?)
     }
 
-    /// Puts the ways of members from their requests into the folder if there are no
-    /// others of theirs: they were lost on their way, and without them nobody can
-    /// sign in. For whoever has ways nothing is taken from a request. It can be an
-    /// old one, with a password that they have replaced since.
-    ///
-    /// What fails is tried again with the next look.
+    /// Puts the ways from this request into the folder if its keys belong to a member of
+    /// whom there are no others, as when theirs were lost on their way. For a request that
+    /// came another way than through the folder: from those that lie there every device
+    /// does it by itself. Gives whether it has.
+    pub fn bring_ways(&mut self, request: &Request) -> Result<bool, Error> {
+        self.finish_changes()?;
+        let is_without = self.without_ways().contains(request.keys.id());
+        Ok(is_without && self.put_ways(request))
+    }
+
+    /// The same for all members, from the requests in the folder. What fails is tried
+    /// again with the next look.
     pub(crate) fn put_ways_from_requests(&mut self) {
+        for who in self.without_ways() {
+            let stem = Request::stem_of(&who);
+            let request = read(self.changes.store(), self.id(), &stem);
+            if let Ok(Some(request)) = request
+                && *request.keys.id() == who
+            {
+                self.put_ways(&request);
+            }
+        }
+    }
+
+    /// The members whose ways are lost: without them they cannot sign in. For whoever has
+    /// some nothing is ever taken from a request. It can be an old one, with a password
+    /// that they have replaced since. Nobody if this device may not write.
+    fn without_ways(&self) -> Vec<Id> {
         let book = self.people.book();
         let members = book.view().into_iter().flat_map(|view| view.members());
         let has_ways = |who: &Id| book.ways().iter().any(|file| file.member == *who);
         // The Owner can have none for good, and nobody adds them.
         let without = members.filter(|(who, role)| *role < Role::Owner && !has_ways(who));
         let without: Vec<Id> = without.map(|(who, _)| who).collect();
-        // Nobody knows whose ways these are.
+        // They can be anybody's.
         let is_unread = |(file, why): (&AccessFile, &Unused)| {
             let is_unread = matches!(why, Unused::Unread { .. } | Unused::Partial);
             is_unread && file.kind == AccessKind::Ways
         };
-        if without.is_empty() || book.unused().any(is_unread) || self.may_write().is_err() {
-            return;
+        // Usually there is nobody, and this comes with every look.
+        match without.is_empty() || book.unused().any(is_unread) || self.may_write().is_err() {
+            true => Vec::new(),
+            false => without,
         }
-        let mut is_new = false;
-        for who in without {
-            let store = self.changes.store();
-            let request = read(store, self.id(), &Request::stem_of(&who));
-            let request = request.ok().flatten();
-            let ways = request.filter(|request| *request.keys.id() == who);
-            if let Some(ways) = ways.and_then(|request| request.ways) {
-                let file = ways_file(&ways.hash);
-                is_new |= store.put_access_file(&file, &ways.bytes).is_ok();
-            }
-        }
-        if is_new {
-            let _ = self.look();
-        }
+    }
+
+    fn put_ways(&mut self, request: &Request) -> bool {
+        let Some(ways) = &request.ways else {
+            return false;
+        };
+        let file = ways_file(&ways.hash);
+        let is_put = self.changes.store().put_access_file(&file, &ways.bytes);
+        is_put.is_ok() && self.look().is_ok()
     }
 }
 
@@ -345,17 +363,6 @@ mod tests {
         found.shown.iter().map(|asking| asking.asks).collect()
     }
 
-    fn open_as<'a>(world: &'a World, person: &'a Person) -> Result<Test<'a>, Error> {
-        let (key, id) = (Key::Keyfile(&person.id()), world.id());
-        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &key, Some(&id), None)?;
-        let mut open = offers.open.into_iter();
-        let closed = offers.closed.into_iter().map(|(_, why)| why).next();
-        let offer = open
-            .next()
-            .ok_or_else(|| closed.unwrap_or(Error::WrongKey))?;
-        Storage::accept_offer(&world.disk, &person.local, &offer)
-    }
-
     #[test]
     fn request_is_left_and_shown() {
         let (world, bob) = (World::new(), Person::new());
@@ -373,7 +380,7 @@ mod tests {
         let own = own_request(&world.disk, &bob.id(), &owner).unwrap();
         assert_eq!(own, Some(left.clone()));
         // It gives no access.
-        assert!(matches!(open_as(&world, &bob), Err(Error::WrongKey)));
+        assert!(matches!(bob.open(&world), Err(Error::WrongKey)));
 
         let found = a.requests().unwrap();
         let asking = Asking {
@@ -677,7 +684,7 @@ mod tests {
         let mut s = without_ways(&world, &local, &ways);
         s.refresh().unwrap();
         assert_eq!(ways_of(&s, &bob), [[0; 32]; 0]);
-        assert!(open_as(&world, &bob).is_err());
+        assert!(bob.open(&world).is_err());
 
         let left = bob.ask(&world);
         // Somebody who only looks puts nothing there.
@@ -688,7 +695,7 @@ mod tests {
         assert_eq!(ways_of(&looks.unwrap(), &bob), [[0; 32]; 0]);
         let s = open_on(&world, &local, &key).unwrap();
         assert_eq!(ways_of(&s, &bob), [left.ways.unwrap().hash]);
-        open_as(&world, &bob).unwrap();
+        bob.open(&world).unwrap();
     }
 
     /// An old request can have a password that somebody else knows by now.
@@ -701,7 +708,7 @@ mod tests {
         bob.ask(&world);
         a.refresh().unwrap();
         assert_eq!(ways_of(&a, &bob), ways);
-        assert!(matches!(open_as(&world, &bob), Err(Error::WrongKey)));
+        assert!(matches!(bob.open(&world), Err(Error::WrongKey)));
 
         // The same as long as nobody can tell whose ways cannot be read.
         drop(a);
