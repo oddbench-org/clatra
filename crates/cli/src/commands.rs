@@ -206,7 +206,11 @@ pub fn why_text(why: &Why) -> String {
              storage. `clatra check` says which"
                 .into()
         }
-        Why::NotHere => "the directory itself is not here yet".into(),
+        Why::NotHere => {
+            "the directory itself is not here yet. If syncing is over, it is empty, and `clatra \
+             repair --folders` makes its folder"
+                .into()
+        }
     }
 }
 
@@ -233,7 +237,8 @@ pub fn check_here(storage: &Open, dir: &Dir) -> Result<(), Failure> {
         true => Ok(()),
         false => Err(Failure::waits(format!(
             "{} has not arrived yet, the folder of this directory in the storage. Nothing can be \
-             put into the directory before. Wait until syncing is over",
+             put into the directory before. Wait until syncing is over. If it does not come \
+             then, the directory is empty, and `clatra repair --folders` makes its folder",
             layout::directory_path(dir.id())
         ))),
     }

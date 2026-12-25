@@ -39,8 +39,9 @@ pub fn check(storage: &mut Open, json: bool, data: bool) -> Result<(), Failure> 
     verdict(storage, &report.findings, report.is_complete)
 }
 
-/// `agreed` is what `--yes` was given, which is not taken any more.
-pub fn repair(storage: &mut Open, agreed: &[String]) -> Result<(), Failure> {
+/// With `folders` a person says that no directory is still on its way. `agreed` is what
+/// `--yes` was given, which is not taken any more.
+pub fn repair(storage: &mut Open, folders: bool, agreed: &[String]) -> Result<(), Failure> {
     if !agreed.is_empty() {
         let mut failure = Failure::new(
             "`repair` deletes nothing any more, so there is nothing to agree to, and nothing was \
@@ -76,6 +77,18 @@ pub fn repair(storage: &mut Open, agreed: &[String]) -> Result<(), Failure> {
             break;
         }
         report = storage.check(false)?;
+    }
+    if folders {
+        let mut is_made = false;
+        for finding in report.findings.iter().filter(|f| f.fix() == Fix::Folder) {
+            // What keeps one from being made keeps all.
+            storage.make_folder(finding)?;
+            println!("made      {}", line(finding));
+            is_made = true;
+        }
+        if is_made {
+            report = storage.check(false)?;
+        }
     }
     // A name that could not be given back was told above.
     for finding in &report.findings {
@@ -150,6 +163,7 @@ const MOST_ROUNDS: usize = 5;
 /// is not complete is never a clean one: the human is told, also beside the
 /// output for a script.
 fn verdict(storage: &Open, findings: &[Finding], is_complete: bool) -> Result<(), Failure> {
+    let has_no_folder = findings.iter().any(|f| f.fix() == Fix::Folder);
     let found: Vec<_> = findings.iter().filter(|f| !f.is_note).collect();
     let alarms = found.iter().filter(|f| f.kind == Kind::Alarm).count();
     // One that was accepted here before has no id, so `ignore`
@@ -181,6 +195,12 @@ fn verdict(storage: &Open, findings: &[Finding], is_complete: bool) -> Result<()
             "As long as a change to who has access is missing, or cannot be read, this device \
              does not write. `clatra decide list` says what is known about it, and `clatra decide \
              yes ID` goes on without it."
+        );
+    }
+    if has_no_folder {
+        eprintln!(
+            "A directory without its folder is empty or still arriving. If syncing is over, \
+             `clatra repair --folders` makes the folder."
         );
     }
     match (found.len(), alarms) {
@@ -235,6 +255,7 @@ fn finding_json(finding: &Finding) -> String {
     let repair = match finding.fix() {
         Fix::None => "none",
         Fix::Safe => "auto",
+        Fix::Folder => "folders",
     };
     let id = id_of(finding).map_or("null".into(), |id| quote(&id));
     format!(

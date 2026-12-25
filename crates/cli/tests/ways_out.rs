@@ -1796,3 +1796,42 @@ fn check_tells_what_is_wrong_with_who_has_access() {
         ok(place.run("bob", &["ls", "--member", &bobs]));
     }
 }
+
+/// Some services do not carry empty folders, and then the directory could never be used.
+#[test]
+fn directory_without_a_folder_can_be_used_after_a_person_agrees() {
+    let place = Place::new();
+    ok(place.run("alice", &["mkdir", "docs"]));
+    let folders = || {
+        let first = fs::read_dir(place.path("storage/d")).unwrap();
+        let inner = first.flat_map(|dir| fs::read_dir(dir.unwrap().path()).unwrap());
+        inner.map(|dir| dir.unwrap().path()).collect::<Vec<_>>()
+    };
+    let is_empty = |dir: &PathBuf| fs::read_dir(dir).unwrap().next().is_none();
+    let docs = folders().into_iter().find(is_empty).unwrap();
+    fs::remove_dir(&docs).unwrap();
+    let content = place.path("content");
+    fs::write(&content, "1").unwrap();
+    let put = ["put", "docs/a", content.to_str().unwrap()];
+    let hint = "`clatra repair --folders`";
+    let (code, why) = refused(place.run("alice", &put));
+    assert!(code == 6 && why.contains(hint), "{why}");
+    for args in [&["check"][..], &["repair"]] {
+        let out = place.run("alice", args);
+        assert!(
+            text(&out.stdout).contains("not-here"),
+            "{}",
+            text(&out.stdout)
+        );
+        let (code, why) = refused(out);
+        assert!(code == 1 && why.contains(hint), "{why}");
+        assert!(!docs.exists());
+    }
+    let json = text(&place.run("alice", &["check", "--json"]).stdout);
+    assert!(json.contains("\"repair\":\"folders\""), "{json}");
+    let made = ok(place.run("alice", &["repair", "--folders"]));
+    assert!(made.starts_with("made      not-here"), "{made}");
+    assert_eq!(made.lines().count(), 1, "{made}");
+    ok(place.run("alice", &put));
+    ok(place.run("alice", &["check"]));
+}

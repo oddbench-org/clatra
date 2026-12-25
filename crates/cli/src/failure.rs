@@ -212,7 +212,9 @@ impl From<Error> for Failure {
             Error::Waits(waiting) => format!("{} Nothing was written.", waiting_text(waiting)),
             Error::DirectoryMissing => "the folder of this directory has not arrived yet, so \
                                         nobody knows what is in it. Nothing was written. Wait \
-                                        until syncing is over"
+                                        until syncing is over. If it does not come then, the \
+                                        directory is empty, and `clatra repair --folders` makes \
+                                        its folder"
                 .into(),
             Error::WasAway => format!("{WAS_AWAY}. Nothing was written"),
             _ => error.to_string(),

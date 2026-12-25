@@ -710,6 +710,42 @@ fn folder_of_a_known_directory_is_missing_its_entry() {
     assert_eq!((found.kind, found.is_note), (Kind::HeaderMissing, false));
 }
 
+/// Nobody can tell whether it is empty or still arriving, so only a person can say
+/// that nothing comes any more.
+#[test]
+fn directory_without_a_folder_gets_one_if_a_person_agrees() {
+    let (world, bob) = (World::new(), Person::new());
+    let mut a = world.create();
+    let root = a.root();
+    let dir = mkdir(&mut a, &root, "empty");
+    let mut b = bob.join_as(Role::Viewer, &world, &mut a);
+    let folder = layout::directory_path(dir.id());
+    world.disk.remove_dir(&folder).unwrap();
+    let report = look(&world, &mut a);
+    assert_eq!(kinds(&report), [Kind::NotHere]);
+    let found = report.findings[0].clone();
+    assert_eq!((found.fix(), found.is_note), (Fix::Folder, true));
+    assert!(!report.is_complete);
+    assert!(!a.is_here(&dir).unwrap());
+
+    let refused = b.make_folder(&found);
+    assert!(matches!(refused, Err(Error::Waits(_))), "{refused:?}");
+    assert!(world.disk.list(&folder).is_err());
+    a.make_folder(&found).unwrap();
+    assert!(a.is_here(&dir).unwrap());
+    assert!(is_clean(&look(&world, &mut a)));
+    let file = save(&mut a, &dir, "f", b"x");
+    // It is there by now, which is what was wished for.
+    a.make_folder(&found).unwrap();
+    assert_eq!(load(&mut a, &dir, "f").unwrap(), b"x");
+    // Nothing else has one.
+    world.disk.remove_file(&blocks_path(&file)).unwrap();
+    let report = look(&world, &mut a);
+    let found = &report.findings[0];
+    assert_eq!(found.fix(), Fix::None);
+    assert!(matches!(a.make_folder(found), Err(Error::Io(_))));
+}
+
 /// Somebody takes a file away and leaves a header that names it, under any
 /// name. Nobody has signed it, so the file is as missing as without it.
 #[test]

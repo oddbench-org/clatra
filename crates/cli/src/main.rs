@@ -161,6 +161,12 @@ enum Command {
     Repair {
         #[command(flatten)]
         open: Opening,
+        /// Also make the folder of each directory that has none, so that it can be
+        /// written to. Do that when syncing is over: nobody can tell an empty
+        /// directory from one that is still arriving, and some services do not carry
+        /// empty folders.
+        #[arg(long)]
+        folders: bool,
         /// Not taken any more.
         #[arg(long, value_name = "KIND", hide = true)]
         yes: Vec<String>,
@@ -315,8 +321,14 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             json,
             data,
         } => open(&how.only_looking())?.run(|storage| check::check(storage, json, data)),
-        Command::Repair { open: how, yes } => {
-            open(&how.only_looking())?.run(|storage| check::repair(storage, &yes))
+        Command::Repair {
+            open: how,
+            folders,
+            yes,
+        } => {
+            // Whoever sits down at this device can do that too: a name that is given
+            // back and an empty folder change nothing of what it takes for true.
+            open(&how.only_looking())?.run(|storage| check::repair(storage, folders, &yes))
         }
         // An alarm is not silenced by whoever sits down at this device.
         Command::Ignore {
@@ -898,6 +910,24 @@ mod tests {
             device.run("password", args).unwrap();
             assert_eq!(owner.open().hidden(), hidden);
         }
+    }
+
+    /// An empty folder says nothing about what is true.
+    #[test]
+    fn remembered_keys_give_a_directory_its_folder() {
+        let device = Device::new();
+        device.run("password", &["remember"]).unwrap();
+        device.run("wrong", &["mkdir", "a"]).unwrap();
+        let folders = || {
+            let first = fs::read_dir(device.path("storage/d")).unwrap();
+            let inner = first.flat_map(|dir| fs::read_dir(dir.unwrap().path()).unwrap());
+            inner.map(|dir| dir.unwrap().path()).collect::<Vec<_>>()
+        };
+        let all = folders().len();
+        let is_empty = |dir: &PathBuf| fs::read_dir(dir).unwrap().next().is_none();
+        fs::remove_dir(folders().into_iter().find(is_empty).unwrap()).unwrap();
+        device.run("wrong", &["repair", "--folders"]).unwrap();
+        assert_eq!(folders().len(), all);
     }
 
     #[test]

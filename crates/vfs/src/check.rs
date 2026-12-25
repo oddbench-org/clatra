@@ -330,6 +330,10 @@ pub enum Fix {
     /// It gives a name back that is proven to be the right one. Nothing is
     /// deleted or replaced, so nobody has to be asked.
     Safe,
+    /// [`Storage::make_folder`], for a directory that is not here. A person has to
+    /// agree: nobody can tell whether it is empty or its content is on its way. Some
+    /// services do not carry empty folders, and then it never comes.
+    Folder,
 }
 
 #[derive(Clone, Debug)]
@@ -348,14 +352,17 @@ pub struct Finding {
     /// a human may want to know.
     pub is_note: bool,
     right_name: Option<RightName>,
+    /// The directory that has no folder.
+    without_folder: Option<[u8; 16]>,
     ignorable: Option<Ignorable>,
 }
 
 impl Finding {
     pub fn fix(&self) -> Fix {
-        match self.right_name {
-            None => Fix::None,
-            Some(_) => Fix::Safe,
+        match (&self.right_name, self.without_folder) {
+            (Some(_), _) => Fix::Safe,
+            (None, Some(_)) => Fix::Folder,
+            (None, None) => Fix::None,
         }
     }
 
@@ -559,6 +566,7 @@ impl Scan {
             is_certain: true,
             is_note: kind.is_note(),
             right_name: None,
+            without_folder: None,
             ignorable: None,
         });
         self.findings.last_mut().expect("one was added")
@@ -1485,9 +1493,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 Why::NotHere => {
                     // Whatever is in it is late too, with all its blocks.
                     scan.blind += 1;
-                    let detail = "the folder of this directory is not here yet";
+                    let detail = "the folder of this directory is not here: it is still on its \
+                                  way, or the directory is empty and your service does not \
+                                  carry empty folders";
                     let path = Some(path.into());
-                    scan.add(Kind::NotHere, path, folder.clone(), detail.into());
+                    let found = scan.add(Kind::NotHere, path, folder.clone(), detail.into());
+                    found.without_folder = Some(*dir.id());
                     continue;
                 }
                 Why::Alarm(alarm) => (Kind::Alarm, Error::Alarm(*alarm).to_string()),
@@ -1982,6 +1993,17 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
         }
         Ok(store.restore_name(found, path)?)
+    }
+
+    /// Makes the folder of a directory that has none, so that it is empty and can be
+    /// written to, after a person has said that nothing is on its way any more. What
+    /// arrives later is in it all the same. `InvalidInput` if the finding is about
+    /// something else, see [`Fix::Folder`].
+    pub fn make_folder(&mut self, finding: &Finding) -> Result<(), Error> {
+        self.finish_changes()?;
+        let dir_id = finding.without_folder;
+        let dir_id = dir_id.ok_or_else(|| invalid_input("this is no directory without a folder"));
+        Ok(self.changes.store().create_directory(&dir_id?)?)
     }
 
     /// Has this device tell a refused entry, or one that is gone, as

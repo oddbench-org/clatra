@@ -333,6 +333,7 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
         refused("create_file", a.create_file(&root, "x").err());
         refused("commit", a.commit(&mut edit, 9, u64::MAX).err());
         refused("create_dir", a.create_dir(&root, "x", 9).err());
+        refused("make_folder", a.make_folder(&misnamed).err());
         refused("create_link", a.create_link(&root, "x", "f", 9).err());
         refused("rename", a.rename(&root, &f, &root, "x", 9).err());
         for item in [&new, &empty] {
