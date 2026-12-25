@@ -8,7 +8,7 @@ use clatra_core::{
     people::{Id, Locked, Role, Unheard},
 };
 use clatra_storage::{Outcome, layout::AccessKind};
-use clatra_vfs::{BookNews, Fingerprint, News, NotMade, Notice, Trace, Wait, Waiting};
+use clatra_vfs::{BookNews, Fingerprint, Missing, News, NotMade, Notice, Trace, Wait, Waiting};
 
 use crate::{alarm::time, failure::Failure, names::escape, session::Open};
 
@@ -73,7 +73,12 @@ pub fn waiting_text(waiting: &Waiting) -> String {
                 .into()
         }
         Wait::Missing(missing) => {
-            let mut told = match missing.len() {
+            // One of a later version is there, and waiting for it is of no use.
+            let is_there = |trace: &Trace| matches!(trace, Trace::Newer { is_there: true, .. });
+            let is_away = |one: &&Missing| !one.traces.iter().any(is_there);
+            let away = missing.iter().filter(is_away).count();
+            let mut told = match away {
+                0 => "Not every change to who has access can be read.".to_owned(),
                 1 => "A change to who has access has not arrived.".to_owned(),
                 n => format!("{n} changes to who has access have not arrived."),
             };
@@ -83,15 +88,20 @@ pub fn waiting_text(waiting: &Waiting) -> String {
                 .map(|trace| trace_text(waiting, trace))
                 .collect();
             told = format!("{told} {}", few(traces, " "));
-            let since = missing.iter().filter_map(|one| one.since_ms).min();
+            let since = missing.iter().filter(is_away);
+            let since = since.filter_map(|one| one.since_ms).min();
             if let Some(since) = since.and_then(|ms| u64::try_from(ms).ok()) {
                 told = format!("{told} Missing here since {}.", time(since));
             }
-            format!(
-                "{told} It can be the removal of somebody who could then read what you write \
-                 now. Usually syncing brings it within minutes. This version of the program \
-                 cannot go on without it."
-            )
+            told += " It can be the removal of somebody who could then read what you write now.";
+            if away < missing.len() {
+                told += " Update Clatra.";
+            }
+            if away > 0 {
+                told += " Usually syncing brings it within minutes. This version of the program \
+                         cannot go on without it.";
+            }
+            told
         }
         Wait::NotAWriter(_) => "You may read this storage, but not change it.".into(),
         Wait::Unseen(unseen) => format!(
@@ -105,8 +115,8 @@ pub fn waiting_text(waiting: &Waiting) -> String {
                 .into()
         }
         Wait::NoRoot { admins } => {
-            let told = "People were removed at the same time, so a new key is needed before \
-                        anything can be written.";
+            let told = "Who has access was changed on two devices at the same time, so a new \
+                        key is needed before anything can be written.";
             match admins.is_empty() {
                 true => format!(
                     "{told} Nobody is an Admin here, so only the owner can make it, and this \
@@ -153,9 +163,10 @@ fn trace_text(waiting: &Waiting, trace: &Trace) -> String {
             let name = by(id).unwrap_or_else(|| "another member".into());
             format!("The device of {name} knew it.")
         }
-        Trace::Newer { newer, .. } => format!(
-            "{} has made it with a newer version of Clatra, which this one cannot read.",
-            by(&newer.signer).unwrap_or_else(|| "Somebody".into())
+        Trace::Newer { newer, is_there } => format!(
+            "{} has made {} with a newer version of Clatra, which this one cannot read.",
+            by(&newer.signer).unwrap_or_else(|| "Somebody".into()),
+            if *is_there { "one" } else { "it" }
         ),
         Trace::Unread { path } => format!(
             "The system does not give what is in {}: perhaps it is not downloaded yet.",
@@ -306,8 +317,8 @@ fn news_text(storage: Option<&Open>, news: News, is_new: bool) -> Option<String>
         News::Replaced(_) => "An earlier change of your password that was interrupted was \
                               replaced by the one after it."
             .into(),
-        News::NewRoot(_) => "Made a new key for all members, because two people were removed at \
-                             the same time."
+        News::NewRoot(_) => "Made a new key for all members, because who has access was changed \
+                             on two devices at the same time."
             .into(),
         News::NoNewRoot(why) => format!(
             "A new key for all members is needed and could not be made: {}",

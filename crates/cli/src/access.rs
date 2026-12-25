@@ -148,8 +148,10 @@ impl Person {
                 WayKind::Recovery => "recovery key",
                 WayKind::KeyFile => "key file",
                 WayKind::Unknown => "something that this version does not know",
-                // It opens nothing.
-                WayKind::NotForTheOwner => continue,
+                // It opens nothing, and no program makes it.
+                WayKind::NotForTheOwner => {
+                    "a password or key file that is not tried, since the owner may not have one"
+                }
             };
             if !words.contains(&word) {
                 words.push(word);
@@ -411,4 +413,26 @@ pub fn password(storage: &mut Open, args: &Password) -> Result<(), Failure> {
          your files, import them into a new storage, and stop using this one."
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_that_the_owner_may_not_have_is_told() {
+        let owner = Person {
+            identities: vec![Member {
+                id: Default::default(),
+                fingerprint: Default::default(),
+                role: Role::Owner,
+                is_owners: false,
+                is_me: false,
+                ways: vec![WayKind::Recovery, WayKind::NotForTheOwner],
+            }],
+        };
+        let ways = owner.opens_with();
+        assert_eq!((ways[0], ways.len()), ("recovery key", 2));
+        assert!(ways[1].contains("is not tried"));
+    }
 }

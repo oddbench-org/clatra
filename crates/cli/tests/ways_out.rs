@@ -12,8 +12,14 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use clatra_core::{fingerprint::fingerprint_groups, identity::Identity, people::Role};
+use clatra_core::{
+    fingerprint::fingerprint_groups,
+    identity::Identity,
+    people::{Role, next_version_change},
+};
 use clatra_vfs::By;
+use data_encoding::HEXLOWER;
+use sha2::{Digest, Sha256};
 
 mod common;
 
@@ -1018,7 +1024,7 @@ fn two_removals_at_once_need_a_new_key_that_an_admin_makes() {
     let (code, why) = refused(place.run("alice", &put));
     assert_eq!(code, 6, "{why}");
     assert!(
-        why.contains("People were removed at the same time"),
+        why.contains("was changed on two devices at the same time"),
         "{why}"
     );
     let by = format!("makes it by itself as soon as it runs: {}.", groups(&dan));
@@ -1031,6 +1037,134 @@ fn two_removals_at_once_need_a_new_key_that_an_admin_makes() {
     assert!(!text(&place.run("dan", &["ls"]).stderr).contains(made));
     for who in ["carol", "erin"] {
         refused(place.run(who, &["cat", "x"]));
+    }
+}
+
+/// The same comes of letting two in, and then nobody is said to be removed.
+#[test]
+fn two_let_in_at_once_get_a_new_key_too() {
+    let place = Place::new();
+    let dan = place.add("dan");
+    place.owner().set_role(&dan, Role::Admin);
+    ok(place.run("dan", &["ls"]));
+    let one = place.unsynced(|| drop(place.add("carol")));
+    let id = storage_in(&place.path("dan"));
+    let (storage, state) = (place.path("storage"), place.path("dan"));
+    let mut dans = common::open(&storage, &state, &id, "the own one of dan");
+    let erin = Identity::generate();
+    change(&mut dans, By::Me, vec![entry(&erin, Role::Editor)]);
+    drop(dans);
+    sync(&one);
+
+    let told = text(&place.run("dan", &["ls"]).stderr);
+    let made = "Made a new key for all members";
+    assert!(told.contains(made) && !told.contains("removed"), "{told}");
+}
+
+/// Puts a change of a later version by this person into the folder.
+fn announce(place: &Place, by: &Identity) {
+    let bytes = next_version_change(by, &storage_in(&place.path("alice")), b"new");
+    let name = HEXLOWER.encode(&Sha256::digest(&bytes));
+    fs::write(place.path(&format!("storage/config/{name}.clc")), bytes).unwrap();
+}
+
+/// Commands that write, and `status` in both forms, for somebody who may not write now.
+fn told_to_update(place: &Place, who: &str, word: &str) -> String {
+    let new = place.path("bob password");
+    let password = ["password", "--new-password-file", new.to_str().unwrap()];
+    let content = place.path("content");
+    let put = ["put", "y", content.to_str().unwrap()];
+    let mut told = Vec::new();
+    for args in [&put[..], &["mkdir", "d"], &["reencrypt"], &password] {
+        let (code, why) = refused(place.run(who, args));
+        assert!(
+            code == 6 && why.contains("Update Clatra."),
+            "{args:?}: {why}"
+        );
+        assert!(why.contains("Nothing was written."), "{args:?}: {why}");
+        told.push(why);
+    }
+    let status = ok(place.run(who, &["status"]));
+    assert!(status.contains("Update Clatra."), "{status}");
+    let json = ok(place.run(who, &["status", "--json"]));
+    assert!(json.contains(&format!("\"waits\":\"{word}\"")), "{json}");
+    assert_eq!(ok(place.run(who, &["cat", "x"])), "1");
+    told.swap_remove(0)
+}
+
+/// The owner decides which version everybody uses. This one reads on, and does not
+/// write what it cannot know the rules of.
+#[test]
+fn storage_of_an_owner_with_a_newer_version_is_only_read() {
+    let place = Place::new();
+    place.put("alice", "x", b"1");
+    place.add("bob");
+    let daily = place.owner().open().own_identity().unwrap();
+    announce(&place, &daily);
+    for who in ["alice", "bob"] {
+        let told = told_to_update(&place, who, "newer-version");
+        assert!(
+            told.contains("The owner of this storage uses a newer version"),
+            "{told}"
+        );
+    }
+    // Also where the storage is opened for the first time.
+    let member = fingerprint_groups(&place.print("alice", &[]));
+    let run = |args: &[&str]| place.run_in("storage", "new", "alice", args);
+    assert_eq!(ok(run(&["cat", "x", "--member", &member])), "1");
+    let (code, why) = refused(run(&["mkdir", "d"]));
+    assert!(code == 6 && why.contains("Update Clatra."), "{why}");
+}
+
+/// Nothing is on its way then, so nobody is told to wait for it.
+#[test]
+fn change_of_an_admin_with_a_newer_version_says_to_update() {
+    let place = Place::new();
+    place.put("alice", "x", b"1");
+    let dan = place.add("dan");
+    place.add("bob");
+    place.owner().set_role(&dan, Role::Admin);
+    for who in ["bob", "dan"] {
+        ok(place.run(who, &["ls"]));
+    }
+    // Whom Alice removes meanwhile, Bob does not know yet, only that something is missing.
+    let missing = place.unsynced(|| {
+        let carol = place.add("carol");
+        place.owner().remove(&carol);
+        place.put("alice", "after", b"2");
+    });
+    let of_dan = format!(
+        "{} has made one with a newer version of Clatra",
+        groups(&dan)
+    );
+    let is_away = "A change to who has access has not arrived.";
+    drop(place.run("bob", &["ls"]));
+    let (code, why) = refused(place.run("bob", &["mkdir", "d"]));
+    assert!(code == 6 && why.contains(is_away), "{why}");
+    assert!(!why.contains("Update Clatra"), "{why}");
+    announce(&place, &dan);
+    let (code, why) = refused(place.run("bob", &["mkdir", "d"]));
+    assert!(
+        code == 6 && why.contains(is_away) && why.contains("syncing brings it"),
+        "{why}"
+    );
+    assert!(
+        why.contains(&of_dan) && why.contains("Update Clatra."),
+        "{why}"
+    );
+
+    sync(&missing);
+    for who in ["alice", "bob", "dan"] {
+        let told = told_to_update(&place, who, "change-missing");
+        assert!(told.contains(&of_dan), "{told}");
+        assert!(
+            told.contains("Not every change to who has access can be read."),
+            "{told}"
+        );
+        assert!(
+            !told.contains("not arrived") && !told.contains("syncing"),
+            "{told}"
+        );
     }
 }
 
