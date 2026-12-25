@@ -1043,7 +1043,7 @@ impl<L: Disk> People<L> {
     }
 
     /// Whether the person has seen every removal that has no effect.
-    fn has_seen_removals(&self, notes: &Notes) -> Result<(), Wait> {
+    pub fn has_seen_removals(&self, notes: &Notes) -> Result<(), Wait> {
         let unheard = self.book.view().into_iter().flat_map(View::unheard);
         let removals = unheard.filter(|one| one.wanted < one.now);
         let unseen =
@@ -1079,6 +1079,34 @@ impl<L: Disk> People<L> {
         for unheard in shown {
             let notes = desk.state.notes();
             notes.saw_unheard(&unheard.admin, &unheard.who, &unheard.ended_by);
+        }
+        Ok(desk.state.save()?)
+    }
+
+    /// The person wants to hear nothing any more of what this former Admin had
+    /// removed without effect, or wants it again. It holds for every office of
+    /// theirs that has ended up to now.
+    ///
+    /// `NotFound` if they never were an Admin whose office has ended, as far as
+    /// this device knows, or if nothing was hidden.
+    pub fn hide<D: Disk>(
+        &mut self,
+        desk: &mut Desk<'_, D>,
+        admin: &Id,
+        is_hidden: bool,
+    ) -> Result<(), Error> {
+        let notes = desk.state.notes();
+        if is_hidden {
+            let ended_by = self.book.ends_of_office(admin);
+            if ended_by.is_empty() {
+                return Err(Error::NotFound);
+            }
+            notes.hide(admin, &ended_by);
+        } else {
+            if !notes.hidden().any(|hidden| hidden == admin) {
+                return Err(Error::NotFound);
+            }
+            notes.hide_no_more(admin);
         }
         Ok(desk.state.save()?)
     }

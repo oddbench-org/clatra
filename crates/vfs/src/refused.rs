@@ -298,10 +298,26 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
         unchanged("write");
         a.resize(&mut other_edit, 70_000).unwrap();
         unchanged("resize");
-        a.go_on_without(&[]).unwrap();
-        unchanged("go_on_without");
         a.saw_removals(&[]).unwrap();
         unchanged("saw_removals");
+        assert!(a.unseen_removals().is_none());
+        unchanged("unseen_removals");
+        // Without an answer that would end the case.
+        let questions = a.open_questions();
+        assert_eq!(questions.len(), usize::from(case == Case::Missing));
+        unchanged("open_questions");
+        let answered = match questions.first() {
+            Some(question) => a.answer(&question.id, false),
+            None => a.answer(&[0; 16], true),
+        };
+        assert_eq!(answered.is_ok(), case == Case::Missing, "{answered:?}");
+        unchanged("answer");
+        // The Owner has made them less in the other cases.
+        let is_hidden = a.hide(&world.fingerprint(), true).is_ok();
+        assert_eq!(is_hidden, case != Case::Missing);
+        unchanged("hide");
+        assert_eq!(a.hidden().len(), usize::from(is_hidden));
+        unchanged("hidden");
 
         let mut refused = |name: &str, error: Option<Error>| {
             let is_refused = error.as_ref().is_some_and(|e| case.is_told_by(e));

@@ -13,6 +13,7 @@ mod late;
 mod members;
 mod notes;
 mod people;
+mod questions;
 mod read;
 mod reencrypt;
 #[cfg(test)]
@@ -36,6 +37,7 @@ pub use people::{
     By, Founding, NewWays, News, NobodyElseKnowsIt, NotMade, Offer, Offers, Opened, Plan, Stored,
     ToTell,
 };
+pub use questions::Question;
 pub use read::{Content, Dir, Item, Listing, Problem, Refused, Why};
 pub use reencrypt::OldEntries;
 pub use write::Edit;

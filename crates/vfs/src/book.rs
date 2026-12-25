@@ -1690,24 +1690,37 @@ impl Book {
         there.filter(|newer| announces(view, &self.storage_id, &newer.signer))
     }
 
-    /// The members who have not got the root of a change that knows a missing
-    /// one: it can have removed them.
+    /// The members who have not got the root of one of these changes, which know
+    /// something that is missing: it can have removed them.
     ///
-    /// For a person who is asked. It looks at all changes several times.
-    #[cfg_attr(not(test), expect(dead_code, reason = "nobody is asked yet"))]
-    pub fn left_out(&self, missing: &Missing) -> BTreeSet<Id> {
+    /// For a person who is asked. It looks at all changes several times for each.
+    pub fn left_out<'a>(&self, by: impl IntoIterator<Item = &'a Id>) -> BTreeSet<Id> {
         let Some(view) = &self.view else {
             return BTreeSet::new();
         };
         let mut left_out = BTreeSet::new();
-        for trace in &missing.traces {
-            if let Trace::Change(by) = trace {
-                let holders = view.holders(by);
-                let members = view.members().map(|(who, _)| who);
-                left_out.extend(members.filter(|who| !holders.contains(who)));
-            }
+        for by in by {
+            let holders = view.holders(by);
+            let members = view.members().map(|(who, _)| who);
+            left_out.extend(members.filter(|who| !holders.contains(who)));
         }
         left_out
+    }
+
+    /// The changes by which the Owner has ended an office of this person as an
+    /// Admin, or can have: none if they never were one.
+    pub fn ends_of_office(&self, who: &Id) -> Vec<Id> {
+        let changes = self.changes.values();
+        let by_owner = changes.filter(|change| is_owner(&change.signer, &self.storage_id));
+        let said = by_owner.flat_map(|change| {
+            let about = change.people.iter().filter(|about| about.who == *who);
+            about.map(|about| (change.hash, about.role))
+        });
+        let (raised, lowered): (Vec<_>, Vec<_>) = said.partition(|(_, role)| *role >= Role::Admin);
+        match raised.is_empty() {
+            true => Vec::new(),
+            false => lowered.into_iter().map(|(change, _)| change).collect(),
+        }
     }
 }
 

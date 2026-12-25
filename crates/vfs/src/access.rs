@@ -22,6 +22,7 @@ use crate::{
     book::{self, Book, Trace, Traces, Wait},
     headers::see_finished,
     people::{self, Desk, Founding, News, Offer, Offers, People},
+    questions::question_about,
     state::State,
 };
 
@@ -101,6 +102,12 @@ pub enum Notice {
 #[derive(Debug, PartialEq)]
 pub struct Waiting {
     pub why: Wait,
+    /// Of [`Wait::Missing`]: these members have not got the key of a change whose
+    /// maker knew what is missing. So it can be their removal.
+    pub left_out: Vec<Fingerprint>,
+    /// The id of the question whose answer ends this, see [`Storage::answer`].
+    /// `None` if none does.
+    pub question: Option<[u8; 16]>,
     names: BTreeMap<Id, Fingerprint>,
 }
 
@@ -461,10 +468,14 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     /// [`crate::NotMade::Waits`] as an error, with the names of all whom it is about.
     pub fn waits(&self, why: Wait) -> Error {
-        // The same as a look says.
-        if why == Wait::NotAWriter(Role::Nobody) {
-            return Error::Revoked;
+        match why {
+            // The same as a look says.
+            Wait::NotAWriter(Role::Nobody) => Error::Revoked,
+            why => Error::Waits(Box::new(self.waiting(why))),
         }
+    }
+
+    pub(crate) fn waiting(&self, why: Wait) -> Waiting {
         let ids: Vec<Id> = match &why {
             Wait::Missing(missing) => {
                 let traces = missing.iter().flat_map(|one| &one.traces);
@@ -492,10 +503,27 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let names = ids
             .iter()
             .filter_map(|id| Some((*id, name_in(book, &who(id))?)));
-        Error::Waits(Box::new(Waiting {
+        let (left_out, question) = match &why {
+            Wait::Missing(missing) => {
+                let traces = missing.iter().flat_map(|one| &one.traces);
+                let by: BTreeSet<&Id> = traces
+                    .filter_map(|trace| match trace {
+                        Trace::Change(by) => Some(by),
+                        _ => None,
+                    })
+                    .collect();
+                let question = question_about(missing, book, &self.state.notes);
+                (book.left_out(by), question)
+            }
+            _ => (BTreeSet::new(), None),
+        };
+        let left_out = left_out.iter().filter_map(|who| name_in(book, who));
+        Waiting {
+            left_out: left_out.collect(),
+            question,
             names: names.collect(),
             why,
-        }))
+        }
     }
 
     /// Looks who has access now, and finishes interrupted changes, if there can be

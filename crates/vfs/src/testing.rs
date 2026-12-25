@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     By, Dir, Error, Fingerprint, Founding, Key, NotMade, Plan, Problem, Storage, Stored, ToTell,
-    Why, read::on_disk,
+    Why, book::change_file, read::on_disk,
 };
 
 pub type Test<'a> = Storage<&'a TestDisk, &'a TestDisk>;
@@ -125,6 +125,14 @@ impl World {
             self.disk.remove_file(path).unwrap();
         }
         new
+    }
+
+    /// Somebody who keeps to no rule leaves this change. Gives its hash.
+    pub fn leave(&self, change: &[u8]) -> [u8; 32] {
+        let hash = Sha256::digest(change).into();
+        let path = change_file(&hash).path();
+        self.disk.create(&path, change).unwrap();
+        hash
     }
 
     /// Now it has arrived.

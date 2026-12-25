@@ -2620,11 +2620,11 @@ fn members_without_the_root_of_a_change_that_knows_a_missing_one_are_named() {
     // The roots go to four people, whoever is a member.
     let missing = device.missing();
     assert_eq!(missing[0].what, change_of(&second));
-    assert_eq!(device.book().left_out(&missing[0]), BTreeSet::new());
+    assert_eq!(device.book().left_out([&removal.hash()]), BTreeSet::new());
     let added = change(ADMIN, vec![says(OTHER, Role::Viewer)], &[first.hash()]);
     put(&folder, &[&added]);
     let device = Device::with(&folder);
-    let left_out = device.book().left_out(&device.missing()[0]);
+    let left_out = device.book().left_out([&removal.hash(), &added.hash()]);
     assert_eq!(left_out, [who(OTHER).id()].into());
 }
 
