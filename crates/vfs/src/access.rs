@@ -42,7 +42,7 @@ pub enum Key<'a> {
         /// Limits the work to so many computations with all that memory. Anybody
         /// who can write to the folder can leave a storage of their own there, and
         /// every member can have many passwords, to keep the device busy. After
-        /// [`Error::TooManySlots`] a human can decide to spend more time.
+        /// [`Error::TooManyPasswords`] a human can decide to spend more time.
         max_attempts: u32,
     },
     Recovery(&'a Secret<32>),

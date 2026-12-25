@@ -20,14 +20,10 @@ use crate::{
     header::SIGNATURE_LEN,
     identity::{Argon2Cost, Argon2Params, Identity},
     keys::{hkdf_sha512, unwrap_secret},
+    labels::{LABEL_KEY_FILE, LABEL_PASSWORD, LABEL_RECOVERY, LABEL_SIGN_WAYS},
     names::is_known,
     types::{FormatError, Secret},
 };
-
-const LABEL_SIGN_WAYS: &str = "clatra/v1/sign-ways";
-pub(crate) const LABEL_PASSWORD: &str = "clatra/v1/slot-password";
-pub(crate) const LABEL_RECOVERY: &str = "clatra/v1/slot-recovery";
-pub(crate) const LABEL_KEY_FILE: &str = "clatra/v1/slot-keyfile";
 
 const VERSION: u16 = 1;
 const PASSWORD: u16 = 1;
@@ -576,29 +572,25 @@ impl Unread {
     }
 }
 
-pub(crate) fn seal_identity(kek: &Secret<32>, label: &str, identity: &Identity) -> Vec<u8> {
+fn seal_identity(kek: &Secret<32>, label: &str, identity: &Identity) -> Vec<u8> {
     seal(kek, label.as_bytes(), identity.seed().expose())
 }
 
-pub(crate) fn open_identity(
-    kek: &Secret<32>,
-    label: &str,
-    wrapped: &[u8],
-) -> Result<Identity, FormatError> {
+fn open_identity(kek: &Secret<32>, label: &str, wrapped: &[u8]) -> Result<Identity, FormatError> {
     let seed = unwrap_secret(kek, label.as_bytes(), wrapped)?;
     Ok(Identity::from_seed(&seed))
 }
 
-pub(crate) fn recovery_kek(key: &Secret<32>) -> Secret<32> {
+fn recovery_kek(key: &Secret<32>) -> Secret<32> {
     hkdf_sha512(&[], key.expose(), LABEL_RECOVERY, &[])
 }
 
-pub(crate) fn key_file_kek(key_file: &[u8]) -> Secret<32> {
+fn key_file_kek(key_file: &[u8]) -> Secret<32> {
     hkdf_sha512(&[], &hash_of_key_file(key_file)[..], LABEL_KEY_FILE, &[])
 }
 
 /// From the output of Argon2id, then the hash of the key file if there is one.
-pub(crate) fn password_kek(
+fn password_kek(
     password: &str,
     key_file: Option<&[u8]>,
     params: &Argon2Params,
@@ -645,7 +637,7 @@ mod tests {
     use crate::types::fixed;
 
     static CASES: LazyLock<Vec<Value>> =
-        LazyLock::new(|| vectors(include_str!("../../../../vectors/next/ways.json")));
+        LazyLock::new(|| vectors(include_str!("../../../../vectors/v1/ways.json")));
 
     /// The highest that these tests allow.
     const MEMORY: u32 = Argon2Params::MIN_M_KIB;
@@ -700,7 +692,7 @@ mod tests {
         let (mut made_cases, mut only_read) = (0, 0);
         for v in &*CASES {
             let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
-            if i.get("files").is_some() {
+            if i.get("files").is_some() || name == "fingerprint" {
                 continue;
             }
             let (storage_id, me) = (
@@ -1234,7 +1226,10 @@ mod tests {
             changes in prop::collection::vec((any::<Index>(), 0u8..4, any::<u8>()), 1..4),
             is_signed in any::<bool>(),
         ) {
-            let cases: Vec<_> = CASES.iter().filter(|v| v["inputs"].get("files").is_none()).collect();
+            // Those with one file.
+            let cases: Vec<_> = (CASES.iter())
+                .filter(|v| v["expected"].get("ways_file").is_some())
+                .collect();
             let v = cases[which.index(cases.len())];
             let me = Identity::from_seed(&Secret::from_bytes(array(&v["inputs"]["identity"])));
             let storage_id = array(&v["inputs"]["vault_id"]);

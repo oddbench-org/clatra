@@ -15,11 +15,11 @@ use crate::{
     cbor::{Reader, Writer, head_len},
     header::{SIGNATURE_LEN, VERIFYING_KEY_LEN},
     identity::{Identity, KEM_CT_LEN, KEM_PUBLIC_LEN, id_of_encoded, open_root, seal_root},
-    keys::{LABEL_OLDER_ROOTS, check_of, fits, older_roots_key},
+    keys::{check_of, fits, older_roots_key},
+    labels::{LABEL_OLDER_ROOTS, LABEL_SIGN_CONFIG},
     types::{FormatError, Secret},
 };
 
-const LABEL_SIGN_CONFIG: &str = "clatra/v1/sign-config";
 pub(super) const VERSION: u16 = 1;
 
 pub const MAX_CHANGE_LEN: usize = 64 << 20;
@@ -845,7 +845,7 @@ mod tests {
     };
     use crate::types::fixed;
 
-    const CONFIG: &str = include_str!("../../../../vectors/next/config.json");
+    const CONFIG: &str = include_str!("../../../../vectors/v1/config.json");
 
     fn read(file: &[u8], storage_id: &[u8; 16]) -> Result<ChangeFile, FormatError> {
         let buffer = [&[0; ChangeFile::ROOM_IN_FRONT], file].concat();

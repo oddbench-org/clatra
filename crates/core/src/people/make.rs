@@ -1065,7 +1065,7 @@ mod tests {
 
     #[test]
     fn first_change_is_as_the_vectors_have_it() {
-        let config = include_str!("../../../../vectors/next/config.json");
+        let config = include_str!("../../../../vectors/v1/config.json");
         let mut compared = 0;
         for v in vectors(config) {
             let (i, name) = (&v["inputs"], &v["name"]);

@@ -134,6 +134,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         max_bytes: u64,
     ) -> Result<Item, Error> {
         self.finish_changes()?;
+        if let Some(header) = &edit.header {
+            self.keep_root(header, &edit.dir, &edit.disk_name);
+        }
         self.check_way(&edit.dir)?;
         let file_id = edit.content.blocks.file_id;
         if edit.content.file.version() == 0 {
@@ -281,6 +284,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     ) -> Result<Item, Error> {
         check_parent(from, item)?;
         self.finish_changes()?;
+        self.keep_root(&item.entry.header, from, &item.disk_name);
         self.check_way(from)?;
         self.check_way(to)?;
         let mut spot = self.spot(to, name)?;
@@ -433,6 +437,15 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             return Err(Error::FormerMember);
         }
         Ok(())
+    }
+
+    /// The look at who has access can have ended the change that brought the root
+    /// of an entry read before it. The entry itself keeps that change, once its
+    /// header has been noted.
+    fn keep_root(&mut self, header: &FileHeader, dir: &Dir, disk_name: &str) {
+        if self.people.root(&header.root).is_none() {
+            self.see(dir.id(), disk_name);
+        }
     }
 
     /// Whether the entries that lead to this directory still count. The look before a
@@ -2157,5 +2170,176 @@ mod tests {
             assert_eq!(load(&mut s, &root, "a").unwrap(), b"12");
         }
         assert!(was_stored);
+    }
+
+    /// A file is opened under a root that is taken back before it is changed.
+    #[test]
+    fn open_file_can_be_changed_though_its_root_does_not_count_any_more() {
+        for how in 0..3 {
+            let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+            let owner = crate::testing::owners_key();
+            let by_owner = || crate::By::Owner(owner.secret());
+            let mut a = world.create();
+            let root = a.root();
+            let mut b = bob.join(&world, &mut a);
+            let role = clatra_core::people::Role::Admin;
+            a.set_role(by_owner(), &[bob.id()], role).unwrap();
+            b.refresh().unwrap();
+            let mut other = world.second(&local);
+            let before = world.access_files();
+            b.revoke(&[]).unwrap();
+            let his = b.root_in_use();
+            // The Owner ends his office without having seen this.
+            let of_b = world.hold_back(&before);
+            let role = clatra_core::people::Role::Editor;
+            other.set_role(by_owner(), &[bob.id()], role).unwrap();
+            let of_owner = world.hold_back(&before);
+            world.bring(&of_b);
+            a.refresh().unwrap();
+            let item = save(&mut a, &root, "file", b"old").unwrap();
+            assert_eq!(item.entry.header.root, his);
+            let mut edit = a.edit_file(&root, &item).unwrap();
+            a.write(&mut edit, 0, b"new").unwrap();
+            world.bring(&of_owner);
+            let result = match how {
+                0 => a.commit(&mut edit, 1, MAX).map(drop),
+                1 => a.rename(&root, &item, &root, "new", 1).map(drop),
+                _ => a.remove(&root, &item),
+            };
+            assert!(result.is_ok(), "{how}: {result:?}");
+        }
+    }
+
+    /// A file is begun under a root that is taken back before the first commit.
+    #[test]
+    fn new_file_is_stored_though_its_first_root_is_not_kept() {
+        let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+        let owner = crate::testing::owners_key();
+        let by_owner = || crate::By::Owner(owner.secret());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        let role = clatra_core::people::Role::Admin;
+        a.set_role(by_owner(), &[bob.id()], role).unwrap();
+        b.refresh().unwrap();
+        let mut other = world.second(&local);
+        let before = world.access_files();
+        b.revoke(&[]).unwrap();
+        let his = b.root_in_use();
+        a.refresh().unwrap();
+        assert_eq!(a.root_in_use(), his);
+        let mut new = a.create_file(&root, "new").unwrap();
+        a.write(&mut new, 0, b"new").unwrap();
+        // The Owner ends his office without having seen this.
+        let of_b = world.hold_back(&before);
+        let role = clatra_core::people::Role::Editor;
+        other.set_role(by_owner(), &[bob.id()], role).unwrap();
+        world.bring(&of_b);
+        a.refresh().unwrap();
+        assert_ne!(a.root_in_use(), his);
+        assert!(a.people.root(&his).is_none(), "nothing keeps it");
+        a.commit(&mut new, 1, MAX).unwrap();
+        assert_eq!(load(&mut a, &root, "new").unwrap(), b"new");
+    }
+
+    /// Two devices founded the storage with different answers about padding, or
+    /// the Owner's key has signed a second first change.
+    #[test]
+    fn files_stay_as_they_are_when_another_first_change_arrives() {
+        use clatra_core::people::{NewEntry, PublicKeys, Role, WayKey, first_change};
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        carol.add(&mut a).unwrap();
+        let b = bob.join(&world, &mut a);
+        let sizes = [0, 1, 1025, BLOCK - 1, BLOCK, BLOCK + 1, 5 * BLOCK + 7];
+        let content = |size: usize, by: u8| vec![by; size];
+        for size in sizes {
+            save(&mut a, &root, &format!("a {size}"), &content(size, 1)).unwrap();
+            put_file(&b, &root, &format!("b {size}"), &content(size, 2), 0);
+        }
+        let mut open = Vec::new();
+        for size in sizes {
+            let item = a.get(&root, &format!("a {size}")).unwrap();
+            assert_eq!(item.entry.header.plain_len, size as u64);
+            open.push(a.edit_file(&root, &item).unwrap());
+        }
+        let owner = crate::testing::owners_key();
+        let key = WayKey::Recovery(owner.secret());
+        let book = a.people.book();
+        let ways = book.ways().iter().flat_map(|file| file.ways());
+        let owner = ways
+            .filter_map(|way| way.open(&key, 0).ok())
+            .find(|who| who.id().starts_with(&world.id()))
+            .unwrap();
+        let me = NewEntry {
+            keys: PublicKeys::of(&world.identity()).into(),
+            role: Role::Admin,
+            files: None,
+            mark: true,
+        };
+        // Names have their key from the one with the smallest hash.
+        let mut changes = book.changes().values();
+        let first = changes
+            .find(|change| change.padding.is_some())
+            .unwrap()
+            .hash;
+        let made = std::iter::repeat_with(|| first_change(&owner, vec![me.clone()], true).unwrap())
+            .find(|made| made.change.hash > first)
+            .unwrap();
+        let file = clatra_storage::layout::AccessFile {
+            kind: clatra_storage::layout::AccessKind::Change,
+            hash: made.change.hash,
+        };
+        world.disk.create(&file.path(), made.file.bytes()).unwrap();
+        a.refresh().unwrap();
+        assert!(a.people.padding(), "one of them says so");
+        let is_whole = |s: &mut Test<'_>| {
+            let report = s.check(true).unwrap();
+            assert!(report.findings.is_empty(), "{report:?}");
+        };
+        is_whole(&mut a);
+        for size in sizes {
+            assert!(load(&mut a, &root, &format!("a {size}")).unwrap() == content(size, 1));
+            assert!(load(&mut a, &root, &format!("b {size}")).unwrap() == content(size, 2));
+        }
+        // An edit that was open meanwhile is still good.
+        for (edit, size) in open.iter_mut().zip(sizes) {
+            a.write(edit, size as u64, b"!").unwrap();
+            a.commit(edit, 1, MAX).unwrap();
+            let mut all = content(size, 1);
+            all.push(b'!');
+            assert!(load(&mut a, &root, &format!("a {size}")).unwrap() == all);
+        }
+        is_whole(&mut a);
+        // Cut, made longer and written anew, each from the other length.
+        for size in sizes {
+            for new in [0, 1, size / 2, size, size + 1, size + BLOCK, 3] {
+                let name = format!("b {size}");
+                let item = a.get(&root, &name).unwrap();
+                let mut now = load(&mut a, &root, &name).unwrap();
+                let mut edit = a.edit_file(&root, &item).unwrap();
+                a.resize(&mut edit, new as u64).unwrap();
+                let item = a.commit(&mut edit, 1, MAX).unwrap();
+                now.resize(new, 0);
+                assert!(load(&mut a, &root, &name).unwrap() == now, "{size} {new}");
+                let h = &item.entry.header;
+                let padded = clatra_core::entry::padded_len(new as u64).unwrap();
+                assert_eq!(h.plain_len, padded, "{size} {new}");
+            }
+        }
+        is_whole(&mut a);
+        // Everything again under a new root.
+        for size in sizes {
+            put_file(&b, &root, &format!("c {size}"), &content(size, 3), 0);
+        }
+        a.revoke(&[carol.id()]).unwrap();
+        for item in a.list(&root).unwrap().items {
+            let was = load(&mut a, &root, &item.name).unwrap();
+            let new = a.reencrypt(&root, &item, MAX).unwrap();
+            assert_eq!(new.entry.header.root, a.root_in_use());
+            assert!(load(&mut a, &root, &item.name).unwrap() == was);
+        }
+        is_whole(&mut a);
     }
 }

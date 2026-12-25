@@ -70,7 +70,7 @@ pub enum Error {
     /// There are too many passwords to try them all. Somebody may have
     /// added them to keep a new device busy; a higher limit helps if they are
     /// real.
-    TooManySlots,
+    TooManyPasswords,
     /// There are changes of too many storages in this folder to try them all.
     /// Anybody can leave some, so somebody has to say which one is meant.
     TooManyStorages,
@@ -167,7 +167,7 @@ impl fmt::Display for Error {
             Error::WhichMember { .. } => {
                 "this can be the password or key of more than one member, so say who you are"
             }
-            Error::TooManySlots => "too many passwords to try them all",
+            Error::TooManyPasswords => "too many passwords to try them all",
             Error::TooManyStorages => "there are too many storages here, so say which one is meant",
             Error::Revoked => "You are no longer a member of this storage.",
             Error::NewerConfig => {

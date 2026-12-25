@@ -14,10 +14,10 @@ use crate::{
     fingerprint::FINGERPRINT_LEN,
     header::SIGNATURE_LEN,
     identity::Identity,
+    labels::LABEL_SIGN_REQUEST,
     types::FormatError,
 };
 
-const LABEL_SIGN_REQUEST: &str = "clatra/v1/sign-request";
 const VERSION: u16 = 1;
 
 /// A request is read before anything in it is checked, and anybody can leave

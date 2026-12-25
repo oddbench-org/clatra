@@ -1,19 +1,17 @@
 //! Damaged data must never cause a panic, and whatever is accepted must have
-//! exactly one encoding. Of the present format the reference implementation
-//! must accept the same. Files of `people` are not compared with it here.
+//! exactly one encoding. Of entries the reference implementation must accept the
+//! same. Files of `people` are not compared with it here.
 
 use std::{fs, path::Path, sync::LazyLock};
 
 use ciborium::Value as Cbor;
 use clatra_core::{
     FormatError,
-    config::{Config, DeviceState},
     entry::{EntryFile, EntryKind, EntryMeta},
     header::FileHeader,
     identity::Identity,
     memory::EntryMemory,
     people::{self, ChangeFile, KeyRing, Start, WaysFile},
-    request::Request,
     types::Secret,
 };
 use clatra_format_ref as reference;
@@ -25,32 +23,15 @@ use sha2::{Digest, Sha256};
 fn check(bytes: &[u8]) {
     // The reference reads with a library, the core by itself.
     assert_eq!(
-        Config::decode(bytes).is_ok(),
-        reference::config::Config::decode(bytes).is_ok()
-    );
-    assert_eq!(
         EntryFile::decode(bytes).is_ok(),
         reference::entry::EntryFile::decode(bytes).is_ok()
     );
-    assert_eq!(
-        Request::decode(bytes).is_ok(),
-        reference::request::Request::decode(bytes).is_ok()
-    );
-    if let Ok(v) = Config::decode(bytes) {
-        assert_eq!(v.encode(), bytes);
-    }
     if let Ok(v) = EntryFile::decode(bytes) {
         assert_eq!(v.encode(), bytes);
     }
     // It leaves out what is no longer needed, so the bytes can differ.
     if let Ok(v) = EntryMemory::decode(bytes) {
         assert_eq!(EntryMemory::decode(&v.encode()), Ok(v));
-    }
-    if let Ok(v) = DeviceState::decode(bytes) {
-        assert_eq!(v.encode(), bytes);
-    }
-    if let Ok(v) = Request::decode(bytes) {
-        assert_eq!(v.encode(), bytes);
     }
 }
 
@@ -83,7 +64,7 @@ static VALID: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
             .map(|h| HEXLOWER.decode(h.as_bytes()).unwrap())
             .collect()
     };
-    let (configs, entries) = (load("config", "config"), load("header", "file"));
+    let entries = load("header", "file");
     let mut memory = EntryMemory::default();
     let meta = EntryMeta::Directory {
         dir_id: [1; 16],
@@ -92,10 +73,8 @@ static VALID: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
     memory
         .observe(&EntryFile::decode(&entries[0]).unwrap(), &meta)
         .unwrap();
-    let state = DeviceState::of(&Config::decode(&configs[0]).unwrap());
-    let requests = load("request", "request");
-    let others = vec![memory.encode(), full_memory(&entries[0]), state.encode()];
-    [configs, entries, requests, others].concat()
+    let memories = vec![memory.encode(), full_memory(&entries[0])];
+    [entries, memories].concat()
 });
 
 proptest! {
@@ -133,11 +112,7 @@ proptest! {
 
 fn is_accepted(bytes: &[u8]) -> bool {
     check(bytes);
-    Config::decode(bytes).is_ok()
-        || EntryFile::decode(bytes).is_ok()
-        || EntryMemory::decode(bytes).is_ok()
-        || DeviceState::decode(bytes).is_ok()
-        || Request::decode(bytes).is_ok()
+    EntryFile::decode(bytes).is_ok() || EntryMemory::decode(bytes).is_ok()
 }
 
 #[test]
@@ -228,22 +203,14 @@ fn a_byte_too_many_is_refused() {
 /// not known. Without fields there is none.
 #[test]
 fn version_and_suite_are_told_before_other_faults() {
-    let config = |bytes: &[u8]| Config::decode(bytes).err().unwrap();
-    let request = |bytes: &[u8]| Request::decode(bytes).err().unwrap();
+    let request = |bytes: &[u8]| people::Request::read(bytes, &[0; 16], "").err().unwrap();
     let header = |bytes: &[u8]| FileHeader::decode(bytes).err().unwrap();
-    let with_id = |fields: u8, suite: u8| [&[fields, 1, 0x50][..], &[0; 16], &[suite; 20]].concat();
     let damaged = |fields: u8, number: u8| [&[fields, number][..], &[0xff; 20]].concat();
 
-    for decode in [&config as &dyn Fn(&[u8]) -> FormatError, &request] {
-        assert_eq!(decode(&[0x82, 2, 0]), FormatError::UnknownVersion(2));
-        assert_eq!(decode(&[0x80, 2]), FormatError::Malformed);
-    }
-    assert_eq!(config(&damaged(0x8e, 2)), FormatError::UnknownVersion(2));
-    assert_eq!(request(&damaged(0x87, 2)), FormatError::UnknownVersion(2));
+    assert_eq!(request(&[0x82, 2, 0]), FormatError::UnknownVersion(2));
+    assert_eq!(request(&[0x80, 2]), FormatError::Malformed);
+    assert_eq!(request(&damaged(0x88, 2)), FormatError::UnknownVersion(2));
 
-    // Another number of fields, and then the right one.
-    assert_eq!(config(&with_id(0x8f, 7)), FormatError::UnknownSuite(7));
-    assert_eq!(config(&with_id(0x8e, 7)), FormatError::UnknownSuite(7));
     assert_eq!(header(&[0x82, 7, 0]), FormatError::UnknownSuite(7));
     assert_eq!(header(&damaged(0x8d, 7)), FormatError::UnknownSuite(7));
     assert_eq!(header(&damaged(0x8c, 7)), FormatError::UnknownSuite(7));
@@ -310,15 +277,16 @@ fn header_with_one_wrong_field_is_refused() {
         fields[1] = kind.into();
         refused(fields, "kind");
     }
-    // The form before: the number of an epoch, and a counter after the length.
+    // The form before: a number where the name of the root is, and a counter
+    // after the length.
     let mut earlier = fields.clone();
     earlier[2] = 1.into();
-    refused(earlier.clone(), "epoch");
+    refused(earlier.clone(), "number for a root");
     earlier.insert(8, 0.into());
     refused(earlier, "form of an earlier version");
 }
 
-/// A file of the next form with everything that is needed to read it.
+/// A file of who has access with everything that is needed to read it.
 struct OfAccess {
     kind: &'static str,
     storage_id: [u8; 16],
@@ -354,7 +322,7 @@ static OF_ACCESS: LazyLock<Vec<OfAccess>> = LazyLock::new(|| {
         ("ways", "identity", "ways_file"),
         ("request", "identity", "request"),
     ] {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/next");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/v1");
         let text = fs::read(dir.join(format!("{kind}.json"))).unwrap();
         let vectors: Vec<Value> = serde_json::from_slice(&text).unwrap();
         for v in &vectors {

@@ -6,7 +6,10 @@
 use data_encoding::BASE32_NOPAD;
 use sha2::{Digest, Sha256};
 
-use crate::{header::VerifyingKey, slots::KemPublicKey, types::FormatError};
+use crate::{header::VerifyingKey, identity::KemPublicKey, types::FormatError};
+
+pub(crate) const LABEL_FINGERPRINT: &str = "clatra/v1/fingerprint";
+pub(crate) const LABEL_WORDS: &str = "clatra/v1/print-words";
 
 pub const FINGERPRINT_LEN: usize = 20;
 
@@ -18,7 +21,7 @@ fn list() -> Vec<&'static str> {
 }
 
 pub fn fingerprint_bytes(kem: &KemPublicKey, vk: &VerifyingKey) -> [u8; FINGERPRINT_LEN] {
-    let mut input = b"clatra/v1/fingerprint".to_vec();
+    let mut input = LABEL_FINGERPRINT.as_bytes().to_vec();
     input.extend(kem.encode());
     input.extend(vk.encode());
     let mut out = [0; FINGERPRINT_LEN];
@@ -38,7 +41,7 @@ pub fn fingerprint_link(fingerprint: &[u8; FINGERPRINT_LEN]) -> String {
 
 /// The 160 bits of the fingerprint, then the first 5 bits of the hash.
 fn bits(fingerprint: &[u8; FINGERPRINT_LEN]) -> Vec<bool> {
-    let mut input = b"clatra/v1/fingerprint-words".to_vec();
+    let mut input = LABEL_WORDS.as_bytes().to_vec();
     input.extend(fingerprint);
     let hash = Sha256::digest(input);
     let of = |byte: &u8| (0..8).rev().map(|i| byte >> i & 1 == 1).collect::<Vec<_>>();

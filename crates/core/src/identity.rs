@@ -6,14 +6,11 @@ use zeroize::Zeroizing;
 
 use crate::{
     aead::seal,
-    fingerprint::{fingerprint_bytes, fingerprint_groups},
     header::{SigningKey, VerifyingKey},
     keys::{hkdf_sha512, unwrap_secret},
+    labels::{LABEL_MEMBER, LABEL_ROOT},
     types::{FormatError, Secret, fill_random},
 };
-
-const LABEL_ROOT: &str = "clatra/v1/slot-root";
-const LABEL_MEMBER: &str = "clatra/v1/member";
 
 pub(crate) const KEM_PUBLIC_LEN: usize = x_wing::ENCAPSULATION_KEY_SIZE;
 pub(crate) const KEM_CT_LEN: usize = x_wing::CIPHERTEXT_SIZE;
@@ -100,7 +97,8 @@ impl KemPublicKey {
     }
 }
 
-pub fn kem_generate() -> (KemSecretKey, KemPublicKey) {
+#[cfg(test)]
+pub(crate) fn kem_generate() -> (KemSecretKey, KemPublicKey) {
     let secret = KemSecretKey((*Secret::<32>::random().expose()).into());
     let public = secret.public_key();
     (secret, public)
@@ -156,12 +154,6 @@ pub(crate) fn id_of_encoded(verifying_key: &[u8], kem_public: &[u8]) -> [u8; 32]
         .into()
 }
 
-/// Eight groups of four base32 characters (160 bits) for comparison by people.
-/// The other forms are in [`crate::fingerprint`].
-pub fn fingerprint(kem: &KemPublicKey, vk: &VerifyingKey) -> String {
-    fingerprint_groups(&fingerprint_bytes(kem, vk))
-}
-
 /// A root encrypted to the X-Wing key of one person.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedRoot {
@@ -204,11 +196,15 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::fingerprint::{fingerprint_bytes, fingerprint_groups};
 
     #[test]
     fn fingerprint_is_stable() {
         let id = Identity::from_seed(&Secret::from_bytes([1; 96]));
-        let print = |i: &Identity| fingerprint(&i.kem.public_key(), &i.signing.verifying_key());
+        let print = |i: &Identity| {
+            let bytes = fingerprint_bytes(&i.kem.public_key(), &i.signing.verifying_key());
+            fingerprint_groups(&bytes)
+        };
         let groups: Vec<String> = print(&id).split(' ').map(String::from).collect();
         assert_eq!(groups.len(), 8);
         assert!(groups.iter().all(|g| g.len() == 4));
@@ -253,7 +249,7 @@ mod tests {
     #[test]
     fn x_wing_does_what_the_vectors_say() {
         let vectors: Vec<Value> =
-            serde_json::from_str(include_str!("../../../vectors/next/xwing.json")).unwrap();
+            serde_json::from_str(include_str!("../../../vectors/v1/xwing.json")).unwrap();
         assert_eq!(vectors.len(), 7);
         for v in vectors {
             let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);

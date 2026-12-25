@@ -13,11 +13,10 @@ use crate::{
     header::{
         FileHeader, SIGNATURE_LEN, check_length, merkle_root, unwrap_file_key, verify_header,
     },
+    labels::LABEL_FILE_META,
     names::{decrypt_name, shorten},
     types::{FormatError, Secret},
 };
-
-const LABEL_FILE_META: &str = "clatra/v1/file-meta";
 
 /// Longest symbolic link target in bytes.
 pub const MAX_TARGET_LEN: usize = 4095;
@@ -253,7 +252,7 @@ pub fn open_entry(
 
 /// As [`open_entry`], also for an entry signed by a former member, which does
 /// not count. It proves little: after the revocation that person can still make
-/// entries of past epochs. Use it only to decide whether to sign the entry
+/// entries under older roots. Use it only to decide whether to sign the entry
 /// again, see [`crate::change::sign_again`].
 pub fn open_entry_of_former_member(
     access: &dyn Access,
@@ -283,7 +282,7 @@ fn open_verified(
     let file_key = unwrap_file_key(root, &h.file_id, &h.wrapped_file_key)?;
     let meta = open_meta(&file_key, &h.file_id, h.kind, &h.meta_enc)?;
     match &meta {
-        EntryMeta::File { size, .. } => check_size(*size, h.plain_len, access.padding())?,
+        EntryMeta::File { size, .. } => check_size(*size, h.plain_len)?,
         EntryMeta::Directory { dir_id, .. } if dir_id == access.storage_id() => {
             return Err(FormatError::Malformed);
         }
@@ -312,14 +311,12 @@ pub fn padded_len(len: u64) -> Option<u64> {
     Some(len.checked_add(mask)? & !mask)
 }
 
-/// Compares the true size with the signed length of the content stream.
-pub fn check_size(size: u64, plain_len: u64, padding: bool) -> Result<(), FormatError> {
-    let expected = if padding {
-        padded_len(size)
-    } else {
-        Some(size)
-    };
-    if expected == Some(plain_len) {
+/// Compares the true size with the signed length of the content stream, which
+/// is the size or its Padmé length. Either is right whatever the storage says
+/// about padding: that can turn out differently when another first change
+/// arrives, and no file may become invalid by it.
+pub fn check_size(size: u64, plain_len: u64) -> Result<(), FormatError> {
+    if plain_len == size || padded_len(size) == Some(plain_len) {
         Ok(())
     } else {
         Err(FormatError::Malformed)
@@ -330,12 +327,14 @@ pub fn check_size(size: u64, plain_len: u64, padding: bool) -> Result<(), Format
 mod tests {
     use super::*;
     use crate::{
-        access::{RootKeys, Writer, change_of_epoch},
+        access::{
+            Writer,
+            testing::{TestAccess, root_name},
+        },
         blocks::seal_block,
-        config::{EpochAccess, Member, create_vault},
         header::{leaf_hash, sign_header, wrap_file_key},
+        identity::Identity,
         names::encrypt_name,
-        slots::{Identity, SlotPayload, seal_recipient_slot},
     };
 
     const DIR: [u8; 16] = [2; 16];
@@ -369,7 +368,7 @@ mod tests {
         EntryFile {
             header: FileHeader {
                 kind: EntryKind::File,
-                root: change_of_epoch(0),
+                root: root_name(0),
                 file_id: [1; 16],
                 parent_dir_id: DIR,
                 enc_name_hash: Sha256::digest(enc).into(),
@@ -522,13 +521,10 @@ mod tests {
 
     #[test]
     fn size_must_match_content_length() {
-        assert_eq!(check_size(100, 100, false), Ok(()));
-        assert_eq!(check_size(100, 104, true), Ok(()));
-        for (size, plain_len, padding) in [(100, 104, false), (100, 100, true), (101, 100, false)] {
-            assert_eq!(
-                check_size(size, plain_len, padding),
-                Err(FormatError::Malformed)
-            );
+        assert_eq!(check_size(100, 100), Ok(()));
+        assert_eq!(check_size(100, 104), Ok(()));
+        for (size, plain_len) in [(100, 99), (100, 101), (100, 103), (100, 112), (101, 100)] {
+            assert_eq!(check_size(size, plain_len), Err(FormatError::Malformed));
         }
     }
 
@@ -565,34 +561,24 @@ mod tests {
     }
 
     /// A storage with one member, and an entry in its root directory.
-    fn stored(meta: &EntryMeta, plain_len: u64) -> (EpochAccess, String, EntryFile) {
-        let identity = Identity::generate();
-        let root = Secret::random();
-        let kem = identity.kem.public_key();
-        let slot = seal_recipient_slot(&kem, &root);
-        let member = Member {
-            verifying_key: identity.signing.verifying_key(),
-            kem_public: kem,
-            slots: vec![slot],
-        };
-        let owner = SlotPayload { root, identity };
-        let cfg = create_vault(false, member, &owner);
-        let name_key = cfg.name_key(&owner.root).unwrap();
-        let enc = encrypt_name(&name_key, &cfg.vault_id, "name").unwrap();
-        let root = RootKeys::of(&owner.root, &cfg.vault_id, change_of_epoch(0));
-        let writer = Writer::new(&owner.identity, &root);
+    fn stored(meta: &EntryMeta, plain_len: u64) -> (TestAccess, String, EntryFile) {
+        let owner = Identity::generate();
+        let access = TestAccess::new(&owner, false);
+        let storage_id = *access.storage_id();
+        let enc = encrypt_name(access.name_key(), &storage_id, "name").unwrap();
+        let writer = Writer::new(&owner, access.current_root());
         let mut e = entry(&enc, 0);
         let h = &mut e.header;
         h.kind = meta.kind();
-        h.parent_dir_id = cfg.vault_id;
+        h.parent_dir_id = storage_id;
         h.plain_len = plain_len;
         e.leaves = vec![[0; 32]; plain_len.div_ceil(65_536) as usize];
         h.merkle_root = merkle_root(&e.leaves);
         h.meta_enc = seal_meta(&key(), &h.file_id, meta).unwrap();
         h.wrapped_file_key = wrap_file_key(&writer, &h.file_id, &key());
-        h.signer = owner.identity.id();
-        e.signature = sign_header(h, &cfg.vault_id, &writer);
-        (EpochAccess::new(&cfg, &owner.root).unwrap(), enc, e)
+        h.signer = owner.id();
+        e.signature = sign_header(h, &storage_id, &writer);
+        (access, enc, e)
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! X-Wing put together from ML-KEM-768 and X25519, step by step as the
 //! specification has it.
 //!
-//! The slots use the crate `x-wing`. This gives the values in between for the
+//! Roots are wrapped with the crate `x-wing`. This gives the values in between for the
 //! test vectors and checks that crate. Nothing here is wiped, so it is not for
 //! keys that protect anything.
 

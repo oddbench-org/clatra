@@ -17,8 +17,8 @@ use crate::{
     types::{Entropy, FormatError, SUITE, Secret, check_suite, fill_random},
 };
 
-const LABEL_SIGN_FILE: &str = "clatra/v1/sign-file";
-const LABEL_FILE_KEY: &str = "clatra/v1/file-key";
+pub(crate) const LABEL_SIGN_FILE: &str = "clatra/v1/sign-file";
+pub(crate) const LABEL_FILE_KEY: &str = "clatra/v1/file-key";
 
 const ML_DSA_SIGNATURE_LEN: usize = 3309;
 const ML_DSA_PUBLIC_LEN: usize = 1952;
@@ -98,7 +98,7 @@ impl SigningKey {
     }
 
     /// Both algorithms sign `label || message`; signing is deterministic.
-    pub(crate) fn sign(&self, label: &str, message: &[u8]) -> Vec<u8> {
+    pub fn sign(&self, label: &str, message: &[u8]) -> Vec<u8> {
         let message = [label.as_bytes(), message].concat();
         let ml = ml_dsa::Signer::sign(&self.ml_dsa, &message).encode();
         let ed = self.ed25519.sign(&message).to_bytes();
@@ -185,8 +185,7 @@ pub fn verify_ed25519(
 pub struct FileHeader {
     pub kind: EntryKind,
     /// Names the root that wraps the file key: the hash of the change that
-    /// brought it. In the earlier form the number of the epoch, see
-    /// [`crate::config::root_of_epoch`].
+    /// brought it.
     pub root: [u8; 32],
     pub file_id: [u8; 16],
     pub parent_dir_id: [u8; 16],
@@ -201,7 +200,7 @@ pub struct FileHeader {
     pub meta_enc: Vec<u8>,
     pub wrapped_file_key: Vec<u8>,
     pub merkle_root: [u8; 32],
-    /// Id of the member who signed the header, see [`crate::slots::member_id`].
+    /// Id of the member who signed the header, see [`crate::identity::member_id`].
     pub signer: [u8; 32],
 }
 
@@ -223,8 +222,8 @@ impl FileHeader {
         ])
     }
 
-    /// Names this version of the entry in the configuration. The signature is
-    /// not part of it.
+    /// Names this version of the entry in a change. The signature is not part
+    /// of it.
     pub fn hash(&self) -> [u8; 32] {
         Sha256::digest(self.encode()).into()
     }
@@ -270,8 +269,8 @@ pub fn sign_header(h: &FileHeader, vault_id: &[u8; 16], sk: &SigningKey) -> Vec<
     sk.sign(LABEL_SIGN_FILE, &signed_message(h, vault_id))
 }
 
-/// Checks the signature only. [`crate::config::verify_file`] also finds the key
-/// by the `signer` field.
+/// Checks the signature only. [`crate::entry::open_entry`] also finds the key by
+/// the `signer` field.
 pub fn verify_header(
     h: &FileHeader,
     vault_id: &[u8; 16],

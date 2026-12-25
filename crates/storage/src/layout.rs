@@ -6,7 +6,7 @@ pub const CONFIGS: &str = "config";
 pub(crate) const DIRECTORIES: &str = "d";
 pub(crate) const BLOCKS: &str = "b";
 pub(crate) const REQUESTS: &str = "request";
-/// Of a change, and of a configuration of the form before it.
+/// Of a change, and of a file of a storage of an earlier version.
 const CONFIG_EXT: &str = ".clc";
 const WAYS_EXT: &str = ".clw";
 const ENTRY_EXT: &str = ".clh";
@@ -20,34 +20,38 @@ const MIN_NAME_BYTES: usize = 17;
 /// A longer encrypted name is replaced by a hash.
 const MAX_NAME_LEN: usize = 140;
 
-/// What the name of a configuration file claims. The content decides: skip the
-/// file if its number or hash differs.
+/// The name of a file of a storage made by an earlier test version:
+/// `config/<number>-<32 hex>.clc`. The program only recognises it, to say that
+/// it cannot open such a storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ConfigName {
-    pub seq: u64,
+    pub number: u64,
     /// First half of the hash.
     pub hash: [u8; 16],
 }
 
 impl ConfigName {
-    pub fn new(seq: u64, hash: &[u8; 32]) -> ConfigName {
+    pub fn new(number: u64, hash: &[u8; 32]) -> ConfigName {
         let (hash, _) = hash.split_first_chunk().expect("32 bytes hold 16");
-        ConfigName { seq, hash: *hash }
+        ConfigName {
+            number,
+            hash: *hash,
+        }
     }
 
     pub fn path(&self) -> String {
         let hash = HEXLOWER.encode(&self.hash);
-        format!("{CONFIGS}/{}-{hash}{CONFIG_EXT}", self.seq)
+        format!("{CONFIGS}/{}-{hash}{CONFIG_EXT}", self.number)
     }
 
     pub(crate) fn parse(file: &str) -> Option<ConfigName> {
-        let (seq, hash) = file.strip_suffix(CONFIG_EXT)?.split_once('-')?;
+        let (number, hash) = file.strip_suffix(CONFIG_EXT)?.split_once('-')?;
         let name = ConfigName {
-            seq: seq.parse().ok()?,
+            number: number.parse().ok()?,
             hash: decode_hex(hash)?,
         };
         // Refuses leading zeros and a plus sign.
-        (seq == name.seq.to_string()).then_some(name)
+        (number == name.number.to_string()).then_some(name)
     }
 }
 
@@ -439,10 +443,10 @@ mod tests {
     #[test]
     fn only_exact_names_are_recognised() {
         let hash = "cd".repeat(16);
-        let parse = |seq: &str, hash: &str| ConfigName::parse(&format!("{seq}-{hash}.clc"));
+        let parse = |number: &str, hash: &str| ConfigName::parse(&format!("{number}-{hash}.clc"));
         assert_eq!(parse("12", &hash), Some(ConfigName::new(12, &[0xcd; 32])));
-        for seq in ["012", "+12", "", "-1", "18446744073709551616"] {
-            assert_eq!(parse(seq, &hash), None, "{seq}");
+        for number in ["012", "+12", "", "-1", "18446744073709551616"] {
+            assert_eq!(parse(number, &hash), None, "{number}");
         }
         assert_eq!(parse("1", &hash.to_uppercase()), None);
         assert_eq!(parse("1", &hash[2..]), None);

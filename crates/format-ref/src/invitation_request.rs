@@ -1,5 +1,5 @@
-//! Invitation requests in their new form: with the file that holds the ways to
-//! sign in of the one who asks. The earlier form is in [`crate::request`].
+//! Invitation requests: the public keys of somebody who asks to be added, with
+//! the file that holds their ways to sign in.
 //!
 //! Written from the specification, sentence by sentence, to check the core
 //! against.
@@ -12,7 +12,7 @@ use crate::{
     change_set::PublicKeys,
     fingerprint::{FINGERPRINT_LEN, fingerprint_bytes},
     header::{SIGNATURE_LEN, VerifyingKey},
-    slots::{Identity, KemPublicKey},
+    identity::{Identity, KemPublicKey},
     types::FormatError,
     ways::WaysFile,
 };

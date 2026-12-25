@@ -14,8 +14,8 @@ use crate::{
     aead::{open, seal_with, sealed_len},
     cbor::{self, Fields},
     header::{SIGNATURE_LEN, VerifyingKey},
-    keys::RootKeys,
-    slots::{Identity, KemPublicKey, SealedRoot, member_id, open_root, seal_root},
+    identity::{Identity, KemPublicKey, SealedRoot, member_id, open_root, seal_root},
+    keys::{LABEL_OLDER_ROOTS, RootKeys},
     types::{Entropy, FormatError, Secret, fill_random},
     xwing::KEM_CT_LEN,
 };
@@ -32,7 +32,6 @@ pub const ADMIN: u8 = 3;
 pub const OWNER: u8 = 4;
 
 pub(crate) const LABEL_SIGN_CONFIG: &str = "clatra/v1/sign-config";
-pub(crate) const LABEL_OLDER_ROOTS_AAD: &str = "clatra/v1/older-roots";
 
 /// `H` of the whole file: what a change, or a file with ways to sign in, is
 /// called.
@@ -460,7 +459,7 @@ pub(crate) fn make_change_with(
 }
 
 pub(crate) fn older_roots_aad(vault_id: &[u8; 16], older: &[[u8; 32]]) -> Vec<u8> {
-    [LABEL_OLDER_ROOTS_AAD.as_bytes(), vault_id, &older.concat()].concat()
+    [LABEL_OLDER_ROOTS.as_bytes(), vault_id, &older.concat()].concat()
 }
 
 impl Change {

@@ -150,7 +150,7 @@ pub fn opened_text(members: &[([u8; FINGERPRINT_LEN], Role)], others: Option<&Er
              --max-memory allows.",
             needed_kib.div_ceil(1024)
         ),
-        Some(Error::TooManySlots) => " There are too many passwords to try them all.".into(),
+        Some(Error::TooManyPasswords) => " There are too many passwords to try them all.".into(),
         Some(other) => format!(" It may open others too: {other}."),
     };
     format!("This opens {names}.{why}")
@@ -197,7 +197,7 @@ impl From<Error> for Failure {
                 "{error}. A name is not empty, `.` or `..`, has at most 1024 bytes, and no \
                  character that this version of the program does not know yet"
             ),
-            Error::TooManySlots => format!(
+            Error::TooManyPasswords => format!(
                 "{error}: somebody may have added them to keep this device busy. Say who you are \
                  with --member FINGERPRINT, and only yours are tried"
             ),

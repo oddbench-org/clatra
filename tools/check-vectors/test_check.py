@@ -95,8 +95,7 @@ class Tests(unittest.TestCase):
     def test_all_vectors_pass(self):
         out, failed = self.output(lambda _: None)
         self.assertFalse(failed, out)
-        self.assertIn("not calculated: next/ways: highest-cost", out)
-        self.assertIn("not calculated: v1/config: create-suite2: the threshold", out)
+        self.assertIn("not calculated: v1/ways: highest-cost", out)
 
     def test_one_wrong_byte_in_each_of_ten_vectors(self):
         checker, files, names = check.Check(VECTORS), copy.deepcopy(self.files), []
@@ -133,7 +132,7 @@ class Tests(unittest.TestCase):
 
     def test_unknown_files_and_cases(self):
         self.fails(
-            lambda d: (d / "next/more.json").write_text("[]"), "WRONG next/more.json: this check does not know the file"
+            lambda d: (d / "v1/more.json").write_text("[]"), "WRONG v1/more.json: this check does not know the file"
         )
         self.fails(
             lambda d: (d / "v2").mkdir() or (d / "v2/keys.json").write_text("[]"),
@@ -141,12 +140,12 @@ class Tests(unittest.TestCase):
         )
         self.fails(lambda d: (d / "v1/keys.json").unlink(), "WRONG v1/keys.json: the file is missing")
         self.fails(
-            self.edit("next/keys", lambda c: c.append({**c[0], "name": "one more"})),
-            "WRONG next/keys: one more: this check does not know",
+            self.edit("v1/keys", lambda c: c.append({**c[0], "name": "one more"})),
+            "WRONG v1/keys: one more: this check does not know",
         )
-        self.fails(self.edit("next/keys", lambda c: c.append(c[0])), "WRONG next/keys: two cases with one name")
-        gone = self.files["next/sets"][7]["name"]
-        self.fails(self.edit("next/sets", lambda c: c.pop(7)), f"WRONG next/sets: {gone}: the case is missing")
+        self.fails(self.edit("v1/keys", lambda c: c.append(c[0])), "WRONG v1/keys: two cases with one name")
+        gone = self.files["v1/sets"][7]["name"]
+        self.fails(self.edit("v1/sets", lambda c: c.pop(7)), f"WRONG v1/sets: {gone}: the case is missing")
 
     def test_unknown_kinds_of_cases(self):
         checker = check.Check(VECTORS)
@@ -156,10 +155,9 @@ class Tests(unittest.TestCase):
                 case[part]["something_new"] = 1
                 with self.subTest(file=file, part=part):
                     self.assertIn("something_new", checker.what_is_wrong(file, case))
-        for file in ("v1/invalid", "next/invalid"):
-            case = copy.deepcopy(self.files[file][0])
-            case["inputs"]["operation"] = "decode_something"
-            self.assertIn("decode_something", checker.what_is_wrong(file, case))
+        case = copy.deepcopy(self.files["v1/invalid"][0])
+        case["inputs"]["operation"] = "decode_something"
+        self.assertIn("decode_something", checker.what_is_wrong("v1/invalid", case))
 
 
 if __name__ == "__main__":

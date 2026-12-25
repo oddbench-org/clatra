@@ -16,6 +16,7 @@ use crate::{
         ADMIN, EDITOR, LABEL_SIGN_CONFIG, MAX_CHANGE_LEN, NOBODY, OWNER, OlderRoot, PublicKeys,
         VIEWER, file_hash, older_roots_aad, read_change,
     },
+    identity::{LABEL_MEMBER, seal_root},
     invitation_request::{
         InvitationRequest, LABEL_SIGN_REQUEST, MAX_INVITATION_REQUEST_LEN, read_invitation_request,
     },
@@ -958,7 +959,7 @@ fn changes_that_do_not_open(story: &Story) -> Vec<Value> {
     }
     // A whole wrapping for the admin, but with another root in it.
     let mut other_root = good.clone();
-    let wrapped = crate::slots::seal_root(
+    let wrapped = seal_root(
         &p.admin.keys.kem,
         &Secret::from_bytes(fixed("no root")),
         &mut |b| b.copy_from_slice(&vec![7; b.len()]),
@@ -1473,7 +1474,7 @@ fn all_requests(p: &People) -> Vec<Value> {
     let stem_of = |fields: &[Cbor]| {
         let [signing, kem] = [2, 3].map(|field| fields[field].as_bytes().expect("bytes"));
         let id = Sha256::new()
-            .chain_update("clatra/v1/member")
+            .chain_update(LABEL_MEMBER)
             .chain_update(signing)
             .chain_update(kem)
             .finalize();
@@ -1647,7 +1648,7 @@ mod tests {
                 // request before the fault.
                 let keys = |fields: Vec<Cbor>| {
                     let keys = [fields.get(2)?.as_bytes()?, fields.get(3)?.as_bytes()?];
-                    Some([&b"clatra/v1/member"[..], keys[0], keys[1]].concat())
+                    Some([LABEL_MEMBER.as_bytes(), keys[0], keys[1]].concat())
                 };
                 let fields = ciborium::from_reader::<Cbor, _>(&file[..]).ok();
                 let keys = fields

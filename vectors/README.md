@@ -1,8 +1,8 @@
 # Test vectors
 
-Fixed inputs and the bytes that must come out of them, for anybody who writes a program for format version 1 of Clatra. For files and their names a storage uses what `v1` shows, for who has access and the keys derived from a root what `next` shows. `config`, `slots`, `request` and the cases of `keys` with an epoch in `v1` belong to the earlier form of who has access, as do the cases of `invalid` about them. No storage is made with it any more.
+Fixed inputs and the bytes that must come out of them, for anybody who writes a program for format version 1 of Clatra. They are in `v1`.
 
-Every file is a JSON array of cases `{name, inputs, expected}`. All together are about 9 MB, 1 MB of it `sets` and 0.7 MB `signed-sets`.
+Every file is a JSON array of cases `{name, inputs, expected}`. All together are about 9 MB, 4 MB of it `invalid`, 1.6 MB `config`, 1 MB `sets` and 0.7 MB `signed-sets`.
 
 ## What holds for all files
 
@@ -17,59 +17,52 @@ Every file is a JSON array of cases `{name, inputs, expected}`. All together are
 | `error` | Meaning |
 | --- | --- |
 | `TooLarge`, `Truncated`, `Malformed` | The length or the form is wrong, or the name of a `.clc` or `.clw` file is not its `hash` |
-| `UnknownVersion(n)`, `UnknownSuite(n)` | A version or suite that this form does not have. For a higher version of a `.clw` or `.clq` file the fields after the version do not matter |
+| `UnknownVersion(n)`, `UnknownSuite(n)` | A version or suite that version 1 does not have. For a higher version of a `.clw` or `.clq` file the fields after the version do not matter |
 | `AuthFailed` | The storage is another one, the name of any other file does not fit what is in it, or something does not decrypt |
 | `UnknownSigner` | Nothing here gives the public keys of the signer |
+| `UnknownRoot` | The change that brought the root is not here, or this device cannot open the root |
 | `BadSignature` | The signature is not right |
-| `NotAMember` | The signer has no right to sign this |
+| `NotAMember` | The signer has no right to sign this, or an entry does not count |
 | `InvalidName` | A name that no entry may have |
-| `WeakKdfParams`, `ExcessiveKdfParams` | The cost of Argon2id is outside the limits |
-| `EpochRollback`, `Fork`, `InvalidSuccessor` | The configuration does not follow the one before (`v1` only) |
 
-## `v1`
+## `keys`, `xwing`, `ed25519`
 
-| File | Cases |
-| --- | --- |
-| `blocks` | One encrypted block and its leaf hash. `randomness`: the nonce. |
-| `config` | A configuration that is created, and the one after it with a new root. `randomness` when created: encapsulation and nonce of the slot, `vault_id` (16), the key for names (64), its nonce; for the next: the new root (32), encapsulation and nonce of the slot, the nonce of the old root, the nonce of the key for names. |
-| `header` | `leaves` to `merkle_root`; `length` to `padded`; and whole entries, where `randomness` is the nonce of the file key, then the nonce of the metadata. |
-| `keys` | Keys derived from a root, and one wrapped key. |
-| `names` | Names of entries. `shortened` is the name on disk if the encrypted one is too long, otherwise `null`. |
-| `request` | Requests without ways to sign in. Without a name `name_utf8` is missing. |
-| `slots` | One slot of each kind. `randomness`: the nonce of the identity, if the slot has one, then encapsulation and nonce of the root. The case `fingerprint` has the public keys and the three forms of the fingerprint. |
-| `invalid` | What must be refused. `operation` says what is tried: `decode_config`, `decode_entry`, `decode_request`, `encrypt_name`, `open_entry` or `verify_successor` (`next` after `previous`). |
+`keys` has the keys derived from a root, with `prk` and each `info` in between, and one wrapped key, where `randomness` is the nonce. `xwing` has every value inside an encapsulation; a case without `seed` only encapsulates, and one with `error` has a public key that must be refused. `ed25519` says for a public key whether it is `good` and, only if it is, whether the signature is `valid`.
 
-## `next`
+## `blocks`, `header`, `entries`, `names`
 
-### `keys`, `xwing`, `ed25519`
+- `blocks`: one encrypted block and its leaf hash. `randomness` is the nonce.
+- `header`: `leaves` to `merkle_root`; `length` to `padded`; and whole entries, where `randomness` is the nonce of the file key, then the nonce of the metadata. `change` is what the field `root` of the header names, `root` the root key that this change brought.
+- `entries`: header files that a member reads at their place. The inputs are those of `open_entry` in `invalid`, `expected` has the name, `plain_len` and the metadata. The size of the file is 100 and its Padmé length 104; either is right as `plain_len`, in a storage with padding and in one without, because the setting can change when another first change arrives. The header names the second change, but the name is encrypted under the root of the first.
+- `names`: names of entries. `shortened` is the name on disk if the encrypted one is too long, otherwise `null`.
 
-`keys` has the keys derived from a root, with `prk` and each `info` in between. `xwing` has every value inside an encapsulation; a case without `seed` only encapsulates, and one with `error` has a public key that must be refused. `ed25519` says for a public key whether it is `good` and, only if it is, whether the signature is `valid`.
-
-### `config`: changes (`.clc`)
+## `config`: changes (`.clc`)
 
 - `signer_identity` signs. `people` are the entries, `known` the hashes in the body, `older` the changes whose roots are in this one, `to` those who get a wrapping. `identity` in `to` is there if the case can also be opened as this person.
 - `randomness`: the root (32); the nonce of `sealed`, only if `older` is not empty; then encapsulation and nonce of each wrapping, in the order of the identifiers.
 - `expected.older_roots` is the key for `sealed`. It, `sealed_aad`, `sealed_plain` and `sealed` are `null` if `older` is empty. In `wraps`, `context` is `H(kem_ct) || H(pk)`. `people` are the identifiers in order.
 
-### `ways`: ways to sign in (`.clw`)
+## `ways`: ways to sign in (`.clw`)
 
 - `randomness`: one nonce for each way of kind 1 to 3, in the order of `ways`. Ways of another kind are taken over as they are and **take no random bytes**.
 - `expected.ways` is in the order of the file. `tried` says whether a program tries this way. It is `false` for an unknown kind, for `fields` of the wrong form, for a cost outside the limits, and for a password or a key file of the Owner. The file is valid all the same.
 - With `only_read`, `expected.ways` has only `kind`, `fields` and `tried`, and `replaces_count` is the number of hashes in `replaces`. If there is a `recovery_key`, every way also has `opens`: whether the key opens it. In `recovery-key-opens-another-identity` the key decrypts both ways, but the first one holds the identity of somebody else than `member_id`. Such a way counts as **not opened**: it has `tried: true` and `opens: false`, and the program goes on to the next one. `highest-cost` is there to be read: running it takes 4 GiB of memory.
+- The case `fingerprint` has the public keys of an `identity` and the three forms of the fingerprint.
 - The cases `in-use-…` have several files of one member. `in_use` are the hashes of those that no other valid one replaces, **sorted**, whatever the order of `files`. `identities` are the people whose keys are known.
 
-### `request`: invitation requests (`.clq`)
+## `request`: invitation requests (`.clq`)
 
 Nothing in it is random. `name_utf8` and `ways_file` are `null` if the request has none.
 
-### `invalid`: what must be refused
+## `invalid`: what must be refused
 
-- `operation` is `decode_change`, `decode_ways`, `decode_request` or `open_change`. Each file has one fault: where the fault is another one, the name fits the bytes and the signature is right for them. Only `decode-change-owner-with-role-0-in-a-later-change` and `decode-change-owner-with-role-3-in-a-later-change` break the rule about the entry of the Owner in more than one way.
+- `operation` says what is tried: `decode_change`, `decode_ways`, `decode_request`, `decode_entry`, `open_entry`, `open_change` or `encrypt_name`. Each file has one fault: where the fault is another one, the name fits the bytes and the signature is right for them. In `decode_entry` a fault can make the signature wrong too; only the first one is named, and that shows without keys. Only `decode-change-owner-with-role-0-in-a-later-change` and `decode-change-owner-with-role-3-in-a-later-change` break the rule about the entry of the Owner in more than one way.
 - `signer_identity` stands for **keys known from another change**: whoever reads knows the public keys of this person. Without it nobody's keys are known, except those in the file itself.
 - `zeros: n` stands in place of `change` for a file of `n` zero bytes.
+- `open_entry` reads the header file `file`, found as `disk_name` (without extension) in the directory `dir_id`, on the device of `identity`. `changes` are all changes that are here. They are in order, and each comes after those that give the keys of its signer. The roots have to be opened with the keys of `identity`. Two cases have two faults, to show which one comes first. In `open-entry-root-not-here-and-other-directory` a reader says that the entry is newer than what is here, not that it is in the wrong place. In `open-entry-first-root-not-for-this-device-and-other-directory` it is the place: only the root for the name is unknown, and that is needed later.
 - `open_change` has changes that are in order for everybody who only reads them; what is wrong shows only when `identity` opens them. `older[].check` is the `check` of that older change, or `null` if the change is not here. There is no `error`. `expected.root` is the root or `AuthFailed`. `expected.older` is `null` if the root did not open, otherwise it has one result for each older change: its root, `AuthFailed` if it does not open or does not fit `check`, or `unchecked` if there is no `check` to compare with. One that does not fit does not spoil the others.
 
-### `sets`: what holds in a set of changes
+## `sets`: what holds in a set of changes
 
 The rules without bytes and keys. A person, the hash of a change and the hash of a header are numbers, each counted for itself. A hash is its number as 32 bytes, the most significant first, so the smallest hash is the smallest number. No result depends on the order of persons. A program that needs identifiers for them can put the number into the first 16 bytes, so that only the Owner has those of `vault_id`.
 
@@ -103,7 +96,7 @@ The cases:
 - `listed-…` are about whose files stay valid, and which hashes stay in a list although their header is not here.
 - `random-…` are 328 of 6000 sets that were made at random: some grew change by change, others make no sense at all. They were chosen so that every branch of the rules is taken in at least five sets. Their `inputs` are not made again: the program that writes this file takes them from it.
 
-### `signed-sets`: some of the sets as files
+## `signed-sets`: some of the sets as files
 
 - `changes` with `file_name`, and `files`, whole header files (`.clh`) without content. `identities` are all people. The order and `other_order` are as in `sets`.
 - `expected` is that of `sets` with identifiers and hashes, and without `digest`. `roots` has the root that each change brings, so `opens` can be compared with what really opens. There are fewer people and files than in the case of the same name in `sets`, and another change can have the smallest hash.
@@ -116,7 +109,7 @@ Lists in `inputs` are sorted already as the file needs them: `people` and `to` b
 ## Making them again
 
 ```
-cargo run -p clatra-format-ref --bin emit-vectors vectors/v1 vectors/next
+cargo run -p clatra-format-ref --bin emit-vectors -- vectors/v1
 ```
 
 The tests of `clatra-format-ref` fail if a file differs from what this writes.
@@ -133,4 +126,4 @@ python3 -m venv /tmp/check-vectors
 
 It names the case in which anything differs, and fails as well for a file, a case or a field that it does not know. After new or changed cases, `check.py --known` writes `known.json` again: the names of all cases, and a digest of the inputs of each. The digest is for bytes that have no effect on the result, for example those behind the fault of a file that must be refused.
 
-What it does not calculate, and names in its output: `highest-cost`, which it only reads, and in `v1/config` the threshold for names and the padding of a configuration that is created. No input gives these two, so they are taken from `expected`. ML-DSA signatures it checks but cannot make again.
+What it does not calculate, and names in its output: `highest-cost`, which it only reads. ML-DSA signatures it checks but cannot make again.

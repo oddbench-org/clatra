@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa, mlkem, x25
 from cryptography.hazmat.primitives.ciphers.aead import AESSIV, ChaCha20Poly1305
 
 MIB = 1024 * 1024
-MAX_CHANGE, MAX_WAYS, MAX_REQUEST, MAX_REQUEST_BEFORE = 64 * MIB, 65536, 32768, 8192
+MAX_CHANGE, MAX_WAYS, MAX_REQUEST = 64 * MIB, 65536, 32768
 SIGNATURE, SIGNING_KEY, KEM_KEY, KEM_CT = 3373, 1984, 1216, 1120
 BLOCK = 65536
 
@@ -96,11 +96,6 @@ ROOT_KEYS = {
 def root_key(name, vault_id, root):
     label, length = ROOT_KEYS[name]
     return kdf(vault_id, root, "clatra/v1/" + label, length=length)
-
-
-def epoch_key(label, vault_id, root, epoch):
-    """The keys of the configuration that `v1` still shows"""
-    return kdf(vault_id, root, "clatra/v1/" + label, struct.pack(">I", epoch))
 
 
 # CBOR
@@ -506,7 +501,7 @@ def in_fours(text):
 def fingerprint(signing_key, kem_key, words):
     """The three forms: text, link, words"""
     data = fingerprint_bytes(signing_key, kem_key)
-    bits = int.from_bytes(data, "big") << 5 | sha256(b"clatra/v1/fingerprint-words" + data)[0] >> 3
+    bits = int.from_bytes(data, "big") << 5 | sha256(b"clatra/v1/print-words" + data)[0] >> 3
     text = base32(data)
     return in_fours(text), "clatra:fp1:" + text, " ".join(words[bits >> 11 * i & 2047] for i in reversed(range(15)))
 
@@ -517,22 +512,22 @@ def recovery_text(key):
 
 # Wrappings of a root and of an identity
 
-SLOT_ROOT = "clatra/v1/slot-root"
-SLOT_LABELS = {1: "clatra/v1/slot-password", 2: "clatra/v1/slot-recovery", 3: "clatra/v1/slot-keyfile"}
+ROOT_LABEL = "clatra/v1/slot-root"
+WAY_LABELS = {1: "clatra/v1/slot-password", 2: "clatra/v1/slot-recovery", 3: "clatra/v1/slot-keyfile"}
 
 
 def wrap_root(kem_key, root, randomness):
     """64 random bytes for the encapsulation, then the nonce"""
     inside = encapsulate(kem_key, randomness[:64])
     inside["context"] = sha256(inside["kem_ct"]) + sha256(kem_key)
-    inside["kek"] = kdf(b"", inside["shared"], SLOT_ROOT, inside["context"])
-    inside["wrapped_root"] = seal(inside["kek"], SLOT_ROOT.encode(), root, randomness[64:])
+    inside["kek"] = kdf(b"", inside["shared"], ROOT_LABEL, inside["context"])
+    inside["wrapped_root"] = seal(inside["kek"], ROOT_LABEL.encode(), root, randomness[64:])
     return inside
 
 
 def unwrap_root(kem, kem_ct, wrapped):
-    kek = kdf(b"", kem.decapsulate(kem_ct)["shared"], SLOT_ROOT, sha256(kem_ct) + sha256(kem.public))
-    return unseal(kek, SLOT_ROOT.encode(), wrapped)
+    kek = kdf(b"", kem.decapsulate(kem_ct)["shared"], ROOT_LABEL, sha256(kem_ct) + sha256(kem.public))
+    return unseal(kek, ROOT_LABEL.encode(), wrapped)
 
 
 def normalized(name):
@@ -552,7 +547,7 @@ def way_key(kind, password=None, cost=None, recovery_key=None, key_file=None):
         out["ikm"], out["recovery_key_text"] = recovery_key, recovery_text(recovery_key)
     else:
         out["ikm"] = out["key_file_hash"]
-    out["kek"] = kdf(b"", out["ikm"], SLOT_LABELS[kind])
+    out["kek"] = kdf(b"", out["ikm"], WAY_LABELS[kind])
     return out
 
 
@@ -769,17 +764,15 @@ class Ways:
 
 
 class Request:
-    """`with_ways`: the form with field 6. The one before it is still in `v1`."""
-
-    def __init__(self, data, name, vault_id, with_ways=True):
+    def __init__(self, data, name, vault_id):
         self.faults = faults = Faults()
         self.outcome = None
-        faults.need(len(data) <= (MAX_REQUEST if with_ways else MAX_REQUEST_BEFORE), "too long", "TooLarge")
+        faults.need(len(data) <= MAX_REQUEST, "too long", "TooLarge")
         outer = Decoded(data, faults, "request")
         if isinstance(outer.value, list) and outer.value and type(outer.value[0]) is int and 1 < outer.value[0] < 65536:
             self.outcome = unknown_version(outer.value[0])
             return
-        self.fields = fields = faults.array(outer.value, 8 if with_ways else 7, "request")
+        self.fields = fields = faults.array(outer.value, 8, "request")
         if fields is None:
             return
         version, vault, signing_key, kem_key, created, shown = fields[:6]
@@ -795,7 +788,7 @@ class Request:
             return
         id_ = identifier(signing_key, kem_key)
         file_name(name, id_.hex()[:32] + ".clq", faults, "AuthFailed")
-        if with_ways and fields[6] is not None and faults.bytes(fields[6], None, "ways"):
+        if fields[6] is not None and faults.bytes(fields[6], None, "ways"):
             ways = Ways(fields[6], None, vault_id, {id_: signing_key})
             # Whatever is wrong in there, the request is malformed.
             for _, what in ways.faults:
@@ -918,107 +911,3 @@ class Entry:
 
     def open_meta(self, file_key):
         return unseal(file_key, b"clatra/v1/file-meta" + self.file_id + bytes([self.kind]), self.meta)
-
-
-# The configuration that `v1` still shows: one array of 14 fields, members with slots
-
-
-class Config:
-    def __init__(self, data):
-        self.faults = faults = Faults()
-        self.outcome, self.members = None, {}
-        outer = Decoded(data, faults, "configuration")
-        fields = outer.value
-        if not isinstance(fields, list) or not fields or fields[0] != 1:
-            if isinstance(fields, list) and fields and type(fields[0]) is int:
-                self.outcome = unknown_version(fields[0])
-            else:
-                faults.need(fields is ODD, "configuration: no array with a version")
-            return
-        if len(fields) > 2 and not faults.need(fields[2] == 2, "suite", f"UnknownSuite({fields[2]})"):
-            return
-        self.fields = fields = faults.array(fields, 14, "configuration")
-        if fields is None:
-            return
-        (
-            _,
-            self.vault_id,
-            _,
-            self.epoch,
-            self.seq,
-            self.previous,
-            self.threshold,
-            self.padding,
-            members,
-            self.roots,
-            self.name_key,
-            self.signer,
-            self.signature,
-            self.mac,
-        ) = fields
-        for value, length, what in (
-            (self.vault_id, 16, "vault_id"),
-            (self.name_key, 104, "name key"),
-            (self.signer, 32, "signer"),
-            (self.signature, SIGNATURE, "signature"),
-            (self.mac, 64, "authentication code"),
-        ):
-            faults.bytes(value, length, what)
-        faults.number(self.epoch, 0, 2**32 - 1, "epoch")
-        faults.number(self.seq, 0, 2**64 - 1, "seq")
-        faults.need((self.previous is None) == (self.seq == 0), "hash of the version before exactly if there is one")
-        if self.previous is not None:
-            faults.bytes(self.previous, 32, "hash of the version before")
-        faults.number(self.threshold, 43, 250, "threshold")
-        faults.need(isinstance(self.padding, bool), "padding: no boolean")
-        faults.need(
-            isinstance(self.roots, list)
-            and len(self.roots) == self.epoch
-            and all(isinstance(r, bytes) and len(r) == 72 for r in self.roots),
-            "wrapped roots: not one for each epoch before",
-        )
-        for member in members if faults.need(isinstance(members, list), "members: no array") else []:
-            if faults.array(member, 3, "member") is None:
-                continue
-            signing_key, kem_key, slots = member
-            public_keys(signing_key, kem_key, faults)
-            id_ = identifier(signing_key, kem_key)
-            faults.need(id_ not in self.members, "one member twice")
-            self.members[id_] = signing_key, kem_key, slots
-            if faults.need(isinstance(slots, list) and slots, "a member without slots"):
-                for slot in slots:
-                    slot_faults(slot, faults)
-
-    def message(self):
-        return encode(self.fields[:12])
-
-    def hash(self):
-        return sha256(encode(self.fields[:13]))
-
-    def signature_good(self, signing_key):
-        return signature_valid(signing_key, "clatra/v1/sign-config", self.message(), self.signature)
-
-    def mac_good(self, root):
-        key = epoch_key("config-mac", self.vault_id, root, self.epoch)
-        return hmac.new(key, self.message() + self.signature, hashlib.sha512).digest() == self.mac
-
-    def open_name_key(self, root):
-        return unseal(
-            epoch_key("epoch-chain", self.vault_id, root, self.epoch),
-            b"clatra/v1/name-key" + self.vault_id,
-            self.name_key,
-        )
-
-
-def slot_faults(slot, faults):
-    """`[type, kem_ct, wrapped_root, wrapped_identity, memory, passes, parallelism, salt]`, or the first of these"""
-    if not faults.need(isinstance(slot, list) and slot and slot[0] in (1, 2, 3, 4), "slot: type"):
-        return
-    fields = faults.array(slot, {1: 8, 4: 3}.get(slot[0], 4), "slot")
-    if fields is None:
-        return
-    for value, length, what in zip(fields[1:4], (KEM_CT, 72, 136), ("kem_ct", "wrapped_root", "wrapped_identity")):
-        faults.bytes(value, length, what)
-    if slot[0] == 1:
-        cost_faults(*fields[4:7], faults)
-        faults.bytes(fields[7], 16, "salt")

@@ -31,8 +31,8 @@ pub struct File {
     padding: bool,
     key: Secret<32>,
     /// The root that wraps the file key: its name, and the key it gives, which
-    /// is `None` before the first commit. In the earlier form two roots can have
-    /// the same name: two devices can each start an epoch with one number.
+    /// is `None` before the first commit. The name alone is not taken for the
+    /// key.
     root: [u8; 32],
     root_key: Option<Secret<32>>,
     /// Where the last signed version lies; only a rename puts a file elsewhere.
@@ -165,7 +165,7 @@ impl File {
         let EntryMeta::File { size, .. } = meta else {
             return Err(FormatError::Malformed);
         };
-        check_size(size, h.plain_len, access.padding())?;
+        check_size(size, h.plain_len)?;
         let tree = Tree::new(entry.leaves.clone());
         if size > MAX_FILE_SIZE {
             return Err(FormatError::TooLarge);
@@ -342,9 +342,9 @@ impl File {
     ) -> Result<Prepared<'_>, E> {
         let Target { access, writer, .. } = target;
         // Whoever gives no answer about the root this file has by now is older
-        // than the file.
-        if access.root(&self.root).is_none() {
-            return Err(FormatError::EpochRollback.into());
+        // than the file. One that was never signed has none yet.
+        if self.root_key.is_some() && access.root(&self.root).is_none() {
+            return Err(FormatError::OlderConfig.into());
         }
         check_root(*access, writer)?;
         let root = writer.root();
@@ -480,20 +480,21 @@ mod tests {
 
     use super::*;
     use crate::{
-        access::{RootKeys, change_of_epoch},
-        config::{Config, EpochAccess, Member, create_vault, rotate},
+        access::{
+            RootKeys,
+            testing::{TestAccess, root_name},
+        },
         entry::open_entry,
+        identity::Identity,
         names::encrypt_name,
-        slots::{Identity, SlotPayload, seal_recipient_slot},
     };
 
     const BLOCK: u64 = BLOCK_SIZE as u64;
 
     /// Storage with one file: what would be on disk.
     struct Disk {
-        cfg: Config,
-        me: SlotPayload,
-        access: EpochAccess,
+        me: Identity,
+        access: TestAccess,
         blocks: BTreeMap<u64, Vec<u8>>,
         entry: Option<EntryFile>,
         fetched: Cell<u32>,
@@ -501,21 +502,9 @@ mod tests {
 
     impl Disk {
         fn new(padding: bool) -> Disk {
-            let identity = Identity::generate();
-            let me = SlotPayload {
-                root: Secret::random(),
-                identity,
-            };
-            let kem = me.identity.kem.public_key();
-            let member = Member {
-                verifying_key: me.identity.signing.verifying_key(),
-                slots: vec![seal_recipient_slot(&kem, &me.root)],
-                kem_public: kem,
-            };
-            let cfg = create_vault(padding, member, &me);
+            let me = Identity::generate();
             Disk {
-                access: EpochAccess::new(&cfg, &me.root).unwrap(),
-                cfg,
+                access: TestAccess::new(&me, padding),
                 me,
                 blocks: BTreeMap::new(),
                 entry: None,
@@ -528,13 +517,7 @@ mod tests {
         }
 
         fn writer(&self) -> Writer<'_> {
-            Writer::new(&self.me.identity, self.access.current_root())
-        }
-
-        /// Goes on with another configuration and its root.
-        fn follow(&mut self, (cfg, root): (Config, Secret<32>)) {
-            self.access = EpochAccess::new(&cfg, &root).unwrap();
-            (self.cfg, self.me.root) = (cfg, root);
+            Writer::new(&self.me, self.access.current_root())
         }
 
         fn fetch(&self) -> impl FnMut(u64) -> Result<Vec<u8>, FormatError> {
@@ -545,7 +528,7 @@ mod tests {
         }
 
         fn enc(&self) -> String {
-            encrypt_name(self.access.name_key(), &self.cfg.vault_id, "name").unwrap()
+            encrypt_name(self.access.name_key(), self.access.storage_id(), "name").unwrap()
         }
 
         fn mode(&self, file: &File) -> WriteMode {
@@ -556,7 +539,7 @@ mod tests {
             Target {
                 access: &self.access,
                 writer: self.writer(),
-                dir_id: self.cfg.vault_id,
+                dir_id: *self.access.storage_id(),
                 enc_name,
                 mtime_ms: 5,
                 version_at_place: 0,
@@ -598,7 +581,7 @@ mod tests {
         /// Opens the way a reader with nothing but the stored bytes would.
         fn open(&self) -> File {
             let bytes = self.entry.as_ref().unwrap().encode();
-            let dir = self.cfg.vault_id;
+            let dir = *self.access.storage_id();
             let (entry, _, meta) = open_entry(&self.access, &dir, &self.enc(), &bytes).unwrap();
             for (i, leaf) in entry.leaves.iter().enumerate() {
                 let sealed = &self.blocks[&(i as u64)];
@@ -742,6 +725,59 @@ mod tests {
         }
     }
 
+    /// A file that was written while the storage said otherwise about padding
+    /// is read as it is, and its next version has the length that the storage
+    /// asks for now.
+    #[test]
+    fn file_of_the_other_length_is_read_and_gets_the_right_one_when_changed() {
+        // In one block; with padding that is a block of its own, after full
+        // blocks and after a part of one.
+        for size in [100, 65 * BLOCK_SIZE, 64 * BLOCK_SIZE + 1] {
+            for padding in [false, true] {
+                for change in ["nothing but the time", "a byte", "longer", "shorter"] {
+                    let case = format!("{size} bytes, padding now {padding}, {change}");
+                    let mut model = vec![1; size];
+                    let (mut disk, _) = disk_with(&model, !padding);
+                    disk.access.set_padding(padding);
+                    let mut file = disk.open();
+                    assert!(disk.read_all(&file) == model, "{case}");
+                    match change {
+                        "a byte" => model[0] = 2,
+                        "longer" => model.push(2),
+                        "shorter" => model.truncate(size - 1),
+                        _ => {}
+                    }
+                    file.resize(model.len() as u64).unwrap();
+                    match change {
+                        "a byte" => file.write(0, &[2], disk.fetch()).unwrap(),
+                        "longer" => file.write(size as u64, &[2], disk.fetch()).unwrap(),
+                        _ => {}
+                    }
+                    disk.commit(&mut file);
+
+                    let len = model.len() as u64;
+                    let plain_len = if padding { padded_len(len) } else { Some(len) };
+                    let entry = disk.entry.as_ref().unwrap();
+                    assert_eq!(Some(entry.header.plain_len), plain_len, "{case}");
+                    let blocks = entry.header.plain_len.div_ceil(BLOCK);
+                    assert_eq!(entry.leaves.len() as u64, blocks, "{case}");
+                    assert_eq!(disk.blocks.len() as u64, blocks, "{case}");
+                    // Every block has its leaf and the length that the header
+                    // gives it, and after the content come only zeros.
+                    let reopened = disk.open();
+                    assert!(disk.read_all(&reopened) == model, "{case}");
+                    let id = entry.header.file_id;
+                    let stored = disk.blocks.iter().flat_map(|(i, sealed)| {
+                        open_block(&reopened.key, &id, *i, sealed).unwrap()
+                    });
+                    let mut content = model.clone();
+                    content.resize(entry.header.plain_len as usize, 0);
+                    assert!(stored.eq(content), "{case}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn sparse_growth_takes_no_memory() {
         let (disk, mut file) = disk_with(b"x", false);
@@ -850,10 +886,10 @@ mod tests {
     }
 
     #[test]
-    fn new_epoch_replaces_the_key() {
+    fn new_root_replaces_the_key() {
         let (mut disk, mut file) = disk_with(&vec![1; 2 * BLOCK_SIZE], false);
         let (id, old) = (file.file_id, *file.key.expose());
-        disk.follow(rotate(&disk.cfg, &disk.me, &[]).unwrap());
+        disk.access.new_root();
         assert_eq!(disk.mode(&file), WriteMode::Replace);
         assert_eq!(disk.commit(&mut file), [0, 1]);
         assert_ne!(file.key.expose(), &old);
@@ -888,17 +924,17 @@ mod tests {
     #[test]
     fn older_configuration_cannot_be_used_for_writing() {
         let (mut disk, mut file) = disk_with(b"data", false);
-        let old = EpochAccess::new(&disk.cfg, &disk.me.root).unwrap();
-        disk.follow(rotate(&disk.cfg, &disk.me, &[]).unwrap());
+        disk.access.new_root();
+        let old = disk.access.without_newest_root();
         disk.commit(&mut file);
         let target = Target {
             access: &old,
-            writer: Writer::new(&disk.me.identity, old.current_root()),
+            writer: Writer::new(&disk.me, old.current_root()),
             ..disk.target("name")
         };
         let result = file.commit(&target, WriteMode::Append, disk.fetch(), |_, _| Ok(()));
         let result = result.map(Prepared::confirm);
-        assert_eq!(result, Err(FormatError::EpochRollback));
+        assert_eq!(result, Err(FormatError::OlderConfig));
     }
 
     #[test]
@@ -927,7 +963,7 @@ mod tests {
     #[test]
     fn lost_new_key_is_not_used() {
         let (mut disk, mut file) = disk_with(b"data", false);
-        disk.follow(rotate(&disk.cfg, &disk.me, &[]).unwrap());
+        disk.access.new_root();
         disk.commit_or_lose(&mut file, true);
         assert_eq!(disk.read_all(&file), b"data");
         disk.commit(&mut file);
@@ -942,7 +978,7 @@ mod tests {
         file.write(0, b"data", disk.fetch()).unwrap();
         disk.commit_or_lose(&mut file, true);
         let old = *file.key.expose();
-        disk.follow(rotate(&disk.cfg, &disk.me, &[]).unwrap());
+        disk.access.new_root();
         disk.commit(&mut file);
         assert_ne!(file.key.expose(), &old);
         assert_eq!(disk.read_all(&disk.open()), b"data");
@@ -954,7 +990,7 @@ mod tests {
         file.write(BLOCK, b"new", disk.fetch()).unwrap();
         let mode = disk.mode(&file);
         assert_eq!(mode, WriteMode::Append);
-        disk.follow(rotate(&disk.cfg, &disk.me, &[]).unwrap());
+        disk.access.new_root();
         let enc = disk.enc();
         let result = file.commit(&disk.target(&enc), mode, disk.fetch(), |_, _| {
             panic!("nothing may be stored")
@@ -964,14 +1000,14 @@ mod tests {
     }
 
     #[test]
-    fn same_epoch_number_in_another_branch_replaces_the_key() {
+    fn another_key_under_the_same_name_replaces_the_key() {
         let (mut disk, mut file) = disk_with(b"data", false);
-        let one = rotate(&disk.cfg, &disk.me, &[]).unwrap();
-        let two = rotate(&disk.cfg, &disk.me, &[]).unwrap();
-        disk.follow(one);
+        disk.access.new_root();
         disk.commit(&mut file);
         assert_eq!(disk.mode(&file), WriteMode::Append);
-        disk.follow(two);
+        // The same storage with another root of the same name.
+        disk.access = disk.access.without_newest_root();
+        disk.access.new_root();
         assert_eq!(disk.mode(&file), WriteMode::Replace);
         disk.commit(&mut file);
         assert_eq!(disk.read_all(&disk.open()), b"data");
@@ -980,11 +1016,11 @@ mod tests {
     #[test]
     fn root_must_belong_to_the_configuration() {
         let (mut disk, mut file) = disk_with(b"data", false);
-        let old = Secret::from_bytes(*disk.me.root.expose());
-        disk.follow(rotate(&disk.cfg, &disk.me, &[]).unwrap());
-        let root = RootKeys::of(&old, &disk.cfg.vault_id, change_of_epoch(1));
+        disk.access.new_root();
+        let storage_id = disk.access.storage_id();
+        let root = RootKeys::of(&Secret::random(), storage_id, root_name(1));
         let target = Target {
-            writer: Writer::new(&disk.me.identity, &root),
+            writer: Writer::new(&disk.me, &root),
             ..disk.target("name")
         };
         let mode = file.write_mode(&target);
