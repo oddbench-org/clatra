@@ -549,6 +549,26 @@ mod tests {
         device.run("password", &["ls"]).unwrap();
     }
 
+    /// In a folder that this device has forgotten, a storage that somebody has put
+    /// beside the known one is a question for the remembered keys as well.
+    #[test]
+    fn remembered_keys_do_not_choose_between_two_storages() {
+        let device = Device::new();
+        device.run("password", &["remember"]).unwrap();
+        fs::remove_dir_all(Path::new(&device.path("state")).join("folders")).unwrap();
+        let other = Device::new();
+        let config = PathBuf::from(device.path("storage")).join("config");
+        for (file, bytes) in common::files_in(other.path("storage/config").as_ref()) {
+            fs::write(config.join(file.file_name().unwrap()), bytes).unwrap();
+        }
+        let refused = device.run("password", &["ls"]).unwrap_err().to_string();
+        assert!(refused.contains("whose storage is meant"), "{refused}");
+        let (name, _) = device.item();
+        let id = name.split(':').nth(1).unwrap();
+        device.run("wrong", &["ls", "--storage-id", id]).unwrap();
+        device.run("wrong", &["ls"]).unwrap();
+    }
+
     #[test]
     fn keys_that_no_longer_open_give_way_to_the_password() {
         let device = Device::new();
