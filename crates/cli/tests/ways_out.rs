@@ -1618,6 +1618,30 @@ fn change_that_never_arrives_is_decided_about_once() {
     ok(out);
 }
 
+/// The id from before something else was missing stays good, so somebody can have both.
+#[test]
+fn ids_that_are_given_together_are_answered_together() {
+    let place = Place::new();
+    let [_bob, dan] = ["bob", "dan"].map(|who| place.add(who));
+    place.owner().set_role(&dan, Role::Admin);
+    let alice = place.owner().open().own_identity().unwrap();
+    let asked = |missing| {
+        leave_naming(&place, &dan, missing, &[&dan, &alice]);
+        id_in(&ok(place.run("bob", &["decide", "list"])))
+    };
+    let first = asked(7);
+    let second = asked(8);
+    assert_ne!(first, second);
+    let third = asked(9);
+    ok(place.run("bob", &["decide", "no", &third, &first]));
+    ok(place.run("bob", &["decide", "yes", &first, &second, &first]));
+    // The third one was not among them.
+    let rest = id_in(&ok(place.run("bob", &["decide", "list"])));
+    ok(place.run("bob", &["decide", "yes", &rest, &rest]));
+    let shown = ok(place.run("bob", &["decide", "list"]));
+    assert_eq!(shown, "Nothing waits for you.\n");
+}
+
 /// Whoever goes on without what an Admin knew can write something that a member cannot
 /// read, and is told so as long as it lasts.
 #[test]

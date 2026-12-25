@@ -130,18 +130,21 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// named as missing; no is to wait, and then nothing changes. If more is missing
     /// by now, that is the next question.
     ///
+    /// Returns to how much of what is missing it is the answer. Of two questions the
+    /// longer one has all of the shorter one, so to answer both answer that one.
+    ///
     /// `NotFound` if there is no such question any more: something has arrived, or
     /// what was said about it is different now, see the head of this module.
-    pub fn answer(&mut self, id: &[u8; 16], yes: bool) -> Result<(), Error> {
+    pub fn answer(&mut self, id: &[u8; 16], yes: bool) -> Result<usize, Error> {
         self.look()?;
         let book = self.people.book();
         let mut asked = open_missing(book, &self.state.notes);
         let last = ids(book, &asked).position(|one| one == *id);
         asked.truncate(last.ok_or(Error::NotFound)? + 1);
-        match yes {
-            true => self.with_people(|people, desk| people.go_on_without(desk, &asked)),
-            false => Ok(()),
+        if yes {
+            self.with_people(|people, desk| people.go_on_without(desk, &asked))?;
         }
+        Ok(asked.len())
     }
 
     /// The removals without effect that the person has not seen, as

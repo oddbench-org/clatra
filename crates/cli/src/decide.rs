@@ -129,14 +129,18 @@ pub fn answer(storage: &mut Open, ids: &[String], yes: bool) -> Result<(), Failu
         Error::NotFound => unknown(text),
         e => e.into(),
     };
+    // The longest of them has all the others. After an answer to a shorter one the rest
+    // would be another question.
+    let mut longest = None;
     for (text, id) in &ids {
-        storage.answer(id, false).map_err(|e| about(text, e))?;
+        let count = storage.answer(id, false).map_err(|e| about(text, e))?;
+        longest = longest.max(Some((count, *text, id)));
     }
     if !yes {
         eprintln!("This device waits. It writes again once what is missing has arrived.");
         return Ok(());
     }
-    for (text, id) in &ids {
+    if let Some((_, text, id)) = longest {
         storage.answer(id, true).map_err(|e| about(text, e))?;
     }
     eprintln!("This device goes on without it.");

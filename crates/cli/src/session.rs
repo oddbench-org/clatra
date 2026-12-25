@@ -224,7 +224,7 @@ fn prepare_to_write(
                     )));
                 }
                 match storage.answer(&id, true) {
-                    Ok(()) => {}
+                    Ok(_) => {}
                     // Then the next round asks about what there is now.
                     Err(Error::NotFound) => person.reads(OTHERWISE.into()),
                     Err(e) => return Err(e.into()),
