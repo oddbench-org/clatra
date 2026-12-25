@@ -3,6 +3,7 @@
 
 use clatra_core::{
     entry::EntryFile,
+    fingerprint::fingerprint_groups,
     people::{Id, NewEntry, PublicKeys, Role, any_change, change_closed_to},
 };
 use clatra_storage::{disk::Disk, layout};
@@ -170,6 +171,74 @@ fn whoever_is_left_out_is_told_whom_to_ask() {
     assert!(b.prepare_to_write().is_err());
     a.revoke(&[]).unwrap();
     b.prepare_to_write().unwrap();
+}
+
+/// `check` is what somebody runs to learn whether all is well.
+#[test]
+fn whoever_got_no_key_at_all_is_told_by_check() {
+    let (world, bob, carol, dan) = (World::new(), Person::new(), Person::new(), Person::new());
+    let mut a = world.create();
+    dan.add(&mut a).unwrap();
+    let erin = Person::new();
+    let viewer = erin.join_as(Role::Viewer, &world, &mut a);
+    let editor = bob.join(&world, &mut a);
+    carol.add(&mut a).unwrap();
+    let owner = owners_key();
+    a.set_role(By::Owner(owner.secret()), &[carol.id()], Role::Admin)
+        .unwrap();
+    let gone = NewEntry {
+        keys: PublicKeys::of(&dan.identity).into(),
+        role: Role::Nobody,
+        files: Some([].into_iter().collect()),
+        mark: false,
+    };
+    let names = [&known(&a)[..], &[[7; 32]]].concat();
+    let me = world.identity();
+    let to = [&owner_of(&a), &me, &carol.identity];
+    let (bytes, change) = any_change(&carol.identity, &world.id(), vec![gone], &names, &to);
+    let path = world.leave(&bytes);
+    let path = change_file(&path).path();
+    assert_eq!(path, change_file(&change.hash).path());
+    let found = |s: &mut Test<'_>| {
+        let report = s.check(false).unwrap();
+        assert!(report.is_complete);
+        let findings = report.findings.into_iter();
+        let mut findings = findings.filter(|one| one.kind == Kind::RootLocked);
+        let found = findings.next().map(|one| {
+            assert_eq!(one.disk_path, path);
+            (one.is_note, one.detail)
+        });
+        assert!(findings.next().is_none());
+        found
+    };
+    let members = [editor, viewer].map(|mut s| {
+        s.refresh().unwrap();
+        // It can be that they are no member any more, and that is said already.
+        assert_eq!(found(&mut s), None);
+        let question = s.open_questions().remove(0);
+        s.answer(&question.id, true).unwrap();
+        assert!(s.prepare_to_write().is_err());
+        let (is_note, detail) = found(&mut s).expect("nothing says so");
+        assert!(!is_note);
+        for said in [
+            &*fingerprint_groups(&carol.fingerprint()),
+            "none for you",
+            "Another Admin",
+        ] {
+            assert!(detail.contains(said), "{detail}");
+        }
+        s
+    });
+    // Whoever has it is told nothing, and nobody is any more once they have got it.
+    a.refresh().unwrap();
+    let question = a.open_questions().remove(0);
+    a.answer(&question.id, true).unwrap();
+    assert_eq!(found(&mut a), None);
+    a.revoke(&[]).unwrap();
+    for mut s in members {
+        s.refresh().unwrap();
+        assert_eq!(found(&mut s), None);
+    }
 }
 
 /// That a disk does not give a file says nothing about whoever has made the change.

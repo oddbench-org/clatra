@@ -31,6 +31,7 @@ const GOES_ON: &str = "you have decided to go on without it";
 const WAITS_FOR_ALL: &str =
     "this device does not write until they arrive, or you decide to go on without them";
 const GOES_ON_WITHOUT_ALL: &str = "you have decided to go on without them";
+const ASK_ANOTHER: &str = "Another Admin can give it to you, with any change to who has access";
 const NO_SAY: &str = "they are no Admin as far as this device knows, so it changes nothing here";
 
 impl<D: Disk, L: Disk> Storage<D, L> {
@@ -137,7 +138,23 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
         }
         self.check_changes(scan, &missing);
-        for locked in self.people.locked(self.changes.store()) {
+        let locked = self.people.locked(self.changes.store());
+        if let Some(change) = self.people.closed()
+            // One of these can say that this person is no member any more.
+            && missing.iter().all(|one| one.is_answered)
+            && locked.iter().all(|one| one.change != change.hash)
+        {
+            let detail = format!(
+                "a change to who has access by {}: everybody writes with its key now, and it has \
+                 none for you. Their program is faulty, or they mean it, or they knew a change \
+                 that is not here and that can be about you. What is written with that key does \
+                 not open here. {ASK_ANOTHER}",
+                self.shown(&change.signer)
+            );
+            let path = change_file(&change.hash).path();
+            scan.add(Kind::RootLocked, None, path, detail);
+        }
+        for locked in locked {
             let (is_open, detail) = self.said_of_locked(&locked);
             let path = change_file(&locked.change).path();
             // No device ever deletes the change, so nothing would end it.
@@ -297,11 +314,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let has_older = older.all(|older| has(older) || !changes.contains_key(older));
         let is_open = has(&locked.change) && (locked.wrong_older == 0 || has_older);
         let has_it = match is_open {
-            true => "You have got what it does not give you from other changes",
-            false => {
-                "What is written with a key that you have not got does not open here. Another \
-                 Admin can give it to you, with any change to who has access"
-            }
+            true => "You have got what it does not give you from other changes".into(),
+            false => format!(
+                "What is written with a key that you have not got does not open here. {ASK_ANOTHER}"
+            ),
         };
         let detail = format!(
             "a change to who has access by {}: {}. Their program is faulty, or they mean it. \

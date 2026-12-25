@@ -111,7 +111,7 @@ For `check` and `repair` three of them say how it stands:
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Nothing to do. There can be notes: a file this device knew that is gone (`missing`), usually because another device has deleted it, though one that somebody keeps from you looks the same; what is left over or still arriving, a request that waits, what you have chosen to ignore, a change to who has access that does not count (`change-void`), one without which you go on, or a key in one that does not open and that you have got from another one (`root-locked`) |
-| 1 | Something to look at, such as a file without its content, a conflict copy, a change to who has access that is missing (`change-missing`) or needs a newer version of the program (`newer-change`), or a key in such a change that does not open and that you have not got from elsewhere (`root-locked`), or not everything could be read. Also any other error |
+| 1 | Something to look at, such as a file without its content, a conflict copy, a change to who has access that is missing (`change-missing`) or needs a newer version of the program (`newer-change`), or a key that such a change does not give you, or that does not open, and that you have not got from elsewhere (`root-locked`), or not everything could be read. Also any other error |
 | 4 | Alarm: something contradicts what this device has seen |
 
 A device that only ever runs `check` does not learn which files there are: only listing or opening them does that. If somebody then takes away the header of a file, `check` can only say that nothing names its content (`orphan-blocks`, a note). A device that has listed the file says `header-missing`, which is no note.
