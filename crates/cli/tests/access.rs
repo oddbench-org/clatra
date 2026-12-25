@@ -826,3 +826,172 @@ fn second_storage_with_the_same_password_is_asked_about() {
     let (_, why) = refused(place.run(&args));
     assert!(why.contains("is not the one you mean"), "{why}");
 }
+
+/// This device knows the storage of somebody else from a folder of its own. Beside one
+/// that it does not know yet, that is no more the one that is meant than on a device
+/// that knows neither.
+#[test]
+fn storage_known_from_another_folder_is_asked_about_beside_another_one() {
+    let (place, other) = (Place::new(), Place::new());
+    place.create();
+    other.create();
+    place.put("state", "password", "x", "mine");
+    let (owner, stranger) = (place.prints().0, other.prints().0);
+    other.put("state", "password", "y", "theirs");
+    let device = place.path("device");
+    ok(other.run_as(device.to_str().unwrap(), "password", &["ls"]));
+    for (file, bytes) in files_in(&other.path("storage")) {
+        let to = file.strip_prefix(other.path("storage")).unwrap();
+        let to = place.path("storage").join(to);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::write(to, bytes).unwrap();
+    }
+
+    let before = files_in(&place.path("storage"));
+    let run = |args: &[&str]| place.run_as("device", "password", args);
+    let secret = place.path("content");
+    let put = ["put", "secret", secret.to_str().unwrap()];
+    for _ in 0..2 {
+        let (code, why) = refused(run(&put));
+        assert_eq!(code, 1, "{why}");
+        for print in [&owner, &stranger] {
+            assert!(why.contains(&fingerprint_groups(print)), "{why}");
+        }
+        assert!(
+            why.contains("--owner") && why.contains("Nothing was opened"),
+            "{why}"
+        );
+    }
+    assert!(files_in(&place.path("storage")) == before);
+    let mine = ["cat", "x", "--owner", &fingerprint_link(&owner)];
+    assert_eq!(ok(run(&mine)), "mine");
+    // The device remembers it.
+    assert_eq!(ok(run(&["cat", "x"])), "mine");
+}
+
+/// Of the storage that is meant only the ways to sign in have arrived, and somebody has
+/// put a whole one of their own beside it. That one is not taken unasked, and if it does
+/// not open either, the person is told that something is still on its way.
+#[test]
+fn storage_that_is_still_arriving_is_told_beside_one_that_is_here() {
+    for (password, is_shared) in [(PASSWORD, true), ("of the other one", false)] {
+        let (place, other) = (Place::new(), Place::new());
+        place.create();
+        other.secret("password", password);
+        other.create();
+        let stranger = other.prints().0;
+        let id = data_encoding::HEXLOWER.encode(&common::storage_in(&place.path("state")));
+        let config = place.path("storage/config");
+        let mut mine = files_in(&config);
+        mine.retain(|file, _| file.extension().is_some_and(|ext| ext == "clc"));
+        assert_eq!(mine.len(), 1);
+        mine.keys().for_each(|file| fs::remove_file(file).unwrap());
+        for (file, bytes) in files_in(&other.path("storage/config")) {
+            fs::write(config.join(file.file_name().unwrap()), bytes).unwrap();
+        }
+
+        let run = |state: &str, args: &[&str]| place.run_as(state, "password", args);
+        let (code, why) = refused(run("new", &["ls"]));
+        assert_eq!(code, if is_shared { 1 } else { 3 }, "{why}");
+        let told = format!("storage {id}: nothing opens: the password or key is wrong, or a part");
+        assert!(why.contains(&told), "{why}");
+        assert_eq!(why.contains("--member"), is_shared, "{why}");
+        assert!(!place.path("new").join("folders").exists());
+        let (_, why) = refused(run("new", &["ls", "--storage-id", &id]));
+        assert!(why.contains("not complete yet"), "{why}");
+        // Whoever says whose storage is meant is not asked about another one.
+        let named = run("new", &["ls", "--owner", &fingerprint_link(&stranger)]);
+        assert_eq!(named.status.success(), is_shared);
+    }
+}
+
+/// Whoever can write to the folder can leave the beginnings of changes of as many other
+/// storages as they like.
+fn plant_beginnings(place: &Place, which: std::ops::RangeInclusive<u8>) {
+    let config = place.path("storage/config");
+    let is_whole = |(file, bytes): &(PathBuf, Vec<u8>)| {
+        file.extension().is_some_and(|ext| ext == "clc") && bytes.len() > 200
+    };
+    let change = files_in(&config).into_iter().find(is_whole);
+    let start = &change.unwrap().1[..200];
+    let id = common::storage_in(&place.path("state"));
+    let at = start.windows(16).position(|bytes| bytes == id).unwrap();
+    for planted in which {
+        let mut start = start.to_vec();
+        start[at..at + 16].fill(planted);
+        fs::write(config.join(format!("{planted:064x}.clc")), start).unwrap();
+    }
+}
+
+/// None of them belongs to the owner given.
+#[test]
+fn owner_given_is_enough_whatever_else_is_in_the_folder() {
+    let place = Place::new();
+    place.create();
+    place.put("state", "password", "x", "mine");
+    let owner = fingerprint_link(&place.prints().0);
+    for (state, planted) in [("one", 1..=1), ("many", 2..=17)] {
+        plant_beginnings(&place, planted);
+        let out = place.run_as(state, "password", &["cat", "x", "--owner", &owner]);
+        assert_eq!(ok(out), "mine", "{state}");
+    }
+}
+
+/// What this device knows comes first, and the others are not listed without end.
+#[test]
+fn storages_to_choose_from_are_listed_as_far_as_that_helps() {
+    let place = Place::new();
+    place.create();
+    let owner = place.prints().0;
+    // One comes before it by its id, and the others after it.
+    plant_beginnings(&place, 0..=0);
+    plant_beginnings(&place, 240..=254);
+    // As if the folder had another name now.
+    fs::remove_dir_all(place.path("state/folders")).unwrap();
+    let id = data_encoding::HEXLOWER.encode(&common::storage_in(&place.path("state")));
+    let (_, why) = refused(place.run(&["ls"]));
+    let listed: Vec<&str> = why
+        .lines()
+        .filter(|line| line.starts_with("  storage "))
+        .collect();
+    let mine = format!("  storage {id} of {}", fingerprint_groups(&owner));
+    assert_eq!((listed[0], listed.len()), (mine.as_str(), 10), "{why}");
+    assert!(why.contains("There are 7 more; --storage-id"), "{why}");
+    let (_, why) = refused(place.run(&["ls", "--storage-id", &"77".repeat(16)]));
+    assert!(why.contains("is not in this folder; here are "), "{why}");
+    assert!(why.trim_end().ends_with(", 14 more"), "{why}");
+    ok(place.run(&["ls", "--storage-id", &id]));
+}
+
+/// A shared password opens two members, and it can have been that of a third one, who
+/// was removed or whose files have not arrived. Whoever is asked who they are has to
+/// know that they can be neither of the two.
+#[test]
+fn whoever_chooses_between_two_is_told_that_they_can_be_somebody_else() {
+    let place = Place::new();
+    place.create();
+    place.add_bob(Role::Editor);
+    let owner = place.owner();
+    let add = |state: &str| owner.add(&place.path(state), "bob's own", Role::Editor);
+    add("dan");
+    let config = place.path("storage/config");
+    let before = files_in(&config);
+    let carol = add("carol");
+    let hers = files_in(&config).into_iter().filter(|(file, _)| {
+        !before.contains_key(file) && file.extension().is_some_and(|ext| ext == "clw")
+    });
+    let hers: Vec<_> = hers.collect();
+    assert_eq!(hers.len(), 1);
+    let ls = || refused(place.run_as("new", "bob password", &["ls"])).1;
+    let late = "Files of other members have not arrived yet, and it may open yours too.";
+    let removed = "Somebody was removed here, and it can have been their key.";
+    let why = ls();
+    assert!(!why.contains(late) && !why.contains(removed), "{why}");
+    fs::remove_file(&hers[0].0).unwrap();
+    let why = ls();
+    assert!(why.contains(late) && why.contains("--member"), "{why}");
+    fs::write(&hers[0].0, &hers[0].1).unwrap();
+    owner.remove(&carol);
+    let why = ls();
+    assert!(why.contains(removed) && why.contains("--member"), "{why}");
+}

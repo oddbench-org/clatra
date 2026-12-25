@@ -32,6 +32,9 @@ use crate::{
 
 pub type Open = Storage<RealDisk, RealDisk>;
 
+/// So many storages are offered as an answer at most.
+const MOST_TO_CHOOSE: usize = 10;
+
 /// How to open a storage.
 #[derive(Args)]
 pub struct Opening {
@@ -237,10 +240,14 @@ impl Opening {
             clear_reset_mark(state, storage.id())?;
             Ok(Session::new(storage, is_new))
         };
+        // In a folder that is new here each of them can have been put beside the one
+        // that is meant, also the only one that this device knows.
+        let is_clear = folder.bound.is_some() || folder.ids.len() == 1;
         // What the device has kept comes first; who gives a recovery key
         // means that one. Not in a folder the storage was not in before: there
         // the human decides, by giving the password.
         if let [id] = known.as_slice()
+            && is_clear
             && let Some(keys) = keys
             && !moved
             && !self.no_remembered
@@ -265,15 +272,18 @@ impl Opening {
         };
         let id = match known.as_slice() {
             [] => return done(self.first_opening(state, &key, &meant, &folder.ids, human)?),
-            [id] => *id,
+            [id] if is_clear => *id,
             _ => {
                 eprintln!(
-                    "This device knows several storages in this folder; somebody may have put \
-                     another one here."
+                    "There are several storages in this folder, and this device has not used it \
+                     before; somebody may have put one of them here."
                 );
-                self.choose_storage(&known.iter().copied().collect(), human)?
+                self.choose_storage(&folder.ids, &known, human)?
             }
         };
+        if !known.contains(&id) {
+            return done(self.first_opening(state, &key, &meant, &BTreeSet::from([id]), human)?);
+        }
         match self.open_known(state, &id, &key, meant.member.as_ref(), human) {
             Ok(storage) => done(storage),
             // Only after `state reset`, where a human agreed to go on
@@ -327,6 +337,9 @@ impl Opening {
         if let Some(given) = &self.storage_id {
             let id = parse_id(given)?;
             if !ids.contains(&id) {
+                if traces.parts.contains(&id) {
+                    return Err(not_complete());
+                }
                 return Err(Failure::new(format!(
                     "storage {} is not in this folder; here {}",
                     HEXLOWER.encode(&id),
@@ -334,11 +347,18 @@ impl Opening {
                 )));
             }
             ids = BTreeSet::from([id]);
+        } else if meant.owner.is_none() {
+            // None of them opens yet, but one can be the storage that is meant.
+            ids.extend(&traces.parts);
         }
         if let Some(owner) = &meant.owner {
-            // Of one whose first change is not here this is asked when it is open.
             let owners = owners(disk())?;
-            ids.retain(|id| owners.get(id).is_none_or(|found| found == owner));
+            let is_theirs = |id: &[u8; 16]| owners.get(id) == Some(owner);
+            match ids.iter().any(is_theirs) {
+                true => ids.retain(is_theirs),
+                // Of one whose first change is not here this is asked when it is open.
+                false => ids.retain(|id| !owners.contains_key(id)),
+            }
             if ids.is_empty() {
                 return Err(none_of(owner));
             }
@@ -576,11 +596,15 @@ impl Opening {
             let members: Vec<_> = members
                 .map(|offer| (offer.me.fingerprint(), offer.role))
                 .collect();
-            let chosen = self.which_member(&members, None, human);
+            let others = offers.closed.iter().find(|(id, _)| Some(*id) == first);
+            let others = others.map(|(_, why)| why);
+            let chosen = self.which_member(&members, others, human);
             let chosen = members.iter().position(|(who, _)| Some(*who) == chosen);
             return chosen.ok_or_else(|| {
-                let others = None;
-                Error::WhichMember { members, others }.into()
+                Failure::new(format!(
+                    "{} Say who you are with --member FINGERPRINT. Nothing was opened",
+                    opened_text(&members, others)
+                ))
             });
         }
         eprintln!(
@@ -618,14 +642,19 @@ impl Opening {
     }
 
     /// Lets the human say which of several storages is meant. Nothing in the
-    /// folder can tell: whoever can write to it can put another one there.
+    /// folder can tell: whoever can write to it can put another one there, or the
+    /// beginnings of thousands. So those come first that can be told by something.
     fn choose_storage(
         &self,
         ids: &BTreeSet<[u8; 16]>,
+        known: &[[u8; 16]],
         human: &mut dyn Terminal,
     ) -> Result<[u8; 16], Failure> {
         let owners = owners(RealDisk::new(&self.storage))?;
-        let ids: Vec<_> = ids.iter().copied().collect();
+        let mut ids: Vec<_> = ids.iter().copied().collect();
+        ids.sort_by_key(|id| (!known.contains(id), !owners.contains_key(id)));
+        let more = ids.len().saturating_sub(MOST_TO_CHOOSE);
+        ids.truncate(MOST_TO_CHOOSE);
         let lines = ids.iter().map(|id| {
             let of = owners.get(id).map(fingerprint_groups);
             let of = of.unwrap_or_else(|| "somebody unknown here".into());
@@ -633,19 +662,18 @@ impl Opening {
         });
         let lines: Vec<String> = lines.collect();
         let asked = self.source.is_interactive();
+        if !asked {
+            lines.iter().for_each(|line| eprintln!("  {line}"));
+        }
+        if more > 0 {
+            eprintln!("  There are {more} more; --storage-id can name one of them.");
+        }
         let chosen = match asked {
-            true => choose(
-                lines.iter().cloned(),
-                "Type the number of the one you mean:",
-                human,
-            ),
+            true => choose(lines, "Type the number of the one you mean:", human),
             false => None,
         };
         if let Some(chosen) = chosen {
             return Ok(ids[chosen]);
-        }
-        if !asked {
-            lines.iter().for_each(|line| eprintln!("  {line}"));
         }
         Err(Failure::new(
             "say whose storage is meant with --owner FINGERPRINT; whoever shares it with you \
@@ -889,11 +917,9 @@ pub fn parse_id(text: &str) -> Result<[u8; 16], Failure> {
 }
 
 fn list_ids(ids: &BTreeSet<[u8; 16]>) -> String {
-    let ids: Vec<_> = ids.iter().map(|id| HEXLOWER.encode(id)).collect();
-    match ids.as_slice() {
-        [id] => format!("is {id}"),
-        ids => format!("are {}", ids.join(", ")),
-    }
+    let verb = if ids.len() == 1 { "is" } else { "are" };
+    let ids = ids.iter().map(|id| HEXLOWER.encode(id));
+    format!("{verb} {}", few(ids, ", "))
 }
 
 #[cfg(test)]
