@@ -2010,9 +2010,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// [`Kind::Ignored`] from now on, after a human has looked at it. Nothing
     /// else changes: what was refused stays refused, and stays in the folder.
     ///
-    /// It holds for exactly this version at this place, and until something
-    /// that is in order has been seen there. `InvalidInput` if the finding has
-    /// no [`Finding::id`] or is ignored already.
+    /// It holds for whoever has signed in, for exactly this version at this
+    /// place, and until something that is in order has been seen there.
+    /// `InvalidInput` if the finding has no [`Finding::id`] or is ignored
+    /// already.
     pub fn ignore(&mut self, finding: &Finding) -> Result<(), Error> {
         match &finding.ignorable {
             Some(what) if finding.kind != Kind::Ignored => self.state.ignore(what),

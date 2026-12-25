@@ -25,7 +25,7 @@ pub(crate) const MOST_ONE_BY_ONE: usize = 64;
 const MOST_PLACES: usize = 4;
 
 /// By the fingerprint.
-type Member = [u8; FINGERPRINT_LEN];
+pub(crate) type Member = [u8; FINGERPRINT_LEN];
 
 /// What a person can decide to go on without.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -334,6 +334,11 @@ impl Notes {
     /// Who has signed in here as the last one, without the Owner.
     pub fn member(&self) -> Option<&Member> {
         self.member.as_ref()
+    }
+
+    /// Whoever decides now. `None` is the Owner.
+    pub fn person(&self) -> Option<&Member> {
+        self.person.as_ref()
     }
 
     // Changes.

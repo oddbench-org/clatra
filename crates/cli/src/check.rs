@@ -118,9 +118,10 @@ pub fn ignore(storage: &mut Open, ids: &[String], consent: Consent) -> Result<()
     }
     eprintln!(
         "This device will leave exactly this alone, until what it knows, or something newer, is \
-         there again. Nothing is deleted, and what was refused is not used. Other devices are \
-         not told. If the version that this device knows is not there, `check` goes on telling \
-         that by itself. `clatra ignore --undo ID` takes it back."
+         there again. Nothing is deleted, and what was refused is not used. That goes for you: \
+         whoever else signs in here is told as before, and so are other devices. If the version \
+         that this device knows is not there, `check` goes on telling that by itself. `clatra \
+         ignore --undo ID` takes it back."
     );
     consent.ask("Type yes to ignore it:", "nothing was ignored")?;
     for finding in &chosen {

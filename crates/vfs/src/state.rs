@@ -20,7 +20,10 @@ use clatra_storage::{
 };
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 
-use crate::{notes::Notes, people::Keeper};
+use crate::{
+    notes::{Member, Notes},
+    people::Keeper,
+};
 
 const LOG: &str = "state.log";
 const LOCK: &str = "lock";
@@ -307,18 +310,19 @@ impl<L: Disk> State<L> {
         }
     }
 
-    /// Remembers that a human has decided to ignore this. That is only for
-    /// telling it: whether an entry is used never depends on it.
+    /// Remembers that whoever has signed in has decided to ignore this. That is only
+    /// for telling it to them: whether an entry is used never depends on it.
     pub(crate) fn ignore(&mut self, what: &Ignorable) {
         for subject in &what.subjects {
             let round = self.round(subject);
+            let mark = ignored(self.notes.person(), subject, round, what);
             self.add_mark(ignoring(subject, round));
-            self.add_mark(ignored(subject, round, what));
+            self.add_mark(mark);
         }
     }
 
     /// The human wants to be told again. That goes for every version ignored
-    /// at the same place.
+    /// at the same place, whoever has done that.
     pub(crate) fn stop_ignoring(&mut self, what: &Ignorable) {
         for subject in &what.subjects {
             self.add_mark(over(subject, self.round(subject)));
@@ -327,7 +331,7 @@ impl<L: Disk> State<L> {
 
     pub(crate) fn is_ignored(&self, what: &Ignorable) -> bool {
         what.subjects.iter().all(|subject| {
-            let mark = ignored(subject, self.round(subject), what);
+            let mark = ignored(self.notes.person(), subject, self.round(subject), what);
             self.marks.contains(&mark)
         })
     }
@@ -458,11 +462,16 @@ fn ignoring(subject: &Subject, round: u64) -> [u8; 32] {
     )
 }
 
-fn ignored(subject: &Subject, round: u64, what: &Ignorable) -> [u8; 32] {
+/// `by` is the member who has decided it, or `None` for the Owner. Whoever has put
+/// something back can sign in on the device of somebody else, who is told all the same.
+fn ignored(by: Option<&Member>, subject: &Subject, round: u64, what: &Ignorable) -> [u8; 32] {
+    let is_member = [u8::from(by.is_some())];
+    let by = by.map_or(&[][..], |by| &by[..]);
+    let round = round.to_be_bytes();
     let reason = what.reason.as_bytes();
     mark(
         "a version ignored",
-        &[&subject.0[..], &round.to_be_bytes(), &what.hash, reason].concat(),
+        &[&subject.0[..], &round, &what.hash, &is_member, by, reason].concat(),
     )
 }
 
