@@ -420,8 +420,11 @@ fn removed_member_is_refused() {
     assert!(!ok(place.run(&["members", "list"])).contains(&bob));
 
     let told = "You are no longer a member of this storage. Nothing was opened.";
-    for (code, why) in nothing_is_written(&place, "bob", "bob password") {
+    for (n, (code, why)) in (0..).zip(nothing_is_written(&place, "bob", "bob password")) {
         assert_eq!((code, why.contains(told)), (1, true), "{why}");
+        // Once, though the storage does not open.
+        let is_shown = why.contains(&format!("ACCESS CHANGED by {}", fingerprint_groups(&owner)));
+        assert_eq!(is_shown, n == 0, "{why}");
     }
     let (code, why) = refused(place.run_as("bob", "bob password", &["cat", "x"]));
     assert_eq!((code, why.contains(told)), (1, true), "{why}");
@@ -560,6 +563,8 @@ fn folder_that_may_only_be_read_is_read() {
     for (code, why) in nothing_is_written(&place, "state", "password") {
         assert_eq!(code, 6, "{why}");
         assert!(why.contains("is not in the folder yet"), "{why}");
+        // Found again when the command looks once more, and told once.
+        assert_eq!(why.matches("may not put them back").count(), 1, "{why}");
     }
     assert!(files_in(&place.path("storage")) == before);
     set_mode(&config, 0o755);

@@ -955,7 +955,8 @@ mod tests {
             owner,
             member: None,
         };
-        let ids = BTreeSet::from([storage_in(&place.path("state"))]);
+        // The second one has not arrived.
+        let ids = BTreeSet::from([storage_in(&place.path("state")), [7; 16]]);
         let key = password_key("shared");
         let opened = opening.first_opening(&state, &key, &meant, &ids, &mut human);
         if opened.is_err() {
@@ -1020,6 +1021,18 @@ mod tests {
         let why = refused.err().unwrap().to_string();
         assert!(why.starts_with("no storage here belongs to"), "{why}");
         first_time_of(&place, "new", "", Some(theirs)).0.unwrap();
+
+        // One that is not meant is not offered, though it opens as well.
+        let other = Place::new();
+        let not_meant = other.owner();
+        not_meant.add(&other.path("eve"), "shared", Role::Editor);
+        for (file, bytes) in crate::common::files_in(&other.path("storage/config")) {
+            let name = file.file_name().unwrap();
+            fs::write(place.path("storage/config").join(name), bytes).unwrap();
+        }
+        let (opened, asked) = first_time_of(&place, "newer", "", Some(theirs));
+        assert_eq!(owner_of(&opened.unwrap()), Some(theirs));
+        assert_eq!(asked, "");
     }
 
     #[test]
