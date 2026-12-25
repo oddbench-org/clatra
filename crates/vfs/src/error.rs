@@ -98,6 +98,10 @@ pub enum Error {
     /// Members were added or removed since the configuration was looked at, see
     /// [`crate::Notice::Members`]. Decide again with the new list.
     MembersChanged,
+    /// Who has access has changed since this was encrypted, and there is another
+    /// root: somebody who was removed could read it. Nothing of it was stored,
+    /// so do the same again.
+    AccessChanged,
     NotFound,
     NotADirectory,
     NotAFile,
@@ -191,6 +195,9 @@ impl fmt::Display for Error {
                  program cannot sort that out."
             }
             Error::MembersChanged => "the members have changed meanwhile",
+            Error::AccessChanged => {
+                "who has access has changed meanwhile, so this was not stored; do the same again"
+            }
             Error::NotFound => "not found",
             Error::NotADirectory => "not a directory",
             Error::NotAFile => "not a file",
