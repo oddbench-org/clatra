@@ -97,7 +97,8 @@ impl KemPublicKey {
     }
 }
 
-pub fn kem_generate() -> (KemSecretKey, KemPublicKey) {
+#[cfg(test)]
+pub(crate) fn kem_generate() -> (KemSecretKey, KemPublicKey) {
     let secret = KemSecretKey((*Secret::<32>::random().expose()).into());
     let public = secret.public_key();
     (secret, public)

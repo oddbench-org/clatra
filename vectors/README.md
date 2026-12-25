@@ -24,7 +24,6 @@ Every file is a JSON array of cases `{name, inputs, expected}`. All together are
 | `BadSignature` | The signature is not right |
 | `NotAMember` | The signer has no right to sign this, or an entry does not count |
 | `InvalidName` | A name that no entry may have |
-| `WeakKdfParams`, `ExcessiveKdfParams` | The cost of Argon2id is outside the limits |
 
 ## `keys`, `xwing`, `ed25519`
 

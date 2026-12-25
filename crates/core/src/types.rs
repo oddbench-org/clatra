@@ -134,7 +134,7 @@ impl fmt::Display for FormatError {
             FormatError::Truncated => f.write_str("data is truncated"),
             FormatError::BadSignature => f.write_str("invalid signature"),
             FormatError::NotAMember => f.write_str("signer is not a current member"),
-            FormatError::OlderConfig => f.write_str("configuration is older than the last seen"),
+            FormatError::OlderConfig => f.write_str("who has access is older here than this file"),
             FormatError::Malformed => f.write_str("malformed data"),
             FormatError::UnknownVersion(v) => write!(f, "unknown format version {v}"),
             FormatError::ExcessiveKdfParams => {

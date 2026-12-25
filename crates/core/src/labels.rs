@@ -1,5 +1,5 @@
 //! The labels of the format, which keep one use of a hash, a key, a signature
-//! or a sealed value apart from every other. All of them are here, and none
+//! or a sealed value apart from every other. All that core uses are here, and none
 //! may begin another: what follows a label could else be read as the rest of
 //! the longer one.
 
