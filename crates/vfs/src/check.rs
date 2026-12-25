@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::{
-    Dir, Error, Item, Notice, Problem, Storage, Why,
+    Dir, Error, Item, Notice, Problem, Storage, Wait, Why,
     book::{Unused, is_in_the_way},
     copies::{Beside, Signer, Version, files_in_name},
     headers::is_signed,
@@ -610,14 +610,19 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             scan.blind += 1;
             let journal = format!("{}/journal", State::<L>::dir(self.id()));
             let detail = match self.may_write() {
-                Err(_) => {
-                    "changes of this device were interrupted and are not finished. They wait \
-                     until it may write again, see `clatra status`"
-                }
                 Ok(_) => {
                     "changes of this device were interrupted and are not finished yet. To look \
                      does not finish them, the next opening for anything else does; that is best \
                      done when syncing is over"
+                }
+                Err(Error::Waits(waiting)) if matches!(waiting.why, Wait::NotAWriter(_)) => {
+                    "changes of this device were interrupted, and you may not write any more. The \
+                     next opening for anything but a look, for example by `clatra repair`, sets \
+                     them aside on this device"
+                }
+                Err(_) => {
+                    "changes of this device were interrupted and are not finished. They wait \
+                     until it may write again, see `clatra status`"
                 }
             };
             scan.add(Kind::Unfinished, None, journal, detail.into());

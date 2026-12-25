@@ -331,7 +331,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         let stored = reserve().and_then(|()| {
             let (mut results, list) = self.prepare(&group)?;
             let items: Vec<_> = members.iter().map(|m| &m.item).collect();
-            if let Err(e) = self.give_names(&items, &mut results) {
+            if let Err(e) = self.give_names(&items, &mut results, &|_| true) {
                 self.store_again(members, &mut results, &e);
             }
             // It does no harm if this fails or comes back after a power loss.
@@ -395,10 +395,16 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     }
 
     /// Gives their names to those that have not failed, and flushes them. The
-    /// results tell whether it was done now and not before.
-    fn give_names(&self, items: &[&Item], results: &mut [Result<bool, Error>]) -> io::Result<()> {
+    /// results tell whether it was done now and not before. For `counts` see
+    /// [`Changes::recover_groups`].
+    fn give_names(
+        &self,
+        items: &[&Item],
+        results: &mut [Result<bool, Error>],
+        counts: &impl Fn(&[u8]) -> bool,
+    ) -> io::Result<()> {
         let failed_before = self.store.disk().failed_flushes();
-        for_ready(items, results, |item| self.give_name(item));
+        for_ready(items, results, |item| self.give_name(item, counts));
         let named = items.iter().zip(results).filter(|(_, r)| r.is_ok());
         for dir in BTreeSet::from_iter(named.map(|(item, _)| item.dir())) {
             self.store.disk().push_dir(&dir)?;
@@ -414,12 +420,13 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         none_failed_since(self.store.disk(), failed_before)
     }
 
-    fn give_name(&self, item: &Item) -> Result<bool, Error> {
+    fn give_name(&self, item: &Item, counts: &impl Fn(&[u8]) -> bool) -> Result<bool, Error> {
         let disk = self.store.disk();
         self.check_content(item)?;
         if !self.has_name(item)? {
             let aside = item.aside();
-            if *Sha256::digest(disk.read(&aside, MAX_ENTRY_LEN)?) != item.hash {
+            let header = disk.read(&aside, MAX_ENTRY_LEN)?;
+            if *Sha256::digest(&header) != item.hash || !counts(&header) {
                 return Err(Error::Changed);
             }
             let path = layout::entry_path(&item.dir_id, &item.name);
@@ -517,13 +524,17 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     /// list is removed. If the last flush fails, it gets those that were given
     /// one now, and then the error is returned.
     ///
+    /// `counts` is asked about each header that has no name yet, as in
+    /// [`Changes::recover`].
+    ///
     /// Nobody was told that these entries are stored. So each gets one try,
-    /// and if its place is taken, its content is not whole or it cannot be
-    /// read, its temporary file stays for a check of the storage. After an
+    /// and if its place is taken, its content is not whole, it cannot be read
+    /// or does not count, its temporary file stays for a check of the storage. After an
     /// error, also if it is unclear whether one has its name, the list stays:
     /// call it again, for example when the storage is connected.
     pub fn recover_groups<E: From<Error>>(
         &self,
+        counts: impl Fn(&[u8]) -> bool,
         mut done: impl FnMut(Vec<Named>) -> Result<(), E>,
     ) -> Result<(), E> {
         let _claim = self.claim_all()?;
@@ -533,7 +544,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
                 continue;
             }
             let found = format!("{}/{file}", self.journal.dir);
-            let (named, given) = self.name_again(&found)?;
+            let (named, given) = self.name_again(&found, &counts)?;
             if given.is_ok() || !named.is_empty() {
                 done(named)?;
             }
@@ -545,7 +556,11 @@ impl<D: Disk, L: Disk> Changes<D, L> {
 
     /// Gives the names of one list. The entries that have theirs, and whether
     /// that is flushed; if not, only those that were given one now.
-    fn name_again(&self, list: &str) -> Result<(Vec<Named>, io::Result<()>), Error> {
+    fn name_again(
+        &self,
+        list: &str,
+        counts: &impl Fn(&[u8]) -> bool,
+    ) -> Result<(Vec<Named>, io::Result<()>), Error> {
         // An error if the whole storage is gone, for example because the
         // drive is not connected.
         self.store.access_files()?;
@@ -557,7 +572,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         // that failed, and then another flush would not tell.
         let again = self.write_list(&bytes)?;
         let mut results: Vec<_> = items.iter().map(|_| Ok(false)).collect();
-        let given = self.give_names(&items.iter().collect::<Vec<_>>(), &mut results);
+        let given = self.give_names(&items.iter().collect::<Vec<_>>(), &mut results, counts);
         let _ = local.remove_file(&again);
         let mut unclear = None;
         let mut named = Vec::new();
@@ -601,7 +616,8 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     /// [`Changes::recover_groups`], returning how many names were given now.
     pub(crate) fn count_recovered(&self) -> Result<usize, Error> {
         let mut count = 0;
-        self.recover_groups(|named| {
+        let counts = |_: &[u8]| true;
+        self.recover_groups(counts, |named| {
             count += named.iter().filter(|one| one.is_new).count();
             Ok::<_, Error>(())
         })?;

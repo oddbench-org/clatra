@@ -385,10 +385,9 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         if start.finishing {
             storage.settle();
         }
-        let may_finish = storage.may_write().is_ok() || storage.waits_for_the_rest();
-        if !start.finishing || !may_finish {
+        if !start.finishing || !storage.may_finish() {
             storage.is_unfinished = storage.changes.is_unfinished()?;
-        } else if let Err(e) = storage.finish_files() {
+        } else if let Err(e) = storage.finish_interrupted() {
             // Reading is still possible.
             storage.notices.push(Notice::NotRecovered(e));
         }
@@ -544,12 +543,34 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
     }
 
+    /// Whether it is certain what becomes of the changes that were interrupted. For
+    /// somebody who may not write any more it is too: nothing by them counts, so it
+    /// is set aside.
+    fn may_finish(&self) -> bool {
+        let is_over = match self.may_write() {
+            Ok(_) => return true,
+            Err(Error::Waits(waiting)) => matches!(waiting.why, Wait::NotAWriter(_)),
+            Err(_) => false,
+        };
+        (is_over && !self.is_away) || self.waits_for_the_rest()
+    }
+
     fn finish_files(&mut self) -> Result<(), Error> {
+        let finished = match self.may_finish() {
+            true => self.finish_interrupted(),
+            false => Ok(()),
+        };
+        if !matches!(finished, Err(Error::WasAway)) {
+            self.may_write()?;
+        }
+        finished
+    }
+
+    fn finish_interrupted(&mut self) -> Result<(), Error> {
         if self.waits_for_the_rest() {
             self.is_unfinished = true;
             return Err(Error::WasAway);
         }
-        self.may_write()?;
         if !self.is_unfinished {
             return Ok(());
         }
@@ -623,7 +644,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             finished.changes.push((file_id, outcome, found));
             Ok::<_, Error>(())
         })?;
-        Ok(changes.recover_groups(|entries| {
+        Ok(changes.recover_groups(counts, |entries| {
             finished.named += entries.iter().filter(|entry| entry.is_new).count();
             for entry in entries {
                 let found = look(state, &entry.dir_id, &entry.name, entry.is_flushed)?;
@@ -1435,8 +1456,136 @@ mod tests {
         );
     }
 
+    /// What somebody has signed who may not write any more counts nowhere, so it
+    /// must not take the place of what does.
+    #[test]
+    fn viewer_finishes_nothing_and_keeps_what_was_interrupted() {
+        // A program that goes on running has told that a group is not stored.
+        for (is_group, is_running) in [(false, false), (false, true), (true, false)] {
+            let (world, mut bob) = (World::with_push(), Person::new());
+            bob.local = world.disk.beside();
+            let mut a = world.create();
+            let root = a.root();
+            save(&mut a, &root, "a", b"content").unwrap();
+            let mut b = bob.join(&world, &mut a);
+            if is_group {
+                let group = group_of(&mut b, &["f".into(), "g".into()]);
+                world.disk.fail_after(steps_of_a_group(), Fault::PowerLoss);
+                assert_eq!(b.store_group(group).len(), 2);
+            } else {
+                world.disk.fail_after(0, Fault::ReadOnly);
+                save(&mut b, &root, "a", b"CONTENT").unwrap_err();
+            }
+            for disk in [&world.disk, &bob.local] {
+                disk.restart(0);
+                disk.settle();
+            }
+            assert!(b.changes.is_unfinished().unwrap());
+            a.set_role(By::Me, &[bob.id()], Role::Viewer).unwrap();
+            let before = world.disk.files();
+            if is_running {
+                // While nothing is in the folder, nothing is certain.
+                b.refresh().unwrap();
+                let held = world.hold_back(&BTreeMap::new());
+                save(&mut b, &root, "b", b"more").unwrap_err();
+                assert!(b.changes.is_unfinished().unwrap());
+                world.bring(&held);
+            } else {
+                drop(b);
+                b = open_on(&world, &bob.local, &Key::Identity(&bob.identity)).unwrap();
+            }
+            for _ in 0..2 {
+                let result = save(&mut b, &root, "b", b"more");
+                let is_refused = matches!(&result, Err(Error::Waits(waiting))
+                        if waiting.why == Wait::NotAWriter(Role::Viewer));
+                assert!(is_refused, "{result:?}");
+            }
+            assert!(world.disk.files() == before);
+            assert!(!b.changes.is_unfinished().unwrap());
+            // Nobody was told that the entries of a group are stored.
+            let kept = b.kept().unwrap();
+            assert!(matches!(kept[..], [Outcome::Lost { .. }]) != is_group);
+            assert_eq!(kept.len(), usize::from(!is_group));
+            let told = b.take_notices();
+            let is_told = |one: &Notice| match one {
+                Notice::Recovered { outcome, .. } => matches!(outcome, Outcome::Lost { .. }),
+                _ => false,
+            };
+            assert_eq!(told.iter().filter(|one| is_told(one)).count(), kept.len());
+            assert!(
+                !told
+                    .iter()
+                    .any(|one| matches!(one, Notice::NotRecovered(_)))
+            );
+            assert_eq!(load(&mut b, &root, "a"), b"content");
+        }
+    }
+
+    /// What is missing can have removed whoever has written it, or have given a key
+    /// that somebody else must not get. Once the person goes on without it, or it is
+    /// here and says nothing of the kind, the change is finished as if nothing had been.
+    #[test]
+    fn what_was_interrupted_waits_as_long_as_a_change_is_missing() {
+        for (is_group, arrives) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (world, mut bob) = (World::with_push(), Person::new());
+            bob.local = world.disk.beside();
+            let mut a = world.create();
+            let root = a.root();
+            save(&mut a, &root, "a", b"content").unwrap();
+            let mut b = bob.join(&world, &mut a);
+            let before = world.access_files();
+            a.revoke(&[]).unwrap();
+            let first = world.access_files();
+            a.revoke(&[]).unwrap();
+            let (late, second): (BTreeMap<_, _>, BTreeMap<_, _>) = world
+                .hold_back(&before)
+                .into_iter()
+                .partition(|(path, _)| first.contains_key(path));
+            world.disk.settle();
+            if is_group {
+                let group = group_of(&mut b, &["f".into(), "g".into()]);
+                world.disk.fail_after(steps_of_a_group(), Fault::PowerLoss);
+                assert_eq!(b.store_group(group).len(), 2);
+            } else {
+                world.disk.fail_after(0, Fault::ReadOnly);
+                save(&mut b, &root, "a", b"CONTENT").unwrap_err();
+            }
+            drop(b);
+            for disk in [&world.disk, &bob.local] {
+                disk.restart(0);
+                disk.settle();
+            }
+            let start = || open_on(&world, &bob.local, &Key::Identity(&bob.identity)).unwrap();
+            // One change is here and names the other.
+            world.bring(&second);
+            let files = world.disk.files();
+            let mut b = start();
+            for _ in 0..2 {
+                let result = save(&mut b, &root, "b", b"more");
+                let is_missing = matches!(&result, Err(Error::Waits(waiting))
+                        if matches!(waiting.why, Wait::Missing(_)));
+                assert!(is_missing, "{result:?}");
+            }
+            assert!(world.disk.files() == files);
+            assert!(b.changes.is_unfinished().unwrap() && b.kept().unwrap().is_empty());
+            match arrives {
+                true => world.bring(&late),
+                false => {
+                    let question = b.open_questions().remove(0);
+                    b.answer(&question.id, true).unwrap();
+                }
+            }
+            b.prepare_to_write().unwrap();
+            assert!(!b.changes.is_unfinished().unwrap() && b.kept().unwrap().is_empty());
+            match is_group {
+                true => assert!(b.get(&root, "f").is_ok() && b.get(&root, "g").is_ok()),
+                false => assert_eq!(load(&mut b, &root, "a"), b"CONTENT"),
+            }
+        }
+    }
+
     /// How many steps a group of two files takes up to the point where it gives the
-    /// names. That depends a little on the folders that its blocks happen to need.
+    /// names.
     fn steps_of_a_group() -> usize {
         let (world, mut last) = (World::with_push(), 0);
         let mut s = world.create();
@@ -1453,12 +1602,25 @@ mod tests {
         last - 3
     }
 
+    /// The blocks of each file are in a folder of their own: with one for two it would
+    /// take fewer steps to store them.
     fn group_of(s: &mut Test<'_>, names: &[String]) -> crate::Group<()> {
-        let (root, mut group) = (s.root(), crate::Group::default());
-        for name in names {
-            assert!(s.add_file(&mut group, &root, name, b"f", 1, ()).unwrap());
+        let blocks = |s: &Test<'_>| -> BTreeSet<_> {
+            let found = s.changes.store().block_files().unwrap();
+            found.items.into_iter().collect()
+        };
+        loop {
+            let before = blocks(s);
+            let (root, mut group) = (s.root(), crate::Group::default());
+            for name in names {
+                assert!(s.add_file(&mut group, &root, name, b"f", 1, ()).unwrap());
+            }
+            let new = &blocks(s) - &before;
+            let folders: BTreeSet<u8> = new.iter().map(|id| id[0]).collect();
+            if folders.len() == names.len() {
+                return group;
+            }
         }
-        group
     }
 
     /// The names of a group are given, and flushing them fails. If a power loss takes
