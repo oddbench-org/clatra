@@ -15,11 +15,14 @@ const MAX_BYTES: usize = 255;
 pub fn is_deceptive(c: char) -> bool {
     c.is_control()
         || matches!(c,
-            // Direction marks, embeddings, overrides and isolates.
-            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            // Direction marks, embeddings, overrides, isolates and what came before them.
+            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}'
             // Line and paragraph separators, the byte order mark, and spaces
             // and joiners that cannot be seen.
-            | '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{200b}' | '\u{2060}' | '\u{180e}')
+            | '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{200b}' | '\u{2060}'..='\u{2064}' | '\u{180e}'
+            | '\u{ad}' | '\u{34f}'
+            // Letters of Korean that stand for none, and tags, which can hold a whole text.
+            | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' | '\u{e0000}'..='\u{e007f}')
 }
 
 /// Printable form: control characters, which could move the cursor or change
@@ -293,7 +296,19 @@ mod tests {
         assert_eq!(escape(name), "cod\\u{202e}cod.exe");
         assert!(why_not(name, false).is_some());
         assert_eq!(fix(name, false), "cod_cod.exe");
-        for c in ['\u{200f}', '\u{2066}', '\u{2029}', '\u{feff}'] {
+        for c in [
+            '\u{200f}',
+            '\u{2066}',
+            '\u{2029}',
+            '\u{feff}',
+            '\u{ad}',
+            '\u{34f}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{2063}',
+            '\u{206e}',
+            '\u{e0041}',
+        ] {
             assert!(why_not(&format!("a{c}b"), false).is_some(), "{c:?}");
         }
         // Joiners make emoji and some scripts, and change no direction.
