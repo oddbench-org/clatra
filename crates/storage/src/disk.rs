@@ -5,7 +5,7 @@ use std::{
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        PoisonError, RwLock,
+        Arc, PoisonError, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -115,6 +115,11 @@ pub trait Disk {
         0
     }
 
+    /// How many reads have failed so far through this disk or a clone of it, see
+    /// [`is_failed_read`]. Whoever has to know whether nothing was overlooked asks
+    /// before and after: an error can have been taken for something that is not there.
+    fn failed_reads(&self) -> usize;
+
     /// Locks a file made for this, against other programs and this one;
     /// `WouldBlock` if it is locked already. The end of the program frees it,
     /// the file itself stays.
@@ -185,6 +190,9 @@ impl<D: Disk + ?Sized> Disk for &D {
     fn failed_flushes(&self) -> usize {
         (**self).failed_flushes()
     }
+    fn failed_reads(&self) -> usize {
+        (**self).failed_reads()
+    }
     fn lock(&self, path: &str) -> io::Result<Lock> {
         (**self).lock(path)
     }
@@ -207,6 +215,27 @@ pub(crate) fn too_large() -> io::Error {
     io::Error::new(ErrorKind::FileTooLarge, "file is larger than allowed")
 }
 
+/// Whether something is there and the system did not give it. What anybody can leave
+/// in a folder is not that: a file that is too long or too short, or one in the place
+/// of a folder.
+pub fn is_failed_read(e: &io::Error) -> bool {
+    use ErrorKind::{
+        AlreadyExists, FileTooLarge, InvalidData, InvalidInput, IsADirectory, NotADirectory,
+        NotFound, UnexpectedEof,
+    };
+    !matches!(
+        e.kind(),
+        AlreadyExists
+            | FileTooLarge
+            | InvalidData
+            | InvalidInput
+            | IsADirectory
+            | NotADirectory
+            | NotFound
+            | UnexpectedEof
+    )
+}
+
 /// A directory of the operating system.
 ///
 /// Whoever can write to the synced folder may put a symbolic link there, so
@@ -215,11 +244,22 @@ pub(crate) fn too_large() -> io::Error {
 #[derive(Clone, Debug)]
 pub struct RealDisk {
     root: PathBuf,
+    failed_reads: Arc<AtomicUsize>,
 }
 
 impl RealDisk {
     pub fn new(root: impl Into<PathBuf>) -> RealDisk {
-        RealDisk { root: root.into() }
+        RealDisk {
+            root: root.into(),
+            failed_reads: Arc::default(),
+        }
+    }
+
+    fn counted<T>(&self, read: io::Result<T>) -> io::Result<T> {
+        if read.as_ref().is_err_and(is_failed_read) {
+            self.failed_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        read
     }
 
     fn resolve(&self, path: &str) -> io::Result<PathBuf> {
@@ -245,6 +285,47 @@ impl RealDisk {
             return Err(io::Error::new(ErrorKind::InvalidInput, "not a file"));
         }
         options.open(full)
+    }
+
+    fn whole(&self, path: &str, room: usize, limit: u64) -> io::Result<Vec<u8>> {
+        let file = self.reader(path)?;
+        // Reserved once, so that a large file is not copied while it is read.
+        let len = file.metadata()?.len().min(limit);
+        let len = usize::try_from(len).map_err(|_| too_large())?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(room.saturating_add(len).saturating_add(1))
+            .map_err(|e| io::Error::new(ErrorKind::OutOfMemory, e))?;
+        bytes.resize(room, 0);
+        // It can have grown meanwhile.
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        if (bytes.len() - room) as u64 > limit {
+            return Err(too_large());
+        }
+        Ok(bytes)
+    }
+
+    fn part(&self, path: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut file = self.reader(path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = vec![0; len];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn names(&self, dir: &str) -> io::Result<Vec<(String, NodeKind)>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(self.resolve(dir)?)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            found.push(match entry.file_name().into_string() {
+                Ok(name) if kind.is_file() => (name, NodeKind::File),
+                Ok(name) if kind.is_dir() => (name, NodeKind::Directory),
+                Ok(name) => (name, NodeKind::Other),
+                Err(name) => (name.to_string_lossy().into_owned(), NodeKind::Other),
+            });
+        }
+        Ok(found)
     }
 
     fn reader(&self, path: &str) -> io::Result<File> {
@@ -363,48 +444,24 @@ impl Disk for RealDisk {
     }
 
     fn read_with_room(&self, path: &str, room: usize, limit: u64) -> io::Result<Vec<u8>> {
-        let file = self.reader(path)?;
-        // Reserved once, so that a large file is not copied while it is read.
-        let len = file.metadata()?.len().min(limit);
-        let len = usize::try_from(len).map_err(|_| too_large())?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(room.saturating_add(len).saturating_add(1))
-            .map_err(|e| io::Error::new(ErrorKind::OutOfMemory, e))?;
-        bytes.resize(room, 0);
-        // It can have grown meanwhile.
-        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-        if (bytes.len() - room) as u64 > limit {
-            return Err(too_large());
-        }
-        Ok(bytes)
+        self.counted(self.whole(path, room, limit))
     }
 
     fn read_at(&self, path: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        let mut file = self.reader(path)?;
-        file.seek(SeekFrom::Start(offset))?;
-        let mut bytes = vec![0; len];
-        file.read_exact(&mut bytes)?;
-        Ok(bytes)
+        self.counted(self.part(path, offset, len))
     }
 
     fn len(&self, path: &str) -> io::Result<u64> {
-        Ok(self.reader(path)?.metadata()?.len())
+        let len = |file: File| Ok(file.metadata()?.len());
+        self.counted(self.reader(path).and_then(len))
     }
 
     fn list(&self, dir: &str) -> io::Result<Vec<(String, NodeKind)>> {
-        let mut found = Vec::new();
-        for entry in fs::read_dir(self.resolve(dir)?)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            found.push(match entry.file_name().into_string() {
-                Ok(name) if kind.is_file() => (name, NodeKind::File),
-                Ok(name) if kind.is_dir() => (name, NodeKind::Directory),
-                Ok(name) => (name, NodeKind::Other),
-                Err(name) => (name.to_string_lossy().into_owned(), NodeKind::Other),
-            });
-        }
-        Ok(found)
+        self.counted(self.names(dir))
+    }
+
+    fn failed_reads(&self) -> usize {
+        self.failed_reads.load(Ordering::Relaxed)
     }
 
     fn create_dir(&self, path: &str) -> io::Result<()> {
@@ -523,6 +580,37 @@ mod tests {
 
     fn kind<T: std::fmt::Debug>(result: io::Result<T>) -> ErrorKind {
         result.unwrap_err().kind()
+    }
+
+    /// What fails is counted, and not what is not there or is no such thing.
+    #[cfg(unix)]
+    #[test]
+    fn failed_reads_are_counted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let disk = RealDisk::new(dir.path());
+        disk.create_dir("a").unwrap();
+        disk.create("a/f", b"12345").unwrap();
+        let other = disk.clone();
+        assert!(disk.read("a/g", 9).is_err() && disk.list("b").is_err());
+        assert!(disk.read("a", 9).is_err() && disk.list("a/f").is_err());
+        assert!(disk.read("a/f", 4).is_err() && disk.read_at("a/f", 3, 9).is_err());
+        assert_eq!(disk.failed_reads(), 0);
+        let forbid = |path: &str, mode| {
+            let path = dir.path().join(path);
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        forbid("a/f", 0);
+        if disk.read("a/f", 9).is_ok() {
+            // Nothing is forbidden to the superuser.
+            return;
+        }
+        assert!(disk.read_at("a/f", 0, 1).is_err() && disk.len("a/f").is_err());
+        assert_eq!((disk.failed_reads(), other.failed_reads()), (3, 3));
+        forbid("a", 0);
+        assert!(disk.list("a").is_err());
+        assert_eq!(disk.failed_reads(), 4);
+        forbid("a", 0o700);
     }
 
     /// The same expectations for the real disk and for the one in tests.

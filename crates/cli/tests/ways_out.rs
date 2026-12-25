@@ -1360,6 +1360,26 @@ fn interrupted_change_waits_for_the_storage() {
     assert!(told > 0);
 }
 
+/// `check` changes nothing, so it cannot put the folder back that is gone. It goes on
+/// with the rest, and says so.
+#[test]
+fn check_goes_on_where_config_is_gone() {
+    let place = Place::new();
+    place.put("alice", "plan", b"the plan");
+    fs::remove_dir_all(place.path("storage/config")).unwrap();
+    for _ in 0..2 {
+        let checked = place.run("alice", &["check", "--data"]);
+        let (told, why) = (text(&checked.stdout), text(&checked.stderr));
+        assert_eq!(code(&checked), 1, "{told}{why}");
+        assert!(told.starts_with("missing         config: "), "{told}");
+        assert_eq!(told.lines().count(), 1, "{told}");
+        assert!(why.contains("not everything could be read"), "{why}");
+        assert!(!place.path("storage/config").exists());
+    }
+    assert_eq!(place.cat("alice", "plan"), b"the plan");
+    said(place.run("alice", &["check", "--data"]));
+}
+
 /// Alice's device knows that Carol was removed. Its memory is damaged, and Carol
 /// turns the folder back to before. After `state reset` the removal comes back from
 /// the copies on the device; an older version of a file does not stand out any more,

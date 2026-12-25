@@ -18,7 +18,7 @@ use clatra_core::{
 };
 use clatra_storage::{
     BlockFile, MAX_ENTRY_LEN, MAX_REQUEST_LEN, Outcome,
-    disk::{Disk, NodeKind},
+    disk::{Disk, NodeKind, is_failed_read},
     layout::{self, AccessFile, AccessKind},
 };
 use data_encoding::BASE64URL_NOPAD;
@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Dir, Error, Item, Notice, Problem, Storage, Why,
-    book::Unused,
+    book::{Unused, is_in_the_way},
     copies::{Beside, Signer, Version, files_in_name},
     headers::is_signed,
     requests::Asks,
@@ -140,7 +140,7 @@ pub enum Kind {
     OrphanBlocks,
     /// What this device has seen and not deleted is not here any more, with
     /// all its content. Usually another device has deleted it; nothing tells
-    /// that from a folder that is not given whole.
+    /// that from a folder that is not given whole. The same is said of `config/`.
     Missing,
     /// The content of something that this device has seen and not deleted is
     /// here, and its entry is not. Deleting on another device takes both, so
@@ -246,6 +246,19 @@ impl Kind {
             Kind::HalfRenamed,
             Kind::CaseClash,
             Kind::Misnamed,
+        ];
+        kinds.contains(&self)
+    }
+
+    /// Whether it says that something was not seen.
+    fn is_by_absence(self) -> bool {
+        let kinds = [
+            Kind::Detached,
+            Kind::Unreached,
+            Kind::LeftoverFolder,
+            Kind::OrphanBlocks,
+            Kind::Missing,
+            Kind::HeaderMissing,
         ];
         kinds.contains(&self)
     }
@@ -571,16 +584,19 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     ///
     /// While syncing goes on, much of what is found is only late.
     pub fn check(&mut self, read_data: bool) -> Result<Report, Error> {
+        let failed_before = self.changes.store().disk().failed_reads();
         // And puts nothing back that is missing.
         self.look()?;
         // Entries are judged as in a listing, by those seen before them, but
         // only for the time of the check.
-        let report = Trial::begin(self).storage.look_over(read_data)?;
+        let trial = Trial::begin(self);
+        let report = trial.storage.look_over(read_data, failed_before)?;
+        drop(trial);
         self.state.save()?;
         Ok(report)
     }
 
-    fn look_over(&mut self, read_data: bool) -> Result<Report, Error> {
+    fn look_over(&mut self, read_data: bool, failed_before: usize) -> Result<Report, Error> {
         let searched = std::mem::take(&mut self.searched);
         let mut scan = Scan::new(searched);
         scan.searched.left = MOST_TRIED;
@@ -604,16 +620,29 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         let top = self.changes.store().top()?;
         self.others(&mut scan, top);
-        let access = self.changes.store().access_files()?;
-        let mut others = access.other;
-        for old in self.changes.store().configs()?.items {
-            let path = old.path();
-            others.retain(|other| *other != path);
-            let detail = "a file of a storage made by an earlier test version, which cannot be \
-                          opened any more";
-            scan.add(Kind::Foreign, None, path, detail.into());
+        match self.changes.store().access_files() {
+            Err(e) if e.kind() == ErrorKind::NotFound || is_in_the_way(&e) => {
+                // This device has opened the storage from its copies.
+                scan.blind += 1;
+                let detail = "the folder with who has access is not here: it is still on its way, \
+                              or somebody has taken it away. This device has copies, and puts \
+                              them back when the storage is opened for anything but a look";
+                // No device deletes it.
+                scan.add(Kind::Missing, None, "config".into(), detail.into())
+                    .is_note = false;
+            }
+            found => {
+                let mut others = found?.other;
+                for old in self.changes.store().configs()?.items {
+                    let path = old.path();
+                    others.retain(|other| *other != path);
+                    let detail = "a file of a storage made by an earlier test version, which \
+                                  cannot be opened any more";
+                    scan.add(Kind::Foreign, None, path, detail.into());
+                }
+                self.others(&mut scan, others);
+            }
         }
-        self.others(&mut scan, others);
         self.check_access(&mut scan);
         let requests = self.changes.store().requests()?;
         self.others(&mut scan, requests.other);
@@ -698,9 +727,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             scan.searched = Searched::default();
         }
         self.searched = std::mem::take(&mut scan.searched);
+        // Whatever was made of a read that has failed, it can have hidden anything.
+        let has_failed = self.changes.store().disk().failed_reads() != failed_before;
+        if has_failed {
+            for finding in &mut scan.findings {
+                finding.is_certain &= !finding.kind.is_by_absence();
+            }
+        }
         Ok(Report {
+            is_complete: !has_failed && scan.blind == scan.ignored,
             findings: scan.findings,
-            is_complete: scan.blind == scan.ignored,
         })
     }
 
@@ -791,10 +827,15 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                      taken it away; if it was deleted, the rest of that is still on its way"
                 }
             };
-            if let Ok(len) = store.blocks_len(&blocks) {
+            // What cannot be read is there.
+            let len = match store.blocks_len(&blocks) {
+                Ok(len) => Some(format!("{len} bytes")),
+                Err(e) if is_failed_read(&e) => Some(format!("the content ({e})")),
+                Err(_) => None,
+            };
+            if let Some(len) = len {
                 let detail = format!(
-                    "{len} bytes of a file{of} that this device knows and has not deleted; \
-                     {why}{lies}"
+                    "{len} of a file{of} that this device knows and has not deleted; {why}{lies}"
                 );
                 found.push((known, layout::blocks_path(&known.file_id), detail));
                 continue;
@@ -2749,8 +2790,7 @@ mod tests {
         assert!(!report.is_complete);
     }
 
-    /// Whatever it is that cannot be read, the check is not a clean one. Most of it
-    /// is read twice, so one failure alone can do no harm.
+    /// Whatever it is that cannot be read, the check is not a clean one.
     #[test]
     fn failing_read_is_never_a_clean_check() {
         let world = World::new();
@@ -2780,7 +2820,116 @@ mod tests {
             assert_eq!(is_clean(s.check(false)), is_content, "{path}");
             world.disk.set_readable(&path, true);
         }
+        // Much is read twice, and the second time it succeeds.
+        let mut count = 0;
+        loop {
+            world.disk.fail_read_after(count);
+            let report = s.check(true);
+            if world.disk.resume() {
+                break;
+            }
+            assert!(!is_clean(report), "read {count}");
+            count += 1;
+        }
+        assert!(count > 30, "{count}");
         assert!(is_clean(s.check(true)));
+    }
+
+    /// One read that fails can hide a finding, or make another of it. So the check is
+    /// not complete, and nobody is told to delete something for sure.
+    #[test]
+    fn one_failed_read_hides_nothing_in_silence() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        let bob = Person::new();
+        let mut b = bob.join(&world, &mut s);
+        let [one, two] = ["one", "two"].map(|name| save(&mut s, &root, name, &[7; 70_000]));
+        save(&mut b, &root, "of bob", b"x");
+        mkdir(&mut s, &root, "dir");
+        s.list(&root).unwrap();
+        s.revoke(&[bob.id()]).unwrap();
+        drop(b);
+        let path = |item: &Item| layout::entry_path(root.id(), item.disk_name());
+        world.disk.remove_file(&path(&one)).unwrap();
+        let copy = format!("{} (conflicted copy).clh", path(&two));
+        world.disk.rename(&path(&two), &copy).unwrap();
+        let store = s.changes.store();
+        let (file_id, sealed_len) = ([7; 16], sealed_len());
+        let orphan = BlockFile {
+            file_id,
+            sealed_len,
+        };
+        store.create_blocks(&orphan).unwrap();
+        store.create_directory(&[8; 16]).unwrap();
+        let all = s.check(true).unwrap();
+        assert!(all.is_complete && all.findings.iter().all(|f| f.is_certain));
+        let kinds = kinds(&all);
+        for kind in [
+            Kind::OrphanBlocks,
+            Kind::LeftoverFolder,
+            Kind::HeaderMissing,
+        ] {
+            assert!(kinds.contains(&kind), "{all:?}");
+        }
+        let content = layout::blocks_path(&one.entry.header.file_id);
+        let mut count = 0;
+        loop {
+            world.disk.fail_read_after(count);
+            let report = s.check(true);
+            if world.disk.resume() {
+                break;
+            }
+            if let Ok(report) = report {
+                assert!(!report.is_complete, "read {count}");
+                let found = &report.findings;
+                let is_sure = |f: &Finding| f.kind.is_by_absence() && f.is_certain;
+                assert!(!found.iter().any(is_sure), "read {count}: {report:?}");
+                // It is not said to be gone.
+                let is_told = found.iter().any(|f| f.disk_path == content);
+                assert!(is_told, "read {count}: {report:?}");
+            }
+            count += 1;
+        }
+        assert!(count > 30, "{count}");
+        assert!(s.check(true).unwrap().is_complete);
+    }
+
+    /// A device that knows the storage opens it from its copies, and a look puts
+    /// nothing back.
+    #[test]
+    fn folder_with_who_has_access_can_be_gone() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        save(&mut s, &root, "file", b"x");
+        drop(s);
+        for path in world.access_files().keys() {
+            world.disk.remove_file(path).unwrap();
+        }
+        world.disk.remove_dir("config").unwrap();
+        let (id, key) = (world.id(), world.identity());
+        let key = crate::Key::Identity(&key);
+        let look = || {
+            Storage::open_to_look(&world.disk, &world.local, &id, &key, None, &mut Vec::new())
+                .unwrap()
+        };
+        let report = look().check(true).unwrap();
+        assert_eq!(kinds(&report), [Kind::Missing]);
+        assert_eq!(report.findings[0].disk_path, "config");
+        assert!(!report.findings[0].is_note && !report.is_complete);
+        assert!(world.access_files().is_empty());
+        // Something else in its place is no folder either.
+        world.disk.create("config", b"").unwrap();
+        let report = look().check(true).unwrap();
+        assert!(kinds(&report).contains(&Kind::Missing) && !report.is_complete);
+        world.disk.remove_file("config").unwrap();
+
+        let report = world.open().check(true).unwrap();
+        assert!(
+            report.is_complete && report.findings.is_empty(),
+            "{report:?}"
+        );
     }
 
     #[test]

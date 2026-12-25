@@ -361,6 +361,9 @@ impl Disk for Dying {
         self.is_alive()?;
         self.disk.sync_dir(path)
     }
+    fn failed_reads(&self) -> usize {
+        self.disk.failed_reads()
+    }
     fn lock(&self, path: &str) -> io::Result<Lock> {
         self.is_alive()?;
         self.disk.lock(path)

@@ -11,7 +11,7 @@ use std::{
     },
 };
 
-use crate::disk::{Disk, Lock, NodeKind, components, too_large};
+use crate::disk::{Disk, Lock, NodeKind, components, is_failed_read, too_large};
 
 /// A fault in the program must not fill the memory.
 const MAX_LEN: usize = 64 << 20;
@@ -54,6 +54,7 @@ struct State {
     failed_flushes: Arc<AtomicUsize>,
     /// How many of these this disk has suffered from.
     seen_failures: usize,
+    failed_reads: usize,
     /// Held as long as the [`Lock`] with the other end exists.
     locks: BTreeMap<String, Weak<()>>,
     /// Names that differ only in the case of ASCII letters are the same, as
@@ -139,6 +140,7 @@ impl TestDisk {
             is_off: Arc::default(),
             failed_flushes: Arc::default(),
             seen_failures: 0,
+            failed_reads: 0,
             locks: BTreeMap::new(),
             ignores_case: false,
             syncs: 0,
@@ -291,19 +293,28 @@ impl TestDisk {
         Ok(state)
     }
 
+    fn counted<T>(&self, read: io::Result<T>) -> io::Result<T> {
+        if read.as_ref().is_err_and(is_failed_read) {
+            self.state().failed_reads += 1;
+        }
+        read
+    }
+
     /// The content of a file, or a part of it that `choose` takes.
     fn content_of(
         &self,
         path: &str,
         choose: impl FnOnce(&[u8]) -> io::Result<&[u8]>,
     ) -> io::Result<Vec<u8>> {
-        let mut state = self.reading()?;
-        if state.unreadable.contains(path) {
-            return Err(io::Error::other("not downloaded"));
-        }
-        let content = choose(state.content(state.find(path)?)?)?.to_vec();
-        state.bytes_read += content.len();
-        Ok(content)
+        self.counted((|| {
+            let mut state = self.reading()?;
+            if state.unreadable.contains(path) {
+                return Err(io::Error::other("not downloaded"));
+            }
+            let content = choose(state.content(state.find(path)?)?)?.to_vec();
+            state.bytes_read += content.len();
+            Ok(content)
+        })())
     }
 
     /// Takes the state for a changing operation; the flag tells that it has to
@@ -660,21 +671,25 @@ impl Disk for TestDisk {
     }
 
     fn len(&self, path: &str) -> io::Result<u64> {
-        let state = self.reading()?;
-        Ok(state.content(state.find(path)?)?.len() as u64)
+        self.counted((|| {
+            let state = self.reading()?;
+            Ok(state.content(state.find(path)?)?.len() as u64)
+        })())
     }
 
     fn list(&self, dir: &str) -> io::Result<Vec<(String, NodeKind)>> {
-        let state = self.reading()?;
-        if state.unreadable.contains(dir) {
-            return Err(io::Error::other("not given"));
-        }
-        let names = state.names(state.find(dir)?)?;
-        let kind = |index: &usize| match state.nodes[*index] {
-            Node::File { .. } => NodeKind::File,
-            Node::Dir { .. } => NodeKind::Directory,
-        };
-        Ok(names.iter().map(|(n, i)| (n.clone(), kind(i))).collect())
+        self.counted((|| {
+            let state = self.reading()?;
+            if state.unreadable.contains(dir) {
+                return Err(io::Error::other("not given"));
+            }
+            let names = state.names(state.find(dir)?)?;
+            let kind = |index: &usize| match state.nodes[*index] {
+                Node::File { .. } => NodeKind::File,
+                Node::Dir { .. } => NodeKind::Directory,
+            };
+            Ok(names.iter().map(|(n, i)| (n.clone(), kind(i))).collect())
+        })())
     }
 
     fn create_dir(&self, path: &str) -> io::Result<()> {
@@ -800,6 +815,10 @@ impl Disk for TestDisk {
 
     fn failed_flushes(&self) -> usize {
         self.state().seen_failures
+    }
+
+    fn failed_reads(&self) -> usize {
+        self.state().failed_reads
     }
 }
 

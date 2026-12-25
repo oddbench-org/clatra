@@ -27,7 +27,7 @@ use clatra_core::{
 };
 use clatra_storage::{
     Copies, Listing, Store,
-    disk::{Disk, NodeKind},
+    disk::{Disk, NodeKind, is_failed_read},
     layout::{self, AccessFile, AccessKind},
 };
 use sha2::{Digest, Sha256};
@@ -827,7 +827,7 @@ impl Book {
                     Source::Copy => {
                         self.bad_copies.insert(*file);
                     }
-                    Source::Folder(path) | Source::NotDownloaded(path) if is_unread(&e) => {
+                    Source::Folder(path) | Source::NotDownloaded(path) if is_failed_read(&e) => {
                         unread = Some(path.clone());
                     }
                     _ => {}
@@ -1039,7 +1039,7 @@ impl Book {
                     return Ok(true);
                 }
                 Err(e) => match source {
-                    Source::Folder(path) | Source::NotDownloaded(path) if is_unread(&e) => {
+                    Source::Folder(path) | Source::NotDownloaded(path) if is_failed_read(&e) => {
                         let (path, starts) = (path.clone(), Vec::new());
                         why = Unused::Unread { path, starts };
                     }
@@ -1135,7 +1135,7 @@ impl Book {
         for file in files {
             let read = from.whole(&Source::Folder(file.path()), file, 0);
             let copied = self.copied.get_mut(file).expect("it is one of them");
-            copied.is_damaged = read.as_ref().is_err_and(|e| !is_unread(e));
+            copied.is_damaged = read.as_ref().is_err_and(|e| !is_failed_read(e));
             if read.is_err() && !copied.is_damaged {
                 unread.push(*file);
             }
@@ -1875,7 +1875,9 @@ impl Traces {
                 _ => Err(io::Error::other("not downloaded")),
             });
             let read: Vec<io::Result<Vec<u8>>> = read.collect();
-            traces.has_unread |= read.iter().all(|read| read.as_ref().is_err_and(is_unread));
+            traces.has_unread |= read
+                .iter()
+                .all(|read| read.as_ref().is_err_and(is_failed_read));
             let mut starts = read.into_iter().flatten();
             match file.kind {
                 AccessKind::Change => {
@@ -1896,7 +1898,7 @@ impl Traces {
         }
         match store.configs() {
             Ok(found) => traces.has_old = !found.items.is_empty(),
-            Err(e) => traces.has_unread |= is_unread(&e),
+            Err(e) => traces.has_unread |= is_failed_read(&e),
         }
         traces.parts = &traces.parts - &traces.storages;
         Ok(traces)
@@ -1969,23 +1971,12 @@ fn in_folder<D: Disk>(store: &Store<D>) -> Result<Listing<AccessFile>, Error> {
 }
 
 /// Whether there is something in the place of a file that is none.
-fn is_in_the_way(e: &io::Error) -> bool {
+pub(crate) fn is_in_the_way(e: &io::Error) -> bool {
     use ErrorKind::{AlreadyExists, InvalidInput, IsADirectory, NotADirectory};
     matches!(
         e.kind(),
         AlreadyExists | InvalidInput | IsADirectory | NotADirectory
     )
-}
-
-/// Whether a file is there and the system does not give it. What anybody can
-/// leave in the folder is not that.
-fn is_unread(e: &io::Error) -> bool {
-    use ErrorKind::{FileTooLarge, InvalidData, NotFound, UnexpectedEof};
-    let is_other = matches!(
-        e.kind(),
-        FileTooLarge | InvalidData | NotFound | UnexpectedEof
-    );
-    !is_other && !is_in_the_way(e)
 }
 
 /// Whether what has failed for one file will fail for all. Not if it is
