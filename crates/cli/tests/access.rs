@@ -284,6 +284,7 @@ fn nothing_is_put_into_a_directory_that_has_not_arrived() {
         &["put", "dir/new", content],
         &["mkdir", "new"],
         &["import", tree],
+        &["import", tree, "dir"],
     ] {
         assert_eq!(is_said(args, &first), 6, "{args:?}");
     }
