@@ -1,5 +1,5 @@
-//! Header files that must be refused, for their form or for the place and the
-//! storage where they were found.
+//! Header files that are read at their place, and those that must be refused:
+//! for their form, or for the place and the storage where they were found.
 
 use ciborium::Value as Cbor;
 
@@ -18,7 +18,116 @@ use crate::{
 pub(super) fn refused(story: &Story) -> Vec<Value> {
     let mut out = malformed();
     out.extend(not_in_place(story));
+    out.extend(other_lengths(&story.people));
+    out.extend(without_the_first_root(&story.people));
     out
+}
+
+/// Read by a member: both lengths that the content of a file can have, in a
+/// storage with padding and in one without.
+pub(super) fn accepted(story: &Story) -> Vec<Value> {
+    let p = &story.people;
+    let mut out = Vec::new();
+    for (storage, padding) in PADDING {
+        let small = small_storage(p, storage, padding, true);
+        for (length, plain_len) in [("size", SIZE), ("padme-length", PADDED)] {
+            let (disk_name, entry) = file_of(p, &small, plain_len);
+            let name = format!("{length}-in-a-storage-{storage}");
+            let changes: Vec<_> = small.iter().collect();
+            let read = open(p, &changes, &p.vault_id, &disk_name, &entry);
+            let (entry, entry_name, meta) = read.expect(&name);
+            let EntryMeta::File { size, mtime_ms } = meta else {
+                unreachable!("it is a file");
+            };
+            out.push(vector(
+                name,
+                place(p, &changes, &p.vault_id, &disk_name, &entry),
+                json!({
+                    "name_utf8": hex(entry_name.as_bytes()), "plain_len": entry.header.plain_len,
+                    "meta": { "size": size, "mtime_ms": mtime_ms },
+                }),
+            ));
+        }
+    }
+    out
+}
+
+const PADDING: [(&str, bool); 2] = [("with-padding", true), ("without-padding", false)];
+const SIZE: u64 = 100;
+/// The Padmé length of [`SIZE`].
+const PADDED: u64 = 104;
+
+/// A file of [`SIZE`] bytes whose header says `plain_len`, with its name on
+/// disk.
+fn file_of(p: &People, small: &[Brought; 2], plain_len: u64) -> (String, EntryFile) {
+    assert_eq!(padded_len(SIZE), Some(PADDED));
+    let mut rng = Recorder::new(&format!("file of 100 bytes in {plain_len}"));
+    let keys_of = |brought: &Brought| RootKeys::of(&Secret::from_bytes(brought.root), &p.vault_id);
+    let (file_id, file_key) = ([1; 16], Secret::from_bytes(fixed("file key")));
+    let meta = EntryMeta::File {
+        size: SIZE,
+        mtime_ms: 1_700_000_000_000,
+    };
+    let name = encrypt_name(&keys_of(&small[0]).name_key, &p.vault_id, "short");
+    let name = name.expect("valid name");
+    let mut fill = |b: &mut [u8]| rng.fill(b);
+    let block = seal_block_with(
+        &file_key,
+        &file_id,
+        0,
+        &vec![0; plain_len as usize],
+        &mut fill,
+    );
+    let leaves = vec![leaf_hash(&block)];
+    let header = FileHeader {
+        kind: EntryKind::File,
+        root: small[1].hash,
+        file_id,
+        parent_dir_id: p.vault_id,
+        enc_name_hash: Sha256::digest(&name).into(),
+        version: 1,
+        plain_len,
+        wrapped_file_key: wrap_file_key_with(&keys_of(&small[1]), &file_id, &file_key, &mut fill),
+        meta_enc: seal_meta_with(&file_key, &file_id, &meta, &mut fill).expect("valid metadata"),
+        merkle_root: merkle_root(&leaves),
+        signer: p.daily.id,
+    };
+    let entry = EntryFile {
+        signature: sign_header(&header, &p.vault_id, &p.daily.identity.signing),
+        header,
+        long_name: None,
+        leaves,
+    };
+    (name, entry)
+}
+
+/// Between the two lengths that are right.
+fn other_lengths(p: &People) -> Vec<Value> {
+    let refused = |(storage, padding): (&str, bool)| {
+        let small = small_storage(p, storage, padding, true);
+        let (disk_name, entry) = file_of(p, &small, SIZE + 2);
+        let name = format!("other-length-in-a-storage-{storage}");
+        let changes: Vec<_> = small.iter().collect();
+        refusal(p, &name, &changes, &p.vault_id, &disk_name, &entry)
+    };
+    PADDING.into_iter().map(refused).collect()
+}
+
+/// This device has the root that the header names, but not the one for the
+/// name.
+fn without_the_first_root(p: &People) -> Vec<Value> {
+    let small = small_storage(p, "first root not for all", true, false);
+    let (disk_name, entry) = file_of(p, &small, SIZE);
+    let changes: Vec<_> = small.iter().collect();
+    let refused = |name, dir| refusal(p, name, &changes, dir, &disk_name, &entry);
+    vec![
+        refused("first-root-not-for-this-device", &p.vault_id),
+        // The place is wrong as well, and that comes first.
+        refused(
+            "first-root-not-for-this-device-and-other-directory",
+            &[0; 16],
+        ),
+    ]
 }
 
 /// Files with one fault that shows without keys.
@@ -134,21 +243,28 @@ impl Brought {
     }
 }
 
-/// The smallest storage, and a second change that brings a new root.
-fn small_storage(p: &People) -> [Brought; 2] {
+/// The smallest storage, and a second change that brings a new root. If the
+/// first root is not `for_all`, only the Owner has it.
+fn small_storage(p: &People, label: &str, padding: bool, for_all: bool) -> [Brought; 2] {
     let make = |name: &str, people: Vec<_>, before: Option<&Brought>| {
-        let mut rng = Recorder::new(&format!("small storage {name}"));
+        let mut rng = Recorder::new(&format!("small storage {label}{name}"));
         let draft = Draft {
             vault_id: p.vault_id,
-            padding: before.is_none().then_some(true),
+            padding: before.is_none().then_some(padding),
             people,
-            known: vec![],
+            known: (before.iter())
+                .filter(|_| !for_all)
+                .map(|b| b.hash)
+                .collect(),
             older: (before.iter())
+                .filter(|_| for_all)
                 .map(|b| (b.hash, Secret::from_bytes(b.root)))
                 .collect(),
             to: [&p.owner, &p.daily]
+                .into_iter()
+                .filter(|who| for_all || before.is_some() || who.id == p.owner.id)
                 .map(|who| (who.id, who.keys.kem.clone()))
-                .to_vec(),
+                .collect(),
         };
         let made = make_change_with(draft, &p.owner.identity, &mut |b| rng.fill(b));
         let (file, root) = made.expect(name);
@@ -169,7 +285,7 @@ fn not_in_place(story: &Story) -> Vec<Value> {
     let p = &story.people;
     let me = &p.daily;
     let vault_id = p.vault_id;
-    let small = small_storage(p);
+    let small = small_storage(p, "", true, true);
     let mut rng = Recorder::new("invalid in place");
     let file_id = [1; 16];
     let file_key = Secret::from_bytes(fixed("file key"));
@@ -364,7 +480,7 @@ fn open(
     dir: &[u8; 16],
     disk_name: &str,
     entry: &EntryFile,
-) -> Result<(), crate::FormatError> {
+) -> Result<(EntryFile, String, EntryMeta), crate::FormatError> {
     let mut keys: Vec<PublicKeys> = Vec::new();
     let mut read = Vec::new();
     for Brought { file, hash, .. } in changes {
@@ -377,7 +493,24 @@ fn open(
         changes: read,
         me: Identity::from_seed(&Secret::from_bytes(p.daily.seed)),
     };
-    open_entry(&device, dir, disk_name, &entry.encode()).map(drop)
+    open_entry(&device, dir, disk_name, &entry.encode())
+}
+
+/// What a reader is given.
+fn place(
+    p: &People,
+    changes: &[&Brought],
+    dir: &[u8; 16],
+    disk_name: &str,
+    entry: &EntryFile,
+) -> Value {
+    let changes: Vec<_> = (changes.iter())
+        .map(|c| json!({ "file_name": format!("{}.clc", hex(&c.hash)), "change": hex(&c.file) }))
+        .collect();
+    json!({
+        "vault_id": hex(&p.vault_id), "changes": changes, "identity": hex(&p.daily.seed),
+        "dir_id": hex(dir), "disk_name": disk_name, "file": hex(&entry.encode()),
+    })
 }
 
 fn refusal(
@@ -389,16 +522,11 @@ fn refusal(
     entry: &EntryFile,
 ) -> Value {
     let error = open(p, changes, dir, disk_name, entry).expect_err(name);
-    let changes: Vec<_> = (changes.iter())
-        .map(|c| json!({ "file_name": format!("{}.clc", hex(&c.hash)), "change": hex(&c.file) }))
-        .collect();
+    let mut inputs = place(p, changes, dir, disk_name, entry);
+    inputs["operation"] = "open_entry".into();
     vector(
         format!("open-entry-{name}"),
-        json!({
-            "operation": "open_entry", "vault_id": hex(&p.vault_id), "changes": changes,
-            "identity": hex(&p.daily.seed), "dir_id": hex(dir), "disk_name": disk_name,
-            "file": hex(&entry.encode()),
-        }),
+        inputs,
         json!({ "error": format!("{error:?}") }),
     )
 }

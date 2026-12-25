@@ -84,6 +84,7 @@ pub fn generate() -> BTreeMap<&'static str, String> {
         ("blocks.json", blocks()),
         ("config.json", story.vectors()),
         ("ed25519.json", ed25519()),
+        ("entries.json", entries::accepted(&story)),
         ("header.json", headers()),
         ("invalid.json", invalid.concat()),
         ("keys.json", keys()),

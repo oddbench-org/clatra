@@ -30,10 +30,11 @@ Every file is a JSON array of cases `{name, inputs, expected}`. All together are
 
 `keys` has the keys derived from a root, with `prk` and each `info` in between, and one wrapped key, where `randomness` is the nonce. `xwing` has every value inside an encapsulation; a case without `seed` only encapsulates, and one with `error` has a public key that must be refused. `ed25519` says for a public key whether it is `good` and, only if it is, whether the signature is `valid`.
 
-## `blocks`, `header`, `names`
+## `blocks`, `header`, `entries`, `names`
 
 - `blocks`: one encrypted block and its leaf hash. `randomness` is the nonce.
 - `header`: `leaves` to `merkle_root`; `length` to `padded`; and whole entries, where `randomness` is the nonce of the file key, then the nonce of the metadata. `change` is what the field `root` of the header names, `root` the root key that this change brought.
+- `entries`: header files that a member reads at their place. The inputs are those of `open_entry` in `invalid`, `expected` has the name, `plain_len` and the metadata. The size of the file is 100 and its Padmé length 104; either is right as `plain_len`, in a storage with padding and in one without, because the setting can change when another first change arrives. The header names the second change, but the name is encrypted under the root of the first.
 - `names`: names of entries. `shortened` is the name on disk if the encrypted one is too long, otherwise `null`.
 
 ## `config`: changes (`.clc`)
@@ -59,7 +60,7 @@ Nothing in it is random. `name_utf8` and `ways_file` are `null` if the request h
 - `operation` says what is tried: `decode_change`, `decode_ways`, `decode_request`, `decode_entry`, `open_entry`, `open_change` or `encrypt_name`. Each file has one fault: where the fault is another one, the name fits the bytes and the signature is right for them. In `decode_entry` a fault can make the signature wrong too; only the first one is named, and that shows without keys. Only `decode-change-owner-with-role-0-in-a-later-change` and `decode-change-owner-with-role-3-in-a-later-change` break the rule about the entry of the Owner in more than one way.
 - `signer_identity` stands for **keys known from another change**: whoever reads knows the public keys of this person. Without it nobody's keys are known, except those in the file itself.
 - `zeros: n` stands in place of `change` for a file of `n` zero bytes.
-- `open_entry` reads the header file `file`, found as `disk_name` (without extension) in the directory `dir_id`, on the device of `identity`. `changes` are all changes that are here. They are in order, and each comes after those that give the keys of its signer. The roots have to be opened with the keys of `identity`. `open-entry-root-not-here-and-other-directory` has two faults, to show which one comes first: a reader says that the entry is newer than what is here, not that it is in the wrong place.
+- `open_entry` reads the header file `file`, found as `disk_name` (without extension) in the directory `dir_id`, on the device of `identity`. `changes` are all changes that are here. They are in order, and each comes after those that give the keys of its signer. The roots have to be opened with the keys of `identity`. Two cases have two faults, to show which one comes first. In `open-entry-root-not-here-and-other-directory` a reader says that the entry is newer than what is here, not that it is in the wrong place. In `open-entry-first-root-not-for-this-device-and-other-directory` it is the place: only the root for the name is unknown, and that is needed later.
 - `open_change` has changes that are in order for everybody who only reads them; what is wrong shows only when `identity` opens them. `older[].check` is the `check` of that older change, or `null` if the change is not here. There is no `error`. `expected.root` is the root or `AuthFailed`. `expected.older` is `null` if the root did not open, otherwise it has one result for each older change: its root, `AuthFailed` if it does not open or does not fit `check`, or `unchecked` if there is no `check` to compare with. One that does not fit does not spoil the others.
 
 ## `sets`: what holds in a set of changes

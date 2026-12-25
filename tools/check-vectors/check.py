@@ -241,6 +241,23 @@ class Check:
             expected,
         )
 
+    def at_its_place(self, inputs):
+        vault_id, given, seeds, dir_id, disk_name, data = fields(
+            inputs, "vault_id changes identity dir_id disk_name file"
+        )
+        given = [(unhex(c), n) for c, n in (fields(g, "change file_name") for g in given)]
+        device, entry = Device(unhex(vault_id), given, identity(unhex(seeds))), forms.Entry(unhex(data))
+        need(not entry.faults, f"does not read: {entry.faults}")
+        return open_entry(device, unhex(dir_id), disk_name, entry)
+
+    def entries(self, name, inputs, expected):
+        error, read = self.at_its_place(inputs)
+        need(not error, f"is refused: {error}")
+        entry_name, kind, meta, plain_len = read
+        need(kind == 1, "not a file")
+        size, mtime = int.from_bytes(meta[:8], "big"), int.from_bytes(meta[8:], "big", signed=True)
+        same({"name_utf8": entry_name, "plain_len": plain_len, "meta": {"size": size, "mtime_ms": mtime}}, expected)
+
     def fingerprints(self, person):
         return forms.fingerprint(person.signing_key, person.kem.public, self.words)
 
@@ -507,13 +524,9 @@ class Check:
             fields(inputs, "operation file_name vault_id request")
             self.one_fault(forms.Request(unhex(inputs["request"]), file_name, vault_id), expected)
         elif operation == "open_entry":
-            _, _, given, seeds, dir_id, disk_name, data = fields(
-                inputs, "operation vault_id changes identity dir_id disk_name file"
-            )
-            given = [(unhex(c), n) for c, n in (fields(g, "change file_name") for g in given)]
-            device, entry = Device(vault_id, given, identity(unhex(seeds))), forms.Entry(unhex(data))
-            need(not entry.faults, f"does not read: {entry.faults}")
-            same({"error": entry_refused(device, unhex(dir_id), disk_name, entry)}, expected)
+            error, _ = self.at_its_place({k: v for k, v in inputs.items() if k != "operation"})
+            need(error, "nothing is wrong with it")
+            same({"error": error}, expected)
         elif operation == "open_change":
             _, _, _, data, seeds, older, _ = fields(
                 inputs, "operation file_name vault_id change identity older signer_identity"
@@ -696,53 +709,57 @@ class Device:
             roots |= more
 
 
-def entry_refused(device, directory, disk_name, entry):
-    """Why an entry that is well-formed does not belong at its place; the order is that of the specification"""
+def open_entry(device, directory, disk_name, entry):
+    """`(error, None)` or `(None, (name, kind, metadata, plain_len))` for an entry that is well-formed
+
+    The order of the checks is that of the specification.
+    """
     state = device.state(entry)
     here = [c for c in device.changes if c.hash in state.here]
     keys = {i: e[0] for c in here for i, e in c.entries.items()}
     if entry.signer not in keys:
-        return "UnknownSigner"
+        return "UnknownSigner", None
     if not entry.signed_by(keys[entry.signer], device.vault_id):
-        return "BadSignature"
+        return "BadSignature", None
     if not state.files:
-        return "NotAMember"
+        return "NotAMember", None
     roots = device.roots(state)
     if entry.root not in roots:
-        return "UnknownRoot"
+        return "UnknownRoot", None
     long_name = entry.long_name and entry.long_name.decode()
     encrypted = long_name or disk_name
     if entry.parent != directory or sha256(encrypted.encode()) != entry.name_hash:
-        return "AuthFailed"
+        return "AuthFailed", None
     if forms.name_on_disk(encrypted) != disk_name or bool(long_name) != (disk_name != encrypted):
-        return "AuthFailed"
+        return "AuthFailed", None
     # For now names have the key of the first change, whatever `root` says.
     first = min(c.hash for c in here if any(i[:16] == device.vault_id for i in c.entries))
     if first not in roots:
-        return "UnknownRoot"
+        return "UnknownRoot", None
     file_key = entry.open_key(root_key("file_wrap", device.vault_id, roots[entry.root]))
     name = forms.decrypt_name(root_key("name_key", device.vault_id, roots[first]), directory, encrypted)
     if not file_key or name is None:
-        return "AuthFailed"
+        return "AuthFailed", None
     if normalized(name.decode()) != name.decode() or not forms.name_allowed(name.decode(), making=False):
-        return "InvalidName"
+        return "InvalidName", None
     meta = entry.open_meta(file_key)
     if meta is None:
-        return "AuthFailed"
+        return "AuthFailed", None
     if entry.kind == 3 and b"\0" in meta[8:]:
-        return "InvalidName"
+        return "InvalidName", None
     if entry.kind == 2 and meta[:16] == device.vault_id:
-        return "Malformed"
+        return "Malformed", None
     size = int.from_bytes(meta[:8], "big")
     if entry.kind == 1 and entry.plain_len not in (size, forms.padded_length(size)):
-        return "Malformed"
-    raise Wrong("nothing is wrong with it")
+        return "Malformed", None
+    return None, (name, entry.kind, meta, entry.plain_len)
 
 
 FILES = {
     "v1/blocks": Check.blocks,
     "v1/config": Check.config,
     "v1/ed25519": Check.ed25519,
+    "v1/entries": Check.entries,
     "v1/header": Check.header,
     "v1/invalid": Check.invalid,
     "v1/keys": Check.keys,

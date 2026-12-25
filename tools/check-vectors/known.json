@@ -35,6 +35,12 @@
 "R of small order, equation holds": "01d9a1ca9649dac4",
 "S plus the group order": "95a1d8713b9c2996"
 },
+"v1/entries": {
+"size-in-a-storage-with-padding": "4d7e2978aa99ee42",
+"padme-length-in-a-storage-with-padding": "9ee2bddaf278962a",
+"size-in-a-storage-without-padding": "fb3d3b919869e9bc",
+"padme-length-in-a-storage-without-padding": "55c45777f9835116"
+},
 "v1/header": {
 "merkle-root-0": "45b5cdc5085c41c4",
 "merkle-root-1": "70b069182d6f9274",
@@ -328,6 +334,10 @@
 "open-entry-by-a-viewer": "9a61a94207c4d86f",
 "open-entry-by-a-former-member": "f061d9f907b603f1",
 "open-entry-root-not-for-this-device": "f5946362e868a856",
+"open-entry-other-length-in-a-storage-with-padding": "d613c453bf78883e",
+"open-entry-other-length-in-a-storage-without-padding": "bb241300193315a7",
+"open-entry-first-root-not-for-this-device": "68d9774bd00a49b5",
+"open-entry-first-root-not-for-this-device-and-other-directory": "3a3fe471bb3df34f",
 "encrypt-name-empty": "412f0579838af1ff",
 "encrypt-name-dot": "606b191ff25f77c7",
 "encrypt-name-two-dots": "2aa6f28ce10d45c9",

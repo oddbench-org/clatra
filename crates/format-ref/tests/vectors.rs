@@ -5,7 +5,7 @@ use clatra_format_ref::{
     blocks::open_block,
     change_set::{Body, Change, ChangeFile, OlderRoot, PublicKeys, read_change},
     device::Device,
-    entry::{EntryFile, open_entry, open_meta},
+    entry::{EntryFile, EntryMeta, open_entry, open_meta},
     fingerprint::{
         fingerprint_bytes, fingerprint_groups, fingerprint_link, fingerprint_words,
         parse_fingerprint,
@@ -26,10 +26,11 @@ use hkdf::Hkdf;
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
 
-const FILES: [&str; 12] = [
+const FILES: [&str; 13] = [
     "blocks",
     "config",
     "ed25519",
+    "entries",
     "header",
     "invalid",
     "keys",
@@ -349,6 +350,35 @@ fn device(i: &Value) -> Device {
     }
 }
 
+/// Either length counts, whatever the storage says about padding.
+#[test]
+fn entries_are_read_at_their_place() {
+    let mut seen = Vec::new();
+    for v in vectors("entries") {
+        let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
+        let (device, file) = (device(i), hex(&i["file"]));
+        let padding = device.changes.iter().find_map(|c| c.body.padding).unwrap();
+        let disk_name = i["disk_name"].as_str().unwrap();
+        let opened = open_entry(&device, &array(&i["dir_id"]), disk_name, &file);
+        let (entry, entry_name, meta) = opened.unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(entry_name, text(&e["name_utf8"]), "{name}");
+        assert_eq!(e["plain_len"], entry.header.plain_len, "{name}");
+        let EntryMeta::File { size, mtime_ms } = meta else {
+            panic!("{name}: not a file");
+        };
+        assert_eq!(e["meta"]["size"], size, "{name}");
+        assert_eq!(e["meta"]["mtime_ms"], mtime_ms, "{name}");
+        seen.push((padding, size, entry.header.plain_len));
+    }
+    let all = [
+        (true, 100, 100),
+        (true, 100, 104),
+        (false, 100, 100),
+        (false, 100, 104),
+    ];
+    assert_eq!(seen, all);
+}
+
 /// The form of the header is refused for its form and nothing else, and an
 /// entry for the reason that its name says.
 #[test]
@@ -372,6 +402,19 @@ fn entries_are_refused_for_the_right_reason() {
             "UnknownRoot",
         ),
         ("open-entry-root-not-for-this-device", "UnknownRoot"),
+        ("open-entry-first-root-not-for-this-device", "UnknownRoot"),
+        (
+            "open-entry-first-root-not-for-this-device-and-other-directory",
+            "AuthFailed",
+        ),
+        (
+            "open-entry-other-length-in-a-storage-with-padding",
+            "Malformed",
+        ),
+        (
+            "open-entry-other-length-in-a-storage-without-padding",
+            "Malformed",
+        ),
         ("open-entry-key-under-another-root", "AuthFailed"),
         ("open-entry-other-directory", "AuthFailed"),
     ] {
