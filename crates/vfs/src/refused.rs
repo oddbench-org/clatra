@@ -351,7 +351,11 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
             assert!(set.is_err(), "{case:?}: {set:?}");
         }
         unchanged("set_ways");
-        // It writes no content, see below.
+        // It writes no content, so others may do it, see below.
+        if is_removed {
+            let repaired = a.repair(&misnamed);
+            assert!(matches!(repaired, Err(Error::Revoked)), "{repaired:?}");
+        }
         unchanged("repair");
         assert_eq!(tried, public_methods());
 

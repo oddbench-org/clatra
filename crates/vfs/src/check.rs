@@ -1882,8 +1882,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// it, and does nothing else. `InvalidInput` if there is none, `Changed` if
     /// the finding is no longer as it was shown.
     pub fn repair(&mut self, finding: &Finding) -> Result<(), Error> {
-        // Not `may_write`: this writes no content and only gives a name
-        // back, perhaps to the very file that something waits for.
+        // This writes no content and only gives a name back, perhaps to the very
+        // file that something waits for. So nobody waits but whoever was removed.
+        if let Err(e @ Error::Revoked) = self.may_write() {
+            return Err(e);
+        }
         let Some(RightName { path, hash }) = &finding.right_name else {
             return Err(invalid_input("nothing can be repaired here"));
         };
