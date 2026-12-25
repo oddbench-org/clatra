@@ -10,7 +10,7 @@ The name comes from the Latin *clatra*, "lattice": the post-quantum algorithms C
 
 - **File by file.** A storage is an ordinary folder that any sync client can handle file by file. File names and the times of your files are encrypted; with padding on, exact sizes are hidden too. The sync service still sees how many files there are, when and how often each changes, the length of names and which member wrote it, and it can probably work out how folders are nested.
 - **Integrity across the whole storage.** Every entry is signed, and each device remembers what it has seen. A file that this device has seen before and that is then rolled back, replaced or reused raises an alarm instead of being shown as valid. A new device has nothing to compare with yet, and a file that is deleted or held back raises no alarm: keep a backup.
-- **Sharing without a server.** Sharing is being rebuilt, so this version of the program cannot invite or remove anybody yet. Key exchange is hybrid post-quantum (X-Wing: ML-KEM-768 + X25519); signatures combine ML-DSA-65 and Ed25519.
+- **Sharing without a server.** Everybody who can open a storage has a role: Viewers read, Editors write, Admins let others in and shut them out, and the owner, whose keys only the recovery key opens, names the Admins. The commands to invite and remove people and to change a role are still being built, so this version of the program cannot do that yet. Key exchange is hybrid post-quantum (X-Wing: ML-KEM-768 + X25519); signatures combine ML-DSA-65 and Ed25519.
 - **Several ways to unlock.** Passwords (Argon2id, optionally with a key file), recovery keys and device keys.
 - **Crash safety.** Changes go through a local journal, so a power loss or a half-synced folder never leaves a file that looks valid but is not.
 - **No network code.** The libraries make no network requests and collect no telemetry.
@@ -39,8 +39,8 @@ Clatra implements no cryptographic primitives of its own: it uses the [RustCrypt
 | `crates/cli` | `clatra`, the command line client: files and folders, checking and repairing. |
 | `crates/manifest-sim` | A prototype used to evaluate design options; not part of the product. |
 | `crates/xtask` | Development tasks. |
-| `vectors/v1` | Test vectors for the format. |
-| `vectors/next` | Test vectors for what the format is going to use and a storage does not yet. |
+| `vectors/v1` | Test vectors for the format. Those about epochs and slots are of an earlier form that no program uses any more. |
+| `vectors/next` | Test vectors for who has access: changes, roles, keys, ways to sign in and requests. |
 
 Desktop and mobile clients are planned.
 
@@ -52,39 +52,59 @@ The password is asked every time, at the terminal, or read with `--password-file
 
 | Command | What it does |
 | --- | --- |
-| `create` | Makes a new storage with a password and, unless you decline, a recovery key. This version cannot make, replace or remove a recovery key later |
-| `status [--full]` | Shows the id of the storage, its version, its members, and whether access was changed on two devices at once, with the versions then. With `--full` it reads every directory and counts what is under old keys |
+| `create` | Makes a new storage with a password and a recovery key. The recovery key makes you the owner, so at a terminal you type it back before anything is made. A script gets it on the standard output with `--recovery-key`, or in a new file with `--save-recovery-key FILE`. This version cannot replace it later |
+| `status` | Shows the id of the storage, its owner, who you are and what you may do, how many members there are, and why nothing can be written now, if that is so. With `--full` it reads every directory and counts what a former member can still read. `--json` is for scripts |
 | `ls`, `cat`, `put`, `mkdir`, `rm`, `mv` | Work on single files and directories |
-| `import`, `export` | Copy a directory tree in or out. After an interrupted `import`, run it again: it replaces what is there already |
+| `import`, `export` | Copy a directory tree in or out. After an `import` that did not store everything, run the same command again: it leaves what is there already with the same size, time and content, stores what is missing, and replaces what is different |
 | `check` | Looks for what is damaged, missing or left behind |
 | `repair` | Gives files and folders their names back that a sync client has changed in case. It deletes nothing |
 | `ignore ID…` | Has this device leave alone what you have looked at and do not want, such as the version behind an alarm; `--undo` takes that back |
 | `alarm show PATH`, `alarm cat PATH`, `alarm accept PATH --id ID` | Look at a file that contradicts what this device has seen, read it, and accept it, without deleting anything |
 | `state reset` | Puts aside what this device knows about a storage, when that is damaged or lost. An older state of the storage is not noticed afterwards, so it asks first |
-| `members list` | Lists who can open the storage, by fingerprint: as groups, as a link, and as words with `--words` |
-| `members fingerprint` | Shows your own fingerprint; `--qr` also as a QR code |
-| `password` | Changes your password and keeps your recovery key. The old password is not shut out, see below |
+| `members list` | Lists who can open the storage, with their roles and by fingerprint: as groups, as a link, and as words with `--words`. The owner has a second one, for the keys that sign files every day. `--json` is for scripts |
+| `members fingerprint` | Shows your own fingerprint, or with `--of-owner` that of the owner, to send to somebody who opens the storage for the first time; `--qr` also as a QR code |
+| `password` | Changes your password and keeps your recovery key. The old password is not shut out for good, see below |
 | `remember`, `forget` | Keeps your keys in the key store of the device, so that the storage opens there without the password, or removes them. Guarded by the login session only |
 | `reencrypt [PATH]` | Encrypts again what is still under keys that a former member knows. It can be interrupted and repeated |
 | `licenses` | Shows the notices of third-party parts |
 
-If who has access, or how one opens the storage, is changed on two devices before they have synced, for example when the password is changed on both, this version of the program cannot sort that out. Nothing in the storage can be changed then. A device still reads what was written under the version it has; what was written under the other one it cannot read, or shows as damaged, though other devices may still read it. `clatra status` lists the versions: the file of each, who signed it, and whom it adds or removes, each indented below the one it follows.
+Without a recovery key a storage has no owner: nobody can ever be invited to it, nobody who learns the password can be shut out, and a forgotten password loses everything. So `create` makes one unless you say `--no-recovery-key`, and at a terminal type that you want none. Whoever has the key owns the storage for good.
 
-Somebody who was removed and still has access to the folder can bring this about too, by signing a new version after an old one. To get out of it, back up the folder first. Then take away the version that the removed person has signed beside their removal, with what is indented below it. Never take away the version that removes them, or one that it is indented below. A device that had accepted a version you took away does not open the storage any more.
+When a device opens a storage for the first time, it shows whose storage that is, by the fingerprint of the owner. Compare it with them over another channel, or give it with `--owner`, and then no other storage is opened: whoever can write to the folder can put one of their own there. If the password opens more than one member or storage, or opens one while files of others have not arrived yet, the program asks who you are. Without a terminal it opens nothing and names the options: `--owner` says whose storage is meant, `--member` who you are. Afterwards the device remembers it.
+
+Who has access is written down as signed changes, and changes made on two devices at the same time both hold. Every device keeps copies of them outside the folder and puts back what is missing or damaged there, so nobody who was removed comes back because somebody turns the folder back. Reading always goes on. But nothing is written, and a command that would write ends with exit code 6, as long as one of these is open:
+
+- A change is missing that another file names. It can be the removal of somebody who could then read what you write now. Usually syncing brings it within minutes. This version of the program cannot go on without one that never arrives.
+- People were removed on two devices at the same time, so a new key is needed. A device of an Admin makes it by itself as soon as it runs.
+- An Admin has removed somebody, but the owner had ended their time as an Admin and did not know of it. That does not count, so whoever was removed can still read. At a terminal the program says so once and goes on; a script stops.
+
+`clatra status` says which of them it is. If somebody is removed while an `import` runs, what it had encrypted before that is not stored, and the same command again stores it. A change of a single file that was interrupted before a removal and is finished after it stays readable for whoever was removed: the program says so, and `reencrypt` ends it.
 
 When one file is changed on two devices before they have synced, both versions carry the same number and only one is in the folder under the right name. Many sync clients put the other one beside it under a name of their own, its header and its content each for itself: `check` calls these `conflict-copy` and says what each of them is. Every device that saw the other one refuses that file, and only that file: `ls`, `check` and `export` go on and name it. `clatra alarm show PATH` says who signed what is there and what this device saw; `clatra alarm accept PATH --id ID` takes it, always with the password, and only the version whose id `alarm show` printed. Anything but that plain conflict is a possible rollback, for example a version older than the one this device saw, which can also be the lost update of a device that saved twice: at a terminal you confirm it by typing, a script adds `--rollback` to `--yes`. The same refusal is how an old version that somebody put back shows up, and `alarm show` tells these cases apart: read it before accepting. If you do not want that version, `clatra ignore ID` has this device leave it alone, and `check` calls it `ignored`. It is still not used, and nothing is deleted. That the version this device knows is not there is told by itself from then on (`header-missing`), and can be ignored in the same way. Any other version there is an alarm as before, and so is this one once the version this device knows, or a newer one, has been back in its place. Until then the name stays taken: to use it for something else, accept what is there and then remove it. `clatra ignore --undo ID` takes your decision back.
 
-`ignore` also takes what a former member has signed and this device has not seen before the revocation, what is damaged or forged, and content whose header is gone (`header-missing`). `check` prints the id of each. What is damaged or forged can be neither accepted nor removed, so use another name for something new. A file that this device knows is there only if its entry is accepted in its place. Otherwise `check` tells it by itself, whatever stands there instead, lies beside it or has been ignored, so one file can be told twice, and with a directory that cannot be reached each file in it that this device knows.
+`ignore` also takes what a former member has signed, or somebody who may only read, and this device has not accepted before, what is damaged or forged, and content whose header is gone (`header-missing`). `check` prints the id of each. What is damaged or forged can be neither accepted nor removed, so use another name for something new. A file that this device knows is there only if its entry is accepted in its place. Otherwise `check` tells it by itself, whatever stands there instead, lies beside it or has been ignored, so one file can be told twice, and with a directory that cannot be reached each file in it that this device knows.
 
 How it is told depends on what is left. While its content is there, or a header of it that is signed and not old, it is `header-missing`, also if another file has its name by now: another device has renamed `log` to `log.1` and made a new `log`, and `log.1` does not reach this device. If nothing is left, it is `missing`, a note with a count for each directory. If nothing is left and another file has its name, `check` says nothing: every file looks like that which was deleted elsewhere and made anew, as many programs do when they save. What was in a directory of which nothing is left is told with that directory, and by itself if the directory is ignored or another one has its name.
 
 No program can tell for certain what is only left over from what a sync client is still bringing, so nothing cleans up by itself, and `repair` has no option for it. What is left over takes up room and does no harm. A `conflict-copy` that is not the same as what is under the right name can be the only copy of what somebody wrote: if you want it out of the storage, move it somewhere else and keep it.
 
-`check` and `repair` tell a script by the exit code how it stands:
+The exit code tells a script how a command has ended:
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | Nothing to do. There can be notes: a file this device knew that is gone (`missing`), usually because another device has deleted it, though one that somebody keeps from you looks the same; what is left over or still arriving, a request that waits, what you have chosen to ignore, a version of the access signed by somebody who was removed since (`former-config`) |
+| 0 | It is done |
+| 1 | An error that has no code of its own, also if you may read the storage but not write to it, or are no longer a member |
+| 2 | A mistake in the command line |
+| 3 | Wrong password or key |
+| 4 | Alarm: something contradicts what this device has seen |
+| 5 | There is no such file, or no such finding |
+| 6 | Nothing was written, or not the rest of it, because something has to arrive or somebody has to decide first. The same command can succeed later |
+
+For `check` and `repair` three of them say how it stands:
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Nothing to do. There can be notes: a file this device knew that is gone (`missing`), usually because another device has deleted it, though one that somebody keeps from you looks the same; what is left over or still arriving, a request that waits, what you have chosen to ignore |
 | 1 | Something to look at, such as a file without its content or a conflict copy, or not everything could be read. Also any other error |
 | 4 | Alarm: something contradicts what this device has seen |
 
@@ -92,15 +112,13 @@ A device that only ever runs `check` does not learn which files there are: only 
 
 `check`, `repair` and `ignore` do not finish a change of this device that was interrupted, and say `unfinished`. Any other command that opens the storage does. Do that when syncing is over: if the content of a newer version is here and its header is not, finishing can cut that content short.
 
-A device that opens a storage for the first time, where somebody else has signed the configuration, is told their fingerprint. Compare it with them over another channel, and then give it once with `--signer`; the program never asks yes or no about it.
-
 `clatra help COMMAND` explains each of them. Some things to know:
 
-- `put`, `import` and `rm` replace or remove what you name without asking, as usual on a command line. These ask first: `mv` onto an existing file, `ignore`, and the choices about an alarm and the local state. When the password comes from a file nobody is asked at the terminal, and the command needs `--yes`.
+- `put`, `import` and `rm` replace or remove what you name without asking, as usual on a command line. These ask first: `mv` onto an existing file, `ignore`, the choices about an alarm and the local state, and `create` where a part of another storage is. When the password comes from a file nobody is asked at the terminal, and the command needs `--yes`.
 - Names that begin with `.clatra-part-` are kept for uploads in parts and refused for files and directories.
 - A name longer than 1024 bytes is refused. So is a new name with a character that this version of the program does not know yet, such as an emoji newer than it. A file that a newer version has given a name with such a character can be read, changed and renamed, but moved to another folder only under another name.
 
-- A changed password does not shut out the old one: it still opens the storage on a device that has not opened it before. Whoever knows it and can get at the folder reads everything, also what is written from then on, and can change files as you if they can write to the folder. If somebody may know it, export your files, import them into a new storage, and stop using this one.
+- A changed password does not shut out the old one for good. This program does not use the old one any more, but it still opens the storage for whoever has an older copy of the folder, or gets one from the history of the sync service. They read everything, also what is written from then on, and can change files as you if they can write to the folder. If somebody may know it, export your files, import them into a new storage, and stop using this one.
 - On Unix a password file must not be readable or writable by other users (`chmod 600`). On Windows this is not checked.
 
 ## Building
