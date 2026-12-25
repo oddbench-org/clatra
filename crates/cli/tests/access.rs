@@ -444,7 +444,8 @@ fn status_says_who_somebody_is_and_what_they_may_do() {
     let object = |you: &str, role: &str, waits: &str, old: &str| {
         format!(
             "{{\"storage\":\"{id}\",\"owner\":\"{owner}\",\"you\":\"{you}\",\"role\":\"{role}\",\
-             \"members\":2,\"waits\":{waits},\"open_to_former_members\":{old}}}\n"
+             \"members\":2,\"waits\":{waits},\"question\":null,\"without_key\":[],\
+             \"open_to_former_members\":{old}}}\n"
         )
     };
     let status = ok(place.run(&["status", "--json", "--full"]));

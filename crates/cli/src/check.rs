@@ -3,7 +3,7 @@
 
 use std::io::{self, Write};
 
-use clatra_vfs::{Finding, Fix, Kind, Report};
+use clatra_vfs::{Finding, Fix, Kind, Report, Wait};
 use data_encoding::HEXLOWER;
 
 use crate::{
@@ -36,7 +36,7 @@ pub fn check(storage: &mut Open, json: bool, data: bool) -> Result<(), Failure> 
         }
     }
     out.flush()?;
-    verdict(report.findings.iter(), report.is_complete)
+    verdict(storage, &report.findings, report.is_complete)
 }
 
 /// `agreed` is what `--yes` was given, which is not taken any more.
@@ -81,7 +81,7 @@ pub fn repair(storage: &mut Open, agreed: &[String]) -> Result<(), Failure> {
     for finding in &report.findings {
         println!("left      {}", line(finding));
     }
-    verdict(report.findings.iter(), report.is_complete)
+    verdict(storage, &report.findings, report.is_complete)
 }
 
 /// Has this device tell something as ignored from now on, by the ids that
@@ -149,16 +149,14 @@ const MOST_ROUNDS: usize = 5;
 /// The exit code says the worst of what is there, or is left. A report that
 /// is not complete is never a clean one: the human is told, also beside the
 /// output for a script.
-fn verdict<'a>(
-    findings: impl Iterator<Item = &'a Finding>,
-    is_complete: bool,
-) -> Result<(), Failure> {
-    let found: Vec<_> = findings.filter(|f| !f.is_note).collect();
+fn verdict(storage: &Open, findings: &[Finding], is_complete: bool) -> Result<(), Failure> {
+    let found: Vec<_> = findings.iter().filter(|f| !f.is_note).collect();
     let alarms = found.iter().filter(|f| f.kind == Kind::Alarm).count();
     // One that was accepted here before has no id, so `ignore`
     // cannot take it.
     let is_open = |f: &&&Finding| f.kind == Kind::FormerMember && f.id().is_some();
     let former = found.iter().filter(is_open).count();
+    let waits = storage.waits_for_changes();
     if !is_complete {
         eprintln!(
             "warning: not everything could be read, so what looks unused or unreachable may \
@@ -176,6 +174,13 @@ fn verdict<'a>(
         eprintln!(
             "What a former member has signed is not used. If you do not expect it there, \
              `clatra ignore ID` has this device leave it alone."
+        );
+    }
+    if matches!(waits, Some(Wait::Missing(_))) {
+        eprintln!(
+            "As long as a change to who has access is missing, or cannot be read, this device \
+             does not write. `clatra decide list` says what is known about it, and `clatra decide \
+             yes ID` goes on without it."
         );
     }
     match (found.len(), alarms) {

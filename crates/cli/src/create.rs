@@ -190,7 +190,7 @@ pub fn create_with(
         }),
     })?;
     let bound = place::bind(state, &args.storage, storage.id());
-    Session::new(storage, false).run(|storage| {
+    Session::new(storage, false, true).run(|storage| {
         // The first change can be on this device only so far. Then there is nothing in
         // the folder that anybody could open.
         if storage.prepare_to_write().is_err() {

@@ -15,14 +15,17 @@ use clatra_core::{
 };
 use clatra_storage::{Copies, disk::RealDisk, layout::AccessKind};
 use clatra_vfs::{
-    Error, Fingerprint, Key, Notice, Offers, Storage, Traces, USUAL_ATTEMPTS, owners,
+    Error, Fingerprint, Key, Notice, Offers, Storage, Traces, USUAL_ATTEMPTS, Wait, owners,
     state::{self, State},
     traces,
 };
 use data_encoding::HEXLOWER;
 
 use crate::{
-    access_text::{few, notice_text, role_word, signed_in_text, unheard_text},
+    access_text::{
+        few, missing_text, not_confirmed_text, notice_text, question_id, role_word, signed_in_text,
+        unheard_text, waiting_text_here, without_key_text,
+    },
     failure::{Failure, WRONG_KEY, opened_text},
     keys::{self, KeyStore, Remembered},
     names::escape,
@@ -78,14 +81,18 @@ pub struct Session {
     storage: Open,
     /// This folder was in no use on this device before.
     is_new: bool,
+    /// The person has given the password or the recovery key just now. The keys that
+    /// the device remembers open for whoever sits down at it.
+    is_by_secret: bool,
     told: BTreeSet<String>,
 }
 
 impl Session {
-    pub fn new(storage: Open, is_new: bool) -> Session {
+    pub fn new(storage: Open, is_new: bool, is_by_secret: bool) -> Session {
         let mut session = Session {
             storage,
             is_new,
+            is_by_secret,
             told: BTreeSet::new(),
         };
         session.report();
@@ -100,6 +107,39 @@ impl Session {
         let result = command(&mut self.storage);
         self.report();
         result
+    }
+
+    /// The same for a command that shows what is in the storage: who has access, and
+    /// so what counts, can have changed by something that is not here.
+    pub fn run_to_show<T>(
+        self,
+        command: impl FnOnce(&mut Open) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        self.run(|storage| {
+            let result = command(storage);
+            if let Some(text) = not_confirmed_text(storage) {
+                eprintln!("{text}");
+            }
+            result
+        })
+    }
+
+    /// The same for a command that writes. `person` reads what is said, if somebody
+    /// does. Whatever keeps this device from writing is told first.
+    pub fn run_to_write<T>(
+        self,
+        mut person: Option<impl Person>,
+        command: impl FnOnce(&mut Open) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let may_decide = self.is_by_secret;
+        self.run(|storage| {
+            let person = person.as_mut().map(|one| one as &mut dyn Person);
+            prepare_to_write(storage, person, may_decide)?;
+            if let Some(text) = without_key_text(storage) {
+                eprintln!("{text}");
+            }
+            command(storage)
+        })
     }
 
     /// Each thing once: some are found again at every look.
@@ -125,27 +165,78 @@ fn report_without(told: Vec<Notice>) {
     }
 }
 
+/// Somebody at a terminal, who reads what is said and can answer.
+pub trait Person {
+    fn reads(&mut self, text: String);
+    /// What they type. `None` if they cannot be asked after all.
+    fn answers(&mut self, question: &str) -> Result<Option<String>, Failure>;
+}
+
+pub struct AtTerminal;
+
+impl Person for AtTerminal {
+    fn reads(&mut self, text: String) {
+        eprintln!("{text}");
+    }
+
+    fn answers(&mut self, question: &str) -> Result<Option<String>, Failure> {
+        Ok(secret::ask(question)?.map(|typed| typed.to_string()))
+    }
+}
+
 /// Before a command that writes, once: whoever may not write is told so before they
 /// are asked anything, and nothing is read for it.
 ///
-/// Removals that have no effect stop everybody until they were shown. `show` does that,
-/// where a person reads it: all of them, for they are not told again.
-pub fn prepare_to_write(
+/// If a person is there, they are asked whether to go on without what is missing: once
+/// for all of it, and never again. That changes what this device takes for true, so it
+/// takes somebody who `may_decide`, see [`Opening::storage_by_secret`]; anybody else is
+/// told how to. Removals that have no effect stop everybody until they were shown: all
+/// of them, for they are not told again. That decides nothing.
+fn prepare_to_write(
     storage: &mut Open,
-    show: Option<&mut dyn FnMut(String)>,
+    mut person: Option<&mut dyn Person>,
+    may_decide: bool,
 ) -> Result<(), Failure> {
-    let why = match storage.prepare_to_write() {
-        Err(Error::Waits(waiting)) => waiting,
-        ready => return Ok(ready?),
-    };
-    if let (Some(show), clatra_vfs::Wait::Unseen(unseen)) = (show, &why.why) {
-        let texts = unseen.iter().map(|one| unheard_text(&why, one));
-        texts.for_each(show);
-        storage.saw_removals(unseen)?;
-        return Ok(storage.prepare_to_write()?);
+    loop {
+        let waiting = match storage.prepare_to_write() {
+            Err(Error::Waits(waiting)) => waiting,
+            ready => return Ok(ready?),
+        };
+        match (&waiting.why, waiting.question, &mut person) {
+            (Wait::Unseen(unseen), _, Some(person)) => {
+                let texts = unseen.iter().map(|one| unheard_text(&waiting, one));
+                texts.for_each(|text| person.reads(text));
+                storage.saw_removals(unseen)?;
+            }
+            // It is of no use to somebody who may not write anyway.
+            (Wait::Missing(_), _, _) if storage.role_of(&storage.own_id()) < Role::Editor => {
+                let text = waiting_text_here(storage, &waiting);
+                return Err(Failure::waits(format!("{text} Nothing was written.")));
+            }
+            (Wait::Missing(missing), Some(id), Some(person)) if may_decide => {
+                person.reads(missing_text(&waiting, missing));
+                let typed = person.answers(GO_ON)?.unwrap_or_default();
+                if !["go", "go on"].contains(&typed.trim().to_lowercase().as_str()) {
+                    let id = question_id(&id);
+                    return Err(Failure::waits(format!(
+                        "Nothing was written: this device waits. To go on without it later: \
+                         `clatra decide yes {id}`."
+                    )));
+                }
+                match storage.answer(&id, true) {
+                    Ok(()) => {}
+                    // Then the next round asks about what there is now.
+                    Err(Error::NotFound) => person.reads(OTHERWISE.into()),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            _ => return Err(Error::Waits(waiting).into()),
+        }
     }
-    Err(Error::Waits(why).into())
 }
+
+const GO_ON: &str = "Wait, or go on without it? Type \"go\" to go on. [wait]";
+const OTHERWISE: &str = "That has changed meanwhile, so nothing was decided.";
 
 /// Who is meant, as the options say.
 struct Meant {
@@ -236,9 +327,9 @@ impl Opening {
         let folder = self.look_into(state, &meant)?;
         let (known, moved) = self.known(state, &folder)?;
         let is_new = folder.bound.is_none() && !moved;
-        let done = |storage: Open| {
+        let done = |storage: Open, is_by_secret| {
             // First: what is new about who has access is told only once.
-            let session = Session::new(storage, is_new);
+            let session = Session::new(storage, is_new, is_by_secret);
             let storage = &session.storage;
             check_owner(storage, &meant)?;
             place::bind(state, &self.storage, storage.id())?;
@@ -261,7 +352,7 @@ impl Opening {
             && !self.recovery
             && let Some(storage) = self.open_remembered(state, keys, id, &meant, human)?
         {
-            return done(storage);
+            return done(storage, false);
         }
         let password;
         let recovery;
@@ -278,7 +369,10 @@ impl Opening {
             }
         };
         let id = match known.as_slice() {
-            [] => return done(self.first_opening(state, &key, &meant, &folder.ids, human)?),
+            [] => {
+                let storage = self.first_opening(state, &key, &meant, &folder.ids, human)?;
+                return done(storage, true);
+            }
             [id] if is_clear => *id,
             _ => {
                 eprintln!(
@@ -289,10 +383,12 @@ impl Opening {
             }
         };
         if !known.contains(&id) {
-            return done(self.first_opening(state, &key, &meant, &BTreeSet::from([id]), human)?);
+            let ids = BTreeSet::from([id]);
+            let storage = self.first_opening(state, &key, &meant, &ids, human)?;
+            return done(storage, true);
         }
         match self.open_known(state, &id, &key, meant.member.as_ref(), human) {
-            Ok(storage) => done(storage),
+            Ok(storage) => done(storage, true),
             // Only after `state reset`, where a human agreed to go on
             // without what this device had seen. A state that is gone
             // for any other reason stays an error.
@@ -305,7 +401,8 @@ impl Opening {
                 );
                 // The new state is saved after it. Before that the mark stays, so
                 // that an interrupted run can be repeated.
-                done(self.first_opening(state, &key, &meant, &BTreeSet::from([id]), human)?)
+                let ids = BTreeSet::from([id]);
+                done(self.first_opening(state, &key, &meant, &ids, human)?, true)
             }
             Err(Error::Revoked) => Err(Failure::new(format!(
                 "{} Nothing was opened.",
@@ -789,7 +886,7 @@ pub fn owner_of(storage: &Open) -> Option<Fingerprint> {
 }
 
 /// A fingerprint as a human gives it: the link, the words or the groups.
-fn parse_print(text: &str) -> Result<Fingerprint, Failure> {
+pub fn parse_print(text: &str) -> Result<Fingerprint, Failure> {
     parse_fingerprint(text).map_err(|_| {
         Failure::new(format!(
             "'{}' is not a fingerprint: give the link, the fifteen words or the eight groups, \
@@ -1106,6 +1203,132 @@ mod tests {
         assert!(chosen.iter().all(|who| both.contains(who)));
     }
 
+    /// Reads everything, and gives these answers.
+    #[derive(Default)]
+    struct Typing {
+        answers: Vec<&'static str>,
+        shown: Vec<String>,
+        asked: Vec<String>,
+    }
+
+    impl Typing {
+        fn of(answers: &[&'static str]) -> Typing {
+            Typing {
+                answers: answers.to_vec(),
+                ..Typing::default()
+            }
+        }
+    }
+
+    impl Person for Typing {
+        fn reads(&mut self, text: String) {
+            self.shown.push(text);
+        }
+
+        fn answers(&mut self, question: &str) -> Result<Option<String>, Failure> {
+            self.asked.push(question.into());
+            let has_one = !self.answers.is_empty();
+            Ok(has_one.then(|| self.answers.remove(0).to_owned()))
+        }
+    }
+
+    /// At a terminal the person is asked once for all that is missing, and nothing goes on
+    /// by itself.
+    #[test]
+    fn whoever_is_at_a_terminal_decides_about_what_is_missing() {
+        let place = Place::new();
+        let owner = place.owner();
+        let [dan, eve] = ["dan", "eve"].map(|who| owner.add(&place.path(who), who, Role::Editor));
+        owner.set_role(&dan, Role::Admin);
+        let id = *owner.open().id();
+        let leaves = |hashes: &[[u8; 32]]| {
+            let config = place.path("storage").join("config");
+            let files = crate::common::files_in(&config);
+            let names = files
+                .keys()
+                .filter(|file| file.extension().is_some_and(|e| e == "clc"));
+            let known = names.map(|file| {
+                let name = file.file_stem().unwrap().to_str().unwrap();
+                HEXLOWER
+                    .decode(name.as_bytes())
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            });
+            let known: Vec<[u8; 32]> = known.chain(hashes.iter().copied()).collect();
+            let (bytes, change) =
+                clatra_core::people::any_change(&dan, &id, vec![], &known, &[&dan]);
+            let name = HEXLOWER.encode(&change.hash);
+            fs::write(config.join(format!("{name}.clc")), bytes).unwrap();
+        };
+        leaves(&[[7; 32], [8; 32]]);
+        let mut storage = owner.open();
+        let text = |why: Failure| {
+            assert_eq!(why.code(), crate::failure::WAITS, "{why}");
+            why.to_string()
+        };
+        let in_a_script = text(prepare_to_write(&mut storage, None, true).unwrap_err());
+        assert!(in_a_script.contains("clatra decide yes "), "{in_a_script}");
+        // Whatever is no yes waits, also if nobody answers.
+        for answer in ["", "wait", "no", "yes", "g"] {
+            let mut person = Typing::of(&[answer]);
+            let said = text(prepare_to_write(&mut storage, Some(&mut person), true).unwrap_err());
+            assert!(said.contains("this device waits"), "{said}");
+            let [shown] = &person.shown[..] else {
+                panic!("{:?}", person.shown);
+            };
+            let [dan, eve] = [&dan, &eve].map(|who| fingerprint_groups(&fingerprint(who)));
+            assert!(
+                shown.contains(&format!("The device of {dan} knew it.")),
+                "{shown}"
+            );
+            assert!(
+                shown.contains("gave no new key to") && shown.contains(&eve),
+                "{shown}"
+            );
+            assert!(shown.starts_with("2 changes"), "{shown}");
+            assert_eq!(person.asked.len(), 1);
+        }
+        let mut person = Typing::default();
+        prepare_to_write(&mut storage, Some(&mut person), true).unwrap_err();
+        // Somebody else can sit at a device that remembers the keys.
+        let mut person = Typing::of(&["go"]);
+        let said = text(prepare_to_write(&mut storage, Some(&mut person), false).unwrap_err());
+        assert!(person.asked.is_empty(), "{:?}", person.asked);
+        assert_eq!(said, in_a_script);
+        let mut person = Typing::of(&[" Go "]);
+        prepare_to_write(&mut storage, Some(&mut person), true).unwrap();
+        assert_eq!((person.shown.len(), person.asked.len()), (1, 1));
+        // Never again, but for something else.
+        let mut person = Typing::default();
+        prepare_to_write(&mut storage, Some(&mut person), true).unwrap();
+        prepare_to_write(&mut storage, None, true).unwrap();
+        leaves(&[[7; 32], [9; 32]]);
+        prepare_to_write(&mut storage, Some(&mut person), true).unwrap_err();
+        assert_eq!(person.asked.len(), 1);
+        assert!(
+            person.shown[0].starts_with("A change"),
+            "{:?}",
+            person.shown
+        );
+
+        // To a Viewer an answer is of no use, so nobody asks.
+        let id = storage.open_questions()[0].id;
+        storage.answer(&id, true).unwrap();
+        drop(storage);
+        owner.set_role(&eve, Role::Viewer);
+        leaves(&[[10; 32]]);
+        let state = place.path("eve");
+        let mut storage = open(&place.path("storage"), &state, &storage_in(&state), "eve");
+        let mut person = Typing::of(&["go"]);
+        let said = text(prepare_to_write(&mut storage, Some(&mut person), true).unwrap_err());
+        assert!(said.contains("You may read this storage"), "{said}");
+        assert!(
+            !said.contains("decide") && person.asked.is_empty(),
+            "{said}"
+        );
+    }
+
     /// An Admin removes somebody while the owner ends their office. That does not
     /// count, and somebody has to know it before anything is written.
     #[test]
@@ -1139,12 +1362,14 @@ mod tests {
 
         let mut storage = owner.open();
         for _ in 0..2 {
-            let why = prepare_to_write(&mut storage, None).unwrap_err();
+            let why = prepare_to_write(&mut storage, None, true).unwrap_err();
             assert_eq!(why.code(), crate::failure::WAITS, "{why}");
         }
-        let mut shown = Vec::new();
-        let mut show = |text| shown.push(text);
-        prepare_to_write(&mut storage, Some(&mut show)).unwrap();
+        // It is shown to whoever is there, for it decides nothing.
+        let mut person = Typing::default();
+        prepare_to_write(&mut storage, Some(&mut person), false).unwrap();
+        assert!(person.asked.is_empty());
+        let shown = person.shown;
         // Each of them: nobody can ask for it afterwards.
         let is_named = |who| {
             let name = fingerprint_groups(&fingerprint(who));
@@ -1152,10 +1377,10 @@ mod tests {
         };
         assert_eq!(others.iter().filter(|who| is_named(who)).count(), 5);
         // Once, also for scripts.
-        prepare_to_write(&mut storage, None).unwrap();
+        prepare_to_write(&mut storage, None, true).unwrap();
         drop(storage);
-        prepare_to_write(&mut owner.open(), None).unwrap();
+        prepare_to_write(&mut owner.open(), None, true).unwrap();
         // Each device has to show it.
-        assert!(prepare_to_write(&mut dans(), None).is_err());
+        assert!(prepare_to_write(&mut dans(), None, true).is_err());
     }
 }

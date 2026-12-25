@@ -15,7 +15,7 @@ use std::{
 use clatra_core::{
     fingerprint::fingerprint_groups,
     identity::Identity,
-    people::{Role, next_version_change},
+    people::{Role, any_change, change_closed_to, next_version_change},
 };
 use clatra_vfs::By;
 use data_encoding::HEXLOWER;
@@ -79,7 +79,7 @@ impl Place {
         let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
         // A subcommand of two words comes before the flags.
         let words = match args[0] {
-            "members" | "alarm" | "state" => 2,
+            "members" | "alarm" | "state" | "decide" => 2,
             _ => 1,
         };
         let (name, rest) = args.split_at(words);
@@ -1479,4 +1479,320 @@ fn state_reset_does_not_bring_a_removed_member_back() {
     assert!(!listed.contains(&groups(&carol)), "{listed}");
     let (_, why) = refused(place.run("carol", &["cat", "x"]));
     assert!(why.contains("no longer a member"), "{why}");
+}
+
+/// Puts a change into the folder that a program has made which keeps to no rule. It
+/// knows all that are there and one that nobody has, and only `to` get its key.
+fn leave_naming(place: &Place, by: &Identity, missing: u8, to: &[&Identity]) {
+    let id = storage_in(&place.path("alice"));
+    let known = known(place).into_iter().chain([[missing; 32]]);
+    let known: Vec<[u8; 32]> = known.collect();
+    let (bytes, _) = any_change(by, &id, vec![], &known, to);
+    leave(place, &bytes);
+}
+
+fn leave(place: &Place, bytes: &[u8]) {
+    let name = HEXLOWER.encode(&Sha256::digest(bytes));
+    fs::write(place.path(&format!("storage/config/{name}.clc")), bytes).unwrap();
+}
+
+/// The changes that are in the folder.
+fn known(place: &Place) -> Vec<[u8; 32]> {
+    let files = place.access_files().into_keys();
+    let changes = files.filter(|file| file.extension().is_some_and(|ext| ext == "clc"));
+    let hash = |file: PathBuf| {
+        let name = file.file_stem().unwrap().to_str().unwrap();
+        HEXLOWER.decode(name.as_bytes()).unwrap().try_into()
+    };
+    changes.map(|file| hash(file).unwrap()).collect()
+}
+
+/// The id in `clatra decide yes ID`.
+fn id_in(told: &str) -> String {
+    let (_, id) = told.split_once("clatra decide yes ").expect(told);
+    id.chars().take_while(char::is_ascii_hexdigit).collect()
+}
+
+const NOT_CONFIRMED: &str = "Not confirmed: a change to who has access is missing.";
+
+/// A script is told what to run, and the answer holds for good.
+#[test]
+fn change_that_never_arrives_is_decided_about_once() {
+    let place = Place::new();
+    place.put("alice", "x", b"1");
+    place.add("bob");
+    ok(place.run("bob", &["ls"]));
+    let alices = fingerprint_groups(&place.print("alice", &[]));
+    // Her device would put it back.
+    let missing = place.unsynced(|| {
+        drop(place.add("carol"));
+        place.put("alice", "after", b"2");
+    });
+    let content = place.path("content");
+    let put = ["put", "y", content.to_str().unwrap()];
+    drop(place.run("bob", &["ls"]));
+    let (code, why) = refused(place.run("bob", &put));
+    let id = id_in(&why);
+    assert_eq!((code, id.len()), (6, 32), "{why}");
+    assert!(why.contains("Nothing was written."), "{why}");
+
+    // Whatever only shows something says that it can be out of date.
+    let to = place.path("copy");
+    for args in [
+        &["ls"][..],
+        &["cat", "x"],
+        &["members", "list"],
+        &["members", "fingerprint"],
+        &["export", "/", to.to_str().unwrap()],
+    ] {
+        let out = place.run("bob", args);
+        let told = text(&out.stderr);
+        assert_eq!(told.matches(NOT_CONFIRMED).count(), 1, "{args:?}: {told}");
+        assert!(!text(&out.stdout).contains(NOT_CONFIRMED));
+    }
+    let json = ok(place.run("bob", &["status", "--json"]));
+    assert!(json.contains(&format!("\"question\":\"{id}\"")), "{json}");
+    let out = place.run("bob", &["check"]);
+    let (found, told) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(1), "{found}{told}");
+    assert!(found.contains("change-missing  config/"), "{found}");
+    assert!(told.contains("`clatra decide yes ID`"), "{told}");
+
+    let list = ["decide", "list"];
+    let shown = ok(place.run("bob", &list));
+    assert!(
+        shown.starts_with(&id) && shown.contains("has not arrived"),
+        "{shown}"
+    );
+    let json = ok(place.run("bob", &["decide", "list", "--json"]));
+    let start =
+        format!("{{\"questions\":[{{\"id\":\"{id}\",\"kind\":\"change-missing\",\"missing\":[");
+    let end = "\"without_key\":[]}],\"removals_without_effect\":[],\"hidden\":[]}\n";
+    assert!(json.starts_with(&start) && json.ends_with(end), "{json}");
+    assert!(
+        json.contains(&format!("\"known_to\":[\"{alices}\"]")),
+        "{json}"
+    );
+
+    // Only this one, and all that are given or none.
+    let other = "0".repeat(32);
+    for ids in [
+        &[&*other][..],
+        &["no id"],
+        &[&id[..31]],
+        &["yes"],
+        &[&id, &other],
+        &[&id, "x"],
+    ] {
+        for word in ["yes", "no"] {
+            let (code, why) = refused(place.run("bob", &[&["decide", word], ids].concat()));
+            assert_eq!(code, 5, "{ids:?}: {why}");
+            assert!(why.contains("nothing was decided"), "{why}");
+        }
+        assert_eq!(ok(place.run("bob", &list)), shown, "{ids:?}");
+    }
+    ok(place.run("bob", &["decide", "no", &id]));
+    assert_eq!(refused(place.run("bob", &put)).0, 6);
+    ok(place.run("bob", &["decide", "yes", &id.to_uppercase()]));
+    ok(place.run("bob", &put));
+    let (code, _) = refused(place.run("bob", &["decide", "yes", &id]));
+    assert_eq!(code, 5);
+    assert_eq!(ok(place.run("bob", &list)), "Nothing waits for you.\n");
+    let out = place.run("bob", &["ls"]);
+    assert!(
+        !text(&out.stderr).contains("Not confirmed"),
+        "{}",
+        text(&out.stderr)
+    );
+    // What is under its key still cannot be read, but nothing waits any more.
+    let found = text(&place.run("bob", &["check"]).stdout);
+    assert!(found.starts_with("newer-config "), "{found}");
+    assert_eq!(found.lines().count(), 1, "{found}");
+
+    // It arrives after all, and nothing is left of it.
+    sync(&missing);
+    ok(place.run("bob", &put));
+    assert_eq!(ok(place.run("bob", &["cat", "after"])), "2");
+    let out = place.run("bob", &["check"]);
+    assert_eq!(text(&out.stdout), "", "{}", text(&out.stderr));
+    ok(out);
+}
+
+/// Whoever goes on without what an Admin knew can write something that a member cannot
+/// read, and is told so as long as it lasts.
+#[test]
+fn members_without_the_key_are_named_before_something_is_written() {
+    let place = Place::new();
+    place.put("alice", "x", b"1");
+    let [bob, dan, carol] = ["bob", "dan", "carol"].map(|who| place.add(who));
+    place.owner().set_role(&dan, Role::Admin);
+    let alice = place.owner().open().own_identity().unwrap();
+    leave_naming(&place, &dan, 7, &[&dan, &bob, &alice]);
+    let content = place.path("content");
+    let put = ["put", "y", content.to_str().unwrap()];
+    let (code, why) = refused(place.run("bob", &put));
+    assert_eq!(code, 6);
+    assert!(
+        why.contains("gave no new key to") && why.contains(&groups(&carol)),
+        "{why}"
+    );
+    ok(place.run("bob", &["decide", "yes", &id_in(&why)]));
+    for _ in 0..2 {
+        let out = place.run("bob", &put);
+        let told = text(&out.stderr);
+        assert_eq!(
+            told.matches("cannot read what you write now").count(),
+            1,
+            "{told}"
+        );
+        assert!(
+            told.contains(&groups(&carol)) && !told.contains(&groups(&bob)),
+            "{told}"
+        );
+        ok(out);
+    }
+    let status = ok(place.run("bob", &["status"]));
+    assert!(
+        status.contains("cannot read what you write now"),
+        "{status}"
+    );
+    let json = ok(place.run("bob", &["status", "--json"]));
+    let without = json.split_once("\"without_key\":[").unwrap().1;
+    assert!(
+        without.contains(&format!("\"{}\"", groups(&carol))),
+        "{json}"
+    );
+}
+
+/// They keep a copy of the time when they were an Admin, and sign with it whenever they
+/// like.
+#[test]
+fn what_former_admins_leave_is_seen_once_and_can_be_hidden() {
+    let place = Place::new();
+    let [bob, dan, erin] = ["bob", "dan", "erin"].map(|who| place.add(who));
+    place.owner().set_role(&dan, Role::Admin);
+    let before = known(&place);
+    let removes = |who: &Identity| {
+        let id = storage_in(&place.path("alice"));
+        let gone = entry(who, Role::Nobody);
+        leave(
+            &place,
+            &any_change(&dan, &id, vec![gone], &before, &[&dan]).0,
+        );
+    };
+    place.owner().set_role(&dan, Role::Editor);
+    ok(place.run("bob", &["ls"]));
+    removes(&erin);
+    let content = place.path("content");
+    fs::write(&content, "1").unwrap();
+    let put = ["put", "y", content.to_str().unwrap()];
+    let dans = groups(&dan);
+    let hide = ["decide", "hide", &dans];
+    let undo = ["decide", "hide", &dans, "--undo"];
+    // Not before it was seen, and a script says where.
+    for args in [&put[..], &hide] {
+        let (code, why) = refused(place.run("bob", args));
+        assert!(code == 6 && why.contains("`clatra decide list`"), "{why}");
+    }
+    let json = ["decide", "list", "--json"];
+    let shown = ok(place.run("alice", &json));
+    let one = format!(
+        "{{\"questions\":[],\"removals_without_effect\":[{{\"admin\":\"{dans}\",\"member\":\"{}\",\
+         \"wanted\":\"nobody\",\"now\":\"editor\",\"names_missing\":false}}],\"hidden\":[]}}\n",
+        groups(&erin)
+    );
+    assert_eq!(shown, one);
+    let shown = ok(place.run("bob", &["decide", "list"]));
+    assert!(
+        shown.contains(&format!("{dans} had removed {}", groups(&erin))),
+        "{shown}"
+    );
+    assert_eq!(
+        ok(place.run("bob", &["decide", "list"])),
+        "Nothing waits for you.\n"
+    );
+    ok(place.run("bob", &put));
+
+    ok(place.run("bob", &hide));
+    removes(&bob);
+    ok(place.run("bob", &put));
+    let shown = ok(place.run("bob", &["decide", "list"]));
+    assert!(
+        shown.starts_with(&format!("Nothing is shown of what {dans}")),
+        "{shown}"
+    );
+    let shown = ok(place.run("bob", &json));
+    assert!(
+        shown.ends_with(&format!("\"hidden\":[\"{dans}\"]}}\n")),
+        "{shown}"
+    );
+    ok(place.run("bob", &undo));
+    assert_eq!(refused(place.run("bob", &put)).0, 6);
+    assert_eq!(refused(place.run("bob", &undo)).0, 5);
+    // Nobody else has ever been one, and a fingerprint has to be whole.
+    let (code, why) = refused(place.run("bob", &["decide", "hide", &groups(&erin)]));
+    assert!(code == 5 && why.contains("nothing was changed"), "{why}");
+    let (code, _) = refused(place.run("bob", &["decide", "hide", "K7QF"]));
+    assert_eq!(code, 1);
+}
+
+/// What stands under its name in `check`, and how it ends.
+#[test]
+fn check_tells_what_is_wrong_with_who_has_access() {
+    let place = Place::new();
+    place.put("alice", "x", b"1");
+    let [bob, dan] = ["bob", "dan"].map(|who| place.add(who));
+    place.owner().set_role(&dan, Role::Admin);
+    let alice = place.owner().open().own_identity().unwrap();
+    let id = storage_in(&place.path("alice"));
+    ok(place.run("bob", &["ls"]));
+    ok(place.run("bob", &["check"]));
+    let before = place.access_files();
+    let all = known(&place);
+    // What is there, the kind, whether it is a note, and what the text says.
+    let everybody = [&alice, &dan];
+    let void = any_change(&bob, &id, vec![], &all, &[&bob]).0;
+    let locked = change_closed_to(&bob, &dan, &id, vec![], &all, &[], &everybody).0;
+    let missing = any_change(&dan, &id, vec![], &[&all[..], &[[7; 32]]].concat(), &[&dan]).0;
+    let newer = |by| next_version_change(by, &id, b"new");
+    let of_dan = groups(&dan);
+    for (bytes, kind, is_note, said) in [
+        (
+            void,
+            "change-void",
+            true,
+            "no Admin as far as this device knows",
+        ),
+        (locked, "root-locked", false, &*of_dan),
+        (missing, "change-missing", false, &*of_dan),
+        (newer(&bob), "newer-change", true, "changes nothing here"),
+        (newer(&dan), "newer-change", false, "it can be a removal"),
+        (
+            newer(&alice),
+            "newer-change",
+            false,
+            "this device only reads",
+        ),
+    ] {
+        leave(&place, &bytes);
+        let out = place.run("bob", &["check"]);
+        let found = text(&out.stdout);
+        assert_eq!(out.status.code(), Some(i32::from(!is_note)), "{found}");
+        assert_eq!(found.lines().count(), 1, "{found}");
+        assert!(found.starts_with(kind) && found.contains(said), "{found}");
+        // Only an update helps against what the owner announces.
+        let is_question = kind == "change-missing" || said == "it can be a removal";
+        let hint = text(&out.stderr);
+        assert_eq!(hint.contains("clatra decide yes"), is_question, "{hint}");
+        let json = text(&place.run("bob", &["check", "--json"]).stdout);
+        assert!(json.contains(&format!("\"kind\":\"{kind}\"")), "{json}");
+        assert!(json.contains(&format!("\"note\":{is_note}")), "{json}");
+        // As if it had never been there, also for this device.
+        let now = place.access_files().into_keys();
+        now.filter(|file| !before.contains_key(file))
+            .for_each(|file| fs::remove_file(file).unwrap());
+        fs::remove_dir_all(place.path("bob")).unwrap();
+        let bobs = groups(&bob);
+        ok(place.run("bob", &["ls", "--member", &bobs]));
+    }
 }

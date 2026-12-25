@@ -30,11 +30,14 @@ pub const CHUNK: usize = 1 << 20;
 /// `full` also counts what is under keys of people who are no members any more. The
 /// whole tree is read for that: nothing else knows it.
 pub fn status(storage: &mut Open, full: bool, json: bool) -> Result<(), Failure> {
+    let mut question = None;
     // Why nothing can be written now: a word for scripts, and a text.
     let waits = match storage.prepare_to_write() {
         Ok(()) => None,
         Err(Error::Waits(waiting)) => {
-            Some((wait_word(&waiting), access_text::waiting_text(&waiting)))
+            let text = access_text::waiting_text_here(storage, &waiting);
+            question = waiting.question;
+            Some((wait_word(&waiting), text))
         }
         Err(Error::WasAway) => Some(("config-missing", format!("{WAS_AWAY}."))),
         Err(e) => return Err(e.into()),
@@ -49,6 +52,11 @@ pub fn status(storage: &mut Open, full: bool, json: bool) -> Result<(), Failure>
     let role = role_word(storage.role_of(&me));
     let me = access_text::name(storage, &me);
     if json {
+        let without = storage.who_cannot_read_new_files();
+        let without = without
+            .iter()
+            .map(|who| format!("\"{}\"", fingerprint_groups(who)));
+        let without: Vec<String> = without.collect();
         // Nothing here needs escaping.
         let text = |text: Option<&str>| text.map_or("null".into(), |text| format!("\"{text}\""));
         let old = old.map_or("null".into(), |old| {
@@ -61,10 +69,13 @@ pub fn status(storage: &mut Open, full: bool, json: bool) -> Result<(), Failure>
         });
         println!(
             "{{\"storage\":\"{id}\",\"owner\":{},\"you\":\"{me}\",\"role\":\"{role}\",\
-             \"members\":{},\"waits\":{},\"open_to_former_members\":{old}}}",
+             \"members\":{},\"waits\":{},\"question\":{},\"without_key\":[{}],\
+             \"open_to_former_members\":{old}}}",
             text(owner.as_deref()),
             members,
             text(waits.as_ref().map(|(word, _)| *word)),
+            text(question.map(|id| access_text::question_id(&id)).as_deref()),
+            without.join(","),
         );
         return Ok(());
     }
@@ -74,6 +85,8 @@ pub fn status(storage: &mut Open, full: bool, json: bool) -> Result<(), Failure>
     println!("members  {members}");
     if let Some((_, why)) = waits {
         println!("writing  {why}");
+    } else if let Some(text) = access_text::without_key_text(storage) {
+        println!("writing  {text}");
     }
     let Some(old) = old else {
         return Ok(());
