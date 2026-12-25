@@ -88,7 +88,17 @@ pub(crate) fn all_headers<D: Disk, L: Disk>(
     people: &People<L>,
 ) -> Result<AllHeaders, Error> {
     let mut all = AllHeaders::default();
-    for dir_id in store.directories()?.items {
+    let folders = store.directories()?;
+    // Nobody looks into these, and a part of the headers can lie there.
+    for path in folders.other.into_iter().chain(store.top()?) {
+        if can_hide_headers(store, &path) {
+            all.unread.insert(Place {
+                dir_id: *people.storage_id(),
+                name: format!("{path}/"),
+            });
+        }
+    }
+    for dir_id in folders.items {
         let place = |name| Place { dir_id, name };
         let found = match store.entries(&dir_id) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -116,6 +126,26 @@ pub(crate) fn all_headers<D: Disk, L: Disk>(
         }
     }
     Ok(all)
+}
+
+/// Whether this is a folder with something in it that a sync client can have made of
+/// one with headers, or stands for one that is not downloaded.
+fn can_hide_headers<D: Disk>(store: &Store<D>, path: &str) -> bool {
+    let is_at_the_top = !path.contains('/');
+    let is_like_ours = layout::is_doubled(path) || layout::is_ours_in_another_case(path);
+    if is_at_the_top && !(is_like_ours && path.starts_with(['d', 'D'])) {
+        return false;
+    }
+    if layout::is_in_transit(file_name(path)) {
+        return true;
+    }
+    match store.disk().list(path) {
+        Ok(inside) => inside
+            .iter()
+            .any(|(name, _)| !layout::is_of_a_sync_client(name)),
+        // Not a folder, or gone meanwhile.
+        Err(e) => !matches!(e.kind(), ErrorKind::NotADirectory | ErrorKind::NotFound),
+    }
 }
 
 /// The names of all files in the folder of a directory.
@@ -217,6 +247,54 @@ mod tests {
             let is_waiting = matches!(made, Err(NotMade::Waits(Wait::Missing(_))));
             assert_eq!(is_waiting, signs, "{made:?}");
             assert!(signs || made.is_ok());
+        }
+    }
+
+    /// What is in them is refused after the removal of whoever has signed it.
+    #[test]
+    fn headers_in_a_folder_that_nobody_looks_into_are_told_before_a_change() {
+        type Rename = fn(&str) -> (String, String);
+        let ways: [Rename; 4] = [
+            |folder| (folder.into(), format!("{folder} 2")),
+            |folder| {
+                (
+                    folder.into(),
+                    folder[..5].to_owned() + &folder[5..].to_uppercase(),
+                )
+            },
+            |folder| (folder[..4].into(), format!("{} 2", &folder[..4])),
+            |_| ("d".into(), "d (conflicted copy)".into()),
+        ];
+        for (n, way) in ways.into_iter().enumerate() {
+            let (world, bob) = (World::new(), Person::new());
+            let mut a = world.create();
+            let root = a.root();
+            let mut b = bob.join(&world, &mut a);
+            let item = b.create_dir(&root, "dir", 1).unwrap();
+            let dir = b.enter(&root, &item).unwrap();
+            put_file(&b, &dir, "file", b"by bob", 0);
+            let (from, to) = way(&layout::directory_path(dir.id()));
+            assert_ne!(from, to);
+            for (path, bytes) in world.disk.files() {
+                let Some(rest) = path.strip_prefix(&format!("{from}/")) else {
+                    continue;
+                };
+                let new = format!("{to}/{rest}");
+                for (end, _) in new.match_indices('/') {
+                    let _ = world.disk.create_dir(&new[..end]);
+                }
+                world.disk.create(&new, &bytes).unwrap();
+                world.disk.remove_file(&path).unwrap();
+            }
+            let made = a.change(By::Me, &Plan::default(), &Default::default());
+            let Err(NotMade::NotTold(told)) = made else {
+                panic!("{n}: {made:?}");
+            };
+            let unread: Vec<_> = told.unread.iter().map(|at| &at.name[..]).collect();
+            assert_eq!(unread, [format!("{to}/")]);
+            // The person can go on all the same.
+            let made = a.change(By::Me, &Plan::default(), &told).unwrap();
+            assert!(made.trouble.is_none(), "{n}: {made:?}");
         }
     }
 

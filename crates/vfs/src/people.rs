@@ -122,7 +122,8 @@ pub struct ToTell {
     pub missing: BTreeSet<What>,
     /// The headers that cannot be read. One of them can name a change that is
     /// missing, and if they are by somebody who may write no more, they are
-    /// refused from then on.
+    /// refused from then on. A name with a `/` at the end is the path of a folder in
+    /// the storage which is none of it, and can have headers in it.
     pub unread: BTreeSet<Place>,
     /// Who is an Admin and will be none, or was one, and what they have done as
     /// far as it is here. Whatever else they have done loses its effect. When it

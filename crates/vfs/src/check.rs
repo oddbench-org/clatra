@@ -620,12 +620,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
         }
 
-        let store = self.changes.store();
-        let folders = store.directories()?;
+        let folders = self.changes.store().directories()?;
         self.others(&mut scan, folders.other);
         let mut apart = BTreeSet::from_iter(folders.items);
         apart.retain(|id| !scan.seen.contains(id));
         self.check_apart(&mut scan, apart)?;
+        let store = self.changes.store();
         self.others(&mut scan, blocks.other);
         // Now every entry has been seen.
         for path in std::mem::take(&mut scan.cased) {
@@ -1752,16 +1752,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     /// Folders that the root does not lead to. Their entries are read but
-    /// never judged by the memory: nothing says that they are in effect.
-    fn check_apart(&self, scan: &mut Scan, apart: BTreeSet<[u8; 16]>) -> Result<(), Error> {
-        let store = self.changes.store();
+    /// never judged by the memory: nothing says that they are in effect. What they
+    /// say about who has access counts as that of any other.
+    fn check_apart(&mut self, scan: &mut Scan, apart: BTreeSet<[u8; 16]>) -> Result<(), Error> {
         scan.apart.clone_from(&apart);
         // The folder in which the entry of a directory is, and its name.
         let mut parents = BTreeMap::new();
         let mut entries = BTreeMap::new();
         for id in &apart {
             let dir = Dir::of(vec![*id]);
-            let found = match store.entries(id) {
+            let found = match self.changes.store().entries(id) {
                 Err(e) => {
                     let folder = layout::directory_path(id);
                     scan.add(Kind::Unreadable, None, folder, e.to_string());
@@ -1769,6 +1769,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 }
                 Ok(found) => found,
             };
+            self.see_all_in(id, &found);
+            let store = self.changes.store();
             let mut count = 0u64;
             for disk_name in &found.items {
                 let bytes = match store.read_entry(id, disk_name) {
@@ -2132,6 +2134,31 @@ mod tests {
             Error::Alarm(Alarm::Conflict)
         );
         assert_eq!(only(&report, Kind::Alarm).detail, expected);
+    }
+
+    /// The entry of a directory has not arrived, and nor has the removal that a
+    /// file in it names.
+    #[test]
+    fn missing_change_that_a_header_apart_names_is_remembered() {
+        let (world, local, bob) = (World::new(), TestDisk::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        drop(bob.join(&world, &mut a));
+        let mut b = second(&world, &local);
+        let before = world.access_files();
+        a.revoke(&[bob.id()]).unwrap();
+        let dir = mkdir(&mut a, &root, "dir");
+        save(&mut a, &dir, "file", b"after the removal");
+        world.hold_back(&before);
+        let entry = a.get(&root, "dir").unwrap();
+        let path = layout::entry_path(root.id(), entry.disk_name());
+        world.disk.remove_file(&path).unwrap();
+
+        b.prepare_to_write().unwrap();
+        assert_eq!(count(&b.check(false).unwrap(), Kind::Unreached), 1);
+        // Bob has the root under which it would write.
+        let result = b.prepare_to_write();
+        assert!(matches!(result, Err(Error::Waits(_))), "{result:?}");
     }
 
     #[test]
