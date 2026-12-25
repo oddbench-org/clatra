@@ -1298,6 +1298,51 @@ fn change_of_whoever_was_removed_is_kept_and_not_finished() {
     assert!(intact > 0);
 }
 
+/// Bob's program ends while it changes a file, and then he may only read. The command
+/// that `check` names has to be one that helps.
+#[test]
+fn advice_about_what_a_viewer_had_begun_can_be_followed() {
+    let place = Place::new();
+    let bob = place.add("bob");
+    place.put("bob", "plan", b"the old plan");
+    let id = storage_in(&place.path("bob"));
+    let all = ["storage", "alice", "bob"];
+    for dir in all {
+        copy_dir(&place.path(dir), &place.path("before").join(dir));
+    }
+    for step in 1.. {
+        for dir in all {
+            fs::remove_dir_all(place.path(dir)).unwrap();
+            copy_dir(&place.path("before").join(dir), &place.path(dir));
+        }
+        let changes_left = Rc::new(Cell::new(usize::MAX));
+        let on = |dir: &str| Dying::new(&place.path(dir), &changes_left);
+        let password = "the own one of bob";
+        let mut storage = common::open_on(on("storage"), on("bob"), &id, password);
+        let root = storage.root();
+        let item = storage.get(&root, "plan").unwrap();
+        let mut edit = storage.edit_file(&root, &item).unwrap();
+        storage.write(&mut edit, 0, b"the new plan").unwrap();
+        changes_left.set(step);
+        let stored = storage.commit(&mut edit, 1, u64::MAX);
+        drop(storage);
+        assert!(stored.is_err(), "no step has left anything unfinished");
+        place.owner().set_role(&bob, Role::Viewer);
+        let check = || text(&place.run("bob", &["check"]).stdout);
+        let found = check();
+        let Some((_, told)) = found.split_once("unfinished ") else {
+            continue;
+        };
+        let (_, told) = told.split_once("for example by `clatra ").expect(told);
+        let (command, _) = told.split_once('`').unwrap();
+        ok(place.run("bob", &command.split(' ').collect::<Vec<_>>()));
+        let found = check();
+        assert!(!found.contains("unfinished "), "{command}: {found}");
+        assert!(found.contains("kept "), "{command}: {found}");
+        break;
+    }
+}
+
 /// The program ends while it changes a file. When it runs again the storage is still
 /// arriving, and `config/` has not.
 #[test]

@@ -649,8 +649,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 }
                 Err(Error::Waits(waiting)) if matches!(waiting.why, Wait::NotAWriter(_)) => {
                     "changes of this device were interrupted, and you may not write any more. The \
-                     next opening for anything but a look, for example by `clatra repair`, sets \
-                     them aside on this device"
+                     next opening for anything but a check or a repair, for example by `clatra \
+                     status`, sets them aside on this device"
                 }
                 Err(_) => {
                     "changes of this device were interrupted and are not finished. They wait \
