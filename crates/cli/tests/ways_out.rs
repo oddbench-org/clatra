@@ -1143,7 +1143,7 @@ fn change_of_an_admin_with_a_newer_version_says_to_update() {
     drop(place.run("bob", &["ls"]));
     let (code, why) = refused(place.run("bob", &["mkdir", "d"]));
     assert!(code == 6 && why.contains(is_away), "{why}");
-    assert!(!why.contains("Update Clatra"), "{why}");
+    assert!(!why.contains("pdate Clatra"), "{why}");
     let of_later = announce(&place, &dan);
     let (code, why) = refused(place.run("bob", &["mkdir", "d"]));
     assert!(
@@ -1167,6 +1167,7 @@ fn change_of_an_admin_with_a_newer_version_says_to_update() {
             !told.contains("not arrived") && !told.contains("syncing"),
             "{told}"
         );
+        assert!(!told.contains("here again"), "{told}");
     }
 
     // Once it is gone, to update is not enough: somebody can keep a genuine one back.
@@ -1740,11 +1741,46 @@ fn ids_that_are_given_together_are_answered_together() {
     let third = asked(9);
     ok(place.run("bob", &["decide", "no", &third, &first]));
     ok(place.run("bob", &["decide", "yes", &first, &second, &first]));
-    // The third one was not among them.
-    let rest = id_in(&ok(place.run("bob", &["decide", "list"])));
+    // The third one was not among them, and nothing else is left.
+    let rest = ok(place.run("bob", &["decide", "list"]));
+    assert!(
+        rest.contains("  A change to who has access has not arrived."),
+        "{rest}"
+    );
+    let rest = id_in(&rest);
     ok(place.run("bob", &["decide", "yes", &rest, &rest]));
     let shown = ok(place.run("bob", &["decide", "list"]));
     assert_eq!(shown, "Nothing waits for you.\n");
+}
+
+/// Then the question says where all of them are.
+#[test]
+fn question_about_more_people_than_it_can_name_says_so() {
+    let place = Place::new();
+    let dan = place.add("dan");
+    place.owner().set_role(&dan, Role::Admin);
+    let new: Vec<Identity> = (0..19).map(|_| Identity::generate()).collect();
+    let id = storage_in(&place.path("alice"));
+    let shown = |count: usize| {
+        let people = new[..count].iter();
+        let people = people.map(|who| common::entry(who, Role::Editor)).collect();
+        let names = known(&place).into_iter().chain([[7; 32]]);
+        let (bytes, _) = any_change(&dan, &id, people, &names.collect::<Vec<_>>(), &[&dan]);
+        leave(&place, &bytes);
+        ok(place.run("dan", &["decide", "list"]))
+    };
+    let all_of_them = "`clatra decide list --json` names all of them.";
+    // Alice and the owner are the first two.
+    let told = shown(18);
+    assert!(
+        !told.contains(all_of_them) && !told.contains(" more"),
+        "{told}"
+    );
+    let told = shown(19);
+    assert!(
+        told.contains(all_of_them) && told.contains(" 1 more:"),
+        "{told}"
+    );
 }
 
 /// Whoever goes on without what an Admin knew can write something that a member cannot
@@ -2041,4 +2077,15 @@ fn directory_without_a_folder_can_be_used_after_a_person_agrees() {
     assert_eq!(made.lines().count(), 1, "{made}");
     ok(place.run("alice", &put));
     ok(place.run("alice", &["check"]));
+
+    // What can end by itself keeps its own exit code.
+    ok(place.run("alice", &["mkdir", "more"]));
+    fs::remove_dir(folders().into_iter().find(is_empty).unwrap()).unwrap();
+    let dan = place.add("dan");
+    place.owner().set_role(&dan, Role::Admin);
+    leave_naming(&place, &dan, 7, &[&dan]);
+    let left = place.run("alice", &["repair", "--folders"]);
+    assert!(text(&left.stdout).contains("left      not-here"));
+    let (code, why) = refused(left);
+    assert!(code == 6 && why.contains("has not arrived"), "{why}");
 }

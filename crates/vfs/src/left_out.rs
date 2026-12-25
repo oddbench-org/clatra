@@ -95,6 +95,10 @@ fn entry_under_a_key_that_was_not_given_says_who_can_give_it() {
     assert_eq!((found.kind, found.is_note), (Kind::NewerConfig, true));
     assert_eq!(found.detail, got.to_string());
     assert!(!report.is_complete);
+    // The change with a key that does not open is told once.
+    let locked = report.findings.iter();
+    let locked = locked.filter(|one| one.kind == Kind::RootLocked);
+    assert_eq!(locked.count(), 1);
     // A change that nobody here has can still arrive.
     let mut entry = EntryFile::decode(&world.disk.read(&path, 1 << 20).unwrap()).unwrap();
     entry.header.root = [9; 32];

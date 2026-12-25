@@ -321,7 +321,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let has = |change: &Id| self.people.root(change).is_some();
         // Which of the older ones are wrong is not known.
         let has_older = older.all(|older| has(older) || !changes.contains_key(older));
-        let is_open = has(&locked.change) && (locked.wrong_older == 0 || has_older);
+        let is_open = has(&locked.change) && has_older;
         let has_it = match is_open {
             true => "You have got what it does not give you from other changes".into(),
             false => format!(
@@ -694,6 +694,12 @@ mod tests {
         }
         assert_eq!(report.findings.len(), 3);
         assert!(a.prepare_to_write().is_ok());
+        // That a change is missing is told of that one.
+        let unknown = leaves(&bob.identity, &[first, [9; 32]], &[&me, &carol.identity]);
+        let report = a.check(false).unwrap();
+        let said = [&*carols, "from other changes"];
+        is(&report, &unknown, Kind::RootLocked, true, &said);
+        is(&report, &[9; 32], Kind::ChangeMissing, false, &[&carols]);
     }
 
     /// What the disk does not give can be a removal, and not only for a check.
