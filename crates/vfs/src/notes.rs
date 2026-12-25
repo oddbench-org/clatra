@@ -837,7 +837,7 @@ mod tests {
         let kind = |number| [&[number, 2], &[0; 32][..]].concat();
         for wrong in [
             vec![0],
-            vec![15],
+            vec![16],
             vec![255],
             name,
             kind(2),

@@ -57,7 +57,8 @@ pub enum Error {
         /// not here yet (`NotComplete`). Anybody can leave something that looks
         /// like that, so it can be so for ever. Or why it does not open the member
         /// whom this device knows: they are none any more (`Revoked`), or it is not
-        /// theirs (`WrongKey`).
+        /// theirs (`WrongKey`). A device that knows nobody says `Revoked` if anybody
+        /// was removed: it can have been their key.
         others: Option<Box<Error>>,
     },
     /// Nothing fits, but a password slot that needs this much memory was not
