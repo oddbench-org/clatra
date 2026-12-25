@@ -211,9 +211,9 @@ pub fn notice_text(storage: Option<&Open>, notice: Notice, is_new: bool) -> Opti
              now. Run the same import again to have the rest"
         ),
         Notice::UnderOlderRoot(count) => format!(
-            "{count} of what this import has stored had been encrypted before somebody was removed, \
-             so they can read it. What is written from now on they cannot. `clatra reencrypt` \
-             encrypts it anew"
+            "{count} of the files and directories of an interrupted import had been encrypted before \
+             somebody was removed, so whoever was removed can read them. What is written from now on \
+             they cannot. `clatra reencrypt` encrypts them anew"
         ),
         Notice::Kept(outcome) => {
             let text = outcome_text(&outcome, None);
