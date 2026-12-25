@@ -50,7 +50,7 @@ pub fn decrypt_name(
 }
 
 /// Returns the replacement for an encrypted name above the threshold. The
-/// configuration still names a threshold, until the switch, which is not used.
+/// configuration of the earlier form names a threshold, which is not used.
 pub fn shorten(enc: &str) -> Option<String> {
     (enc.len() > usize::from(SHORTEN_THRESHOLD))
         .then(|| BASE64URL_NOPAD.encode(&Sha256::digest(enc)))

@@ -191,8 +191,7 @@ impl VerifyingKey {
 pub struct FileHeader {
     pub kind: EntryKind,
     /// The root that wraps the file key, by the name of the change that
-    /// brought it. Until the switch that is the number of an epoch, see
-    /// [`crate::access::change_of_epoch`].
+    /// brought it.
     pub root: [u8; 32],
     pub file_id: [u8; 16],
     pub parent_dir_id: [u8; 16],

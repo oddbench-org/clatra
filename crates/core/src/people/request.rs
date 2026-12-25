@@ -1,8 +1,7 @@
 //! A request to be invited: a file `request/<name>.clq`.
 //!
-//! Until the switch [`crate::request`] has the form that the program reads
-//! now. This one takes its place. It also carries the ways in which the one
-//! who asks will sign in, so that nothing is left to do after the approval.
+//! It also carries the ways in which the one who asks will sign in, so that
+//! nothing is left to do after the approval.
 
 use std::sync::Arc;
 

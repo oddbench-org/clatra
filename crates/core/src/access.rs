@@ -1,8 +1,7 @@
 //! What entries and files ask of the configuration.
 //!
 //! They see roots, signers and whose entries count, and not how a storage
-//! writes down who has access. That form is going to be replaced. What is
-//! here only for the present one says "until the switch".
+//! writes down who has access.
 
 use hkdf::hmac::digest::CtOutput;
 use sha2::{Digest, Sha256};
@@ -86,7 +85,7 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// Until the switch: the number of an epoch in the form of the name of a
+/// Of the earlier form: the number of an epoch in the form of the name of a
 /// change, 32 bytes, big-endian. So a later one is also the greater one.
 pub fn change_of_epoch(epoch: u32) -> [u8; 32] {
     let mut change = [0; 32];

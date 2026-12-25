@@ -31,7 +31,7 @@ pub struct File {
     padding: bool,
     key: Secret<32>,
     /// The root that wraps the file key: its name, and the key it gives, which
-    /// is `None` before the first commit. Until the switch two roots can have
+    /// is `None` before the first commit. In the earlier form two roots can have
     /// the same name: two devices can each start an epoch with one number.
     root: [u8; 32],
     root_key: Option<Secret<32>>,

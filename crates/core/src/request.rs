@@ -6,7 +6,7 @@
 //! key, and binds the keys to this storage. Whose keys they are, a member
 //! learns by comparing the fingerprint over another channel.
 //!
-//! Until the switch: then [`crate::people::Request`] takes its place.
+//! Of the earlier form. The program uses [`crate::people::Request`].
 
 use data_encoding::HEXLOWER;
 

@@ -13,7 +13,7 @@ pub(crate) const LABEL_FILE_WRAP: &str = "clatra/v1/file-wrap";
 pub(crate) const LABEL_OLDER_ROOTS: &str = "clatra/v1/older-roots";
 pub(crate) const LABEL_ENTRY_NAME: &str = "clatra/v1/entry-name";
 pub(crate) const LABEL_ROOT_CHECK: &str = "clatra/v1/root-check";
-// Until the switch.
+// Of the earlier form.
 const LABEL_CONFIG_MAC: &str = "clatra/v1/config-mac";
 const LABEL_EPOCH_CHAIN: &str = "clatra/v1/epoch-chain";
 
@@ -24,7 +24,7 @@ pub struct RootKeys {
     pub file_wrap: Secret<32>,
     /// Wraps the older roots that a change passes on.
     pub older_roots: Secret<32>,
-    /// Encrypts names. Until the switch the configuration has a name key of
+    /// Encrypts names. The configuration of the earlier form has a name key of
     /// its own, see [`crate::config::Config::name_key`].
     pub name_key: Secret<64>,
     /// Public. Shows that a root is the right one.
@@ -43,7 +43,7 @@ impl RootKeys {
     }
 }
 
-/// What the configuration with epochs needs besides, until the switch.
+/// What the configuration with epochs, the earlier form, needs besides.
 pub struct EpochKeys {
     /// Authenticates the configuration.
     pub config_mac: Secret<32>,

@@ -128,8 +128,8 @@ pub enum FormatError {
 }
 
 impl FormatError {
-    /// Until the switch: these three in the words of the present format, which
-    /// are what the user reads and what the test vectors expect.
+    /// These three in the words of the earlier form, which its test vectors
+    /// expect. The program does not use it any more.
     pub fn in_present_words(self) -> FormatError {
         match self {
             FormatError::UnknownSigner | FormatError::DoesNotCount => FormatError::NotAMember,

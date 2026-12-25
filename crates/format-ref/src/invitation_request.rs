@@ -1,6 +1,5 @@
 //! Invitation requests in their new form: with the file that holds the ways to
-//! sign in of the one who asks. Until the switch the storage uses the form in
-//! [`crate::request`].
+//! sign in of the one who asks. The earlier form is in [`crate::request`].
 //!
 //! Written from the specification, sentence by sentence, to check the core
 //! against.

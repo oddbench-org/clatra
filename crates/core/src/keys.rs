@@ -17,8 +17,7 @@ pub(crate) const LABEL_OLDER_ROOTS: &str = "clatra/v1/older-roots";
 const LABEL_CONFIG_MAC: &str = "clatra/v1/config-mac";
 const LABEL_EPOCH_CHAIN: &str = "clatra/v1/epoch-chain";
 
-/// Encrypts the names of entries. Until the switch a storage has a name key of
-/// its own instead, see [`crate::config::Config::name_key`].
+/// Encrypts the names of entries.
 pub fn name_key_of(root: &Secret<32>, storage_id: &[u8; 16]) -> Secret<64> {
     hkdf_sha512(storage_id, root.expose(), LABEL_NAME_KEY, &[])
 }
@@ -39,7 +38,7 @@ pub(crate) fn older_roots_key(root: &Secret<32>, storage_id: &[u8; 16]) -> Secre
     hkdf_sha512(storage_id, root.expose(), LABEL_OLDER_ROOTS, &[])
 }
 
-/// Until the switch: what only the present configuration derives from a root.
+/// What only the earlier form derives from a root.
 pub struct EpochKeys {
     /// Authenticates the configuration.
     pub config_mac: Secret<32>,

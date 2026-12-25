@@ -29,7 +29,7 @@ const LABEL_SIGN_CONFIG: &str = "clatra/v1/sign-config";
 const LABEL_NAME_KEY: &str = "clatra/v1/name-key";
 const LABEL_PREV_ROOT: &str = "clatra/v1/prev-root";
 
-/// Until the switch: the field `root` of a header holds the number of the
+/// In the earlier form the field `root` of a header holds the number of the
 /// epoch, big-endian.
 pub fn root_of_epoch(epoch: u32) -> [u8; 32] {
     let mut root = [0; 32];
@@ -203,7 +203,7 @@ impl Config {
     }
 
     /// The epoch a header names. A number above the present one, however large,
-    /// means that this configuration itself is out of date. Until the switch.
+    /// means that this configuration itself is out of date.
     fn epoch_named(&self, root: &[u8; 32]) -> Result<u32, FormatError> {
         let (high, low) = root.split_at(28);
         let epoch = u32::from_be_bytes(low.try_into().expect("four bytes are left"));
@@ -222,7 +222,7 @@ impl Config {
         self.epoch_root(current, self.epoch_named(name)?)
     }
 
-    /// The key for all names of the storage, until the switch. It is random and
+    /// The key for all names of a storage of the earlier form. It is random and
     /// comes from no root.
     pub fn name_key(&self, root: &Secret<32>) -> Result<Secret<64>, FormatError> {
         let keys = derive_epoch_keys(root, &self.vault_id, self.epoch);
