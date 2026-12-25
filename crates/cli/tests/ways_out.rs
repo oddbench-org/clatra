@@ -632,6 +632,64 @@ fn lost_local_state_is_not_made_anew_without_consent() {
     assert_eq!(code(&place.run("alice", &["ls"])), 1);
 }
 
+/// Bob did not know that there had been an `x`, and made a new one. That is found
+/// only when the directory is listed, and told after it.
+#[test]
+fn name_that_is_used_again_with_an_older_number_is_told() {
+    let place = Place::new();
+    place.add("bob");
+    copy_dir(&place.path("storage"), &place.path("copy of bob"));
+    for content in [b"1", b"2", b"3"] {
+        place.put("alice", "x", content);
+    }
+    ok(place.run("alice", &["rm", "x"]));
+    let from = place.path("content");
+    fs::write(&from, b"by bob").unwrap();
+    let args = ["put", "x", from.to_str().unwrap()];
+    ok(place.run_in("copy of bob", "bob", "bob", &args));
+    for file in files_in(&place.path("copy of bob")) {
+        let to = file.strip_prefix(place.path("copy of bob")).unwrap();
+        let to = place.path("storage").join(to);
+        if !to.exists() {
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::copy(file, to).unwrap();
+        }
+    }
+    let out = place.run("alice", &["ls"]);
+    let told = text(&out.stderr);
+    assert!(ok(out).contains("x"));
+    let older = "'x' is older than an entry seen under this name before";
+    assert_eq!(told.matches(older).count(), 1, "{told}");
+}
+
+/// Bob's device cannot keep a copy of what has arrived. It says so once for each
+/// command, though it tries again each time it looks, and it only reads.
+#[cfg(unix)]
+#[test]
+fn what_fails_at_every_look_is_told_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::new();
+    place.add("bob");
+    ok(place.run("bob", &["ls"]));
+    place.put("alice", "x", b"1");
+    place.add("carol");
+    let id = data_encoding::HEXLOWER.encode(&storage_in(&place.path("bob")));
+    let copies = place.path("bob").join(id).join("config");
+    let mode = |mode| fs::set_permissions(&copies, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o555);
+    // Whoever may do anything finds nothing to test here.
+    if fs::write(copies.join("probe"), "").is_ok() {
+        return;
+    }
+    assert_eq!(place.cat("bob", "x"), b"1");
+    let (code, why) = refused(place.run("bob", &["mkdir", "new"]));
+    assert_eq!(code, 1, "{why}");
+    let copy = "warning: what this device has seen of who has access could not be saved";
+    assert_eq!(why.matches(copy).count(), 1, "{why}");
+    mode(0o755);
+    ok(place.run("bob", &["mkdir", "new"]));
+}
+
 /// What is left of the state says that the storage was open here, also where the
 /// program looks for the first time.
 #[test]
