@@ -1018,12 +1018,8 @@ mod tests {
             let root = s.root();
             let count = s.list(&root).unwrap().items.len();
             lost += usize::from(is_failed && count < 2);
-            let findings = s.check(false).unwrap().findings;
-            let is_missing = |finding: &crate::Finding| finding.kind == crate::Kind::Missing;
-            assert!(
-                !findings.iter().any(is_missing),
-                "step {step}, seed {seed}: {findings:?}"
-            );
+            let known = s.state.memory().known().count();
+            assert_eq!(known, count, "step {step}, seed {seed}");
             if is_over {
                 break;
             }
