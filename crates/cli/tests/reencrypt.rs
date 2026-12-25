@@ -9,13 +9,9 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use clatra_core::{
-    config::Member,
-    fingerprint::{fingerprint_bytes, fingerprint_link},
-    slots::{Argon2Params, Identity, seal_password_slot},
-};
-use clatra_storage::disk::RealDisk;
-use clatra_vfs::{Key, Storage, USUAL_ATTEMPTS};
+use clatra_core::{fingerprint::fingerprint_link, identity::Identity, people::Role};
+
+mod common;
 
 const PASSWORD: &str = "correct horse";
 
@@ -35,7 +31,14 @@ impl Place {
         fs::create_dir_all(&root).unwrap();
         let place = Place { root };
         place.secret("alice password", PASSWORD);
-        let made = ["create", "--argon-memory", "64", "--no-recovery-key"];
+        let key = place.path("owner key");
+        let made = [
+            "create",
+            "--argon-memory",
+            "64",
+            "--save-recovery-key",
+            key.to_str().unwrap(),
+        ];
         ok(place.run("alice", &made));
         place
     }
@@ -92,66 +95,24 @@ impl Place {
         out.stdout
     }
 
-    /// The storage as the program itself opens it for Alice, for what the
-    /// command line cannot do.
-    fn open_alice(&self) -> Storage<RealDisk, RealDisk> {
-        let id = fs::read_dir(self.path("alice")).unwrap();
-        let id = id.map(|e| e.unwrap().file_name().into_string().unwrap());
-        let id: Vec<String> = id.filter(|name| name.len() == 32).collect();
-        let id = data_encoding::HEXLOWER.decode(id[0].as_bytes()).unwrap();
-        let key = Key::Password {
-            password: PASSWORD,
-            keyfile: None,
-            max_memory_kib: 1 << 20,
-            max_attempts: USUAL_ATTEMPTS,
-        };
-        let disk = RealDisk::new(self.path("storage"));
-        let local = RealDisk::new(self.path("alice"));
-        Storage::open(disk, local, &id.try_into().unwrap(), &key).unwrap()
+    /// Alice, for what the command line cannot do.
+    fn owner(&self) -> common::Owner {
+        let key = fs::read_to_string(self.path("owner key")).unwrap();
+        common::Owner::new(self.path("storage"), self.path("alice"), PASSWORD, &key)
     }
 
-    /// Alice lets somebody in, who then has a state and a password of their
-    /// own. Returns their fingerprint.
-    fn add(&self, who: &str) -> [u8; 20] {
-        let new = Identity::generate();
-        let print = fingerprint_bytes(&new.kem.public_key(), &new.signing.verifying_key());
-        let disk = || RealDisk::new(self.path("storage"));
-        self.open_alice()
-            .add_member(new.signing.verifying_key(), new.kem.public_key())
-            .unwrap();
-
-        fs::create_dir_all(self.path(who)).unwrap();
-        let mut offers =
-            Storage::<_, RealDisk>::offers(disk(), &Key::Identity(&new), None).unwrap();
-        let local = RealDisk::new(self.path(who));
-        let mut joined = Storage::accept_offer(disk(), local, offers.remove(0)).unwrap();
-        let params = Argon2Params {
-            m_kib: Argon2Params::MIN_M_KIB,
-            t: Argon2Params::MIN_T,
-            p: 1,
-            salt: [7; 16],
-        };
+    /// Alice lets somebody in, who then has a state and a password of their own.
+    fn add(&self, who: &str) -> Identity {
         let password = format!("the own one of {who}");
-        let slots = |me: &_| Ok(vec![seal_password_slot(&password, None, params, me)?]);
-        joined.replace_slots(slots).unwrap();
         self.secret(&format!("{who} password"), &password);
-        print
+        self.owner().add(&self.path(who), &password, Role::Editor)
     }
 
-    /// Alice takes away the access of who has this fingerprint.
-    fn revoke(&self, print: &[u8; 20]) {
-        let mut alice = self.open_alice();
-        let is_it = |m: &&Member| fingerprint_bytes(&m.kem_public, &m.verifying_key) == *print;
-        let id = alice.config().members.iter().find(is_it).unwrap().id();
-        alice.revoke(&[id]).unwrap();
-    }
-
-    /// The fingerprint of Alice.
-    fn alice(&self) -> [u8; 20] {
-        let listed = ok(self.run("alice", &["members", "list"]));
-        let own = listed.lines().find(|line| line.ends_with("(you)")).unwrap();
-        let groups = own.trim_end_matches("(you)").trim();
-        clatra_core::fingerprint::parse_fingerprint(groups).unwrap()
+    /// The fingerprint of somebody, by a line of `members fingerprint`.
+    fn print(&self, who: &str, more: &[&str]) -> [u8; 20] {
+        let told = ok(self.run(who, &[&["members", "fingerprint"], more].concat()));
+        let link = told.lines().next().unwrap().split_whitespace().nth(1);
+        clatra_core::fingerprint::parse_fingerprint(link.unwrap()).unwrap()
     }
 
     /// Names of the versions of the configuration in a folder.
@@ -228,7 +189,7 @@ fn refused(out: Output) -> (i32, String) {
 #[test]
 fn after_a_revocation_the_files_are_encrypted_again_out_of_reach() {
     let place = Place::new();
-    let alice = fingerprint_link(&place.alice());
+    let alice = fingerprint_link(&place.print("alice", &["--of-owner"]));
     let bob = place.add("bob");
     place.put("alice", "plan", b"not for Bob any more");
     ok(place.run("alice", &["mkdir", "dir"]));
@@ -238,7 +199,7 @@ fn after_a_revocation_the_files_are_encrypted_again_out_of_reach() {
     place.put("alice", "big", &big);
     let known = place.versions("storage");
 
-    place.revoke(&bob);
+    place.owner().remove(&bob);
     let told = ok(place.run("alice", &["status", "--full"]));
     assert!(
         told.contains("4 entries are") && told.contains("clatra reencrypt"),
@@ -247,12 +208,12 @@ fn after_a_revocation_the_files_are_encrypted_again_out_of_reach() {
     // With a copy of the folder as it is now, the keys Bob has still open
     // what was written before.
     place.stale_copy("kept", &known);
-    let signer = ["--signer", alice.as_str()];
+    let owner = ["--owner", alice.as_str()];
     let read = place.run_in(
         "kept",
         "bob elsewhere",
         "bob",
-        &[&["cat", "plan"], &signer[..]].concat(),
+        &[&["cat", "plan"], &owner[..]].concat(),
     );
     assert_eq!(ok(read), "not for Bob any more");
 
@@ -267,7 +228,7 @@ fn after_a_revocation_the_files_are_encrypted_again_out_of_reach() {
     );
     let done = said(place.run("alice", &["reencrypt"]));
     assert!(
-        done.contains("Nothing here is under keys of an earlier epoch"),
+        done.contains("Nothing here is under a key that a former member has."),
         "{done}"
     );
     assert!(!ok(place.run("alice", &["status", "--full"])).contains("reencrypt"));
@@ -279,7 +240,7 @@ fn after_a_revocation_the_files_are_encrypted_again_out_of_reach() {
     // The same keys on a copy made now open none of it.
     place.stale_copy("later", &known);
     for name in ["plan", "dir/inner", "big"] {
-        let args = [&["cat", name], &signer[..]].concat();
+        let args = [&["cat", name], &owner[..]].concat();
         let out = place.run_in("later", "bob later", "bob", &args);
         assert!(!out.status.success() && out.stdout.is_empty(), "{name}");
     }
@@ -294,7 +255,7 @@ fn encrypting_again_goes_on_after_an_interruption() {
     for name in ["one", "two", "three"] {
         place.put("alice", name, format!("content of {name}").as_bytes());
     }
-    place.revoke(&bob);
+    place.owner().remove(&bob);
 
     // The content of one file is not all there, as in the middle of a sync.
     let blocks = files_in(&place.path("storage").join("b"));
@@ -331,7 +292,7 @@ fn another_device_reads_a_large_file_encrypted_again() {
     place.put("alice", "small", b"small");
     ok(place.run("bob", &["ls"]));
     assert!(place.cat("bob", "big") == big);
-    place.revoke(&carol);
+    place.owner().remove(&carol);
     said(place.run("alice", &["reencrypt"]));
     ok(place.run("bob", &["ls"]));
     assert!(place.cat("bob", "big") == big);
@@ -344,7 +305,7 @@ fn killed_while_copying_a_large_file() {
     let bob = place.add("bob");
     let big: Vec<u8> = (0..(64 << 20) + 4097u32).map(|i| (i % 251) as u8).collect();
     place.put("alice", "big", &big);
-    place.revoke(&bob);
+    place.owner().remove(&bob);
     let size = |p: &Place| -> u64 {
         files_in(&p.path("storage").join("b"))
             .iter()

@@ -10,11 +10,14 @@ use std::{
 };
 
 use clatra_core::{
-    fingerprint::{fingerprint_bytes, fingerprint_groups, fingerprint_link, fingerprint_words},
-    slots::{Argon2Params, Identity, seal_password_slot},
+    fingerprint::{fingerprint_groups, fingerprint_link, fingerprint_words, parse_fingerprint},
+    identity::Identity,
+    people::Role,
 };
-use clatra_storage::disk::RealDisk;
-use clatra_vfs::{Key, Storage, USUAL_ATTEMPTS};
+
+mod common;
+
+use crate::common::files_in;
 
 const PASSWORD: &str = "correct horse";
 
@@ -75,9 +78,12 @@ impl Place {
         child.wait_with_output().unwrap()
     }
 
-    /// Makes the storage and returns its recovery key.
+    /// Makes the storage and returns its recovery key, which is in the file `key`
+    /// afterwards.
     fn create(&self) -> String {
-        ok(self.run(&["create", "--argon-memory", "64", "--recovery-key"]))
+        let key = ok(self.run(&["create", "--argon-memory", "64", "--recovery-key"]));
+        self.secret("key", &key);
+        key
     }
 
     fn put(&self, state: &str, password: &str, name: &str, content: &str) {
@@ -86,60 +92,28 @@ impl Place {
         ok(self.run_as(state, password, &["put", name, from.to_str().unwrap()]));
     }
 
-    /// The storage as the program itself opens it, for what the command
-    /// line cannot do yet.
-    fn open(&self, state: &str, password: &str) -> Storage<RealDisk, RealDisk> {
-        let storage = RealDisk::new(self.path("storage"));
-        let id = fs::read_dir(self.path(state)).unwrap();
-        let id = id.map(|e| e.unwrap().file_name().into_string().unwrap());
-        let id: Vec<String> = id.filter(|name| name.len() == 32).collect();
-        let id = data_encoding::HEXLOWER.decode(id[0].as_bytes()).unwrap();
-        let key = Key::Password {
-            password,
-            keyfile: None,
-            max_memory_kib: 1 << 20,
-            max_attempts: USUAL_ATTEMPTS,
-        };
-        let local = RealDisk::new(self.path(state));
-        Storage::open(storage, local, &id.try_into().unwrap(), &key).unwrap()
+    /// Whoever has made the storage, for what the command line cannot do yet.
+    fn owner(&self) -> common::Owner {
+        let key = fs::read_to_string(self.path("key")).unwrap();
+        common::Owner::new(self.path("storage"), self.path("state"), PASSWORD, &key)
     }
 
     /// A second member, Bob, with the state `bob` and the password in the
-    /// file `bob password`. Returns the fingerprints of the first member
-    /// and of Bob.
-    fn add_bob(&self) -> ([u8; 20], [u8; 20]) {
-        let bob = Identity::generate();
-        let print = fingerprint_bytes(&bob.kem.public_key(), &bob.signing.verifying_key());
-        let disk = || RealDisk::new(self.path("storage"));
-        let mut alice = self.open("state", PASSWORD);
-        alice
-            .add_member(bob.signing.verifying_key(), bob.kem.public_key())
-            .unwrap();
-        let me = alice.own_id();
-        let me = alice
-            .config()
-            .members
-            .iter()
-            .find(|m| m.id() == me)
-            .unwrap();
-        let first = fingerprint_bytes(&me.kem_public, &me.verifying_key);
-        drop(alice);
-
-        fs::create_dir_all(self.path("bob")).unwrap();
-        let mut offers =
-            Storage::<_, RealDisk>::offers(disk(), &Key::Identity(&bob), None).unwrap();
-        let local = RealDisk::new(self.path("bob"));
-        let mut joined = Storage::accept_offer(disk(), local, offers.remove(0)).unwrap();
-        let params = Argon2Params {
-            m_kib: Argon2Params::MIN_M_KIB,
-            t: Argon2Params::MIN_T,
-            p: 1,
-            salt: [7; 16],
-        };
-        let slots = |me: &_| Ok(vec![seal_password_slot("bob's own", None, params, me)?]);
-        joined.replace_slots(slots).unwrap();
+    /// file `bob password`.
+    fn add_bob(&self, role: Role) -> Identity {
         self.secret("bob password", "bob's own");
-        (first, print)
+        self.owner().add(&self.path("bob"), "bob's own", role)
+    }
+
+    /// Of the person at the first device: as the owner, and that of the keys that
+    /// they use every day.
+    fn prints(&self) -> ([u8; 20], [u8; 20]) {
+        let print = |args: &[&str]| {
+            let told = ok(self.run(&[&["members", "fingerprint"], args].concat()));
+            let link = told.lines().next().unwrap().split_whitespace().nth(1);
+            parse_fingerprint(link.unwrap()).unwrap()
+        };
+        (print(&["--of-owner"]), print(&[]))
     }
 }
 
@@ -177,10 +151,9 @@ fn refused(out: Output) -> (i32, String) {
 #[test]
 fn password_is_changed_and_the_recovery_key_still_works() {
     let place = Place::new();
-    let key = place.create();
+    place.create();
     place.put("state", "password", "x", "kept");
     place.secret("new", "battery staple");
-    place.secret("key", &key);
     let new = place.path("new");
     let out = place.run(&["password", "--new-password-file", new.to_str().unwrap()]);
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -196,7 +169,7 @@ fn password_is_changed_and_the_recovery_key_still_works() {
     }
     let listed = ok(place.run_as("state", "new", &["members", "list"]));
     assert!(
-        listed.contains("opens with  recovery key, password"),
+        listed.contains("opens with  recovery key, password\n"),
         "{listed}"
     );
 
@@ -215,17 +188,35 @@ fn password_is_changed_and_the_recovery_key_still_works() {
 }
 
 /// A flaw, held here so that what the program and the README say of an old
-/// password stays true: the earlier versions of the configuration stay in the
-/// folder, and the old password gives the identity from them.
+/// password stays true: this program does not use it any more, but it opens the
+/// storage in a folder in which the new one is missing.
 #[test]
-fn flaw_old_password_still_opens_the_storage_on_a_new_device() {
+fn flaw_old_password_opens_the_storage_with_an_older_copy_of_the_folder() {
     let place = Place::new();
     place.create();
+    let config = place.path("storage").join("config");
+    let ways_of_before = files_in(&config);
     place.secret("new", "battery staple");
     let new = place.path("new");
     ok(place.run(&["password", "--new-password-file", new.to_str().unwrap()]));
     place.put("state", "new", "after", "written after the change");
-    let out = place.run_as("never opened it", "password", &["cat", "after"]);
+    let cat = ["cat", "after"];
+    // Also if the old file is put back beside the new one.
+    let ways_of_now = files_in(&config);
+    for put_back in [false, true] {
+        for (file, bytes) in ways_of_before.iter().filter(|_| put_back) {
+            fs::write(file, bytes).unwrap();
+        }
+        let state = format!("never opened it {put_back}");
+        assert_eq!(refused(place.run_as(&state, "password", &cat)).0, 3);
+        ok(place.run_as(&state, "new", &cat));
+    }
+    for new in ways_of_now.keys() {
+        if !ways_of_before.contains_key(new) {
+            fs::remove_file(new).unwrap();
+        }
+    }
+    let out = place.run_as("another", "password", &cat);
     assert_eq!(ok(out), "written after the change");
 }
 
@@ -258,23 +249,25 @@ fn password_file_open_to_others_is_refused() {
 }
 
 #[test]
-fn members_are_listed_with_their_fingerprints() {
+fn members_are_listed_with_their_roles_and_fingerprints() {
     let place = Place::new();
     place.create();
-    let (alice, bob) = place.add_bob();
+    let bob = common::fingerprint(&place.add_bob(Role::Viewer));
+    let (owner, alice) = place.prints();
+    assert_ne!(owner, alice);
     let listed = ok(place.run(&["members", "list"]));
-    let lines: Vec<&str> = listed.lines().collect();
-    assert!(
-        lines.contains(&&*format!("{}  (you)", fingerprint_groups(&alice))),
-        "{listed}"
+    let shown = format!(
+        "{}  owner  (you)\n  link        {}\n  every day   {}  editor\n  link        {}\n  \
+         opens with  recovery key, password\n{}  viewer\n  link        {}\n  opens with  \
+         password\n",
+        fingerprint_groups(&owner),
+        fingerprint_link(&owner),
+        fingerprint_groups(&alice),
+        fingerprint_link(&alice),
+        fingerprint_groups(&bob),
+        fingerprint_link(&bob),
     );
-    assert!(lines.contains(&&*fingerprint_groups(&bob)), "{listed}");
-    assert!(listed.contains(&fingerprint_link(&bob)), "{listed}");
-    assert!(!listed.contains(&fingerprint_words(&bob)));
-    assert!(
-        listed.contains("opens with  password, recovery key"),
-        "{listed}"
-    );
+    assert_eq!(listed, shown);
 
     let own = ok(place.run(&["members", "fingerprint"]));
     for form in [
@@ -291,90 +284,385 @@ fn members_are_listed_with_their_fingerprints() {
     );
 
     let listed = ok(place.run(&["members", "list", "--words"]));
-    assert!(listed.contains(&fingerprint_words(&alice)), "{listed}");
-    assert!(listed.contains(&fingerprint_words(&bob)), "{listed}");
+    for print in [&owner, &alice, &bob] {
+        assert!(listed.contains(&fingerprint_words(print)), "{listed}");
+    }
 
-    // Bob is shown his own fingerprint.
-    let his_own = ok(place.run_as("bob", "bob password", &["members", "fingerprint"]));
+    // Bob is shown his own fingerprint, and can have that of the owner.
+    let bobs = |args: &[&str]| ok(place.run_as("bob", "bob password", args));
+    let his_own = bobs(&["members", "fingerprint"]);
     assert!(his_own.contains(&fingerprint_link(&bob)), "{his_own}");
     assert!(!his_own.contains(&fingerprint_link(&alice)), "{his_own}");
+    let owners = bobs(&["members", "fingerprint", "--of-owner"]);
+    assert!(owners.contains(&fingerprint_link(&owner)), "{owners}");
 
     // Bob sees himself as "you".
-    let listed = ok(place.run_as("bob", "bob password", &["members", "list", "--json"]));
-    let his = format!(
-        "{{\"fingerprint\":\"{}\",\"link\":\"{}\",\"words\":\"{}\",\"you\":true,\
-         \"opens_with\":[\"password\"]}}",
-        fingerprint_groups(&bob),
-        fingerprint_link(&bob),
-        fingerprint_words(&bob)
+    let print = |print, role| {
+        format!(
+            "\"fingerprint\":\"{}\",\"link\":\"{}\",\"words\":\"{}\",\"role\":\"{role}\"",
+            fingerprint_groups(print),
+            fingerprint_link(print),
+            fingerprint_words(print)
+        )
+    };
+    let members = format!(
+        "\"members\":[{{{},\"you\":false,\"every_day\":[{{{}}}],\"opens_with\":[\"recovery \
+         key\",\"password\"]}},{{{},\"you\":true,\"every_day\":[],\"opens_with\":\
+         [\"password\"]}}]}}\n",
+        print(&owner, "owner"),
+        print(&alice, "editor"),
+        print(&bob, "viewer"),
     );
-    assert!(listed.contains(&his), "{listed}");
-    assert_eq!(listed.matches("\"you\":false").count(), 1, "{listed}");
-    assert!(listed.starts_with("{\"storage\":\"") && listed.ends_with("]}\n"));
+    let listed = bobs(&["members", "list", "--json"]);
+    assert!(listed.starts_with("{\"storage\":\""), "{listed}");
+    assert!(listed.ends_with(&members), "{listed}");
+}
+
+#[test]
+fn status_says_who_somebody_is_and_what_they_may_do() {
+    let place = Place::new();
+    place.create();
+    let bob = common::fingerprint(&place.add_bob(Role::Viewer));
+    let (owner, alice) = place.prints();
+    let id = data_encoding::HEXLOWER.encode(&common::storage_in(&place.path("state")));
+    let (owner, alice) = (fingerprint_groups(&owner), fingerprint_groups(&alice));
+    let bob = fingerprint_groups(&bob);
     let status = ok(place.run(&["status"]));
-    assert!(
-        status.contains(&format!("{}  (you)", fingerprint_groups(&alice))),
-        "{status}"
+    assert_eq!(
+        status,
+        format!("storage  {id}\nowner    {owner}\nyou      {alice}  (editor)\nmembers  2\n")
     );
+    let status = ok(place.run_as("bob", "bob password", &["status"]));
+    assert_eq!(
+        status,
+        format!(
+            "storage  {id}\nowner    {owner}\nyou      {bob}  (viewer)\nmembers  2\nwriting  \
+             You may read this storage, but not change it.\n"
+        )
+    );
+    let object = |you: &str, role: &str, waits: &str, old: &str| {
+        format!(
+            "{{\"storage\":\"{id}\",\"owner\":\"{owner}\",\"you\":\"{you}\",\"role\":\"{role}\",\
+             \"members\":2,\"waits\":{waits},\"open_to_former_members\":{old}}}\n"
+        )
+    };
+    let status = ok(place.run(&["status", "--json", "--full"]));
+    let none = "{\"entries\":0,\"bytes\":0,\"unread\":0}";
+    assert_eq!(status, object(&alice, "editor", "null", none));
+    let status = ok(place.run_as("bob", "bob password", &["status", "--json"]));
+    assert_eq!(status, object(&bob, "viewer", "\"may-not-write\"", "null"));
+}
+
+/// Commands that write, each on something that is there. The file `content` is.
+fn writing(place: &Place) -> Vec<Vec<String>> {
+    let tree = place.path("tree");
+    fs::create_dir_all(tree.join("inner")).unwrap();
+    fs::write(tree.join("inner/file"), "1").unwrap();
+    let (from, tree) = (place.path("content"), tree.to_str().unwrap().to_owned());
+    let commands: [&[&str]; 7] = [
+        &["put", "x", from.to_str().unwrap()],
+        &["mkdir", "new"],
+        &["rm", "x"],
+        &["mv", "x", "y"],
+        &["import", &tree, ""],
+        &["reencrypt"],
+        &["reencrypt", "x"],
+    ];
+    let owned = |args: &&[&str]| args.iter().map(|arg| (*arg).to_owned()).collect();
+    commands.iter().map(owned).collect()
+}
+
+/// Runs all of them, which has to change nothing. Gives what they say.
+fn nothing_is_written(place: &Place, state: &str, password: &str) -> Vec<(i32, String)> {
+    let before = files_in(&place.path("storage"));
+    let commands = writing(place);
+    let told = commands.iter().map(|args| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let told = refused(place.run_as(state, password, &args));
+        assert!(files_in(&place.path("storage")) == before, "{args:?}");
+        told
+    });
+    told.collect()
 }
 
 #[test]
-fn revoked_member_is_refused() {
+fn viewer_reads_and_changes_nothing() {
     let place = Place::new();
     place.create();
-    let (alice, bob) = place.add_bob();
-    let mut storage = place.open("state", PASSWORD);
-    let me = storage.own_id();
-    let other = storage.config().members.iter().find(|m| m.id() != me);
-    let other = other.unwrap().id();
-    storage.revoke(&[other]).unwrap();
-    drop(storage);
-    assert!(!ok(place.run(&["members", "list"])).contains(&fingerprint_groups(&bob)));
-
-    let (code, said) = refused(place.run_as("bob", "bob password", &["ls"]));
-    assert!(said.contains("revoked"), "{code}: {said}");
-    // Neither on a device that is new.
-    let signer = fingerprint_link(&alice);
-    let args = ["ls", "--signer", &signer];
-    let (_, said) = refused(place.run_as("bob anew", "bob password", &args));
-    assert!(said.contains("revoked"), "{said}");
+    place.put("state", "password", "x", "to be read");
+    place.add_bob(Role::Viewer);
+    let run = |args: &[&str]| place.run_as("bob", "bob password", args);
+    assert_eq!(ok(run(&["cat", "x"])), "to be read");
+    ok(run(&["ls"]));
+    ok(run(&["check"]));
+    for (code, why) in nothing_is_written(&place, "bob", "bob password") {
+        assert_eq!(code, 1, "{why}");
+        let told = "You may read this storage, but not change it.";
+        assert_eq!(why.matches(told).count(), 1, "{why}");
+    }
+    // The password is theirs.
+    place.secret("new", "another one of bob");
+    let new = place.path("new");
+    ok(run(&[
+        "password",
+        "--new-password-file",
+        new.to_str().unwrap(),
+    ]));
+    ok(place.run_as("bob", "new", &["ls"]));
 }
 
 #[test]
-fn signer_is_taken_as_link_words_or_groups() {
+fn removed_member_is_refused() {
     let place = Place::new();
     place.create();
-    let (alice, bob) = place.add_bob();
-    // A change by the first member, so that the newest version is hers.
-    let new = place.path("password");
-    ok(place.run(&["password", "--new-password-file", new.to_str().unwrap()]));
+    place.put("state", "password", "x", "to be read");
+    let bob = place.add_bob(Role::Editor);
+    ok(place.run_as("bob", "bob password", &["cat", "x"]));
+    let (owner, _) = place.prints();
+    place.owner().remove(&bob);
+    let bob = fingerprint_groups(&common::fingerprint(&bob));
+    assert!(!ok(place.run(&["members", "list"])).contains(&bob));
+
+    let told = "You are no longer a member of this storage. Nothing was opened.";
+    for (code, why) in nothing_is_written(&place, "bob", "bob password") {
+        assert_eq!((code, why.contains(told)), (1, true), "{why}");
+    }
+    let (code, why) = refused(place.run_as("bob", "bob password", &["cat", "x"]));
+    assert_eq!((code, why.contains(told)), (1, true), "{why}");
+    // Neither on a device that is new, which can tell why only if it is told who he is.
+    let args = ["ls", "--owner", &fingerprint_link(&owner), "--member", &bob];
+    let (code, why) = refused(place.run_as("bob anew", "bob password", &args));
+    assert_eq!((code, why.contains(told)), (1, true), "{why}");
+    let (code, why) = refused(place.run_as("bob anew", "bob password", &args[..3]));
+    let either = "wrong password or key, or you are no longer a member";
+    assert_eq!((code, why.contains(either)), (3, true), "{why}");
+}
+
+/// The removal of somebody has not arrived, but what was written after it has.
+#[test]
+fn nothing_is_written_while_a_change_is_missing() {
+    let place = Place::new();
+    place.create();
+    place.put("state", "password", "x", "before");
+    place.add_bob(Role::Editor);
+    let carol = place
+        .owner()
+        .add(&place.path("carol"), "carol's", Role::Editor);
+    ok(place.run_as("bob", "bob password", &["cat", "x"]));
+
+    let config = place.path("storage").join("config");
+    let before = files_in(&config);
+    place.owner().remove(&carol);
+    place.put("state", "password", "after", "not for carol");
+    let mut removal = files_in(&config);
+    removal.retain(|file, _| !before.contains_key(file));
+    assert_eq!(removal.len(), 1);
+    removal
+        .keys()
+        .for_each(|file| fs::remove_file(file).unwrap());
+
+    let run = |args: &[&str]| place.run_as("bob", "bob password", args);
+    let listed = run(&["ls"]);
+    let told = text(&listed.stderr);
+    assert!(
+        told.contains("written by somebody, or with a key, that is not known"),
+        "{told}"
+    );
+    assert_eq!(ok(run(&["cat", "x"])), "before");
+    let (_, alice) = place.prints();
+    // Of the device that has made it the removal is there again.
+    removal
+        .keys()
+        .for_each(|file| fs::remove_file(file).unwrap());
+    let alice = format!("The device of {} knew it.", fingerprint_groups(&alice));
+    for (code, why) in nothing_is_written(&place, "bob", "bob password") {
+        assert_eq!(code, 6, "{why}");
+        assert_eq!(why.matches("has not arrived. ").count(), 1, "{why}");
+        assert!(why.contains(&alice), "{why}");
+        assert!(why.contains("Missing here since 20"), "{why}");
+    }
+    let status = ok(run(&["status", "--json"]));
+    assert!(status.contains("\"waits\":\"change-missing\""), "{status}");
+    assert!(ok(run(&["status"])).contains("writing  A change to who"));
+
+    for (file, bytes) in &removal {
+        fs::write(file, bytes).unwrap();
+    }
+    for args in writing(&place).iter().take(2) {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        ok(run(&args));
+    }
+    assert_eq!(ok(run(&["cat", "after"])), "not for carol");
+}
+
+/// Somebody empties the folder with who has access. A device that has opened the
+/// storage before has copies, and another one waits.
+#[test]
+fn known_device_puts_back_who_has_access() {
+    let place = Place::new();
+    place.create();
+    place.put("state", "password", "x", "still here");
+    let config = place.path("storage").join("config");
+    let files = files_in(&config);
+    for is_folder_gone in [false, true] {
+        fs::remove_dir_all(&config).unwrap();
+        if !is_folder_gone {
+            fs::create_dir(&config).unwrap();
+        }
+        let (code, why) = refused(place.run_as("new", "password", &["ls"]));
+        assert_eq!(code, 1);
+        assert!(why.contains("not complete yet"), "{why}");
+        let out = place.run(&["cat", "x"]);
+        let told = text(&out.stderr);
+        assert_eq!(ok(out), "still here");
+        assert!(
+            told.contains("3 files about who has access were missing"),
+            "{told}"
+        );
+        assert!(told.contains("has put them back"), "{told}");
+        assert!(files_in(&config) == files);
+        assert_eq!(text(&place.run(&["cat", "x"]).stderr), "");
+        ok(place.run_as("new", "password", &["cat", "x"]));
+        fs::remove_dir_all(place.path("new")).unwrap();
+    }
+}
+
+/// Where this device may not write, it says so and goes on reading.
+#[cfg(unix)]
+#[test]
+fn folder_that_may_only_be_read_is_read() {
+    let place = Place::new();
+    place.create();
+    place.put("state", "password", "x", "still here");
+    let config = place.path("storage").join("config");
+    let files = files_in(&config);
+    let change = files
+        .keys()
+        .find(|file| file.extension().is_some_and(|ext| ext == "clc"));
+    let change = change.unwrap();
+    fs::remove_file(change).unwrap();
+    set_mode(&config, 0o555);
+    // Whoever may do anything finds nothing to test here.
+    if fs::write(config.join("probe"), "").is_ok() {
+        return;
+    }
+    let out = place.run(&["cat", "x"]);
+    let told = text(&out.stderr);
+    assert!(told.contains("may not put them back"), "{told}");
+    assert_eq!(told.lines().count(), 1, "{told}");
+    assert_eq!(ok(out), "still here");
+    let before = files_in(&place.path("storage"));
+    for (code, why) in nothing_is_written(&place, "state", "password") {
+        assert_eq!(code, 6, "{why}");
+        assert!(why.contains("is not in the folder yet"), "{why}");
+    }
+    assert!(files_in(&place.path("storage")) == before);
+    set_mode(&config, 0o755);
+    ok(place.run(&["mkdir", "new"]));
+    assert!(files_in(&config) == files);
+}
+
+#[test]
+fn owner_is_taken_as_link_words_or_groups() {
+    let place = Place::new();
+    place.create();
+    let bob = common::fingerprint(&place.add_bob(Role::Editor));
+    let (owner, alice) = place.prints();
     let forms = [
-        fingerprint_link(&alice),
-        fingerprint_words(&alice).to_uppercase(),
-        fingerprint_groups(&alice),
-        fingerprint_groups(&alice).replace(' ', "").to_lowercase(),
+        fingerprint_link(&owner),
+        fingerprint_words(&owner).to_uppercase(),
+        fingerprint_groups(&owner),
+        fingerprint_groups(&owner).replace(' ', "").to_lowercase(),
     ];
     for (n, form) in forms.iter().enumerate() {
         let state = format!("bob {n}");
-        let out = place.run_as(&state, "bob password", &["ls", "--signer", form]);
+        let out = place.run_as(&state, "bob password", &["ls", "--owner", form]);
         assert!(out.status.success(), "{form}: {}", text(&out.stderr));
         // Afterwards the device knows the storage.
         ok(place.run_as(&state, "bob password", &["ls"]));
     }
-    // Not his own, and not what is no fingerprint.
+    // Not his own, not that of somebody else, and not what is no fingerprint.
     for (wrong, why) in [
-        (fingerprint_words(&bob), "not by the member given"),
+        (fingerprint_words(&bob), "no storage here belongs to"),
+        (fingerprint_words(&alice), "no storage here belongs to"),
         ("clatra:fp1:ABC".to_owned(), "not a fingerprint"),
         (
-            fingerprint_words(&alice).replacen(' ', " zoo ", 1),
+            fingerprint_words(&owner).replacen(' ', " zoo ", 1),
             "not a fingerprint",
         ),
     ] {
-        let out = place.run_as("bob wrong", "bob password", &["ls", "--signer", &wrong]);
-        let (_, said) = refused(out);
-        assert!(said.contains(why), "{wrong}: {said}");
+        for state in ["bob wrong", "bob"] {
+            let out = place.run_as(state, "bob password", &["ls", "--owner", &wrong]);
+            let (_, said) = refused(out);
+            assert!(said.contains(why), "{wrong}: {said}");
+        }
     }
     assert!(!place.path("bob wrong").join("folders").exists());
+}
+
+/// Who invited somebody has told them whose storage it is.
+#[test]
+fn first_opening_says_whose_storage_it_is_and_who_opens_it() {
+    let place = Place::new();
+    place.create();
+    let bob = common::fingerprint(&place.add_bob(Role::Viewer));
+    let (owner, _) = place.prints();
+    let out = place.run_as("bob anew", "bob password", &["ls"]);
+    let told = text(&out.stderr);
+    ok(out);
+    let owner = fingerprint_groups(&owner);
+    assert!(
+        told.contains(&format!("This storage belongs to {owner}.")),
+        "{told}"
+    );
+    let bob = fingerprint_groups(&bob);
+    assert!(told.contains(&format!("You are {bob} (viewer).")), "{told}");
+    let out = place.run_as("bob anew", "bob password", &["ls"]);
+    assert_eq!(text(&out.stderr), "");
+}
+
+/// Somebody can give their own identity a password that others share, and hold back
+/// the files of these. So a device that is new does not take the only one it finds.
+#[test]
+fn only_one_whom_a_password_opens_is_not_taken_while_others_are_missing() {
+    let place = Place::new();
+    place.create();
+    let config = place.path("storage").join("config");
+    let bob = common::fingerprint(&place.add_bob(Role::Editor));
+    let before = files_in(&config);
+    // The same password.
+    let carol = place
+        .owner()
+        .add(&place.path("carol"), "bob's own", Role::Viewer);
+    let carol = common::fingerprint(&carol);
+    let (bob, carol) = (fingerprint_groups(&bob), fingerprint_groups(&carol));
+    let run = |state: &str, args: &[&str]| place.run_as(state, "bob password", args);
+
+    let (code, why) = refused(run("new", &["ls"]));
+    assert_eq!(code, 1, "{why}");
+    let both = format!("This opens {bob} (editor) and {carol} (viewer).");
+    assert!(why.contains(&both) && why.contains("--member"), "{why}");
+    for (state, member) in [("new bob", &bob), ("new carol", &carol)] {
+        ok(run(state, &["ls", "--member", member]));
+        // The device remembers it.
+        let told = ok(run(state, &["status"]));
+        assert!(told.contains(&format!("you      {member}")), "{told}");
+    }
+
+    let mut ways = files_in(&config);
+    ways.retain(|file, _| {
+        !before.contains_key(file) && file.extension().is_some_and(|ext| ext == "clw")
+    });
+    assert_eq!(ways.len(), 1);
+    ways.keys().for_each(|file| fs::remove_file(file).unwrap());
+    let (code, why) = refused(run("later", &["ls"]));
+    assert_eq!(code, 1, "{why}");
+    let one = format!("This opens {bob} (editor). Files of other members have not arrived");
+    assert!(why.contains(&one) && why.contains("--member"), "{why}");
+    ok(run("later", &["ls", "--member", &bob]));
+    ok(run("later", &["ls"]));
+    // The recovery key opens only one person.
+    ok(place.run_as("owner anew", "key", &["ls", "--recovery"]));
 }
 
 #[test]
@@ -436,29 +724,49 @@ fn password_pipe_open_to_others_is_refused() {
     );
 }
 
+/// Whoever can write to the folder and knows the password can put a storage of
+/// their own there, and read what is stored in it by mistake.
 #[test]
-fn key_is_tried_only_on_the_storage_that_is_meant() {
+fn second_storage_with_the_same_password_is_asked_about() {
     let (place, other) = (Place::new(), Place::new());
     place.create();
     other.create();
-    let id_of = |place: &Place| {
-        let status = ok(place.run(&["status"]));
-        let line = status.lines().next().unwrap();
-        line.rsplit(' ').next().unwrap().to_owned()
-    };
-    let (id, strange) = (id_of(&place), id_of(&other));
+    let (owner, stranger) = (place.prints().0, other.prints().0);
+    let id =
+        |place: &Place| data_encoding::HEXLOWER.encode(&common::storage_in(&place.path("state")));
+    let (id, strange) = (id(&place), id(&other));
     place.put("state", "password", "x", "mine");
-    // Another storage that opens with the same password is put there.
     for file in fs::read_dir(other.path("storage").join("config")).unwrap() {
         let file = file.unwrap();
         let to = place.path("storage").join("config").join(file.file_name());
         fs::copy(file.path(), to).unwrap();
     }
+    let run = |state: &str, args: &[&str]| place.run_as(state, "password", args);
+    let (code, why) = refused(run("new device", &["cat", "x"]));
+    assert_eq!(code, 1);
+    for print in [&owner, &stranger] {
+        assert!(why.contains(&fingerprint_groups(print)), "{why}");
+    }
+    assert!(
+        why.contains("--owner") && why.contains("Nothing was opened"),
+        "{why}"
+    );
+    assert!(!place.path("new device").join("folders").exists());
+
+    let given = fingerprint_words(&owner);
+    assert_eq!(
+        ok(run("new device", &["cat", "x", "--owner", &given])),
+        "mine"
+    );
+    assert_eq!(ok(run("new device", &["cat", "x"])), "mine");
     let args = ["cat", "x", "--storage-id", &id];
-    assert_eq!(ok(place.run_as("new device", "password", &args)), "mine");
-    // The device that knows the storage needs no id.
+    assert_eq!(ok(run("another device", &args)), "mine");
+    // The device that knows the storage needs neither.
     assert_eq!(ok(place.run(&["cat", "x"])), "mine");
-    let args = ["status", "--storage-id", &strange];
-    let status = ok(place.run_as("third device", "password", &args));
+    let args = ["status", "--owner", &fingerprint_link(&stranger)];
+    let status = ok(run("third device", &args));
     assert!(status.contains(&strange), "{status}");
+    // It does not become the storage of this folder on a device that knows it.
+    let (_, why) = refused(place.run(&args));
+    assert!(why.contains("is not the one you mean"), "{why}");
 }

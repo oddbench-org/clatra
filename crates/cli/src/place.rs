@@ -44,7 +44,7 @@ fn usual() -> Option<PathBuf> {
 /// it is not inside the storage folder: a sync client would copy it to other
 /// devices, and taking an old state back is what it protects against.
 pub fn prepare(state: &Path, storage: &Path) -> Result<(), Failure> {
-    if resolve(state)?.starts_with(resolve(storage)?) {
+    if is_inside(state, storage)? {
         return Err(Failure::new(
             "the state of this device must not be inside the storage folder",
         ));
@@ -55,6 +55,43 @@ pub fn prepare(state: &Path, storage: &Path) -> Result<(), Failure> {
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(state)?;
     Ok(())
+}
+
+/// Whether something is in a folder or is that folder, wherever links lead.
+pub fn is_inside(path: &Path, folder: &Path) -> Result<bool, Failure> {
+    Ok(resolve(path)?.starts_with(resolve(folder)?))
+}
+
+/// The service that seems to copy what is at this path to other places, by the names
+/// that their folders usually have. Many cannot be told that way.
+pub fn synced_by(path: &Path) -> Result<Option<&'static str>, Failure> {
+    const SERVICES: [(&str, &str); 11] = [
+        ("dropbox", "Dropbox"),
+        ("onedrive", "OneDrive"),
+        ("google drive", "Google Drive"),
+        ("googledrive", "Google Drive"),
+        ("mobile documents", "iCloud Drive"),
+        ("icloud", "iCloud Drive"),
+        ("nextcloud", "Nextcloud"),
+        ("owncloud", "ownCloud"),
+        ("pcloud", "pCloud"),
+        ("mega", "MEGA"),
+        ("syncthing", "Syncthing"),
+    ];
+    let real = resolve(path)?;
+    let folders = real.parent().into_iter().flat_map(Path::components);
+    let names: Vec<String> = folders
+        .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    // A folder can have the name of an account after that of the service.
+    let is_of = |name: &String, start: &str| {
+        let rest = name.strip_prefix(start);
+        rest.is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+    };
+    let found = SERVICES
+        .iter()
+        .find(|(start, _)| names.iter().any(|name| is_of(name, start)));
+    Ok(found.map(|(_, service)| *service))
 }
 
 /// The real path, also of a part that does not exist yet: links are followed
@@ -135,4 +172,24 @@ pub fn is_bound_elsewhere(state: &Path, storage: &Path, id: &[u8; 16]) -> Result
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synced_folders_are_known_by_their_names() {
+        let by = |path: &str| synced_by(Path::new(path)).unwrap();
+        assert_eq!(by("/nowhere/Dropbox/key.txt"), Some("Dropbox"));
+        assert_eq!(by("/nowhere/Dropbox (Work)/a/key.txt"), Some("Dropbox"));
+        assert_eq!(by("/nowhere/OneDrive - Firm/key.txt"), Some("OneDrive"));
+        let drive = "/nowhere/CloudStorage/GoogleDrive-somebody/My Drive/key.txt";
+        assert_eq!(by(drive), Some("Google Drive"));
+        let icloud = "/nowhere/Mobile Documents/com~apple~CloudDocs/key.txt";
+        assert_eq!(by(icloud), Some("iCloud Drive"));
+        assert_eq!(by("/nowhere/omega/megabytes/dropboxes/key.txt"), None);
+        // The name of the file itself says nothing.
+        assert_eq!(by("/nowhere/safe/Dropbox"), None);
+    }
 }

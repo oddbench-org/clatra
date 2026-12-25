@@ -11,7 +11,7 @@
 
 use std::{fs, io::ErrorKind, path::Path, path::PathBuf};
 
-use clatra_core::{slots::Identity, types::Secret};
+use clatra_core::{identity::Identity, types::Secret};
 use data_encoding::HEXLOWER;
 use zeroize::Zeroizing;
 

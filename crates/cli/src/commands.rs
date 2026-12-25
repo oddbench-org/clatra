@@ -3,187 +3,75 @@
 use std::{
     fs,
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use clap::Args;
-use clatra_core::{
-    entry::EntryMeta,
-    fingerprint::{FINGERPRINT_LEN, fingerprint_groups},
-    slots::{Argon2Params, fingerprint, seal_password_slot, seal_recovery_slot},
-    types::Secret,
-};
-use clatra_storage::disk::RealDisk;
+use clatra_core::{entry::EntryMeta, fingerprint::fingerprint_groups, people::Role, types::Secret};
 pub use clatra_vfs::UNFINISHED;
-use clatra_vfs::{Competing, Dir, Error, Item, Problem, Storage, Why};
+use clatra_vfs::{Dir, Error, Item, Problem, Wait, Waiting, Why};
 use data_encoding::HEXLOWER;
 use zeroize::Zeroizing;
 
 use crate::{
+    access,
+    access_text::{self, role_word},
     failure::Failure,
     names::escape,
-    place, reencrypt,
-    secret::{self, Consent, Source},
-    session::{Open, report},
+    reencrypt,
+    secret::Consent,
+    session::Open,
 };
 
 /// Read and written at a time.
 pub const CHUNK: usize = 1 << 20;
 
-#[derive(Args)]
-pub struct Create {
-    /// The folder for the storage; made if it is missing.
-    #[arg(short = 's', long, value_name = "DIR")]
-    storage: PathBuf,
-    #[command(flatten)]
-    source: Source,
-    /// Pads files, so that their sizes tell less.
-    #[arg(long)]
-    padding: bool,
-    /// Memory for each try of the password, in MiB: more slows down guessing.
-    #[arg(long, value_name = "MIB", default_value_t = 256)]
-    argon_memory: u32,
-    /// Passes over that memory.
-    #[arg(long, value_name = "N", default_value_t = 3)]
-    argon_passes: u32,
-    /// Make a recovery key too. At a terminal this is the default.
-    #[arg(long, conflicts_with = "no_recovery_key")]
-    recovery_key: bool,
-    /// Make no recovery key: a forgotten password then loses everything. This
-    /// version of the program cannot make, replace or remove one later.
-    #[arg(long)]
-    no_recovery_key: bool,
-}
-
-pub fn create(state: &Path, args: &Create) -> Result<(), Failure> {
-    place::prepare(state, &args.storage)?;
-    let interactive = args.source.is_interactive();
-    let with_recovery = match (args.recovery_key, args.no_recovery_key) {
-        (true, _) => true,
-        (_, true) => false,
-        _ if interactive => true,
-        _ => {
-            return Err(Failure::new(
-                "without a terminal, choose --recovery-key or --no-recovery-key",
-            ));
-        }
+/// `full` also counts what is under keys of people who are no members any more. The
+/// whole tree is read for that: nothing else knows it.
+pub fn status(storage: &mut Open, full: bool, json: bool) -> Result<(), Failure> {
+    let waits = match storage.prepare_to_write() {
+        Ok(()) => None,
+        Err(Error::Waits(waiting)) => Some(waiting),
+        Err(e) => return Err(e.into()),
     };
-    let params = Argon2Params {
-        m_kib: args.argon_memory.saturating_mul(1024),
-        t: args.argon_passes,
-        p: 1,
-        salt: *Secret::<16>::random().expose(),
-    };
-    params.validate().map_err(|e| {
-        Failure::new(format!(
-            "{e:?}: memory is {} to {} MiB, passes {} to {}",
-            Argon2Params::MIN_M_KIB / 1024,
-            Argon2Params::MAX_M_KIB / 1024,
-            Argon2Params::MIN_T,
-            Argon2Params::MAX_T
-        ))
-    })?;
-    let password = args.source.password("New password", true)?;
-    let recovery = with_recovery.then(Secret::<32>::random);
-    if let Some(key) = &recovery
-        && interactive
-    {
-        show_recovery(key)?;
-    }
-    fs::create_dir_all(&args.storage)?;
-    let disk = RealDisk::new(&args.storage);
-    let local = RealDisk::new(state);
-    let mut storage = Storage::create(disk, local, args.padding, |me| {
-        let mut slots = vec![seal_password_slot(&password, None, params, me)?];
-        if let Some(key) = &recovery {
-            slots.push(seal_recovery_slot(key, me));
-        }
-        Ok(slots)
-    })?;
-    place::bind(state, &args.storage, &storage.config().vault_id)?;
-    report(&mut storage);
-    let id = HEXLOWER.encode(&storage.config().vault_id);
-    eprintln!("Made storage {id} in {}.", args.storage.display());
-    // Only now: the key of a storage that was not made is of no use.
-    if let Some(key) = &recovery
-        && !interactive
-    {
-        print_recovery(
-            key,
-            "the storage is made, but its recovery key could not be written. \
-             Delete the folder and make the storage again",
-        )?;
-    }
-    Ok(())
-}
-
-/// Gives a recovery key to the script that asked for it, on the standard
-/// output, after what it is for has succeeded. `lost` says what to do if it
-/// could not be written anywhere.
-fn print_recovery(key: &Secret<32>, lost: &str) -> Result<(), Failure> {
-    let text = secret::format_recovery(key);
-    if writeln!(io::stdout(), "{}", *text)
-        .and_then(|()| io::stdout().flush())
-        .is_err()
-    {
-        // The key is in use, so it must not be lost; but the error output
-        // is often a log. Only the terminal itself, if there is one.
-        let shown = Zeroizing::new(format!("The output failed. Recovery key:\n{}\n", *text));
-        if !secret::tell(&shown)? {
-            return Err(Failure::new(lost));
-        }
-    }
-    Ok(())
-}
-
-/// At a terminal the key goes only there, and the human types a part of it
-/// back. Without one it is the output, for the script that asked for it.
-fn show_recovery(key: &Secret<32>) -> Result<(), Failure> {
-    let text = secret::format_recovery(key);
-    let last = text.rsplit(' ').next().expect("groups").to_owned();
-    loop {
-        let shown = Zeroizing::new(format!(
-            "\nRecovery key, the only way in if the password is forgotten:\n\n  {}\n\n\
-             Write it down and keep it apart from this device. It is not shown again.\n\
-             Type its last group to go on:",
-            *text
-        ));
-        match secret::ask(&shown)? {
-            Some(typed) if typed.eq_ignore_ascii_case(&last) => break,
-            Some(_) => eprintln!("That is not the last group."),
-            None => return Err(Failure::new("no terminal to show the recovery key")),
-        }
-    }
-    // Off the screen and its history, as far as the terminal allows.
-    secret::tell("\x1b[3J\x1b[2J\x1b[H")?;
-    Ok(())
-}
-
-pub fn status(storage: &mut Open, full: bool) -> Result<(), Failure> {
-    let config = storage.config();
-    println!("storage  {}", HEXLOWER.encode(&config.vault_id));
-    println!("version  {}, key epoch {}", config.seq, config.epoch);
-    println!("members  {}", config.members.len());
+    let old = full.then(|| storage.old_entries()).transpose()?;
+    let id = HEXLOWER.encode(storage.id());
+    let people = access::people(storage);
+    let owner = people.iter().find(|person| person.role() == Role::Owner);
+    let owner = owner.map(|owner| fingerprint_groups(&owner.fingerprint()));
     let me = storage.own_id();
-    for member in &config.members {
-        let print = fingerprint(&member.kem_public, &member.verifying_key);
-        match member.id() == me {
-            true => println!("  {print}  (you)"),
-            false => println!("  {print}"),
-        }
-    }
-    if storage.is_split() {
-        println!("access   {}", Error::Unsettled);
-        for version in storage.competing()? {
-            println!("{}", competing_line(&version));
-        }
-    }
-    // The whole tree is read for the rest: nothing else knows what is old.
-    if !full {
+    let role = role_word(storage.role_of(&me));
+    let me = access_text::name(storage, &me);
+    if json {
+        // Nothing here needs escaping.
+        let text = |text: Option<&str>| text.map_or("null".into(), |text| format!("\"{text}\""));
+        let old = old.map_or("null".into(), |old| {
+            format!(
+                "{{\"entries\":{},\"bytes\":{},\"unread\":{}}}",
+                old.past.len(),
+                old.bytes,
+                old.unread
+            )
+        });
+        println!(
+            "{{\"storage\":\"{id}\",\"owner\":{},\"you\":\"{me}\",\"role\":\"{role}\",\
+             \"members\":{},\"waits\":{},\"open_to_former_members\":{old}}}",
+            text(owner.as_deref()),
+            people.len(),
+            text(waits.as_deref().map(wait_word)),
+        );
         return Ok(());
     }
-    let old = storage.old_entries()?;
+    println!("storage  {id}");
+    println!("owner    {}", owner.as_deref().unwrap_or("unknown here"));
+    println!("you      {me}  ({role})");
+    println!("members  {}", people.len());
+    if let Some(waiting) = waits {
+        println!("writing  {}", access_text::waiting_text(&waiting));
+    }
+    let Some(old) = old else {
+        return Ok(());
+    };
     if let Some(past) = reencrypt::past_text(&old) {
         println!("old keys {past}");
     }
@@ -194,33 +82,23 @@ pub fn status(storage: &mut Open, full: bool) -> Result<(), Failure> {
         );
     }
     if old.past.is_empty() && old.unread == 0 {
-        println!("old keys nothing is under keys of an earlier epoch");
+        println!("old keys nothing is under a key that a former member has");
     }
     Ok(())
 }
 
-/// Indented below the one it follows.
-fn competing_line(version: &Competing) -> String {
-    let members = |prints: &[[u8; FINGERPRINT_LEN]]| {
-        let prints: Vec<_> = prints.iter().map(fingerprint_groups).collect();
-        match prints.is_empty() {
-            true => "nobody".into(),
-            false => prints.join(" and "),
-        }
-    };
-    let in_use = match version.is_in_use {
-        true => " (in use on this device)",
-        false => "",
-    };
-    format!(
-        "  {:indent$}{}  signed by {}; adds {}, removes {}{in_use}",
-        "",
-        version.path,
-        fingerprint_groups(&version.signer),
-        members(&version.added),
-        members(&version.removed),
-        indent = 2 * version.depth,
-    )
+/// For scripts: why nothing can be written now.
+fn wait_word(waiting: &Waiting) -> &'static str {
+    match waiting.why {
+        Wait::NotComplete => "not-complete",
+        Wait::NotSaved => "not-saved",
+        Wait::Newer(_) => "newer-version",
+        Wait::Missing(_) => "change-missing",
+        Wait::NotAWriter(_) => "may-not-write",
+        Wait::Unseen(_) => "removal-without-effect",
+        Wait::NotStored => "change-not-in-folder",
+        Wait::NoRoot { .. } => "new-key-needed",
+    }
 }
 
 pub fn ls(storage: &mut Open, path: &str, null: bool) -> Result<(), Failure> {
@@ -250,10 +128,12 @@ pub fn ls(storage: &mut Open, path: &str, null: bool) -> Result<(), Failure> {
         }
     }
     for problem in &listing.problems {
-        let name = problem
-            .name
-            .as_deref()
-            .unwrap_or(problem.disk_name.as_str());
+        let name = match problem.name.as_deref().unwrap_or(&problem.disk_name) {
+            // The directory that is listed.
+            "" if path.is_empty() => "/",
+            "" => path,
+            name => name,
+        };
         eprintln!("! {}: {}", escape(name), problem_text(problem));
     }
     match listing.problems.iter().filter(|p| is_alarm(p)).count() {
@@ -283,20 +163,21 @@ pub fn why_text(why: &Why) -> String {
             "ALARM, {}; it is not used. Look at it with `clatra alarm show`",
             Error::Alarm(*alarm)
         ),
-        Why::Invalid(e) => format!("damaged, forged or not by a member ({e:?})"),
-        Why::NewerConfig => "written with a configuration that has not arrived yet".into(),
-        Why::Unsettled => {
-            "written under a version of the access that is not used here; see `clatra status`"
+        Why::Invalid(e) => format!("damaged or forged ({e:?})"),
+        Why::NewerConfig => {
+            "written by somebody, or with a key, that is not known here yet: a change to who has \
+             access has not arrived"
                 .into()
         }
         Why::FormerMember { is_known: true } => {
-            "signed by a former member before the revocation; it is not used, and this version \
-             of the program cannot take it over"
+            "signed by a former member, or by somebody who may not write any more; this device \
+             had accepted it before. It is not used, and this version of the program cannot take \
+             it over"
                 .into()
         }
         Why::FormerMember { is_known: false } => {
-            "signed by a former member, and not seen here before the revocation; it is not used, \
-             and `ignore` leaves it alone"
+            "signed by a former member, or by somebody who may not write here, and not seen here \
+             before. It is not used, and `ignore` leaves it alone"
                 .into()
         }
         Why::Io(e) => format!("cannot be read: {e}"),

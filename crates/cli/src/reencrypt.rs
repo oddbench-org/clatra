@@ -1,5 +1,4 @@
-//! What is still under the keys of an earlier epoch after a member was
-//! revoked, and encrypting it again.
+//! What somebody who was removed can still read, and encrypting it again.
 
 use std::collections::BTreeMap;
 
@@ -72,12 +71,12 @@ fn megabytes(bytes: u64) -> String {
     }
 }
 
-/// What a command says about entries under the keys of earlier epochs, if
-/// there are any.
+/// What a command says about entries that former members can read, if there are
+/// any.
 pub fn past_text(old: &OldEntries) -> Option<String> {
     (!old.past.is_empty()).then(|| {
         format!(
-            "{} ({}) under keys of earlier epochs, which former members know: `clatra reencrypt`",
+            "{} ({}) under keys that former members have: `clatra reencrypt`",
             count(old.past.len(), "entry is", "entries are"),
             megabytes(old.bytes)
         )
@@ -85,10 +84,6 @@ pub fn past_text(old: &OldEntries) -> Option<String> {
 }
 
 pub fn reencrypt(storage: &mut Open, path: Option<&str>) -> Result<(), Failure> {
-    // Said once, not of every entry.
-    if storage.is_split() {
-        return Err(Error::Unsettled.into());
-    }
     let chosen: Vec<String> = path.map(str::to_owned).into_iter().collect();
     // A mistyped path must not look like nothing to do.
     if let Some(path) = path
@@ -107,7 +102,7 @@ pub fn reencrypt(storage: &mut Open, path: Option<&str>) -> Result<(), Failure> 
     };
     let total: u64 = todo.iter().map(|(_, item)| size(item)).sum();
     if todo.is_empty() {
-        eprintln!("Nothing here is under keys of an earlier epoch.");
+        eprintln!("Nothing here is under a key that a former member has.");
     } else {
         eprintln!(
             "{} to encrypt again, {}. It can be interrupted and repeated: what is done is not \
@@ -147,6 +142,10 @@ pub fn reencrypt(storage: &mut Open, path: Option<&str>) -> Result<(), Failure> 
                 );
             }
             Err(e) => {
+                let e = Failure::from(e);
+                if e.ends_writing() {
+                    return Err(e.after_a_part("encrypting again"));
+                }
                 failed += 1;
                 eprintln!("! {shown}: {e}");
             }
@@ -154,9 +153,8 @@ pub fn reencrypt(storage: &mut Open, path: Option<&str>) -> Result<(), Failure> 
     }
     if done > 0 {
         eprintln!(
-            "Encrypted {} again under the keys of epoch {}.",
-            count(done, "entry", "entries"),
-            storage.config().epoch
+            "Encrypted {} again. Only members have the key.",
+            count(done, "entry", "entries")
         );
     }
     if let Some(unread) = unread_text(old.unread) {

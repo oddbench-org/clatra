@@ -13,11 +13,12 @@ use clatra_vfs::{Dir, Problem, Refused, Why};
 use data_encoding::HEXLOWER;
 
 use crate::{
+    access_text,
     commands::{copy_out, parent, why_text},
     failure::{Failure, NOT_FOUND},
     names::escape,
     secret::Consent,
-    session::{Open, Opening, member},
+    session::{Open, Opening},
 };
 
 #[derive(Subcommand)]
@@ -92,7 +93,7 @@ fn id_of(item: &Item) -> String {
 /// What can be said about it, without judging more than is known.
 fn describe(storage: &Open, path: &str, refused: &Refused) {
     let item = &refused.item;
-    let by = member(storage.config(), item.signer());
+    let by = access_text::name(storage, item.signer());
     let you = match *item.signer() == storage.own_id() {
         true => " (your own keys, on this or another device)",
         false => "",
@@ -252,7 +253,7 @@ pub fn accept(
 }
 
 /// A time, in UTC to the minute.
-fn time(ms: u64) -> String {
+pub fn time(ms: u64) -> String {
     let minutes = ms / 60_000;
     let (days, minute_of_day) = (minutes / 1440, minutes % 1440);
     // Days since 1970 to a date of the calendar, by the era of 400 years

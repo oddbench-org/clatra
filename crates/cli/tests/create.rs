@@ -1,0 +1,369 @@
+//! Making a storage: what is there when it is interrupted, when the recovery key is
+//! handed over, and what is in the way.
+
+use std::{
+    cell::Cell,
+    collections::BTreeSet,
+    fs,
+    io::Read,
+    path::PathBuf,
+    process::{Command, Output, Stdio},
+    rc::Rc,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+use clatra_core::{
+    identity::{Argon2Cost, Argon2Params},
+    people::{NewRecoveryKey, NewWay, Role},
+};
+use clatra_vfs::{Error, Founding, Storage};
+use data_encoding::BASE32_NOPAD;
+use sha2::{Digest, Sha256};
+
+use crate::common::{Dying, files_in};
+
+mod common;
+
+const PASSWORD: &str = "correct horse";
+
+struct Place {
+    root: PathBuf,
+}
+
+impl Place {
+    fn new() -> Place {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("clatra-create-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("storage")).unwrap();
+        let place = Place { root };
+        place.secret("password", PASSWORD);
+        place
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn secret(&self, name: &str, text: &str) {
+        let path = self.path(name);
+        fs::write(&path, format!("{}\n", text.trim())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    fn command(&self, secret: &str, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
+        command.arg(args[0]);
+        command.arg("--storage").arg(self.path("storage"));
+        command.arg("--password-file").arg(self.path(secret));
+        command.args(&args[1..]);
+        command.arg("--state-dir").arg(self.path("state"));
+        command.env_remove("CLATRA_STATE_DIR").stdin(Stdio::null());
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command("password", args).output().unwrap()
+    }
+
+    fn create(&self, args: &[&str]) -> Output {
+        self.run(&[&["create", "--argon-memory", "64"], args].concat())
+    }
+
+    /// Whether there is any file of a storage.
+    fn is_empty(&self) -> bool {
+        files_in(&self.path("storage")).is_empty()
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn ok(out: Output) -> String {
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+fn refused(out: Output) -> (i32, String) {
+    assert!(!out.status.success(), "{}", text(&out.stdout));
+    (out.status.code().unwrap(), text(&out.stderr))
+}
+
+/// As the program prints it.
+fn key_text(key: &[u8; 32]) -> String {
+    let check = Sha256::new()
+        .chain_update(b"clatra/v1/recovery-check")
+        .chain_update(key)
+        .finalize();
+    let check = &BASE32_NOPAD.encode(&check[..3])[..4];
+    format!("{}{check}", BASE32_NOPAD.encode(key))
+}
+
+/// Stops after each change on the disk in turn. The next command either has the
+/// storage, with the password and with the recovery key, or says that nothing was
+/// made, and then one can be made.
+#[test]
+fn interrupted_creation_has_made_a_storage_or_leaves_room_for_one() {
+    let (mut before, mut is_whole) = (None, false);
+    let (mut without, mut finished) = (0, 0);
+    for step in 1.. {
+        let place = Place::new();
+        fs::create_dir_all(place.path("state")).unwrap();
+        let key = NewRecoveryKey::random();
+        place.secret("key", &key_text(key.show().expose()));
+        let changes_left = Rc::new(Cell::new(step));
+        let on = |dir: &str| Dying::new(&place.path(dir), &changes_left);
+        let way = NewWay::Password {
+            text: PASSWORD,
+            key_file: None,
+            cost: Argon2Cost {
+                m_kib: Argon2Params::MIN_M_KIB,
+                t: Argon2Params::MIN_T,
+                p: 1,
+            },
+        };
+        let founding = Founding {
+            recovery_key: Some(&key.given_out()),
+            ways: &[way],
+            role: Role::Editor,
+            padding: false,
+            in_spite_of: &BTreeSet::new(),
+        };
+        let made = Storage::create(on("storage"), on("state"), &founding);
+        let made = made.map(drop);
+        if made.is_ok() {
+            break;
+        }
+        // The names are others each time, so they cannot be compared.
+        let count = [
+            files_in(&place.path("storage")),
+            files_in(&place.path("state")),
+        ];
+        let count = count.map(|files| files.into_values().map(|b| b.len()).collect::<Vec<_>>());
+        if before.as_ref() == Some(&count) {
+            continue;
+        }
+        before = Some(count);
+
+        let out = place.run(&["ls"]);
+        let told = text(&out.stderr);
+        // Whoever throws the key away after any other error does not need it.
+        let is_there = out.status.success();
+        let can_be_there = matches!(made, Err(Error::Unfinished(_)));
+        assert!(can_be_there || !is_there, "{step}: {made:?}, {told}");
+        assert!(
+            is_there || !is_whole,
+            "{step}: a storage that was made is gone"
+        );
+        is_whole = is_there;
+        if is_there {
+            let after_all = "made after all. Your recovery key and password are in force";
+            match told.contains(after_all) {
+                true => finished += 1,
+                // Only the end of the program is missing.
+                false => assert_eq!((told.as_str(), finished > 0), ("", true), "{step}"),
+            }
+            assert!(!text(&place.run(&["ls"]).stderr).contains(after_all));
+            let mut recovery = place.command("key", &["ls", "--recovery"]);
+            ok(recovery.output().unwrap());
+            let (_, why) = refused(place.create(&["--no-recovery-key", "--yes"]));
+            assert!(why.contains("a storage here already"), "{step}: {why}");
+            continue;
+        }
+        without += 1;
+        let nothing = told.contains("there is no storage in");
+        assert!(
+            nothing || told.contains("not complete yet"),
+            "{step}: {told}"
+        );
+        let mut out = place.create(&["--no-recovery-key"]);
+        if !out.status.success() {
+            let (_, why) = refused(out);
+            assert!(why.contains("the storage itself is not"), "{step}: {why}");
+            assert!(why.contains("nothing was made"), "{step}: {why}");
+            out = place.create(&["--no-recovery-key", "--yes"]);
+        }
+        ok(out);
+        let out = place.run(&["ls"]);
+        assert!(!text(&out.stderr).contains("after all"), "{step}");
+        ok(out);
+    }
+    assert!(without > 3 && finished > 0, "{without}, {finished}");
+}
+
+/// Nobody reads it, so it can reach nobody.
+#[test]
+fn recovery_key_is_printed_before_the_first_file() {
+    let place = Place::new();
+    let args = ["create", "--argon-memory", "64", "--recovery-key"];
+    let mut child = place
+        .command("password", &args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let mut why = String::new();
+    let mut from = child.stderr.take().unwrap();
+    from.read_to_string(&mut why).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1), "{why}");
+    assert!(why.contains("could not be printed"), "{why}");
+    assert!(place.is_empty());
+    // Nothing is in the way now.
+    ok(place.create(&["--recovery-key"]));
+}
+
+#[test]
+fn recovery_key_is_saved_to_a_new_file_outside_the_storage() {
+    let place = Place::new();
+    let to = |name: &str| place.path(name).to_str().unwrap().to_owned();
+    fs::write(place.path("there"), "mine").unwrap();
+    for (name, why) in [
+        ("there", "exists"),
+        ("storage/key", "inside the storage folder"),
+        ("nowhere/key", "does not exist"),
+    ] {
+        let (code, told) = refused(place.create(&["--save-recovery-key", &to(name)]));
+        assert_eq!(code, 1);
+        assert!(
+            told.contains(why) && told.contains("Nothing was made"),
+            "{told}"
+        );
+        assert!(place.is_empty(), "{name}");
+    }
+    assert_eq!(fs::read(place.path("there")).unwrap(), b"mine");
+
+    fs::create_dir(place.path("Dropbox")).unwrap();
+    let out = place.create(&["--save-recovery-key", &to("Dropbox/key")]);
+    let told = text(&out.stderr);
+    assert_eq!(ok(out), "", "it is only in the file");
+    assert!(told.contains("It is not encrypted"), "{told}");
+    assert!(told.contains("synced by Dropbox"), "{told}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(place.path("Dropbox/key"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    ok(place
+        .command("Dropbox/key", &["ls", "--recovery"])
+        .output()
+        .unwrap());
+
+    let place = Place::new();
+    let to = place.path("key").to_str().unwrap().to_owned();
+    let out = place.create(&["--save-recovery-key", &to]);
+    assert!(
+        !text(&out.stderr).contains("synced by"),
+        "{}",
+        text(&out.stderr)
+    );
+    ok(out);
+}
+
+/// Without one there is no owner to invite anybody, but the storage works.
+#[test]
+fn storage_without_a_recovery_key_has_no_way_to_its_owner() {
+    let place = Place::new();
+    assert_eq!(ok(place.create(&["--no-recovery-key"])), "");
+    ok(place.run(&["mkdir", "dir"]));
+    place.secret("key", &key_text(&[7; 32]));
+    let recovery = ["ls", "--recovery"];
+    let (code, why) = refused(place.command("key", &recovery).output().unwrap());
+    assert_eq!(code, 3, "{why}");
+}
+
+/// The files of an earlier test version, on a device that knew that storage. Nothing
+/// can bring it back, so nothing is said of a reset or of damage.
+#[test]
+fn storage_of_an_earlier_version_is_said_to_be_one() {
+    let place = Place::new();
+    ok(place.create(&["--no-recovery-key"]));
+    let state = fs::read_dir(place.path("state")).unwrap();
+    let mut state = state.map(|e| e.unwrap().file_name().into_string().unwrap());
+    let id = state.find(|name| name.len() == 32).unwrap();
+    fs::remove_dir_all(place.path("storage/config")).unwrap();
+    fs::create_dir(place.path("storage/config")).unwrap();
+    let old = place.path(&format!("storage/config/1-{}.clc", "ab".repeat(16)));
+    fs::write(old, b"CLATRACF of before").unwrap();
+    let log = place.path(&format!("state/{id}/state.log"));
+    for state in [&b"not a record of this version"[..], b""] {
+        fs::write(&log, state).unwrap();
+        let commands: [&[&str]; 5] = [
+            &["ls"],
+            &["status"],
+            &["check"],
+            &["create", "--argon-memory", "64", "--no-recovery-key"],
+            &[
+                "create",
+                "--argon-memory",
+                "64",
+                "--no-recovery-key",
+                "--yes",
+            ],
+        ];
+        let mut outs: Vec<Output> = commands.iter().map(|args| place.run(args)).collect();
+        let mut reset = Command::new(env!("CARGO_BIN_EXE_clatra"));
+        reset.args(["state", "reset", "--yes", "--storage"]);
+        reset.arg(place.path("storage"));
+        reset.arg("--state-dir").arg(place.path("state"));
+        outs.push(reset.stdin(Stdio::null()).output().unwrap());
+        for out in outs {
+            let (code, why) = refused(out);
+            assert_eq!(code, 1, "{why}");
+            assert!(why.contains("made by an earlier test version"), "{why}");
+            assert!(why.contains("cannot be opened any more"), "{why}");
+            for wrong in ["reset", "damaged", "backup"] {
+                assert!(!why.contains(wrong), "{wrong}: {why}");
+            }
+        }
+        assert_eq!(fs::read(&log).unwrap(), state);
+    }
+    // In another folder a new one is made.
+    let mut other = Command::new(env!("CARGO_BIN_EXE_clatra"));
+    other.args(["create", "--argon-memory", "64", "--no-recovery-key"]);
+    other.arg("--storage").arg(place.path("another"));
+    other.arg("--password-file").arg(place.path("password"));
+    other.arg("--state-dir").arg(place.path("state"));
+    ok(other.output().unwrap());
+}
+
+#[test]
+fn storage_is_not_made_beside_what_is_there() {
+    let place = Place::new();
+    ok(place.create(&["--no-recovery-key"]));
+    let before = files_in(&place.path("storage"));
+    let (_, why) = refused(place.create(&["--recovery-key", "--yes"]));
+    assert!(why.contains("a storage here already"), "{why}");
+    assert_eq!(files_in(&place.path("storage")), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn nobody_gets_a_key_for_a_folder_that_may_only_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::new();
+    let mode = |mode| fs::Permissions::from_mode(mode);
+    fs::set_permissions(place.path("storage"), mode(0o555)).unwrap();
+    let out = place.create(&["--recovery-key"]);
+    assert_eq!(text(&out.stdout), "");
+    let (_, why) = refused(out);
+    assert!(why.contains("may only be read"), "{why}");
+    fs::set_permissions(place.path("storage"), mode(0o755)).unwrap();
+    ok(place.create(&["--recovery-key"]));
+}

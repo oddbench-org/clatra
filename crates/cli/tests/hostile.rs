@@ -8,6 +8,8 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+mod common;
+
 struct Place {
     root: PathBuf,
 }
@@ -327,23 +329,10 @@ fn interrupted_upload_is_told_apart_and_not_exported() {
     place.create("storage");
     // What a `put` leaves that was stopped: the program itself gives nobody
     // such a name.
-    let (name, key) = (
-        ".clatra-part-0011223344556677",
-        clatra_vfs::Key::Password {
-            password: "correct horse",
-            keyfile: None,
-            max_memory_kib: 1 << 20,
-            max_attempts: clatra_vfs::USUAL_ATTEMPTS,
-        },
-    );
-    let states = fs::read_dir(place.path("state")).unwrap();
-    let ids = states.map(|e| e.unwrap().file_name().into_string().unwrap());
-    let id: Vec<String> = ids.filter(|name| name.len() == 32).collect();
-    let id = data_encoding::HEXLOWER.decode(id[0].as_bytes()).unwrap();
-    let disk = clatra_storage::disk::RealDisk::new(place.path("storage"));
-    let local = clatra_storage::disk::RealDisk::new(place.path("state"));
-    let mut storage =
-        clatra_vfs::Storage::open(disk, local, &id.try_into().unwrap(), &key).unwrap();
+    let name = ".clatra-part-0011223344556677";
+    let (folder, state) = (place.path("storage"), place.path("state"));
+    let id = common::storage_in(&state);
+    let mut storage = common::open(&folder, &state, &id, "correct horse");
     let root = storage.root();
     let mut edit = storage.create_file(&root, name).unwrap();
     storage.write(&mut edit, 0, b"half").unwrap();
@@ -810,4 +799,28 @@ fn file_deleted_elsewhere_is_told_without_an_error() {
         said.contains(": 1 file or link. It looks like this after"),
         "{said}"
     );
+}
+
+#[test]
+fn directory_that_is_not_here_yet_is_named() {
+    let place = Place::new();
+    place.create("storage");
+    ok(place.run(&["mkdir", "docs"]));
+    place.put("docs/a", b"a");
+    let folder = |hold: bool| {
+        let (from, to) = match hold {
+            true => ("storage/d", "held"),
+            false => ("held", "storage/d"),
+        };
+        fs::rename(place.path(from), place.path(to)).unwrap();
+    };
+    folder(true);
+    let output = place.run(&["ls"]);
+    let told = text(&output.stderr);
+    assert!(
+        told.contains("! /: the directory itself is not here yet"),
+        "{told}"
+    );
+    folder(false);
+    ok(place.run(&["ls", "docs"]));
 }

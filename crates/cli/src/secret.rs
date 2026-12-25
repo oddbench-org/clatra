@@ -277,27 +277,44 @@ impl Consent {
     }
 }
 
-/// Asks the human at the terminal, with echo. `None` without a terminal.
-pub fn ask(question: &str) -> Result<Option<String>, Failure> {
+/// Asks the human at the terminal, with echo. `None` without a terminal, or if it
+/// is gone.
+pub fn ask(question: &str) -> Result<Option<Zeroizing<String>>, Failure> {
     let Some((mut input, mut output)) = terminal() else {
         return Ok(None);
     };
     write!(output, "{question} ")?;
     output.flush()?;
-    let mut answer = String::new();
-    input.read_line(&mut answer)?;
-    Ok(Some(answer.trim().to_owned()))
+    let mut answer = Zeroizing::new(String::new());
+    let len = input.read_line(&mut answer)?;
+    Ok((len > 0).then(|| Zeroizing::new(answer.trim().to_owned())))
 }
 
-/// Writes to the terminal itself, not to an output that may be a file.
-/// Returns whether there was a terminal.
-pub fn tell(text: &str) -> Result<bool, Failure> {
-    let Some((_, mut output)) = terminal() else {
-        return Ok(false);
-    };
-    output.write_all(text.as_bytes())?;
-    output.flush()?;
-    Ok(true)
+/// Where the human sits. Another one in tests.
+pub trait Terminal {
+    /// See [`ask`].
+    fn ask(&mut self, question: &str) -> Result<Option<Zeroizing<String>>, Failure>;
+
+    /// Takes what was shown off the screen and out of its history, as far as the
+    /// terminal allows.
+    fn clear(&mut self) -> Result<(), Failure>;
+}
+
+/// The one that this program was started from.
+pub struct Real;
+
+impl Terminal for Real {
+    fn ask(&mut self, question: &str) -> Result<Option<Zeroizing<String>>, Failure> {
+        ask(question)
+    }
+
+    fn clear(&mut self) -> Result<(), Failure> {
+        if let Some((_, mut output)) = terminal() {
+            output.write_all(b"\x1b[3J\x1b[2J\x1b[H")?;
+            output.flush()?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(unix)]

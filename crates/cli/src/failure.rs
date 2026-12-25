@@ -2,8 +2,14 @@
 
 use std::{fmt, io};
 
-use clatra_core::types::FormatError;
-use clatra_vfs::Error;
+use clatra_core::{
+    fingerprint::{FINGERPRINT_LEN, fingerprint_groups},
+    people::Role,
+    types::FormatError,
+};
+use clatra_vfs::{Error, Wait, Waiting};
+
+use crate::access_text::{first, role_word, waiting_text};
 
 /// Exit codes.
 pub const GENERAL: u8 = 1;
@@ -12,11 +18,16 @@ pub const USAGE: u8 = 2;
 pub const WRONG_KEY: u8 = 3;
 pub const ALARM: u8 = 4;
 pub const NOT_FOUND: u8 = 5;
+/// Nothing was written, because something has to arrive or somebody has to decide
+/// first. The same command can succeed later.
+pub const WAITS: u8 = 6;
 
 #[derive(Debug)]
 pub struct Failure {
     message: String,
     code: u8,
+    /// Set if this device may not write at all for now, or not any more: why.
+    no_more_writing: Option<String>,
 }
 
 impl Failure {
@@ -24,14 +35,15 @@ impl Failure {
         Failure {
             message: message.into(),
             code: GENERAL,
+            no_more_writing: None,
         }
     }
 
     /// Something contradicts what this device has seen.
     pub fn alarm(message: impl Into<String>) -> Failure {
         Failure {
-            message: message.into(),
             code: ALARM,
+            ..Failure::new(message)
         }
     }
 
@@ -41,6 +53,24 @@ impl Failure {
 
     pub fn set_code(&mut self, code: u8) {
         self.code = code;
+    }
+
+    /// Whether everything else that is to be written will fail as well, so that a
+    /// command with much to write stops.
+    pub fn ends_writing(&self) -> bool {
+        self.no_more_writing.is_some()
+    }
+
+    /// The same for a command that had written something before. `what` says what
+    /// has stopped.
+    pub fn after_a_part(mut self, what: &str) -> Failure {
+        if let Some(why) = &self.no_more_writing {
+            self.message = format!(
+                "{what} stopped, and what was written before stays. Run the same command again \
+                 later: it goes on with the rest. {why}"
+            );
+        }
+        self
     }
 
     /// The same failure, with what it is about in front.
@@ -56,17 +86,59 @@ impl fmt::Display for Failure {
     }
 }
 
+/// A role that somebody has not does not arrive, and a disk that is full is a
+/// failure like any other.
+fn code_of(waiting: &Waiting) -> u8 {
+    match waiting.why {
+        Wait::NotAWriter(_) | Wait::NotSaved => GENERAL,
+        Wait::NotComplete
+        | Wait::Newer(_)
+        | Wait::Missing(_)
+        | Wait::Unseen(_)
+        | Wait::NotStored
+        | Wait::NoRoot { .. } => WAITS,
+    }
+}
+
+/// Whom a password or a key file opens, when it can open others too.
+pub fn opened_text(members: &[([u8; FINGERPRINT_LEN], Role)], others: Option<&Error>) -> String {
+    let one = |(who, role): &([u8; FINGERPRINT_LEN], Role)| {
+        format!("{} ({})", fingerprint_groups(who), role_word(*role))
+    };
+    // Each is an answer that can be given.
+    let names = first(10, members.iter().map(one), " and ");
+    let why = match others {
+        None => String::new(),
+        Some(Error::NotComplete) => {
+            " Files of other members have not arrived yet, and it may open yours too.".into()
+        }
+        Some(Error::WrongKey) => " It does not open the member whom this device knows.".into(),
+        Some(Error::Revoked) => {
+            " The member whom this device knows is none any more: somebody has removed them.".into()
+        }
+        Some(Error::TooMuchMemory { needed_kib }) => format!(
+            " Another password, which may be yours, needs {} MiB of memory, more than \
+             --max-memory allows.",
+            needed_kib.div_ceil(1024)
+        ),
+        Some(Error::TooManySlots) => " There are too many passwords to try them all.".into(),
+        Some(other) => format!(" It may open others too: {other}."),
+    };
+    format!("This opens {names}.{why}")
+}
+
 impl From<Error> for Failure {
     fn from(error: Error) -> Failure {
-        let code = match error {
+        let code = match &error {
             Error::WrongKey => WRONG_KEY,
             Error::Alarm(_) => ALARM,
             Error::NotFound => NOT_FOUND,
+            Error::Waits(waiting) => code_of(waiting),
             _ => GENERAL,
         };
         let message = match &error {
             Error::TooMuchMemory { needed_kib } => format!(
-                "{error}: a password slot needs {} MiB; allow it with --max-memory if you expect that",
+                "{error}: a password here needs {} MiB; allow it with --max-memory if you expect that",
                 needed_kib.div_ceil(1024)
             ),
             Error::State(clatra_vfs::state::Error::Damaged) => format!(
@@ -93,12 +165,31 @@ impl From<Error> for Failure {
                 "{error}. A name is not empty, `.` or `..`, has at most 1024 bytes, and no \
                  character that this version of the program does not know yet"
             ),
-            Error::TooManySlots => {
-                format!("{error}: somebody may have added them to keep this device busy")
-            }
+            Error::TooManySlots => format!(
+                "{error}: somebody may have added them to keep this device busy. Say who you are \
+                 with --member FINGERPRINT, and only yours are tried"
+            ),
+            Error::TooManyStorages => format!(
+                "{error}: give the fingerprint of its owner with --owner. Whoever shares it with \
+                 you knows it"
+            ),
+            Error::WhichMember { members, others } => format!(
+                "{} Say who you are with --member FINGERPRINT. Nothing was opened",
+                opened_text(members, others.as_deref())
+            ),
+            Error::Waits(waiting) => format!("{} Nothing was written.", waiting_text(waiting)),
             _ => error.to_string(),
         };
-        Failure { message, code }
+        let no_more_writing = match &error {
+            Error::Waits(waiting) => Some(waiting_text(waiting)),
+            Error::Revoked => Some(error.to_string()),
+            _ => None,
+        };
+        Failure {
+            message,
+            code,
+            no_more_writing,
+        }
     }
 }
 
