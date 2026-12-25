@@ -11,7 +11,7 @@ use crate::{
     types::Secret,
 };
 
-pub(super) const SETS: &str = include_str!("../../../../vectors/next/sets.json");
+pub(super) const SETS: &str = include_str!("../../../../vectors/v1/sets.json");
 
 /// A person, or a change that has not arrived, has the number of the vectors.
 pub(super) struct SetAsFiles {

@@ -845,7 +845,7 @@ mod tests {
     };
     use crate::types::fixed;
 
-    const CONFIG: &str = include_str!("../../../../vectors/next/config.json");
+    const CONFIG: &str = include_str!("../../../../vectors/v1/config.json");
 
     fn read(file: &[u8], storage_id: &[u8; 16]) -> Result<ChangeFile, FormatError> {
         let buffer = [&[0; ChangeFile::ROOM_IN_FRONT], file].concat();

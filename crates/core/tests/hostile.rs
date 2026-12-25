@@ -322,7 +322,7 @@ static OF_ACCESS: LazyLock<Vec<OfAccess>> = LazyLock::new(|| {
         ("ways", "identity", "ways_file"),
         ("request", "identity", "request"),
     ] {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/next");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/v1");
         let text = fs::read(dir.join(format!("{kind}.json"))).unwrap();
         let vectors: Vec<Value> = serde_json::from_slice(&text).unwrap();
         for v in &vectors {

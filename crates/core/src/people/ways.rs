@@ -637,7 +637,7 @@ mod tests {
     use crate::types::fixed;
 
     static CASES: LazyLock<Vec<Value>> =
-        LazyLock::new(|| vectors(include_str!("../../../../vectors/next/ways.json")));
+        LazyLock::new(|| vectors(include_str!("../../../../vectors/v1/ways.json")));
 
     /// The highest that these tests allow.
     const MEMORY: u32 = Argon2Params::MIN_M_KIB;
@@ -692,7 +692,7 @@ mod tests {
         let (mut made_cases, mut only_read) = (0, 0);
         for v in &*CASES {
             let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
-            if i.get("files").is_some() {
+            if i.get("files").is_some() || name == "fingerprint" {
                 continue;
             }
             let (storage_id, me) = (
@@ -1226,7 +1226,10 @@ mod tests {
             changes in prop::collection::vec((any::<Index>(), 0u8..4, any::<u8>()), 1..4),
             is_signed in any::<bool>(),
         ) {
-            let cases: Vec<_> = CASES.iter().filter(|v| v["inputs"].get("files").is_none()).collect();
+            // Those with one file.
+            let cases: Vec<_> = (CASES.iter())
+                .filter(|v| v["expected"].get("ways_file").is_some())
+                .collect();
             let v = cases[which.index(cases.len())];
             let me = Identity::from_seed(&Secret::from_bytes(array(&v["inputs"]["identity"])));
             let storage_id = array(&v["inputs"]["vault_id"]);

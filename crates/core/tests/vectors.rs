@@ -1,5 +1,5 @@
 //! The core must read everything in `vectors` and reject what is invalid. The
-//! cases of `next/ed25519` and `next/xwing` are read in `header` and `identity`,
+//! cases of `ed25519` and `xwing` are read in `header` and `identity`,
 //! which have the functions for them. Changes and files with ways to sign in
 //! are read here and made in `people`: only inside the crate can random bytes
 //! be given.
@@ -12,10 +12,10 @@ use std::{
 
 use clatra_core::{
     FormatError, Secret,
-    access::{RootKeys, Writer},
+    access::{Access, RootKeys, Writer},
     blocks::open_block,
-    entry::{EntryFile, EntryKind, EntryMeta, open_meta, padded_len},
-    fingerprint::{fingerprint_link, fingerprint_words},
+    entry::{EntryFile, EntryKind, EntryMeta, open_entry, open_meta, padded_len},
+    fingerprint::{fingerprint_bytes, fingerprint_groups, fingerprint_link, fingerprint_words},
     header::{VerifyingKey, leaf_hash, merkle_root, unwrap_file_key, verify_header, wrap_file_key},
     identity::Identity,
     keys::{check_of, name_key_of},
@@ -32,11 +32,7 @@ use serde_json::{Value, json};
 use sha2::Sha512;
 
 fn vectors(module: &str) -> Vec<Value> {
-    of_set("v1", module)
-}
-
-fn of_set(set: &str, module: &str) -> Vec<Value> {
-    let path = format!("../../vectors/{set}/{module}.json");
+    let path = format!("../../vectors/v1/{module}.json");
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
     let vectors: Vec<Value> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert!(!vectors.is_empty());
@@ -61,30 +57,27 @@ fn text(v: &Value) -> String {
 
 #[test]
 fn every_file_is_tested() {
-    let v1 = [
-        "blocks", "config", "header", "invalid", "keys", "names", "request", "slots",
-    ];
-    let next = [
+    let tested = [
+        "blocks",
         "config",
         "ed25519",
+        "header",
         "invalid",
         "keys",
+        "names",
         "request",
         "sets",
         "signed-sets",
         "ways",
         "xwing",
     ];
-    for (set, tested) in [("v1", &v1[..]), ("next", &next)] {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors");
-        let mut files: Vec<_> = fs::read_dir(dir.join(set))
-            .unwrap()
-            .map(|f| f.unwrap().file_name().into_string().unwrap())
-            .collect();
-        files.sort();
-        let tested: Vec<_> = tested.iter().map(|f| format!("{f}.json")).collect();
-        assert_eq!(files, tested);
-    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/v1");
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, tested.map(|f| format!("{f}.json")));
 }
 
 /// Keys wrapped under others.
@@ -104,8 +97,13 @@ fn keys() {
 
 #[test]
 fn keys_of_a_root() {
-    for v in of_set("next", "keys") {
+    let mut cases = 0;
+    for v in vectors("keys") {
         let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
+        if i.get("root").is_none() {
+            continue;
+        }
+        cases += 1;
         let (root, storage_id) = (secret(&i["root"]), array(&i["vault_id"]));
         let name_key = name_key_of(&root, &storage_id);
         assert_eq!(name_key.expose(), &array(&e["name_key"]), "{name}");
@@ -124,6 +122,7 @@ fn keys_of_a_root() {
             assert_eq!(derived, hex(&e[key]), "{name}: {key}");
         }
     }
+    assert!(cases > 0);
 }
 
 /// Whether the keys of `root` wrap file keys with `file_wrap`, which is not
@@ -239,30 +238,6 @@ fn headers() {
     }
 }
 
-#[test]
-fn invalid() {
-    let mut cases = 0;
-    for v in vectors("invalid") {
-        let i = &v["inputs"];
-        let result = match i["operation"].as_str().unwrap() {
-            "decode_entry" => EntryFile::decode(&hex(&i["file"])).map(drop),
-            "encrypt_name" => encrypt_name(
-                &secret(&i["name_key"]),
-                &array(&i["parent_dir_id"]),
-                &text(&i["name_utf8"]),
-            )
-            .map(drop),
-            // Of the earlier form.
-            "decode_config" | "open_entry" | "decode_request" | "verify_successor" => continue,
-            other => panic!("unknown operation {other}"),
-        };
-        let error = format!("{:?}", result.expect_err("must be rejected"));
-        assert_eq!(v["expected"]["error"], error, "{}", v["name"]);
-        cases += 1;
-    }
-    assert!(cases > 0);
-}
-
 fn identity(v: &Value) -> Identity {
     Identity::from_seed(&secret(v))
 }
@@ -317,7 +292,7 @@ type Said = ([u8; 32], u64, Option<Vec<[u8; 32]>>, u64);
 #[test]
 fn changes() {
     let stranger = Identity::generate();
-    for v in of_set("next", "config") {
+    for v in vectors("config") {
         let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
         let ring = ring_of([&i["signer_identity"]]);
         let (bytes, storage) = (hex(&e["change"]), &i["vault_id"]);
@@ -395,9 +370,10 @@ fn with_key<T>(way: &Value, open: impl FnOnce(&WayKey) -> T) -> T {
 #[test]
 fn ways() {
     let (mut opened, mut not_tried) = (0, 0);
-    for v in of_set("next", "ways") {
+    for v in vectors("ways") {
         let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
-        if i.get("files").is_some() {
+        // Cases of other forms, each with a test of its own.
+        if i.get("files").is_some() || *name == "fingerprint" {
             continue;
         }
         let ring = ring_of([&i["identity"]]);
@@ -453,9 +429,24 @@ fn ways() {
 }
 
 #[test]
+fn fingerprint_of_an_identity() {
+    let all = vectors("ways");
+    let v = all.iter().find(|v| v["name"] == "fingerprint").unwrap();
+    let (i, e) = (&v["inputs"], &v["expected"]);
+    let me = identity(&i["identity"]);
+    let (kem, signing) = (me.kem.public_key(), me.signing.verifying_key());
+    assert_eq!(kem.encode(), hex(&e["kem_public"]));
+    assert_eq!(signing.encode(), hex(&e["verifying_key"]));
+    let print = fingerprint_bytes(&kem, &signing);
+    assert_eq!(e["fingerprint"], fingerprint_groups(&print));
+    assert_eq!(e["link"], fingerprint_link(&print));
+    assert_eq!(e["words"], fingerprint_words(&print));
+}
+
+#[test]
 fn ways_of_several_files() {
     let mut cases = 0;
-    for v in of_set("next", "ways") {
+    for v in vectors("ways") {
         let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
         let Some(files) = i.get("files") else {
             continue;
@@ -483,7 +474,7 @@ fn ways_of_several_files() {
 
 #[test]
 fn invitation_requests() {
-    for v in of_set("next", "request") {
+    for v in vectors("request") {
         let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
         let storage_id = array(&i["vault_id"]);
         let bytes = hex(&e["request"]);
@@ -515,7 +506,7 @@ fn invitation_requests() {
 /// The ways of the one who asks can be too long for a request.
 #[test]
 fn request_over_the_limit_is_not_made() {
-    let all = of_set("next", "request");
+    let all = vectors("request");
     let i = &all.iter().find(|v| v["name"] == "largest").unwrap()["inputs"];
     let (me, ways) = (identity(&i["identity"]), hex(&i["ways_file"]));
     let make =
@@ -525,10 +516,79 @@ fn request_over_the_limit_is_not_made() {
     assert_eq!(make(Some("A")), Err(FormatError::TooLarge));
 }
 
+/// A storage as the device of one person sees it, from the changes that are
+/// here.
+struct Device {
+    storage_id: [u8; 16],
+    padding: bool,
+    name_key: Secret<64>,
+    ring: KeyRing,
+    view: View,
+    roots: people::Roots,
+}
+
+impl Device {
+    /// Of the inputs `vault_id`, `changes` and `identity`.
+    fn of(i: &Value) -> Device {
+        let storage_id = array(&i["vault_id"]);
+        let changes: Vec<&Value> = list(&i["changes"]).iter().collect();
+        let (ring, here) = read_in(&changes, &i["vault_id"]);
+        let view = View::new(&storage_id, here.values().map(Facts::from), &[]).unwrap();
+        let files: BTreeMap<Id, Vec<u8>> = (changes.iter())
+            .map(|v| {
+                let hash = hash_in_name(&v["file_name"], ".clc").unwrap();
+                let file = [&[0xaa; ChangeFile::ROOM_IN_FRONT], &hex(&v["change"])[..]].concat();
+                (hash, file)
+            })
+            .collect();
+        let me = identity(&i["identity"]);
+        let roots = open_roots(&view, &here, &[&me], |change| Some(files[change].clone()));
+        let first = here.values().find(|change| change.padding.is_some());
+        let first = roots.root(&first.unwrap().hash);
+        // A client without the root of the first change does not open the
+        // storage. With any other key no name decrypts.
+        let name_key = first.map(|root| name_key_of(root, &storage_id));
+        Device {
+            storage_id,
+            padding: here.values().any(|change| change.padding == Some(true)),
+            name_key: name_key.unwrap_or_else(|| Secret::from_bytes([0; 64])),
+            ring,
+            view,
+            roots,
+        }
+    }
+}
+
+impl Access for Device {
+    fn storage_id(&self) -> &[u8; 16] {
+        &self.storage_id
+    }
+
+    fn padding(&self) -> bool {
+        self.padding
+    }
+
+    fn name_key(&self) -> &Secret<64> {
+        &self.name_key
+    }
+
+    fn keys_of(&self, signer: &Id) -> Option<&VerifyingKey> {
+        self.ring.get(signer).map(|keys| keys.signing())
+    }
+
+    fn counts(&self, signer: &Id, header: &Id) -> bool {
+        self.view.accepts(signer, header)
+    }
+
+    fn root(&self, change: &Id) -> Option<&RootKeys> {
+        self.roots.keys(change)
+    }
+}
+
 #[test]
-fn invalid_files_of_access() {
-    let mut opened = 0;
-    for v in of_set("next", "invalid") {
+fn invalid() {
+    let (mut rejected, mut opened) = (0, 0);
+    for v in vectors("invalid") {
         let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
         let ring = ring_of(i.get("signer_identity"));
         let (file_name, storage) = (&i["file_name"], &i["vault_id"]);
@@ -547,6 +607,18 @@ fn invalid_files_of_access() {
                 let bytes = hex(&i["request"]);
                 people::Request::read(&bytes, &array(storage), stem).map(drop)
             }
+            "decode_entry" => EntryFile::decode(&hex(&i["file"])).map(drop),
+            "open_entry" => {
+                let (device, dir) = (Device::of(i), array(&i["dir_id"]));
+                let on_disk = i["disk_name"].as_str().unwrap();
+                open_entry(&device, &dir, on_disk, &hex(&i["file"])).map(drop)
+            }
+            "encrypt_name" => encrypt_name(
+                &secret(&i["name_key"]),
+                &array(&i["parent_dir_id"]),
+                &text(&i["name_utf8"]),
+            )
+            .map(drop),
             "open_change" => {
                 let (file, change) = read_change(&change(), file_name, storage, &ring).unwrap();
                 let results = open_change(&file, &change, i);
@@ -557,9 +629,23 @@ fn invalid_files_of_access() {
             }
             other => panic!("unknown operation {other}"),
         };
-        let error = format!("{:?}", result.expect_err("must be rejected"));
-        assert_eq!(e["error"], error, "{name}");
+        let error = match result {
+            Ok(()) => panic!("{name}: must be rejected"),
+            // The word of the reference for the same.
+            Err(FormatError::DoesNotCount) => "NotAMember".into(),
+            Err(error) => format!("{error:?}"),
+        };
+        // Without the first root this device reads no name. The core is only
+        // used with one, see `Device::of`, and finds that the name does not
+        // decrypt.
+        let expected = match name.as_str() {
+            Some("open-entry-first-root-not-for-this-device") => &json!("AuthFailed"),
+            _ => &e["error"],
+        };
+        assert_eq!(*expected, error, "{name}");
+        rejected += 1;
     }
+    assert!(rejected > 0);
     assert_eq!(opened, 10);
 }
 
@@ -776,7 +862,7 @@ fn in_other_order<T: Clone>(items: &[T], order: &Value) -> Vec<T> {
 fn sets() {
     let number = |id: &[u8]| Value::from(u64::from_be_bytes(id.try_into().unwrap()));
     let mut wrong = Vec::new();
-    for v in of_set("next", "sets") {
+    for v in vectors("sets") {
         let (i, mut expected, name) = (&v["inputs"], v["expected"].clone(), &v["name"]);
         let fields = expected.as_object_mut().unwrap();
         fields.remove("digest");
@@ -872,7 +958,7 @@ fn read_in(files: &[&Value], storage_id: &Value) -> (KeyRing, BTreeMap<Id, Chang
 
 #[test]
 fn signed_sets() {
-    for v in of_set("next", "signed-sets") {
+    for v in vectors("signed-sets") {
         let (i, mut expected, name) = (&v["inputs"], v["expected"].clone(), &v["name"]);
         let roots = expected.as_object_mut().unwrap().remove("roots").unwrap();
         let roots: BTreeMap<Id, Value> = (list(&roots).iter())

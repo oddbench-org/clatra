@@ -517,7 +517,7 @@ mod tests {
         let ml_key = &vk.encode()[..ML_DSA_PUBLIC_LEN];
         let ml_signature = &sk.sign("cla", b"tra")[..ML_DSA_SIGNATURE_LEN];
         let vectors: Vec<Value> =
-            serde_json::from_str(include_str!("../../../vectors/next/ed25519.json")).unwrap();
+            serde_json::from_str(include_str!("../../../vectors/v1/ed25519.json")).unwrap();
         assert_eq!(vectors.len(), 10);
         for v in vectors {
             let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);

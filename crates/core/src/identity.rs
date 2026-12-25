@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn x_wing_does_what_the_vectors_say() {
         let vectors: Vec<Value> =
-            serde_json::from_str(include_str!("../../../vectors/next/xwing.json")).unwrap();
+            serde_json::from_str(include_str!("../../../vectors/v1/xwing.json")).unwrap();
         assert_eq!(vectors.len(), 7);
         for v in vectors {
             let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
