@@ -1815,9 +1815,12 @@ fn sources<D: Disk, L: Disk>(
 pub(crate) struct Traces {
     /// There are changes that say they are for these storages.
     pub storages: BTreeSet<[u8; 16]>,
-    /// There is something else for these, and no change: the rest is still
+    /// There are ways to sign in for these, and no change: the rest is still
     /// arriving, or making the storage was interrupted.
     pub parts: BTreeSet<[u8; 16]>,
+    /// All directories. The first one of a storage has the same id, and without
+    /// the storage nobody can tell it from the others.
+    pub directories: BTreeSet<[u8; 16]>,
     /// There are changes, whatever they say and also if they cannot be read.
     pub has_changes: bool,
     /// The files with ways, also those that cannot be read.
@@ -1860,7 +1863,7 @@ impl Traces {
             }
         }
         match store.directories() {
-            Ok(found) => traces.parts.extend(found.items),
+            Ok(found) => traces.directories.extend(found.items),
             Err(_) => traces.has_unread = true,
         }
         traces.parts = &traces.parts - &traces.storages;

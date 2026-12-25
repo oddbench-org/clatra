@@ -318,22 +318,32 @@ fn storages_that_do_not_open_are_named_beside_those_that_do() {
             if has_theirs {
                 send(&elsewhere.folder, &device.folder);
             }
-            let found = offers(&folder, &key, None, None).unwrap();
+            let nothing = offers(&folder, &key, Some(&[0; 16]), None).err();
+            assert!(matches!(nothing, Some(Error::NoStorage)));
+            // The other one is not named to whoever has said which one is meant.
+            let only = offers(&folder, &key, Some(&ours), None);
+            match (n, only) {
+                (4, Err(Error::NotComplete)) => {}
+                (_, only) => {
+                    let only = only.unwrap();
+                    assert_eq!(only.open.len() + only.closed.len(), 1);
+                }
+            }
+            let found = match offers(&folder, &key, None, None) {
+                Err(Error::NotComplete) if n == 4 && !has_theirs => continue,
+                found => found.unwrap(),
+            };
             let open: BTreeSet<_> = found.open.iter().map(|one| one.storage_id).collect();
             let expected = [(ours, n == 0), (theirs, has_theirs)].into_iter();
             let expected = expected.filter(|(_, opens)| *opens).map(|(id, _)| id);
             assert_eq!(open, expected.collect(), "{n}");
             match &found.closed[..] {
-                [] => assert_eq!(n, 0),
+                // Of encrypted files alone nobody can say whose they are.
+                [] => assert!(n == 0 || n == 4),
                 [(id, Error::NotComplete)] => assert!(*id == ours && n > 0),
                 other => panic!("{n}: {other:?}"),
             }
             assert!(!found.can_be_more);
-            // The other one is not named to whoever has said which one is meant.
-            let only = offers(&folder, &key, Some(&ours), None).unwrap();
-            assert_eq!(only.open.len() + only.closed.len(), 1);
-            let nothing = offers(&folder, &key, Some(&[0; 16]), None).err();
-            assert!(matches!(nothing, Some(Error::NoStorage)));
         }
         // Theirs does not open with a key that is only ours, and is named too.
         if n == 0 {
@@ -350,15 +360,28 @@ fn storages_that_do_not_open_are_named_beside_those_that_do() {
         for (path, _) in hidden {
             device.folder.set_readable(path, false);
         }
-        match offers(&folder, &key, None, None) {
-            Ok(found) => assert!(found.open.is_empty() && found.can_be_more, "{n}"),
-            // Only the ways have said that there is one.
-            Err(e) => assert!(matches!(e, Error::NotComplete) && n == 1, "{n}: {e:?}"),
-        }
+        let nothing = offers(&folder, &key, None, None).err();
+        assert!(matches!(nothing, Some(Error::NotComplete)), "{n}");
     }
     let empty = TestDisk::new();
     let nothing = offers(&Store::new(&empty), &key, None, None).err();
     assert!(matches!(nothing, Some(Error::NoStorage)));
+}
+
+/// Every directory of a storage lies beside the first one, which has its id. They
+/// are no storages of their own.
+#[test]
+fn directories_of_a_storage_are_not_named_as_others() {
+    let device = BASE.device();
+    let folder = Store::new(&device.folder);
+    for n in 1..4 {
+        folder.create_directory(&[n; 16]).unwrap();
+    }
+    let found = offers(&folder, &Key::Keyfile(&DAILY_FILE), None, None).unwrap();
+    assert_eq!((found.open.len(), found.closed.len()), (1, 0));
+    let found = offers(&folder, &Key::Keyfile(&[77; 32]), None, None).unwrap();
+    assert!(found.open.is_empty() && found.closed.len() == 1);
+    assert!(matches!(found.closed[0], (id, Error::WrongKey) if id == BASE.storage_id));
 }
 
 /// Neither is said to somebody whose change or ways have not arrived yet, and

@@ -369,9 +369,9 @@ pub(crate) fn create<D: Disk, L: Disk, S: Keeper>(
     if traces.has_changes || is_old || has_files(store)? {
         return Err(Error::StorageExists);
     }
-    for storage_id in traces.parts {
-        if has_a_change(&Copies::new(&local, &storage_id))? {
-            return Err(Error::Unfinished(storage_id));
+    for storage_id in traces.parts.union(&traces.directories) {
+        if has_a_change(&Copies::new(&local, storage_id))? {
+            return Err(Error::Unfinished(*storage_id));
         }
     }
     if !traces.ways.is_subset(founding.in_spite_of) {
@@ -470,7 +470,8 @@ fn has_a_change<L: Disk>(copies: &Copies<L>) -> io::Result<bool> {
 /// An identity needs `storage`: everybody can see the public keys of the members,
 /// and make a storage in which they are one.
 ///
-/// `NoStorage` or `NotComplete` if there is none that could be named.
+/// `NoStorage` or `NotComplete` if there is none that could be named. Of
+/// directories alone nobody can say which storage they belong to.
 pub(crate) fn offers<D: Disk>(
     store: &Store<D>,
     key: &Key<'_>,
@@ -493,7 +494,8 @@ pub(crate) fn offers<D: Disk>(
         can_be_more: traces.has_unread,
     };
     if storages.is_empty() && offers.closed.is_empty() {
-        return Err(match offers.can_be_more {
+        let has_directories = traces.directories.iter().any(is_meant);
+        return Err(match offers.can_be_more || has_directories {
             true => Error::NotComplete,
             false => Error::NoStorage,
         });

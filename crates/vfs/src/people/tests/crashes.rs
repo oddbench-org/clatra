@@ -748,6 +748,39 @@ fn ways_that_were_given_up_never_get_into_the_folder() {
     assert_eq!(outcomes, all.into());
 }
 
+/// Otherwise there would be two in the same place. Not every sync client keeps an
+/// empty directory, and the ways can come later.
+#[test]
+fn storage_that_was_begun_is_found_by_whatever_is_left_in_the_folder() {
+    for has_ways in [true, false] {
+        // The change is the first thing that the folder does not take.
+        let begins = |n| {
+            let device = Device::new();
+            device.folder.fail_after(n, Fault::ReadOnly);
+            let founded = found(&device, None, Role::Editor).ok()?;
+            assert!(founded.trouble.is_some());
+            let id = founded.storage_id;
+            drop(founded);
+            Some((device, id))
+        };
+        let (device, id) = (0..).find_map(begins).unwrap();
+        device.folder.resume();
+        match has_ways {
+            true => {
+                let folder = Store::new(&device.folder);
+                folder.remove_directory(&id).unwrap();
+            }
+            false => {
+                for (path, _) in device.folder.files() {
+                    device.folder.remove_file(&path).unwrap();
+                }
+            }
+        }
+        let refused = found(&device, None, Role::Editor).map(drop).err();
+        assert!(matches!(refused, Some(Error::Unfinished(begun)) if begun == id));
+    }
+}
+
 /// The disk has damaged the copy of a change before the program could finish.
 #[test]
 fn interrupted_change_with_a_damaged_copy_is_taken_from_the_folder() {
