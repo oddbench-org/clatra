@@ -8,7 +8,9 @@ use clatra_core::{
     people::{Id, Locked, Role, Unheard},
 };
 use clatra_storage::{Outcome, layout::AccessKind};
-use clatra_vfs::{BookNews, Fingerprint, Missing, News, NotMade, Notice, Trace, Wait, Waiting};
+use clatra_vfs::{
+    BookNews, Fingerprint, Missing, News, NotMade, Notice, Trace, Wait, Waiting, What,
+};
 use data_encoding::HEXLOWER;
 
 use crate::{access::can_open, alarm::time, failure::Failure, names::escape, session::Open};
@@ -16,6 +18,10 @@ use crate::{access::can_open, alarm::time, failure::Failure, names::escape, sess
 /// Of what there can be many, so much is listed. Of the rest only the number is
 /// said: anybody who can write to the folder can leave thousands of files.
 pub const MOST_SHOWN: usize = 3;
+
+/// A yes is about all the members whom the question names, so of these there are more.
+/// Only an Admin can make so many that this is not enough.
+const MOST_NAMED: usize = 20;
 
 const ONLY_READS: &str = "You may read this storage, but not change it.";
 
@@ -65,9 +71,13 @@ pub fn first(most: usize, all: impl IntoIterator<Item = String>, between: &str) 
 
 /// The same with whole sentences, before another one.
 fn few_sentences(all: impl IntoIterator<Item = String>) -> String {
+    first_sentences(MOST_SHOWN, all)
+}
+
+fn first_sentences(most: usize, all: impl IntoIterator<Item = String>) -> String {
     let all: Vec<String> = all.into_iter().collect();
-    let end = if all.len() > MOST_SHOWN { "." } else { "" };
-    few(all, " ") + end
+    let end = if all.len() > most { "." } else { "" };
+    first(most, all, " ") + end
 }
 
 /// The id of a question, as `decide` takes it.
@@ -75,23 +85,34 @@ pub fn question_id(id: &[u8; 16]) -> String {
     HEXLOWER.encode(id)
 }
 
-/// What is missing and what that can mean, without what can be done about it.
+/// What is missing and what that can mean, without what can be done about it. Whoever
+/// goes on without it goes on without all of it, so everything that matters is here.
 pub fn missing_text(waiting: &Waiting, missing: &[Missing]) -> String {
     // One of a later version is there, and waiting for it is of no use.
     let is_there = |trace: &Trace| matches!(trace, Trace::Newer { is_there: true, .. });
     let is_away = |one: &&Missing| !one.traces.iter().any(is_there);
     let away = missing.iter().filter(is_away).count();
+    let is_many = |one: &Missing| matches!(one.what, What::AllNamedBy(_));
     let mut told = match away {
+        _ if missing.iter().any(is_many) => "Many changes to who has access have not arrived: one \
+                                             that is here names more than can be told one by one."
+            .to_owned(),
         0 => "Not every change to who has access can be read.".to_owned(),
         1 => "A change to who has access has not arrived.".to_owned(),
         n => format!("{n} changes to who has access have not arrived."),
     };
-    let traces: BTreeSet<String> = missing
-        .iter()
-        .flat_map(|one| &one.traces)
-        .map(|trace| trace_text(waiting, trace))
-        .collect();
-    told = format!("{told} {}", few_sentences(traces));
+    // Anybody can leave files that cannot be read. So these come last, and hide nothing.
+    let traces = missing.iter().flat_map(|one| &one.traces);
+    let (unread, known): (Vec<&Trace>, Vec<&Trace>) =
+        traces.partition(|trace| matches!(trace, Trace::Unread { .. }));
+    let [known, unread] = [known, unread].map(|traces| -> BTreeSet<String> {
+        let texts = traces.into_iter().map(|trace| trace_text(waiting, trace));
+        texts.collect()
+    });
+    let is_all = known.len().max(waiting.left_out.len()) <= MOST_NAMED;
+    if !known.is_empty() {
+        told = format!("{told} {}", first_sentences(MOST_NAMED, known));
+    }
     let since = missing.iter().filter(is_away);
     let since = since.filter_map(|one| one.since_ms).min();
     if let Some(since) = since.and_then(|ms| u64::try_from(ms).ok()) {
@@ -102,8 +123,14 @@ pub fn missing_text(waiting: &Waiting, missing: &[Missing]) -> String {
         let left_out = waiting.left_out.iter().map(fingerprint_groups);
         told = format!(
             "{told} Whoever knew it gave no new key to {}: it can be about them.",
-            few(left_out, ", ")
+            first(MOST_NAMED, left_out, ", ")
         );
+    }
+    if !is_all {
+        told += " `clatra decide list --json` names all of them.";
+    }
+    if !unread.is_empty() {
+        told = format!("{told} {}", few_sentences(unread));
     }
     if away < missing.len() {
         told += " Update Clatra.";

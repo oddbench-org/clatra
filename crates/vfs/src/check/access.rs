@@ -27,6 +27,10 @@ const MOST_NAMED: usize = 3;
 const WAITS: &str =
     "this device does not write until it arrives, or you decide to go on without it";
 const GOES_ON: &str = "you have decided to go on without it";
+/// The same about all that one change names.
+const WAITS_FOR_ALL: &str =
+    "this device does not write until they arrive, or you decide to go on without them";
+const GOES_ON_WITHOUT_ALL: &str = "you have decided to go on without them";
 const NO_SAY: &str = "they are no Admin as far as this device knows, so it changes nothing here";
 
 impl<D: Disk, L: Disk> Storage<D, L> {
@@ -220,7 +224,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     fn said_of_missing(&self, missing: &Missing) -> (Kind, String) {
         let book = self.people.book();
-        let decided = if missing.is_answered { GOES_ON } else { WAITS };
+        let decided = match (missing.what, missing.is_answered) {
+            (What::Change(_), false) => WAITS,
+            (What::Change(_), true) => GOES_ON,
+            (What::AllNamedBy(_), false) => WAITS_FOR_ALL,
+            (What::AllNamedBy(_), true) => GOES_ON_WITHOUT_ALL,
+        };
         let mut knew = BTreeSet::new();
         for trace in &missing.traces {
             match trace {

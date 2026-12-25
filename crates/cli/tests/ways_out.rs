@@ -1688,6 +1688,56 @@ fn members_without_the_key_are_named_before_something_is_written() {
     );
 }
 
+/// A yes is about all of it, so nothing of it may stand behind "and more".
+#[test]
+fn question_names_everybody_and_says_that_it_is_about_many() {
+    let place = Place::new();
+    let [_bob, dan, ..] = ["bob", "dan", "erin", "frank", "grace"].map(|who| place.add(who));
+    place.owner().set_role(&dan, Role::Admin);
+    let left_out = ["alice", "bob", "erin", "frank", "grace"];
+    let left_out = left_out.map(|who| fingerprint_groups(&place.print(who, &[])));
+    leave_naming(&place, &dan, 7, &[&dan]);
+    // Anybody can leave these.
+    for name in ["aa", "bb", "cc", "dd"] {
+        let placeholder = format!("storage/config/.{}.clc.icloud", name.repeat(32));
+        fs::write(place.path(&placeholder), "").unwrap();
+    }
+    let is_told = |told: &str, start: &str| {
+        assert!(told.contains(start), "{told}");
+        for who in &left_out {
+            assert!(told.contains(who), "{told}");
+        }
+        assert!(
+            told.contains(&format!("The device of {} knew it.", groups(&dan))),
+            "{told}"
+        );
+        // They say nothing that matters, so they do not come first.
+        let (first, rest) = told.split_once(" The system does not give ").expect(told);
+        assert!(left_out.iter().all(|who| first.contains(who)), "{told}");
+        assert!(rest.contains(" 1 more. "), "{told}");
+    };
+    let list = ["decide", "list"];
+    is_told(
+        &ok(place.run("bob", &list)),
+        "5 changes to who has access have not arrived.",
+    );
+    is_told(&refused(place.run("bob", &["mkdir", "a"])).1, "5 changes");
+
+    // More than are told one by one.
+    let names = (0..100).map(|n| [n; 32]);
+    let names: Vec<[u8; 32]> = known(&place).into_iter().chain(names).collect();
+    let id = storage_in(&place.path("alice"));
+    leave(&place, &any_change(&dan, &id, vec![], &names, &[&dan]).0);
+    let shown = ok(place.run("bob", &list));
+    is_told(&shown, "Many changes to who has access have not arrived");
+    let found = text(&place.run("bob", &["check"]).stdout);
+    assert!(found.contains("until they arrive"), "{found}");
+    ok(place.run("bob", &["decide", "yes", &id_in(&shown)]));
+    assert_eq!(ok(place.run("bob", &list)), "Nothing waits for you.\n");
+    let found = text(&place.run("bob", &["check"]).stdout);
+    assert!(found.contains("go on without them"), "{found}");
+}
+
 /// They keep a copy of the time when they were an Admin, and sign with it whenever they
 /// like.
 #[test]
