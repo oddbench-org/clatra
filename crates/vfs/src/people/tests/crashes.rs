@@ -300,14 +300,17 @@ fn after_failures(steps: &[Step], fails: &[Fails]) {
                     Fails::Reading => disk(&device).fail_read_after(n),
                 }
                 let result = (step.act)(&mut session);
-                // Nothing is written as long as something is wrong with it.
+                // Nothing is written as long as something is wrong with it. No file
+                // needs ways to sign in that are not in the folder.
                 if let Ok(stored) = &result
                     && stored.trouble.is_some()
                     && fails == ONLY_READ
                 {
                     let refused = session.root();
                     let waits = matches!(refused, Err(Wait::NotStored | Wait::NotSaved));
-                    assert!(waits, "{at}: {refused:?}");
+                    let mut made = stored.made.iter();
+                    let is_change = made.any(|file| file.kind == AccessKind::Change);
+                    assert_eq!(waits, is_change || *name == "local", "{at}: {refused:?}");
                 }
                 // A disk that takes nothing stays so until then.
                 let is_fine = matches!(&result, Ok(stored) if stored.trouble.is_none());
@@ -596,6 +599,37 @@ fn change_waits_until_the_one_before_it_is_in_the_folder() {
     session.refresh().unwrap();
     assert_eq!(made.each_ref().map(is_there), [true, true]);
     assert_eq!(session.root(), Ok(made[1].hash));
+}
+
+/// Something has the name of a file with ways, so it never gets into the folder.
+/// No change depends on it: a removal is there at once, and files are written.
+#[test]
+fn new_password_that_cannot_be_stored_holds_back_no_removal() {
+    let device = BASE.device();
+    let key = Key::Identity(&BASE.daily);
+    let mut session = device.open(&BASE.storage_id, &key).unwrap();
+    device.folder.fail_after(0, Fault::ReadOnly);
+    let new = NewWays::Password {
+        text: "new",
+        key_file: None,
+        cost: COST,
+        old: NobodyElseKnowsIt,
+    };
+    let password = sets(&mut session, new).unwrap().made[0];
+    device.folder.resume();
+    device.folder.create_dir(&password.path()).unwrap();
+    session.refresh().unwrap();
+    assert!(session.root().is_ok());
+
+    let removal = by_me(&mut session, &set(who(EDITOR), Role::Nobody)).unwrap();
+    assert!(removal.trouble.is_some());
+    let files = device.folder.files();
+    let is_there = |file: &AccessFile| files.iter().any(|(path, _)| *path == file.path());
+    assert_eq!(
+        [removal.made[0], password].map(|file| is_there(&file)),
+        [true, false]
+    );
+    assert_eq!(session.root(), Ok(removal.made[0].hash));
 }
 
 /// When ways are replaced that are only on this device.

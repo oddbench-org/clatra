@@ -708,22 +708,24 @@ fn tell<D>(desk: &mut Desk<'_, D>, looked: Looked) -> bool {
 /// copy is gone and the folder has the file, the look before this has made
 /// another.
 ///
-/// After something has failed the others do not go into the folder yet: a change
-/// can name the one before it, and the Owner's ways have to be the last ones
-/// there, see [`People::set_ways`].
+/// After something has failed, later ones of the same kind do not go into the
+/// folder yet: a change can name the one before it, and the Owner's ways have to
+/// be the last ones there, see [`People::set_ways`]. A removal does not wait for a
+/// new password.
 fn finish<D: Disk, L: Disk>(
     desk: &mut Desk<'_, D>,
     copies: &Copies<L>,
     making: Vec<AccessFile>,
 ) -> Stored {
     let mut stored = Stored::default();
+    let mut failed = BTreeSet::new();
     for file in making {
         let result = match finish_copy(desk, copies, &file) {
             Ok(None) => {
                 stored.not_made.push(file);
                 continue;
             }
-            Ok(Some(_)) if stored.trouble.is_some() => {
+            Ok(Some(_)) if failed.contains(&file.kind) => {
                 stored.made.push(file);
                 continue;
             }
@@ -739,6 +741,7 @@ fn finish<D: Disk, L: Disk>(
         match result {
             Ok(()) => desk.state.notes().makes_no_more(&file),
             Err(e) => {
+                failed.insert(file.kind);
                 stored.trouble.get_or_insert(e.into());
             }
         }
@@ -929,7 +932,9 @@ impl<L: Disk> People<L> {
             };
             return Err(Wait::NoRoot { can_make });
         };
-        if notes.making().next().is_some() || !self.book.is_in_folder(&root.change) {
+        let mut making = notes.making();
+        let is_making_a_change = making.any(|file| file.kind == AccessKind::Change);
+        if is_making_a_change || !self.book.is_in_folder(&root.change) {
             return Err(Wait::NotStored);
         }
         Ok(Writer { me: &self.me, root })
