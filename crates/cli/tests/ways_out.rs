@@ -1,22 +1,29 @@
 //! Where a human was left without a way out, and now has one: an alarm on
 //! a file changed on two devices, an entry of a former member, a damaged
-//! local state. And where there is none yet: access changed on two devices.
+//! local state, access changed on two devices.
 
 use std::{
-    collections::BTreeSet,
+    cell::Cell,
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
+    rc::Rc,
     sync::atomic::{AtomicU32, Ordering},
 };
 
 use clatra_core::{
-    config::Member,
-    fingerprint::{fingerprint_bytes, fingerprint_groups},
-    slots::{Argon2Params, Identity, seal_password_slot},
+    fingerprint::fingerprint_groups,
+    identity::Identity,
+    people::{Role, next_version_change},
 };
-use clatra_storage::disk::RealDisk;
-use clatra_vfs::{Error, Key, Storage, USUAL_ATTEMPTS};
+use clatra_vfs::By;
+use data_encoding::HEXLOWER;
+use sha2::{Digest, Sha256};
+
+mod common;
+
+use crate::common::{Dying, change, entry, fingerprint, storage_in};
 
 const PASSWORD: &str = "correct horse";
 
@@ -35,7 +42,14 @@ impl Place {
         fs::create_dir_all(&root).unwrap();
         let place = Place { root };
         place.secret("alice password", PASSWORD);
-        let made = ["create", "--argon-memory", "64", "--no-recovery-key"];
+        let key = place.path("owner key");
+        let made = [
+            "create",
+            "--argon-memory",
+            "64",
+            "--save-recovery-key",
+            key.to_str().unwrap(),
+        ];
         ok(place.run("alice", &made));
         place
     }
@@ -76,8 +90,7 @@ impl Place {
         command.args(rest);
         command.arg("--state-dir").arg(self.path(state));
         command.env_remove("CLATRA_STATE_DIR");
-        command.stdin(Stdio::null());
-        command.output().unwrap()
+        common::output(&mut command, b"")
     }
 
     fn put(&self, who: &str, name: &str, content: &[u8]) {
@@ -92,97 +105,42 @@ impl Place {
         out.stdout
     }
 
-    /// The storage as the program itself opens it for Alice, for what the
-    /// command line cannot do.
-    fn open_alice(&self) -> Storage<RealDisk, RealDisk> {
-        let id = fs::read_dir(self.path("alice")).unwrap();
-        let id = id.map(|e| e.unwrap().file_name().into_string().unwrap());
-        let id: Vec<String> = id.filter(|name| name.len() == 32).collect();
-        let id = data_encoding::HEXLOWER.decode(id[0].as_bytes()).unwrap();
-        let key = Key::Password {
-            password: PASSWORD,
-            keyfile: None,
-            max_memory_kib: 1 << 20,
-            max_attempts: USUAL_ATTEMPTS,
-        };
-        let disk = RealDisk::new(self.path("storage"));
-        let local = RealDisk::new(self.path("alice"));
-        Storage::open(disk, local, &id.try_into().unwrap(), &key).unwrap()
+    /// Alice, for what the command line cannot do.
+    fn owner(&self) -> common::Owner {
+        let key = fs::read_to_string(self.path("owner key")).unwrap();
+        common::Owner::new(self.path("storage"), self.path("alice"), PASSWORD, &key)
     }
 
-    /// Alice lets somebody in, who then has a state and a password of their
-    /// own. Returns their fingerprint.
-    fn add(&self, who: &str) -> [u8; 20] {
-        let new = Identity::generate();
-        let print = fingerprint_bytes(&new.kem.public_key(), &new.signing.verifying_key());
-        let disk = || RealDisk::new(self.path("storage"));
-        self.open_alice()
-            .add_member(new.signing.verifying_key(), new.kem.public_key())
-            .unwrap();
-
-        fs::create_dir_all(self.path(who)).unwrap();
-        let mut offers =
-            Storage::<_, RealDisk>::offers(disk(), &Key::Identity(&new), None).unwrap();
-        let local = RealDisk::new(self.path(who));
-        let mut joined = Storage::accept_offer(disk(), local, offers.remove(0)).unwrap();
-        let params = Argon2Params {
-            m_kib: Argon2Params::MIN_M_KIB,
-            t: Argon2Params::MIN_T,
-            p: 1,
-            salt: [7; 16],
-        };
+    /// Alice lets somebody in, who then has a state and a password of their own.
+    fn add(&self, who: &str) -> Identity {
         let password = format!("the own one of {who}");
-        let slots = |me: &_| Ok(vec![seal_password_slot(&password, None, params, me)?]);
-        joined.replace_slots(slots).unwrap();
         self.secret(&format!("{who} password"), &password);
-        print
+        self.owner().add(&self.path(who), &password, Role::Editor)
     }
 
-    /// Alice takes away the access of who has this fingerprint.
-    fn revoke(&self, print: &[u8; 20]) {
-        let mut alice = self.open_alice();
-        let is_it = |m: &&Member| fingerprint_bytes(&m.kem_public, &m.verifying_key) == *print;
-        let id = alice.config().members.iter().find(is_it).unwrap().id();
-        alice.revoke(&[id]).unwrap();
+    /// The fingerprint of somebody, by a line of `members fingerprint`.
+    fn print(&self, who: &str, more: &[&str]) -> [u8; 20] {
+        let told = ok(self.run(who, &[&["members", "fingerprint"], more].concat()));
+        let link = told.lines().next().unwrap().split_whitespace().nth(1);
+        clatra_core::fingerprint::parse_fingerprint(link.unwrap()).unwrap()
     }
 
-    /// The fingerprint of Alice.
-    fn alice(&self) -> [u8; 20] {
-        let listed = ok(self.run("alice", &["members", "list"]));
-        let own = listed.lines().find(|line| line.ends_with("(you)")).unwrap();
-        let groups = own.trim_end_matches("(you)").trim();
-        clatra_core::fingerprint::parse_fingerprint(groups).unwrap()
+    /// The files about who has access.
+    fn access_files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let files = files_in(&self.path("storage").join("config")).into_iter();
+        let read = |file: PathBuf| (file.clone(), fs::read(file).unwrap());
+        files.map(read).collect()
     }
 
-    /// Names of the versions of the configuration in a folder.
-    fn versions(&self, folder: &str) -> BTreeSet<String> {
-        let files = fs::read_dir(self.path(folder).join("config")).unwrap();
-        files
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect()
-    }
-
-    /// Runs `change` as if what it does to the configuration did not reach
-    /// the others yet: its new versions are taken out of the folder and
-    /// returned.
-    fn unsynced(&self, change: impl FnOnce()) -> Vec<(String, Vec<u8>)> {
-        let before = self.versions("storage");
+    /// Runs `change` as if what it says about who has access did not reach the
+    /// others yet: it is taken out of the folder and returned.
+    fn unsynced(&self, change: impl FnOnce()) -> BTreeMap<PathBuf, Vec<u8>> {
+        let before = self.access_files();
         change();
-        let new = self.versions("storage");
-        let new = new.difference(&before);
-        let config = self.path("storage").join("config");
-        let taken = new.map(|name| {
-            let bytes = fs::read(config.join(name)).unwrap();
-            fs::remove_file(config.join(name)).unwrap();
-            (name.clone(), bytes)
-        });
-        taken.collect()
-    }
-
-    fn sync(&self, versions: Vec<(String, Vec<u8>)>) {
-        for (name, bytes) in versions {
-            fs::write(self.path("storage").join("config").join(name), bytes).unwrap();
-        }
+        let mut new = self.access_files();
+        new.retain(|file, _| !before.contains_key(file));
+        new.keys().for_each(|file| fs::remove_file(file).unwrap());
+        new
     }
 }
 
@@ -201,6 +159,12 @@ fn copy_dir(from: &Path, to: &Path) {
             true => copy_dir(&entry.path(), &target),
             false => drop(fs::copy(entry.path(), target).unwrap()),
         }
+    }
+}
+
+fn sync(files: &BTreeMap<PathBuf, Vec<u8>>) {
+    for (file, bytes) in files {
+        fs::write(file, bytes).unwrap();
     }
 }
 
@@ -305,7 +269,7 @@ fn file_changed_on_two_devices_is_looked_at_and_accepted() {
     assert!(on.contains("clatra alarm show"), "{on}");
 
     let shown = said(place.run("alice", &["alarm", "show", "notes.txt"]));
-    let me = fingerprint_groups(&place.alice());
+    let me = fingerprint_groups(&place.print("alice", &[]));
     assert!(
         shown.contains(&format!("signed by  {me} (your own keys")),
         "{shown}"
@@ -547,7 +511,7 @@ fn unseen_entry_of_a_former_member_can_be_ignored() {
     let bob = place.add("bob");
     place.put("alice", "seen.txt", b"written by alice");
     place.put("bob", "unseen.txt", b"written by bob");
-    place.revoke(&bob);
+    place.owner().remove(&bob);
     let (rc, why) = refused(place.run("alice", &["rm", "unseen.txt"]));
     assert_eq!(rc, 1, "{why}");
 
@@ -580,8 +544,7 @@ fn damaged_local_state_is_put_aside_with_consent() {
         command.args(more);
         command.arg("--state-dir").arg(place.path("alice"));
         command.env_remove("CLATRA_STATE_DIR");
-        command.stdin(Stdio::null());
-        command.output().unwrap()
+        common::output(&mut command, b"")
     };
     // Nothing to do while it is whole.
     let (_, why) = refused(reset(&["--yes"]));
@@ -634,8 +597,7 @@ fn lost_local_state_is_not_made_anew_without_consent() {
         command.args(more);
         command.arg("--state-dir").arg(place.path("alice"));
         command.env_remove("CLATRA_STATE_DIR");
-        command.stdin(Stdio::null());
-        command.output().unwrap()
+        common::output(&mut command, b"")
     };
     let log = || {
         let all = files_in(&place.path("alice"));
@@ -671,6 +633,124 @@ fn lost_local_state_is_not_made_anew_without_consent() {
     ok(place.run("alice", &["ls"]));
     fs::remove_file(&path).unwrap();
     assert_eq!(code(&place.run("alice", &["ls"])), 1);
+}
+
+/// Bob did not know that there had been an `x`, and made a new one. That is found
+/// only when the directory is listed, and told after it.
+#[test]
+fn name_that_is_used_again_with_an_older_number_is_told() {
+    let place = Place::new();
+    place.add("bob");
+    copy_dir(&place.path("storage"), &place.path("copy of bob"));
+    for content in [b"1", b"2", b"3"] {
+        place.put("alice", "x", content);
+    }
+    ok(place.run("alice", &["rm", "x"]));
+    let from = place.path("content");
+    fs::write(&from, b"by bob").unwrap();
+    let args = ["put", "x", from.to_str().unwrap()];
+    ok(place.run_in("copy of bob", "bob", "bob", &args));
+    for file in files_in(&place.path("copy of bob")) {
+        let to = file.strip_prefix(place.path("copy of bob")).unwrap();
+        let to = place.path("storage").join(to);
+        if !to.exists() {
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::copy(file, to).unwrap();
+        }
+    }
+    let out = place.run("alice", &["ls"]);
+    let told = text(&out.stderr);
+    assert!(ok(out).contains("x"));
+    let older = "'x' is older than an entry seen under this name before";
+    assert_eq!(told.matches(older).count(), 1, "{told}");
+}
+
+/// Bob's device cannot keep a copy of what has arrived. It says so once for each
+/// command, though it tries again each time it looks, and it only reads.
+#[cfg(unix)]
+#[test]
+fn what_fails_at_every_look_is_told_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::new();
+    place.add("bob");
+    ok(place.run("bob", &["ls"]));
+    place.put("alice", "x", b"1");
+    place.add("carol");
+    let id = data_encoding::HEXLOWER.encode(&storage_in(&place.path("bob")));
+    let copies = place.path("bob").join(id).join("config");
+    let mode = |mode| fs::set_permissions(&copies, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o555);
+    // Whoever may do anything finds nothing to test here.
+    if fs::write(copies.join("probe"), "").is_ok() {
+        return;
+    }
+    assert_eq!(place.cat("bob", "x"), b"1");
+    let (code, why) = refused(place.run("bob", &["mkdir", "new"]));
+    assert_eq!(code, 1, "{why}");
+    let copy = "warning: what this device has seen of who has access could not be saved";
+    assert_eq!(why.matches(copy).count(), 1, "{why}");
+    mode(0o755);
+    ok(place.run("bob", &["mkdir", "new"]));
+}
+
+/// Bob's device cannot write down which folder holds the storage. Where it knows that
+/// already, it reads; where not, whoever was removed is named all the same: that is
+/// told only once.
+#[cfg(unix)]
+#[test]
+fn who_was_removed_is_told_also_if_the_folder_cannot_be_remembered() {
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::new();
+    place.put("alice", "x", b"1");
+    place.add("bob");
+    let gone = ["carol", "dan"].map(|who| place.add(who));
+    ok(place.run("bob", &["ls"]));
+    let folders = place.path("bob/folders");
+    let mode = |mode| fs::set_permissions(&folders, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o555);
+    // Whoever may do anything finds nothing to test here.
+    if fs::write(folders.join("probe"), "").is_ok() {
+        return;
+    }
+    place.owner().remove(&gone[0]);
+    let out = place.run("bob", &["cat", "x"]);
+    let told = text(&out.stderr);
+    assert!(told.contains(&groups(&gone[0])), "{told}");
+    assert_eq!(ok(out), "1");
+
+    place.owner().remove(&gone[1]);
+    copy_dir(&place.path("storage"), &place.path("moved"));
+    let (code, why) = refused(place.run_in("moved", "bob", "bob", &["cat", "x"]));
+    assert!(code == 1 && why.contains(&groups(&gone[1])), "{why}");
+    mode(0o755);
+    assert_eq!(ok(place.run_in("moved", "bob", "bob", &["cat", "x"])), "1");
+}
+
+/// What is left of the state says that the storage was open here, also where the
+/// program looks for the first time.
+#[test]
+fn lost_local_state_is_noticed_in_another_folder_too() {
+    let place = Place::new();
+    place.put("alice", "a.txt", b"content");
+    copy_dir(&place.path("storage"), &place.path("moved"));
+    let dir = data_encoding::HEXLOWER.encode(&storage_in(&place.path("alice")));
+    let dir = place.path("alice").join(dir);
+    let is_refused = |folder: &str| {
+        let (rc, why) = refused(place.run_in(folder, "alice", "alice", &["ls"]));
+        assert!(rc == 1 && why.contains("clatra state reset"), "{why}");
+        assert!(!dir.join("state.log").exists());
+    };
+    fs::remove_file(dir.join("state.log")).unwrap();
+    is_refused("moved");
+    // By the copies alone, and by the other folder alone.
+    let folders = place.path("alice").join("folders");
+    fs::rename(&folders, place.path("folders")).unwrap();
+    is_refused("moved");
+    is_refused("storage");
+    fs::rename(place.path("folders"), &folders).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    fs::create_dir(&dir).unwrap();
+    is_refused("moved");
 }
 
 /// One rule for whatever cannot be undone: with the password from a file
@@ -732,9 +812,9 @@ fn path_can_be_given_as_it_was_printed() {
     assert_eq!(ok(place.run("alice", &["cat", shown])), "by bob");
     assert_eq!(ok(place.run("alice", &["cat", name])), "by bob");
     place.put("bob", "new\u{202e}", b"by bob too");
-    place.revoke(&bob);
+    place.owner().remove(&bob);
     let (_, why) = refused(place.run("alice", &["cat", "new\\u{202e}"]));
-    assert!(why.contains("former member"), "{why}");
+    assert!(why.contains("may not write here, or not any more"), "{why}");
 }
 
 /// A member can give one entry the very name another one is printed as.
@@ -751,192 +831,652 @@ fn path_as_printed_is_refused_when_two_entries_are_printed_so() {
     assert_eq!(ok(place.run("alice", &["cat", "x\u{202e}y"])), "one");
 }
 
-/// Alice removes Carol while Bob changes his password, and neither device
-/// has what the other wrote. There is no way out of this one yet: both keep
-/// reading, and nothing is written.
+/// Alice removes Carol while Bob changes his password, and neither device has what
+/// the other wrote. Both hold, and everybody goes on.
 #[test]
-fn access_changed_on_two_devices_at_once_leaves_the_storage_readable() {
+fn access_changed_on_two_devices_at_once_holds_on_both() {
     let place = Place::new();
-    place.add("bob");
+    let bob = groups(&place.add("bob"));
     let carol = place.add("carol");
     place.put("alice", "plan", b"the plan");
     ok(place.run("bob", &["ls"]));
-    let removal = place.unsynced(|| place.revoke(&carol));
+    let removal = place.unsynced(|| place.owner().remove(&carol));
     place.secret("bob new password", "another one of bob");
     let new = place.path("bob new password");
     let new = new.to_str().unwrap();
     ok(place.run("bob", &["password", "--new-password-file", new]));
     place.secret("bob password", "another one of bob");
-    place.sync(removal);
+    sync(&removal);
 
-    let stored = || {
-        let files = files_in(&place.path("storage"));
-        let read = files.into_iter().map(|f| (fs::read(&f).unwrap(), f));
-        read.collect::<Vec<_>>()
-    };
-    let tree = place.path("tree");
-    fs::create_dir_all(tree.join("inner")).unwrap();
-    fs::write(tree.join("one"), b"1").unwrap();
-    fs::write(tree.join("inner").join("two"), b"2").unwrap();
-    let tree = tree.to_str().unwrap();
-    let before = stored();
-    let told = Error::Unsettled.to_string();
-    let from = place.path("content");
-    let from = from.to_str().unwrap();
-    for who in ["alice", "bob"] {
-        let out = place.run(who, &["cat", "plan"]);
-        assert!(text(&out.stderr).contains(&told), "{}", text(&out.stderr));
-        assert_eq!(ok(out), "the plan");
-        assert!(said(place.run(who, &["status"])).contains(&told));
-        let refusals: [&[&str]; 6] = [
-            &["put", "new", from],
-            &["rm", "plan"],
-            &["mv", "plan", "other"],
-            &["mkdir", "dir"],
-            &["password", "--new-password-file", new],
-            &["reencrypt"],
-        ];
-        for args in refusals {
-            let (code, why) = refused(place.run(who, args));
-            assert_eq!(code, 1, "{who} {args:?}: {why}");
-            assert!(why.contains(&told), "{who} {args:?}: {why}");
-        }
-        let (code, why) = refused(place.run(who, &["import", tree]));
-        assert_eq!(code, 1, "{who}: {why}");
-        assert!(!why.lines().any(|line| line.starts_with("! ")), "{why}");
-        assert_eq!(why.matches(&told).count(), 2, "{why}");
+    place.put("bob", "by bob", b"after both");
+    place.put("alice", "by alice", b"after both");
+    for (who, other) in [("alice", "by bob"), ("bob", "by alice")] {
+        assert_eq!(place.cat(who, "plan"), b"the plan");
+        assert_eq!(place.cat(who, other), b"after both");
+        assert_eq!(ok(place.run(who, &["check"])), "");
     }
-    assert!(stored() == before);
+    let args = ["ls", "--member", &bob];
+    ok(place.run_in("storage", "bob anew", "bob", &args));
+    let (_, why) = refused(place.run("carol", &["ls"]));
+    assert!(why.contains("no longer a member"), "{why}");
 }
 
-/// What a device in front of two versions must not say: nothing it waits for
-/// will change them.
-fn assert_not_late(said: &str) {
-    for wrong in [
-        "not here yet",
-        "syncing is over",
-        "has not arrived",
-        "only be late",
-    ] {
-        assert!(!said.contains(wrong), "{wrong}: {said}");
-    }
-}
-
-/// Carol is removed and signs a version of her own from a copy of the folder
-/// she had before. A device that has the removal leaves it alone and names it;
-/// a new one cannot tell the two apart until that file is taken away.
+/// Carol is removed. She still has a copy of the folder from before, and writes a
+/// new password and a file there with a device that does not know. Whatever of it
+/// she puts into the folder does nothing, and everybody goes on.
 #[test]
-fn version_planted_by_a_removed_member_is_told_and_can_be_taken_away() {
+fn what_a_removed_member_plants_does_nothing() {
     let place = Place::new();
+    let alice = fingerprint_groups(&place.print("alice", &[]));
     let carol = place.add("carol");
     place.put("alice", "plan", b"the plan");
     ok(place.run("carol", &["ls"]));
     copy_dir(&place.path("storage"), &place.path("kept by carol"));
-    let known = place.versions("storage");
-    place.revoke(&carol);
-    let removal = place.versions("storage");
-    let removal: Vec<_> = removal.difference(&known).collect();
-    let [removal] = removal[..] else {
-        panic!("{removal:?}")
-    };
-    place.put("alice", "after", b"not for Carol");
+    place.owner().remove(&carol);
+    place.put("alice", "after", b"not for carol");
 
+    let hers = |args: &[&str]| ok(place.run_in("kept by carol", "carol", "carol", args));
+    fs::write(place.path("content"), b"planted").unwrap();
+    let from = place.path("content");
+    hers(&["put", "hers", from.to_str().unwrap()]);
     place.secret("carol new password", "another one of carol");
     let new = place.path("carol new password");
-    let change = ["password", "--new-password-file", new.to_str().unwrap()];
-    ok(place.run_in("kept by carol", "carol", "carol", &change));
-    let planted = place.versions("kept by carol");
-    let planted: Vec<_> = planted.difference(&known).collect();
-    let [planted] = planted[..] else {
-        panic!("{planted:?}")
-    };
-    let from = place.path("kept by carol").join("config").join(planted);
-    fs::copy(from, place.path("storage").join("config").join(planted)).unwrap();
+    hers(&["password", "--new-password-file", new.to_str().unwrap()]);
+    let mut planted = 0;
+    for file in files_in(&place.path("kept by carol")) {
+        let to = file.strip_prefix(place.path("kept by carol")).unwrap();
+        let to = place.path("storage").join(to);
+        if !to.exists() {
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::copy(file, to).unwrap();
+            planted += 1;
+        }
+    }
+    assert_eq!(planted, 3, "ways, a header and the content");
 
-    // A new device of Alice.
-    let run = |args: &[&str]| place.run_in("storage", "alice new", "alice", args);
-    let stored = || {
-        let files = files_in(&place.path("storage"));
-        let read = files.into_iter().map(|f| (fs::read(&f).unwrap(), f));
-        read.collect::<Vec<_>>()
-    };
-    let before = stored();
-    let told = Error::Unsettled.to_string();
-    let status = run(&["status"]);
-    let warned = text(&status.stderr);
-    assert!(warned.contains("clatra status"), "{warned}");
-    assert!(warned.contains("somebody who was removed"), "{warned}");
-    let status = ok(status);
-    let line = |name: &str| {
-        let mut lines = status.lines();
-        let found = lines.find(|line| line.contains(&format!("config/{name}")));
-        found.unwrap_or_else(|| panic!("no line for {name}: {status}"))
-    };
-    let (alice, carol) = (
-        fingerprint_groups(&place.alice()),
-        fingerprint_groups(&carol),
-    );
-    let honest = line(removal);
-    assert!(honest.contains(&format!("signed by {alice}")), "{status}");
-    assert!(honest.contains(&format!("removes {carol}")), "{status}");
-    let hers = line(planted);
-    assert!(hers.contains(&format!("signed by {carol}")), "{status}");
-    assert!(hers.contains("adds nobody, removes nobody"), "{status}");
-
-    let cat = run(&["cat", "plan"]);
-    assert_eq!(ok(cat), "the plan");
-    let (code, why) = refused(run(&["cat", "after"]));
-    assert_eq!(code, 1, "{why}");
-    assert!(why.contains(&told), "{why}");
-    assert_not_late(&why);
-    let listed = run(&["ls"]);
-    assert_not_late(&text(&listed.stderr));
-    assert!(
-        text(&listed.stderr).contains("! "),
-        "{}",
-        text(&listed.stderr)
-    );
-    let checked = run(&["check"]);
-    let checked = format!("{}{}", text(&checked.stdout), text(&checked.stderr));
-    assert_not_late(&checked);
-    assert!(checked.contains("clatra status"), "{checked}");
-    let content = place.path("content");
-    let (_, why) = refused(run(&["put", "new", content.to_str().unwrap()]));
-    assert!(why.contains(&told), "{why}");
-    assert!(stored() == before);
-
-    // The device that has the removal is not stopped, and names the file.
-    let out = place.run("alice", &["check"]);
-    let noted = ok(out);
-    assert!(noted.contains(&format!("config/{planted}")), "{noted}");
-    assert!(!ok(place.run("alice", &["status"])).contains(&told));
-
-    fs::remove_file(place.path("storage").join("config").join(planted)).unwrap();
-    assert_eq!(ok(run(&["cat", "after"])), "not for Carol");
-    assert_eq!(ok(run(&["cat", "plan"])), "the plan");
-    assert!(!ok(run(&["status"])).contains(&told));
-    ok(run(&["put", "new", content.to_str().unwrap()]));
-    ok(run(&["check"]));
+    let args = ["ls", "--member", &alice];
+    ok(place.run_in("storage", "alice new", "alice", &args));
+    for state in ["alice", "alice new"] {
+        let run = |args: &[&str]| place.run_in("storage", state, "alice", args);
+        assert_eq!(ok(run(&["cat", "after"])), "not for carol");
+        assert!(
+            refused(run(&["cat", "hers"]))
+                .1
+                .contains("may not write here")
+        );
+        let found = run(&["check"]);
+        assert_eq!(code(&found), 1);
+        let found = text(&found.stdout);
+        assert!(found.starts_with("former-member   hers: "), "{found}");
+        assert_eq!(found.lines().count(), 1, "{found}");
+        ok(run(&["put", "new", from.to_str().unwrap()]));
+        ok(run(&["rm", "new"]));
+        assert_eq!(ok(run(&["members", "list"])).matches("  link  ").count(), 2);
+    }
+    for password in ["the own one of carol", "another one of carol"] {
+        place.secret("carol password", password);
+        refused(place.run("carol", &["cat", "after"]));
+        refused(place.run_in("storage", "carol new", "carol", &["cat", "after"]));
+    }
 }
 
+/// A file about who has access that arrives damaged is named, and stops nobody.
 #[test]
-fn damaged_version_is_not_said_to_be_missing() {
+fn damaged_file_about_access_is_told_and_stops_nobody() {
     let place = Place::new();
     place.add("bob");
     ok(place.run("bob", &["ls"]));
     place.secret("bob new password", "another one of bob");
     let new = place.path("bob new password");
-    let change = ["password", "--new-password-file", new.to_str().unwrap()];
-    let mut versions = place.unsynced(|| {
+    let mut ways = place.unsynced(|| {
+        let change = ["password", "--new-password-file", new.to_str().unwrap()];
         ok(place.run("bob", &change));
     });
-    // The last bytes of the file are not a part of its name.
-    *versions[0].1.last_mut().unwrap() ^= 1;
-    place.sync(versions);
-    place.secret("alice new password", "another one of alice");
-    let new = place.path("alice new password");
-    let change = ["password", "--new-password-file", new.to_str().unwrap()];
-    let (_, why) = refused(place.run("alice", &change));
-    assert!(why.contains("damaged or forged"), "{why}");
-    assert_not_late(&why);
+    *ways.values_mut().next().unwrap().last_mut().unwrap() ^= 1;
+    sync(&ways);
+
+    let file = ways.keys().next().unwrap().file_name().unwrap();
+    let found = ok(place.run("alice", &["check"]));
+    assert!(found.contains(file.to_str().unwrap()), "{found}");
+    place.put("alice", "x", b"1");
+    // Bob's own device has the file, and puts it back.
+    let out = place.run_in("storage", "bob", "bob new", &["ls"]);
+    let told = text(&out.stderr);
+    ok(out);
+    assert!(told.contains("has put it back"), "{told}");
+    assert_eq!(ok(place.run("alice", &["check"])), "");
+    ok(place.run_in("storage", "bob anew", "bob new", &["ls"]));
+}
+
+/// Of a member whom the program cannot name in any other way.
+fn groups(who: &Identity) -> String {
+    fingerprint_groups(&fingerprint(who))
+}
+
+/// An Admin removes Carol while the owner ends their office. The owner did not know
+/// of it, so it does not count, and somebody has to see that first: Carol reads what
+/// is written from now on.
+#[test]
+fn removal_without_effect_is_shown_before_anything_is_written() {
+    let place = Place::new();
+    place.put("alice", "x", b"1");
+    let (dan, carol) = (place.add("dan"), place.add("carol"));
+    place.owner().set_role(&dan, Role::Admin);
+    ok(place.run("dan", &["ls"]));
+    let lowered = place.unsynced(|| place.owner().set_role(&dan, Role::Editor));
+    let id = storage_in(&place.path("dan"));
+    let mut dans = common::open(
+        &place.path("storage"),
+        &place.path("dan"),
+        &id,
+        "the own one of dan",
+    );
+    change(&mut dans, By::Me, vec![entry(&carol, Role::Nobody)]);
+    drop(dans);
+    sync(&lowered);
+
+    let told = format!(
+        "{} had removed {}, but the owner had ended their time as an Admin and did not know of \
+         it. So it does not count: {} is an Editor as before.",
+        groups(&dan),
+        groups(&carol),
+        groups(&carol)
+    );
+    let from = place.path("content");
+    for who in ["alice", "dan", "carol"] {
+        for _ in 0..2 {
+            let (code, why) = refused(place.run(who, &["put", "x", from.to_str().unwrap()]));
+            assert_eq!(code, 6, "{why}");
+            assert!(
+                why.contains(&told) && why.contains("Nothing was written"),
+                "{why}"
+            );
+            assert_eq!(place.cat(who, "x"), b"1");
+        }
+        let status = ok(place.run(who, &["status"]));
+        assert!(status.contains(&format!("writing  {told}")), "{status}");
+    }
+}
+
+/// The owner removes Carol and an Admin removes Erin at the same time. Each of the
+/// two new keys is known to one of them, so an Admin's device makes another.
+#[test]
+fn two_removals_at_once_need_a_new_key_that_an_admin_makes() {
+    let place = Place::new();
+    let [dan, carol, erin] = ["dan", "carol", "erin"].map(|who| place.add(who));
+    place.owner().set_role(&dan, Role::Admin);
+    place.put("alice", "x", b"1");
+    ok(place.run("dan", &["ls"]));
+    let one = place.unsynced(|| place.owner().remove(&carol));
+    let id = storage_in(&place.path("dan"));
+    let mut dans = common::open(
+        &place.path("storage"),
+        &place.path("dan"),
+        &id,
+        "the own one of dan",
+    );
+    change(&mut dans, By::Me, vec![entry(&erin, Role::Nobody)]);
+    drop(dans);
+    sync(&one);
+
+    let from = place.path("content");
+    let put = ["put", "x", from.to_str().unwrap()];
+    let (code, why) = refused(place.run("alice", &put));
+    assert_eq!(code, 6, "{why}");
+    assert!(
+        why.contains("was changed on two devices at the same time"),
+        "{why}"
+    );
+    let by = format!("makes it by itself as soon as it runs: {}.", groups(&dan));
+    assert!(why.contains(&by), "{why}");
+    let out = place.run("dan", &["ls"]);
+    let made = "Made a new key for all members";
+    assert!(text(&out.stderr).contains(made), "{}", text(&out.stderr));
+    ok(out);
+    ok(place.run("alice", &put));
+    assert!(!text(&place.run("dan", &["ls"]).stderr).contains(made));
+    for who in ["carol", "erin"] {
+        refused(place.run(who, &["cat", "x"]));
+    }
+}
+
+/// The same comes of letting two in, and then nobody is said to be removed.
+#[test]
+fn two_let_in_at_once_get_a_new_key_too() {
+    let place = Place::new();
+    let dan = place.add("dan");
+    place.owner().set_role(&dan, Role::Admin);
+    ok(place.run("dan", &["ls"]));
+    let one = place.unsynced(|| drop(place.add("carol")));
+    let id = storage_in(&place.path("dan"));
+    let (storage, state) = (place.path("storage"), place.path("dan"));
+    let mut dans = common::open(&storage, &state, &id, "the own one of dan");
+    let erin = Identity::generate();
+    change(&mut dans, By::Me, vec![entry(&erin, Role::Editor)]);
+    drop(dans);
+    sync(&one);
+
+    let told = text(&place.run("dan", &["ls"]).stderr);
+    let made = "Made a new key for all members";
+    assert!(told.contains(made) && !told.contains("removed"), "{told}");
+}
+
+/// Puts a change of a later version by this person into the folder.
+fn announce(place: &Place, by: &Identity) {
+    let bytes = next_version_change(by, &storage_in(&place.path("alice")), b"new");
+    let name = HEXLOWER.encode(&Sha256::digest(&bytes));
+    fs::write(place.path(&format!("storage/config/{name}.clc")), bytes).unwrap();
+}
+
+/// Commands that write, and `status` in both forms, for somebody who may not write now.
+fn told_to_update(place: &Place, who: &str, word: &str) -> String {
+    let new = place.path("bob password");
+    let password = ["password", "--new-password-file", new.to_str().unwrap()];
+    let content = place.path("content");
+    let put = ["put", "y", content.to_str().unwrap()];
+    let mut told = Vec::new();
+    for args in [&put[..], &["mkdir", "d"], &["reencrypt"], &password] {
+        let (code, why) = refused(place.run(who, args));
+        assert!(
+            code == 6 && why.contains("Update Clatra."),
+            "{args:?}: {why}"
+        );
+        assert!(why.contains("Nothing was written."), "{args:?}: {why}");
+        told.push(why);
+    }
+    let status = ok(place.run(who, &["status"]));
+    assert!(status.contains("Update Clatra."), "{status}");
+    let json = ok(place.run(who, &["status", "--json"]));
+    assert!(json.contains(&format!("\"waits\":\"{word}\"")), "{json}");
+    assert_eq!(ok(place.run(who, &["cat", "x"])), "1");
+    told.swap_remove(0)
+}
+
+/// The owner decides which version everybody uses. This one reads on, and does not
+/// write what it cannot know the rules of.
+#[test]
+fn storage_of_an_owner_with_a_newer_version_is_only_read() {
+    let place = Place::new();
+    place.put("alice", "x", b"1");
+    place.add("bob");
+    let daily = place.owner().open().own_identity().unwrap();
+    announce(&place, &daily);
+    for who in ["alice", "bob"] {
+        let told = told_to_update(&place, who, "newer-version");
+        assert!(
+            told.contains("The owner of this storage uses a newer version"),
+            "{told}"
+        );
+    }
+    // Also where the storage is opened for the first time.
+    let member = fingerprint_groups(&place.print("alice", &[]));
+    let run = |args: &[&str]| place.run_in("storage", "new", "alice", args);
+    assert_eq!(ok(run(&["cat", "x", "--member", &member])), "1");
+    let (code, why) = refused(run(&["mkdir", "d"]));
+    assert!(code == 6 && why.contains("Update Clatra."), "{why}");
+}
+
+/// Nothing is on its way then, so nobody is told to wait for it.
+#[test]
+fn change_of_an_admin_with_a_newer_version_says_to_update() {
+    let place = Place::new();
+    place.put("alice", "x", b"1");
+    let dan = place.add("dan");
+    place.add("bob");
+    place.owner().set_role(&dan, Role::Admin);
+    for who in ["bob", "dan"] {
+        ok(place.run(who, &["ls"]));
+    }
+    // Whom Alice removes meanwhile, Bob does not know yet, only that something is missing.
+    let missing = place.unsynced(|| {
+        let carol = place.add("carol");
+        place.owner().remove(&carol);
+        place.put("alice", "after", b"2");
+    });
+    let of_dan = format!(
+        "{} has made one with a newer version of Clatra",
+        groups(&dan)
+    );
+    let is_away = "A change to who has access has not arrived.";
+    drop(place.run("bob", &["ls"]));
+    let (code, why) = refused(place.run("bob", &["mkdir", "d"]));
+    assert!(code == 6 && why.contains(is_away), "{why}");
+    assert!(!why.contains("Update Clatra"), "{why}");
+    announce(&place, &dan);
+    let (code, why) = refused(place.run("bob", &["mkdir", "d"]));
+    assert!(
+        code == 6 && why.contains(is_away) && why.contains("syncing brings it"),
+        "{why}"
+    );
+    assert!(
+        why.contains(&of_dan) && why.contains("Update Clatra."),
+        "{why}"
+    );
+
+    sync(&missing);
+    for who in ["alice", "bob", "dan"] {
+        let told = told_to_update(&place, who, "change-missing");
+        assert!(told.contains(&of_dan), "{told}");
+        assert!(
+            told.contains("Not every change to who has access can be read."),
+            "{told}"
+        );
+        assert!(
+            !told.contains("not arrived") && !told.contains("syncing"),
+            "{told}"
+        );
+    }
+}
+
+/// Bob's program ends while it changes a file, after the content was encrypted. Then
+/// Carol is removed. The next start brings the change to its end as it was, and says
+/// that she can read this version.
+#[test]
+fn change_finished_after_a_removal_says_who_can_read_it() {
+    let place = Place::new();
+    place.add("bob");
+    let carol = place.add("carol");
+    place.put("bob", "plan", b"the old plan");
+    let id = storage_in(&place.path("bob"));
+    let all = ["storage", "alice", "bob"];
+    for dir in all {
+        copy_dir(&place.path(dir), &place.path("before").join(dir));
+    }
+    let mut told = 0;
+    for step in 1.. {
+        for dir in all {
+            fs::remove_dir_all(place.path(dir)).unwrap();
+            copy_dir(&place.path("before").join(dir), &place.path(dir));
+        }
+        let changes_left = Rc::new(Cell::new(usize::MAX));
+        let on = |dir: &str| Dying::new(&place.path(dir), &changes_left);
+        let password = "the own one of bob";
+        let mut storage = common::open_on(on("storage"), on("bob"), &id, password);
+        let root = storage.root();
+        let item = storage.get(&root, "plan").unwrap();
+        let mut edit = storage.edit_file(&root, &item).unwrap();
+        storage.write(&mut edit, 0, b"the new plan").unwrap();
+        changes_left.set(step);
+        let stored = storage.commit(&mut edit, 1, u64::MAX);
+        drop(storage);
+        if stored.is_ok() {
+            break;
+        }
+        place.owner().remove(&carol);
+        let entries = || {
+            let files = files_in(&place.path("storage").join("d")).into_iter();
+            files
+                .map(|file| fs::read(file).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let before = entries();
+
+        let out = place.run("bob", &["cat", "plan"]);
+        let why = text(&out.stderr);
+        let content = ok(out);
+        // One that was stored before the removal is like any other.
+        let finished = why.contains("an interrupted change: finished (plan). ");
+        assert!(entries() == before || finished, "{step}: {why}");
+        if !finished {
+            continue;
+        }
+        told += 1;
+        assert_eq!(content, "the new plan");
+        let known = format!(
+            "It was encrypted before {} was removed, so they can read this version.",
+            groups(&carol)
+        );
+        assert!(why.contains(&known), "{step}: {why}");
+        assert!(why.contains("clatra reencrypt"), "{step}: {why}");
+        let status = || ok(place.run("alice", &["status", "--full"]));
+        assert!(status().contains("1 entry is"), "{}", status());
+        said(place.run("bob", &["reencrypt"]));
+        assert!(!status().contains("1 entry is"), "{}", status());
+        assert_eq!(place.cat("alice", "plan"), b"the new plan");
+    }
+    assert!(told > 0);
+}
+
+/// Bob's program ends while it changes a file, and he is removed. Then Carol uses his
+/// device. His version would replace the good one and count for nobody.
+#[test]
+fn change_of_whoever_was_removed_is_kept_and_not_finished() {
+    let place = Place::new();
+    let bob = place.add("bob");
+    place.add("carol");
+    let carol = clatra_core::fingerprint::fingerprint_link(&place.print("carol", &[]));
+    place.put("alice", "plan", b"the old plan");
+    let id = storage_in(&place.path("bob"));
+    let all = ["storage", "alice", "bob"];
+    for dir in all {
+        copy_dir(&place.path(dir), &place.path("before").join(dir));
+    }
+    let mut intact = 0;
+    for step in 1.. {
+        for dir in all {
+            fs::remove_dir_all(place.path(dir)).unwrap();
+            copy_dir(&place.path("before").join(dir), &place.path(dir));
+        }
+        let changes_left = Rc::new(Cell::new(usize::MAX));
+        let on = |dir: &str| Dying::new(&place.path(dir), &changes_left);
+        let password = "the own one of bob";
+        let mut storage = common::open_on(on("storage"), on("bob"), &id, password);
+        let root = storage.root();
+        let item = storage.get(&root, "plan").unwrap();
+        let mut edit = storage.edit_file(&root, &item).unwrap();
+        storage.write(&mut edit, 0, b"the new plan").unwrap();
+        changes_left.set(step);
+        let stored = storage.commit(&mut edit, 1, u64::MAX);
+        drop(storage);
+        if stored.is_ok() {
+            break;
+        }
+        place.owner().remove(&bob);
+
+        let look = || place.run_in("storage", "bob", "carol", &["ls", "--member", &carol]);
+        let why = text(&look().stderr);
+        // Before he had begun, or when his version was in its place already.
+        if !why.contains("an interrupted change: ") || why.contains(": finished (") {
+            continue;
+        }
+        for said in [
+            "or whoever made this change may not write any more. The version in the storage stays",
+            "the data of the change is kept in ",
+        ] {
+            assert!(why.contains(said), "{step}: {why}");
+        }
+        // It is told as long as it is there.
+        let again = text(&look().stderr);
+        assert!(again.contains("a change of this device was not stored: "));
+        // The program can have ended when a part of the file was overwritten already.
+        let out = place.run("alice", &["cat", "plan"]);
+        if out.status.success() {
+            assert_eq!(out.stdout, b"the old plan");
+            intact += 1;
+        }
+    }
+    assert!(intact > 0);
+}
+
+/// The program ends while it changes a file. When it runs again the storage is still
+/// arriving, and `config/` has not.
+#[test]
+fn interrupted_change_waits_for_the_storage() {
+    let place = Place::new();
+    place.put("alice", "plan", b"the old plan");
+    let id = storage_in(&place.path("alice"));
+    let all = ["storage", "alice"];
+    let copy = |from: &Path, to: &Path| {
+        for dir in all {
+            let _ = fs::remove_dir_all(to.join(dir));
+            copy_dir(&from.join(dir), &to.join(dir));
+        }
+    };
+    let (here, before) = (place.path(""), place.path("before"));
+    copy(&here, &before);
+    let mut told = 0;
+    for step in 1.. {
+        copy(&before, &here);
+        let changes_left = Rc::new(Cell::new(usize::MAX));
+        let on = |dir: &str| Dying::new(&place.path(dir), &changes_left);
+        let mut storage = common::open_on(on("storage"), on("alice"), &id, PASSWORD);
+        let root = storage.root();
+        let item = storage.get(&root, "plan").unwrap();
+        let mut edit = storage.edit_file(&root, &item).unwrap();
+        storage.write(&mut edit, 0, b"the new plan").unwrap();
+        changes_left.set(step);
+        let stored = storage.commit(&mut edit, 1, u64::MAX);
+        drop(storage);
+        if stored.is_ok() {
+            break;
+        }
+        fs::remove_dir_all(place.path("storage/config")).unwrap();
+        fs::write(place.path("content"), "x").unwrap();
+        let content = place.path("content");
+        let put = || place.run("alice", &["put", "x", content.to_str().unwrap()]);
+        let first = put();
+        // Before anything was begun, or after all was done.
+        if first.status.success() {
+            continue;
+        }
+        let why = text(&first.stderr);
+        assert_eq!(code(&first), 6, "{step}: {why}");
+        assert!(why.contains("they are not lost"), "{step}: {why}");
+        assert!(
+            why.contains("Nothing is in the folder `config/`"),
+            "{step}: {why}"
+        );
+        // However often, until a person says that nothing is on its way any more.
+        assert_eq!(code(&put()), 6);
+        assert!(!place.path("storage/config").exists());
+        let repaired = text(&place.run("alice", &["repair"]).stdout);
+        assert!(
+            repaired.starts_with("repaired  missing         config: "),
+            "{step}: {repaired}"
+        );
+        // Nothing was stored, and the next command brings the change to its end.
+        let (code, why) = refused(place.run("alice", &["cat", "x"]));
+        assert_eq!(code, 5, "{step}: {why}");
+        assert!(
+            why.contains("an interrupted change: finished (plan)"),
+            "{step}: {why}"
+        );
+        said(put());
+        assert_eq!(place.cat("alice", "plan"), b"the new plan");
+        told += 1;
+    }
+    assert!(told > 0);
+}
+
+/// `status` is asked why nothing can be written. So it says that, and does not end with
+/// it as an error.
+#[test]
+fn status_says_that_an_interrupted_change_waits() {
+    let place = Place::new();
+    place.put("alice", "plan", b"the old plan");
+    let id = storage_in(&place.path("alice"));
+    let mut told = 0;
+    for step in 1..100 {
+        let changes_left = Rc::new(Cell::new(usize::MAX));
+        let on = |dir: &str| Dying::new(&place.path(dir), &changes_left);
+        let mut storage = common::open_on(on("storage"), on("alice"), &id, PASSWORD);
+        let root = storage.root();
+        let item = storage.get(&root, "plan").unwrap();
+        let mut edit = storage.edit_file(&root, &item).unwrap();
+        storage.write(&mut edit, 0, b"the new plan").unwrap();
+        changes_left.set(step);
+        let stored = storage.commit(&mut edit, 1, u64::MAX);
+        drop(storage);
+        if stored.is_ok() {
+            break;
+        }
+        let (here, away) = (place.path("storage/config"), place.path("config"));
+        fs::rename(&here, &away).unwrap();
+        for (args, why) in [
+            (
+                &["status"][..],
+                "writing  Nothing is in the folder `config/`",
+            ),
+            (&["status", "--json"], "\"waits\":\"config-missing\""),
+        ] {
+            let out = place.run("alice", args);
+            let is_waiting = text(&out.stderr).contains("they are not lost");
+            let shown = ok(out);
+            assert!(shown.contains(&HEXLOWER.encode(&id)), "{step}: {shown}");
+            assert_eq!(shown.contains(why), is_waiting, "{step}: {shown}");
+            told += u32::from(is_waiting);
+        }
+        // If nothing waits, the device has put it back by itself.
+        match here.exists() {
+            true => fs::remove_dir_all(&away).unwrap(),
+            false => fs::rename(&away, &here).unwrap(),
+        }
+        // Finishes it, for the next round.
+        ok(place.run("alice", &["ls"]));
+    }
+    assert!(told > 0 && told % 2 == 0, "{told}");
+}
+
+/// `check` changes nothing, so it cannot put the folder back that is gone. It goes on
+/// with the rest, and says so.
+#[test]
+fn check_goes_on_where_config_is_gone() {
+    let place = Place::new();
+    place.put("alice", "plan", b"the plan");
+    fs::remove_dir_all(place.path("storage/config")).unwrap();
+    for _ in 0..2 {
+        let checked = place.run("alice", &["check", "--data"]);
+        let (told, why) = (text(&checked.stdout), text(&checked.stderr));
+        assert_eq!(code(&checked), 1, "{told}{why}");
+        assert!(told.starts_with("missing         config: "), "{told}");
+        assert_eq!(told.lines().count(), 1, "{told}");
+        assert!(why.contains("not everything could be read"), "{why}");
+        assert!(!place.path("storage/config").exists());
+    }
+    assert_eq!(place.cat("alice", "plan"), b"the plan");
+    said(place.run("alice", &["check", "--data"]));
+}
+
+/// Alice's device knows that Carol was removed. Its memory is damaged, and Carol
+/// turns the folder back to before. After `state reset` the removal comes back from
+/// the copies on the device; an older version of a file does not stand out any more,
+/// as was said before.
+#[test]
+fn state_reset_does_not_bring_a_removed_member_back() {
+    let place = Place::new();
+    let alice = fingerprint_groups(&place.print("alice", &[]));
+    place.put("alice", "x", b"old");
+    let carol = place.add("carol");
+    copy_dir(&place.path("storage"), &place.path("before"));
+    place.put("alice", "x", b"new");
+    place.owner().remove(&carol);
+    fs::remove_dir_all(place.path("storage")).unwrap();
+    copy_dir(&place.path("before"), &place.path("storage"));
+    assert_eq!(code(&place.run("alice", &["cat", "x"])), 4);
+
+    let logs = files_in(&place.path("alice")).into_iter();
+    let logs: Vec<_> = logs.filter(|file| file.ends_with("state.log")).collect();
+    fs::write(&logs[0], b"damaged").unwrap();
+    let reset = ["state", "reset", "--yes"];
+    let mut command = Command::new(env!("CARGO_BIN_EXE_clatra"));
+    command
+        .args(reset)
+        .arg("--storage")
+        .arg(place.path("storage"));
+    command.arg("--state-dir").arg(place.path("alice"));
+    let told = said(common::output(&mut command, b""));
+    assert!(told.contains("will NOT be noticed"), "{told}");
+    assert!(told.contains("nobody who was removed comes back"), "{told}");
+
+    // As on a new device: whoever types the password can be somebody who was removed.
+    let (_, why) = refused(place.run("alice", &["cat", "x"]));
+    assert!(why.contains(&alice) && why.contains("--member"), "{why}");
+    let out = place.run("alice", &["cat", "x", "--member", &alice]);
+    let told = text(&out.stderr);
+    assert_eq!(ok(out), "old");
+    assert!(told.contains("no memory of storage"), "{told}");
+    let listed = ok(place.run("alice", &["members", "list"]));
+    assert!(!listed.contains(&groups(&carol)), "{listed}");
+    let (_, why) = refused(place.run("carol", &["cat", "x"]));
+    assert!(why.contains("no longer a member"), "{why}");
 }

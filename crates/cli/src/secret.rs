@@ -3,8 +3,9 @@
 
 use std::{
     cell::RefCell,
+    env,
     fs::{File, OpenOptions},
-    io::{self, BufRead, BufReader, IsTerminal, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -18,7 +19,7 @@ use crate::failure::Failure;
 
 const RECOVERY_CHECK: &str = "clatra/v1/recovery-check";
 /// Longer than any real password, so that a wrong file is not read whole.
-const MAX_LEN: u64 = 4096;
+const MAX_LEN: usize = 4096;
 
 /// Where a password comes from if not from the terminal.
 #[derive(Args, Clone)]
@@ -37,6 +38,12 @@ impl Source {
     /// Whether the human is asked at the terminal.
     pub fn is_interactive(&self) -> bool {
         self.password_file.is_none() && self.password_fd.is_none()
+    }
+
+    /// Whether somebody reads what is told, if that goes to a terminal. A script can
+    /// have one too.
+    pub fn is_read_by_a_person(&self, is_terminal: bool) -> bool {
+        is_terminal && self.is_interactive()
     }
 
     /// The password. At the terminal it is asked twice if `confirm`.
@@ -218,11 +225,12 @@ fn open_fd(_: u32) -> io::Result<File> {
     ))
 }
 
-/// One byte at a time: a buffer would take what follows, and keep a copy.
+/// One byte at a time: a buffer would take what follows, and keep a copy. So would a
+/// list that has to grow.
 #[expect(clippy::unbuffered_bytes, reason = "a buffer would read past the line")]
-fn first_line(from: impl Read) -> Result<Zeroizing<String>, Failure> {
-    let mut bytes = Zeroizing::new(Vec::new());
-    for byte in from.take(MAX_LEN).bytes() {
+pub fn first_line(from: impl Read) -> Result<Zeroizing<String>, Failure> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_LEN));
+    for byte in from.take(MAX_LEN as u64).bytes() {
         match byte? {
             b'\n' => break,
             byte => bytes.push(byte),
@@ -277,76 +285,228 @@ impl Consent {
     }
 }
 
-/// Asks the human at the terminal, with echo. `None` without a terminal.
-pub fn ask(question: &str) -> Result<Option<String>, Failure> {
+/// Asks the human at the terminal, with echo. `None` without a terminal, or if it
+/// is gone.
+pub fn ask(question: &str) -> Result<Option<Zeroizing<String>>, Failure> {
     let Some((mut input, mut output)) = terminal() else {
         return Ok(None);
     };
     write!(output, "{question} ")?;
     output.flush()?;
-    let mut answer = String::new();
-    input.read_line(&mut answer)?;
-    Ok(Some(answer.trim().to_owned()))
+    let typed = typed_line(&mut input)?;
+    if typed.is_none() {
+        // Ctrl-D moves to no new line.
+        writeln!(output)?;
+    }
+    Ok(typed)
 }
 
-/// Writes to the terminal itself, not to an output that may be a file.
-/// Returns whether there was a terminal.
-pub fn tell(text: &str) -> Result<bool, Failure> {
-    let Some((_, mut output)) = terminal() else {
-        return Ok(false);
+/// A line from a terminal without the spaces around it, or `None` if the input ends
+/// before there is anything. It can be a recovery key, so no copy of it is left. What
+/// is too long is cut, and is no answer to anything.
+pub fn typed_line(input: &mut impl Read) -> io::Result<Option<Zeroizing<String>>> {
+    let mut line = Zeroizing::new([0; MAX_LEN]);
+    let mut len = 0;
+    while len < MAX_LEN && !line[..len].contains(&b'\n') {
+        match input.read(&mut line[len..]) {
+            Ok(0) => break,
+            Ok(more) => len += more,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let first = line[..len].split(|byte| *byte == b'\n').next();
+    let text = std::str::from_utf8(first.unwrap_or_default())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "what was typed is not UTF-8"))?;
+    Ok((len > 0).then(|| Zeroizing::new(text.trim().to_owned())))
+}
+
+/// Where the human sits. Another one in tests.
+pub trait Terminal {
+    /// See [`ask`].
+    fn ask(&mut self, question: &str) -> Result<Option<Zeroizing<String>>, Failure>;
+
+    /// Asks the terminal to take what was shown off the screen and out of its
+    /// history. `false` if it would not understand that.
+    fn clear(&mut self) -> io::Result<bool>;
+
+    /// Whether what the program prints is seen here, and does not go to a file or to
+    /// another program.
+    fn shows_output(&self) -> bool;
+
+    /// Whether what the program prints goes into a file that lies in this folder.
+    fn prints_into(&self, folder: &Path) -> bool;
+
+    /// Prints a line with a secret on the standard output.
+    fn print(&mut self, line: &str) -> io::Result<()>;
+}
+
+/// The one that this program was started from.
+pub struct Real;
+
+impl Terminal for Real {
+    fn ask(&mut self, question: &str) -> Result<Option<Zeroizing<String>>, Failure> {
+        ask(question)
+    }
+
+    fn clear(&mut self) -> io::Result<bool> {
+        // A console of Windows shows the characters instead, unless some program has
+        // changed that.
+        let is_able = cfg!(unix)
+            && env::var_os("TERM").is_some_and(|name| !name.is_empty() && name != "dumb");
+        match terminal() {
+            Some((_, mut output)) if is_able => {
+                output.write_all(b"\x1b[3J\x1b[2J\x1b[H")?;
+                output.flush()?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn shows_output(&self) -> bool {
+        io::stdout().is_terminal()
+    }
+
+    fn prints_into(&self, folder: &Path) -> bool {
+        output::is_in(folder)
+    }
+
+    fn print(&mut self, line: &str) -> io::Result<()> {
+        if output::leads_nowhere() {
+            return Err(io::Error::other("the standard output leads nowhere"));
+        }
+        // In one piece with its end: then nothing of it stays in the buffer.
+        let mut whole = Zeroizing::new(String::with_capacity(line.len() + 1));
+        whole.push_str(line);
+        whole.push('\n');
+        let mut out = io::stdout().lock();
+        out.write_all(whole.as_bytes())?;
+        out.flush()?;
+        output::sync()
+    }
+}
+
+/// Where the standard output goes, if that is no terminal.
+#[cfg(unix)]
+mod output {
+    use std::{
+        fs::{self, DirEntry, File, Metadata},
+        io,
+        os::{
+            fd::AsFd,
+            unix::fs::{FileTypeExt, MetadataExt},
+        },
+        path::Path,
     };
-    output.write_all(text.as_bytes())?;
-    output.flush()?;
-    Ok(true)
+
+    fn file() -> io::Result<File> {
+        Ok(io::stdout().as_fd().try_clone_to_owned()?.into())
+    }
+
+    /// What goes into a file is on the disk after this.
+    pub fn sync() -> io::Result<()> {
+        let out = file()?;
+        match out.metadata()?.is_file() {
+            true => out.sync_all(),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether that is the device that keeps nothing. It is also what a program gets
+    /// that is started without an output.
+    pub fn leads_nowhere() -> bool {
+        let is_null = |out: &Metadata| {
+            let null = fs::metadata("/dev/null");
+            out.file_type().is_char_device() && null.is_ok_and(|null| null.rdev() == out.rdev())
+        };
+        file()
+            .and_then(|out| out.metadata())
+            .is_ok_and(|out| is_null(&out))
+    }
+
+    /// Whether that is a file in this folder. The shell makes it there before the
+    /// program runs. Folders in the folder are not looked into.
+    pub fn is_in(folder: &Path) -> bool {
+        let Ok(out) = file().and_then(|out| out.metadata()) else {
+            return false;
+        };
+        let is_it = |entry: io::Result<DirEntry>| {
+            let found = entry.and_then(|entry| entry.metadata());
+            found.is_ok_and(|found| (found.dev(), found.ino()) == (out.dev(), out.ino()))
+        };
+        fs::read_dir(folder).is_ok_and(|mut entries| entries.any(is_it))
+    }
+}
+
+/// Nothing of it is known: writing to `NUL`, or without an output, succeeds there.
+#[cfg(not(unix))]
+mod output {
+    pub fn sync() -> std::io::Result<()> {
+        Ok(())
+    }
+
+    pub fn leads_nowhere() -> bool {
+        false
+    }
+
+    pub fn is_in(_: &std::path::Path) -> bool {
+        false
+    }
 }
 
 #[cfg(unix)]
-fn terminal() -> Option<(BufReader<File>, File)> {
+fn terminal() -> Option<(File, File)> {
     let tty = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
         .ok()?;
-    Some((BufReader::new(tty.try_clone().ok()?), tty))
+    Some((tty.try_clone().ok()?, tty))
 }
 
 #[cfg(windows)]
-fn terminal() -> Option<(BufReader<File>, File)> {
+fn terminal() -> Option<(File, File)> {
     let input = OpenOptions::new()
         .read(true)
         .write(true)
         .open("CONIN$")
         .ok()?;
     let output = OpenOptions::new().write(true).open("CONOUT$").ok()?;
-    Some((BufReader::new(input), output))
+    Some((input, output))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn terminal() -> Option<(BufReader<File>, File)> {
+fn terminal() -> Option<(File, File)> {
     None
 }
 
+/// Digits of a recovery key: 52 of the key, and a check group.
+const DIGITS: usize = 56;
+
 /// The recovery key as people write it down: base32 of the key and a check
-/// group, in groups of four.
+/// group, in groups of four. Every text here has its room from the start: one
+/// that grows leaves a copy behind.
 pub fn format_recovery(key: &Secret<32>) -> Zeroizing<String> {
-    let mut text = Zeroizing::new(BASE32_NOPAD.encode(key.expose()));
-    text.push_str(&check_group(key));
-    let groups = text
-        .as_bytes()
-        .chunks(4)
-        .map(|g| std::str::from_utf8(g).expect("ASCII"));
-    Zeroizing::new(groups.collect::<Vec<_>>().join(" "))
+    let mut digits = Zeroizing::new(String::with_capacity(DIGITS));
+    BASE32_NOPAD.encode_append(key.expose(), &mut digits);
+    digits.push_str(&check_group(key));
+    let mut text = Zeroizing::new(String::with_capacity(DIGITS / 4 * 5));
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && at % 4 == 0 {
+            text.push(' ');
+        }
+        text.push(digit);
+    }
+    text
 }
 
 /// Spaces, dashes and case do not matter.
 pub fn parse_recovery(text: &str) -> Option<Secret<32>> {
-    let clean: Zeroizing<String> = Zeroizing::new(
-        text.chars()
-            .filter(|c| !c.is_whitespace() && *c != '-')
-            .map(|c| c.to_ascii_uppercase())
-            .collect(),
-    );
-    if clean.len() != 56 {
+    let mut clean = Zeroizing::new(String::with_capacity(text.len()));
+    let digits = text.chars().filter(|c| !c.is_whitespace() && *c != '-');
+    digits.for_each(|c| clean.push(c.to_ascii_uppercase()));
+    if clean.len() != DIGITS || !clean.is_ascii() {
         return None;
     }
     let bytes = Zeroizing::new(BASE32_NOPAD.decode(clean[..52].as_bytes()).ok()?);
@@ -384,6 +544,9 @@ mod tests {
         let typo = format!("{other}{}", &text[1..]);
         assert!(parse_recovery(&typo).is_none());
         assert!(parse_recovery(&text[..text.len() - 1]).is_none());
+        // As long in bytes, with a letter where the check group begins.
+        let digits = text.replace(' ', "");
+        assert!(parse_recovery(&format!("{}é{}", &digits[..51], &digits[53..])).is_none());
     }
 
     /// What is typed at the prompts, and what the human is told.
@@ -423,6 +586,56 @@ mod tests {
         let (password, told) = typing(&["one", "two", "one", "one"], true);
         assert_eq!(password.as_deref(), Some("one"));
         assert_eq!(told, ["They differ; try again."]);
+    }
+
+    #[test]
+    fn script_at_a_terminal_is_no_person() {
+        let is_read = |file: Option<&str>, fd, is_terminal| {
+            let source = Source {
+                password_file: file.map(PathBuf::from),
+                password_fd: fd,
+            };
+            source.is_read_by_a_person(is_terminal)
+        };
+        assert!(is_read(None, None, true));
+        assert!(!is_read(None, None, false));
+        assert!(!is_read(Some("file"), None, true) && !is_read(None, Some(3), true));
+    }
+
+    /// Gives what a person types piece by piece.
+    struct Typing<'a>(Vec<&'a [u8]>);
+
+    impl Read for Typing<'_> {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            let piece = self.0.remove(0);
+            into[..piece.len()].copy_from_slice(piece);
+            Ok(piece.len())
+        }
+    }
+
+    #[test]
+    fn line_from_the_terminal_ends_where_the_person_ends_it() {
+        let line = |pieces: &[&[u8]]| {
+            let line = typed_line(&mut Typing(pieces.to_vec())).unwrap();
+            line.map(|line| line.to_string())
+        };
+        assert_eq!(line(&[b" yes \r\n"]).as_deref(), Some("yes"));
+        assert_eq!(
+            line(&[b"ABCD", b" EFGH\n", b"more\n"]).as_deref(),
+            Some("ABCD EFGH")
+        );
+        assert_eq!(line(&[b"one\ntwo\n"]).as_deref(), Some("one"));
+        // Enter, and the end of the input.
+        assert_eq!(line(&[b"\n"]).as_deref(), Some(""));
+        assert_eq!(line(&[]), None);
+        assert_eq!(line(&[b"yes"]).as_deref(), Some("yes"));
+        // Longer than any answer.
+        let long = [b'a'; MAX_LEN];
+        assert_eq!(line(&[&long, b"b\n"]).unwrap().len(), MAX_LEN);
+        assert!(typed_line(&mut Typing(vec![b"\xff\n"])).is_err());
     }
 
     #[test]

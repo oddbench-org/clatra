@@ -276,9 +276,10 @@ fn open_verified(
     entry: EntryFile,
 ) -> Result<(EntryFile, String, EntryMeta), FormatError> {
     let h = &entry.header;
+    // First: as long as the change is on its way, waiting is all there is to do.
+    let root = root_of(access, h)?;
     let enc = entry.check_place(dir_id, disk_name)?;
     let name = decrypt_name(access.name_key(), dir_id, enc)?;
-    let root = root_of(access, h)?;
     let file_key = unwrap_file_key(root, &h.file_id, &h.wrapped_file_key)?;
     let meta = open_meta(&file_key, &h.file_id, h.kind, &h.meta_enc)?;
     match &meta {

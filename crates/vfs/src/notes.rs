@@ -26,7 +26,7 @@ const MOST_PLACES: usize = 4;
 
 /// What a person can decide to go on without.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum What {
+pub enum What {
     /// This change.
     Change(Id),
     /// All that this change names and that is not here, see
@@ -36,7 +36,7 @@ pub(crate) enum What {
 
 /// Where an entry is: the directory, and the name of its header there.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Place {
+pub struct Place {
     pub dir_id: [u8; 16],
     pub name: String,
 }

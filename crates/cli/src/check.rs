@@ -36,8 +36,7 @@ pub fn check(storage: &mut Open, json: bool, data: bool) -> Result<(), Failure> 
         }
     }
     out.flush()?;
-    let is_split = storage.is_split();
-    verdict(report.findings.iter(), report.is_complete, is_split)
+    verdict(report.findings.iter(), report.is_complete)
 }
 
 /// `agreed` is what `--yes` was given, which is not taken any more.
@@ -82,8 +81,7 @@ pub fn repair(storage: &mut Open, agreed: &[String]) -> Result<(), Failure> {
     for finding in &report.findings {
         println!("left      {}", line(finding));
     }
-    let is_split = storage.is_split();
-    verdict(report.findings.iter(), report.is_complete, is_split)
+    verdict(report.findings.iter(), report.is_complete)
 }
 
 /// Has this device tell something as ignored from now on, by the ids that
@@ -154,26 +152,17 @@ const MOST_ROUNDS: usize = 5;
 fn verdict<'a>(
     findings: impl Iterator<Item = &'a Finding>,
     is_complete: bool,
-    is_split: bool,
 ) -> Result<(), Failure> {
     let found: Vec<_> = findings.filter(|f| !f.is_note).collect();
     let alarms = found.iter().filter(|f| f.kind == Kind::Alarm).count();
-    // One that was seen here before the revocation has no id, so `ignore`
+    // One that was accepted here before has no id, so `ignore`
     // cannot take it.
     let is_open = |f: &&&Finding| f.kind == Kind::FormerMember && f.id().is_some();
     let former = found.iter().filter(is_open).count();
     if !is_complete {
         eprintln!(
             "warning: not everything could be read, so what looks unused or unreachable may \
-             {}",
-            match is_split {
-                // Waiting brings nothing then.
-                true => "be in use under another version of the access: see `clatra status`.",
-                false => {
-                    "only be late, and more may be wrong than is shown. Check again when syncing \
-                     is over."
-                }
-            }
+             only be late, and more may be wrong than is shown. Check again when syncing is over."
         );
     }
     if alarms > 0 {

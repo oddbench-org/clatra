@@ -185,7 +185,7 @@ pub fn verify_ed25519(
 pub struct FileHeader {
     pub kind: EntryKind,
     /// Names the root that wraps the file key: the hash of the change that
-    /// brought it. Until the switch the number of the epoch, see
+    /// brought it. In the earlier form the number of the epoch, see
     /// [`crate::config::root_of_epoch`].
     pub root: [u8; 32],
     pub file_id: [u8; 16],

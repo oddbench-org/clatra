@@ -8,7 +8,7 @@ use clatra_core::{
 };
 use clatra_storage::layout::AccessFile;
 
-use crate::state;
+use crate::{access::Waiting, book::Wait, state};
 
 #[derive(Debug)]
 pub enum Error {
@@ -20,9 +20,9 @@ pub enum Error {
     Format(FormatError),
     /// There is no storage here, or it is not synced yet.
     NoStorage,
-    /// No configuration here can be read, and one is in a form of another
-    /// version of the program.
-    OtherVersion(FormatError),
+    /// The storage here was made by an earlier test version, in a form that this
+    /// program cannot open any more.
+    OldStorage,
     /// There is a storage here already.
     StorageExists,
     /// There are ways to sign in to a storage, and nothing else of it: making it
@@ -61,46 +61,31 @@ pub enum Error {
         /// was removed: it can have been their key.
         others: Option<Box<Error>>,
     },
-    /// Nothing fits, but a password slot that needs this much memory was not
+    /// Nothing fits, but a password that needs this much memory was not
     /// tried. On a new device it can also be somebody else's attempt to make
     /// the limit higher.
     TooMuchMemory {
         needed_kib: u32,
     },
-    /// There are too many password slots to try them all. Somebody may have
+    /// There are too many passwords to try them all. Somebody may have
     /// added them to keep a new device busy; a higher limit helps if they are
     /// real.
     TooManySlots,
     /// There are changes of too many storages in this folder to try them all.
     /// Anybody can leave some, so somebody has to say which one is meant.
     TooManyStorages,
-    /// The configuration this device has accepted is damaged.
-    ConfigDamaged,
-    /// The configuration this device has accepted is not here: not synced yet,
-    /// or removed.
-    ConfigMissing,
-    /// A member has revoked the access of this person.
+    /// This person has no access any more.
     Revoked,
-    /// The entry was written with a newer configuration, which has not arrived
-    /// yet. Its signature is valid.
+    /// Nothing was written: something has to arrive before, or somebody has to
+    /// decide, or this person may only read.
+    Waits(Box<Waiting>),
+    /// The entry is by somebody, or under a root, that no change here gives. That
+    /// change has not arrived yet, or the entry is a forgery.
     NewerConfig,
-    /// A newer version of the configuration is here and is damaged or forged,
-    /// see [`crate::Notice::BadConfig`]. Who has access is not changed then.
-    BadConfig {
-        seq: u64,
-    },
-    /// Signed by a former member. It can be from before the revocation or a
-    /// forgery made since; a current member has to sign it again.
+    /// Signed by somebody who may not write files, or not any more, and not among
+    /// what stays valid. It can be from before they lost that right, or a forgery
+    /// made since; somebody who may write has to sign it again.
     FormerMember,
-    /// Access was changed on two devices at the same time, see
-    /// [`crate::Storage::is_split`]: nothing is written, and an entry written
-    /// under a version that this device does not use is not read. Also if
-    /// somebody has changed it at the same moment as this device; then both
-    /// changes are in the storage.
-    Unsettled,
-    /// Members were added or removed since the configuration was looked at, see
-    /// [`crate::Notice::Members`]. Decide again with the new list.
-    MembersChanged,
     /// Who has access has changed since this was encrypted, and there is another
     /// root: somebody who was removed could read it. Nothing of it was stored,
     /// so do the same again.
@@ -121,6 +106,10 @@ pub enum Error {
     /// The folder of the directory is not here yet, so nobody knows what is in
     /// it.
     DirectoryMissing,
+    /// There is nothing in `config/`, so perhaps nothing of the storage is here yet. What
+    /// was interrupted waits, and nothing is written before that. If nothing arrives any
+    /// more, [`crate::Storage::repair`] puts it back.
+    WasAway,
     /// The change needs to store this many bytes, more than allowed.
     TooLarge {
         needed: u64,
@@ -141,27 +130,19 @@ impl fmt::Display for Error {
             Error::State(e) => return e.fmt(f),
             Error::Storage(e) => return e.fmt(f),
             Error::Format(e) | Error::Unusable(e) => return e.fmt(f),
-            Error::OtherVersion(e) => {
-                return write!(
-                    f,
-                    "this storage was made by another version of Clatra ({e})"
-                );
-            }
             Error::TooMuchMemory { needed_kib } => {
                 let mib = needed_kib / 1024;
                 return write!(f, "wrong password, or it needs {mib} MiB of memory");
             }
-            Error::BadConfig { seq } => {
-                return write!(
-                    f,
-                    "version {seq} of the configuration is damaged or forged, so who has access \
-                     is not changed"
-                );
-            }
             Error::TooLarge { needed } => {
                 return write!(f, "the change needs {needed} bytes of free space");
             }
+            Error::Waits(waiting) => return waiting.fmt(f),
             Error::NoStorage => "there is no storage here",
+            Error::OldStorage => {
+                "This folder holds a storage made by an earlier test version. It cannot be opened \
+                 any more."
+            }
             Error::Refused(e) => return e.fmt(f),
             Error::StorageExists => "there is a storage here already",
             Error::OnlyWays(_) => {
@@ -186,18 +167,14 @@ impl fmt::Display for Error {
             Error::WhichMember { .. } => {
                 "this can be the password or key of more than one member, so say who you are"
             }
-            Error::TooManySlots => "too many password slots",
+            Error::TooManySlots => "too many passwords to try them all",
             Error::TooManyStorages => "there are too many storages here, so say which one is meant",
-            Error::ConfigDamaged => "the configuration is damaged",
-            Error::ConfigMissing => "the configuration is not here yet",
-            Error::Revoked => "your access to the storage was revoked",
-            Error::NewerConfig => "a newer configuration is not here yet",
-            Error::FormerMember => "signed by a former member",
-            Error::Unsettled => {
-                "Access was changed on two devices at the same time. This version of the \
-                 program cannot sort that out."
+            Error::Revoked => "You are no longer a member of this storage.",
+            Error::NewerConfig => {
+                "written by somebody, or with a key, that is not known here yet: a change to who \
+                 has access has not arrived"
             }
-            Error::MembersChanged => "the members have changed meanwhile",
+            Error::FormerMember => "signed by somebody who may not write here, or not any more",
             Error::AccessChanged => {
                 "who has access has changed meanwhile, so this was not stored; do the same again"
             }
@@ -208,6 +185,9 @@ impl fmt::Display for Error {
             Error::NotEmpty => "the directory is not empty",
             Error::ConsentNeeded => "this can be a rollback, and that was not agreed to",
             Error::DirectoryMissing => "the directory is not here yet",
+            Error::WasAway => {
+                "nothing is in the folder `config/`, so the storage may still be arriving"
+            }
             Error::Alarm(Alarm::Rollback) => "an older version was put back",
             Error::Alarm(Alarm::Conflict) => "two versions contradict each other",
             Error::Alarm(Alarm::Leftover) => "the file was moved",
@@ -243,12 +223,37 @@ impl From<clatra_storage::Error> for Error {
 
 impl From<FormatError> for Error {
     fn from(e: FormatError) -> Error {
-        Error::Format(e)
+        match e {
+            FormatError::UnknownSigner | FormatError::UnknownRoot => Error::NewerConfig,
+            FormatError::DoesNotCount => Error::FormerMember,
+            e => Error::Format(e),
+        }
     }
 }
 
 impl From<Refusal> for Error {
     fn from(e: Refusal) -> Error {
         Error::Refused(e)
+    }
+}
+
+/// In general words: how to go on, and by whom, is for the program to say.
+impl fmt::Display for Waiting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.why {
+            Wait::NotAWriter(_) => {
+                return f.write_str("you may read this storage, but not change it");
+            }
+            Wait::NotComplete => "the storage is not complete yet",
+            Wait::NotSaved => {
+                "what this device has just seen of who has access could not be saved on it"
+            }
+            Wait::Newer(_) => "the owner of this storage uses a newer version of Clatra",
+            Wait::Missing(_) => "a change to who has access has not arrived",
+            Wait::Unseen(_) => "somebody was removed without effect",
+            Wait::NotStored => "a change to who has access is not in the folder yet",
+            Wait::NoRoot { .. } => "a new key for all members is needed first",
+        })?;
+        f.write_str("; nothing was written")
     }
 }

@@ -3,9 +3,11 @@
 #![forbid(unsafe_code)]
 
 mod access;
+mod access_text;
 mod alarm;
 mod check;
 mod commands;
+mod create;
 mod failure;
 mod keys;
 mod names;
@@ -16,11 +18,20 @@ mod secret;
 mod session;
 mod tree;
 
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
 use std::{io::IsTerminal, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
 
-use crate::{failure::Failure, keys::KeyStore, secret::Consent, session::Opening};
+use crate::{
+    failure::Failure,
+    keys::KeyStore,
+    secret::Consent,
+    session::{Open, Opening, prepare_to_write},
+};
 
 #[derive(Parser)]
 #[command(
@@ -59,18 +70,21 @@ enum StateCommand {
 #[derive(Subcommand)]
 enum Command {
     /// Makes a new storage in an empty folder.
-    Create(commands::Create),
+    Create(create::Create),
     /// Shows the notices of what this program contains of others.
     Licenses,
-    /// Shows the storage: its id, members, and what waits for a decision.
+    /// Shows the storage: its id, whose it is, what you may do in it, and
+    /// whether something has to arrive before it can be written to.
     Status {
         #[command(flatten)]
         open: Opening,
-        /// Also count what is under keys of an earlier epoch. Every
-        /// directory is read for that, which takes a while on a large
-        /// storage.
+        /// Also count what former members can still read. Every directory is
+        /// read for that, which takes a while on a large storage.
         #[arg(long)]
         full: bool,
+        /// One object for scripts instead of lines for humans.
+        #[arg(long)]
+        json: bool,
     },
     /// Lists a directory of the storage.
     Ls {
@@ -202,12 +216,11 @@ enum Command {
         command: access::Members,
     },
     /// Changes your password. A recovery key stays as it is. The old
-    /// password is not shut out: it still opens the storage on a device that
-    /// has not opened it before.
+    /// password still opens the storage for whoever has the folder and takes
+    /// the newer file out of it.
     Password(access::Password),
-    /// Encrypts again what is still under the keys of an earlier epoch,
-    /// which a former member knows: everything, or only a path and what is
-    /// below it. It can be interrupted and repeated.
+    /// Encrypts again what former members can still read: everything, or
+    /// only a path and what is below it. It can be interrupted and repeated.
     Reencrypt {
         #[command(flatten)]
         open: Opening,
@@ -215,9 +228,10 @@ enum Command {
         path: Option<String>,
     },
     /// Copies a local directory tree into the storage. If it is interrupted,
-    /// run it again: it replaces what is there already. New small files are
-    /// stored in groups, so an interruption can lose the last group and leave
-    /// parts of it, which `check` finds.
+    /// run it again: what is there already and the same is left as it is, and
+    /// other files are replaced. New small files are stored in groups, so an
+    /// interruption can lose the last group and leave parts of it, which
+    /// `check` finds.
     Import(tree::Import),
     /// Copies a directory tree of the storage to a new local directory.
     Export(tree::Export),
@@ -242,47 +256,79 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
     }
     let state = place::state_dir(cli.state_dir)?;
     secret::trust_owner_of(&state);
+    let open = |open: &Opening| open.storage(&state, keys);
+    // To a person it is enough to show some things, see `prepare_to_write`.
+    let is_terminal = std::io::stderr().is_terminal();
+    let ready = |how: &Opening, storage: &mut Open| {
+        let mut show = |text: String| eprintln!("{text}");
+        let is_read = how.source.is_read_by_a_person(is_terminal);
+        prepare_to_write(storage, if is_read { Some(&mut show) } else { None })
+    };
     match cli.command {
         Command::Licenses => unreachable!("handled above"),
-        Command::Create(args) => commands::create(&state, &args),
-        Command::Status { open, full } => commands::status(&mut open.storage(&state, keys)?, full),
-        Command::Ls { open, path, null } => {
-            commands::ls(&mut open.storage(&state, keys)?, &path, null)
+        Command::Create(args) => create::create(&state, &args),
+        Command::Status {
+            open: how,
+            full,
+            json,
+        } => open(&how)?.run(|storage| commands::status(storage, full, json)),
+        Command::Ls {
+            open: how,
+            path,
+            null,
+        } => open(&how)?.run(|storage| commands::ls(storage, &path, null)),
+        Command::Cat { open: how, path } => {
+            open(&how)?.run(|storage| commands::cat(storage, &path))
         }
-        Command::Cat { open, path } => commands::cat(&mut open.storage(&state, keys)?, &path),
-        Command::Put { open, path, file } => {
-            commands::put(&mut open.storage(&state, keys)?, &path, file.as_deref())
-        }
-        Command::Mkdir { open, path } => commands::mkdir(&mut open.storage(&state, keys)?, &path),
-        Command::Rm { open, path } => commands::rm(&mut open.storage(&state, keys)?, &path),
+        Command::Put {
+            open: how,
+            path,
+            file,
+        } => open(&how)?.run(|storage| {
+            ready(&how, storage)?;
+            commands::put(storage, &path, file.as_deref())
+        }),
+        Command::Mkdir { open: how, path } => open(&how)?.run(|storage| {
+            ready(&how, storage)?;
+            commands::mkdir(storage, &path)
+        }),
+        Command::Rm { open: how, path } => open(&how)?.run(|storage| {
+            ready(&how, storage)?;
+            commands::rm(storage, &path)
+        }),
         Command::Mv {
-            open,
+            open: how,
             from,
             to,
             yes,
         } => {
-            let consent = Consent::of(&open.source, yes);
-            commands::mv(&mut open.storage(&state, keys)?, &from, &to, consent)
+            let consent = Consent::of(&how.source, yes);
+            open(&how)?.run(|storage| {
+                ready(&how, storage)?;
+                commands::mv(storage, &from, &to, consent)
+            })
         }
-        Command::Check { open, json, data } => {
-            check::check(&mut open.only_looking().storage(&state, keys)?, json, data)
-        }
-        Command::Repair { open, yes } => {
-            check::repair(&mut open.only_looking().storage(&state, keys)?, &yes)
+        Command::Check {
+            open: how,
+            json,
+            data,
+        } => open(&how.only_looking())?.run(|storage| check::check(storage, json, data)),
+        Command::Repair { open: how, yes } => {
+            open(&how.only_looking())?.run(|storage| check::repair(storage, &yes))
         }
         // An alarm is not silenced by whoever sits down at this device.
         Command::Ignore {
-            open,
+            open: how,
             ids,
             undo,
             yes,
         } => {
-            let consent = Consent::of(&open.source, yes);
-            let mut storage = open.only_looking().storage_by_secret(&state)?;
-            match undo {
-                true => check::stop_ignoring(&mut storage, &ids),
-                false => check::ignore(&mut storage, &ids, consent),
-            }
+            let consent = Consent::of(&how.source, yes);
+            let session = how.only_looking().storage_by_secret(&state)?;
+            session.run(|storage| match undo {
+                true => check::stop_ignoring(storage, &ids),
+                false => check::ignore(storage, &ids, consent),
+            })
         }
         Command::State {
             command:
@@ -301,44 +347,56 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             session::reset_state(&state, &storage, storage_id.as_deref(), consent)
         }
         Command::Alarm { command } => match command {
-            alarm::Command::Show { open, path } => {
-                alarm::show(&mut open.storage(&state, keys)?, &path)
+            alarm::Command::Show { open: how, path } => {
+                open(&how)?.run(|storage| alarm::show(storage, &path))
             }
-            alarm::Command::Cat { open, path } => {
-                alarm::cat(&mut open.storage(&state, keys)?, &path)
+            alarm::Command::Cat { open: how, path } => {
+                open(&how)?.run(|storage| alarm::cat(storage, &path))
             }
             // What this device takes for true is not changed by whoever
             // sits down at it.
             alarm::Command::Accept {
-                open,
+                open: how,
                 path,
                 id,
                 yes,
                 rollback,
             } => {
-                let consent = Consent::of(&open.source, yes);
-                let storage = &mut open.storage_by_secret(&state)?;
-                alarm::accept(storage, &path, id.as_deref(), consent, rollback)
+                let consent = Consent::of(&how.source, yes);
+                let session = how.storage_by_secret(&state)?;
+                session
+                    .run(|storage| alarm::accept(storage, &path, id.as_deref(), consent, rollback))
             }
         },
         Command::Members { command } => match command {
-            access::Members::List { open, json, words } => {
-                access::list(&open.storage(&state, keys)?, json, words)
-            }
-            access::Members::Fingerprint { open, qr } => {
-                access::fingerprint(&open.storage(&state, keys)?, qr)
-            }
+            access::Members::List {
+                open: how,
+                json,
+                words,
+            } => open(&how)?.run(|storage| access::list(storage, json, words)),
+            access::Members::Fingerprint {
+                open: how,
+                of_owner,
+                qr,
+            } => open(&how)?.run(|storage| access::fingerprint(storage, of_owner, qr)),
         },
-        Command::Remember { open } => access::remember(&open.storage(&state, keys)?, &state, keys),
+        Command::Remember { open: how } => {
+            open(&how)?.run(|storage| access::remember(storage, &state, keys))
+        }
         Command::Forget(args) => access::forget(&state, &args, keys),
         Command::Password(args) => {
-            access::password(&mut args.open.storage_by_secret(&state)?, &args)
+            let session = args.open.storage_by_secret(&state)?;
+            session.run(|storage| access::password(storage, &args))
         }
-        Command::Reencrypt { open, path } => {
-            reencrypt::reencrypt(&mut open.storage_by_secret(&state)?, path.as_deref())
-        }
-        Command::Import(args) => tree::import(&mut args.open.storage(&state, keys)?, &args),
-        Command::Export(args) => tree::export(&mut args.open.storage(&state, keys)?, &args),
+        Command::Reencrypt { open: how, path } => how.storage_by_secret(&state)?.run(|storage| {
+            ready(&how, storage)?;
+            reencrypt::reencrypt(storage, path.as_deref())
+        }),
+        Command::Import(args) => open(&args.open)?.run(|storage| {
+            ready(&args.open, storage)?;
+            tree::import(storage, &args)
+        }),
+        Command::Export(args) => open(&args.open)?.run(|storage| tree::export(storage, &args)),
     }
 }
 
@@ -350,7 +408,7 @@ mod tests {
         sync::atomic::{AtomicU32, Ordering},
     };
 
-    use clatra_core::slots::Identity;
+    use clatra_core::{fingerprint::fingerprint_groups, identity::Identity, people::Role};
 
     use super::*;
     use crate::{failure::WRONG_KEY, keys::testing::Memory};
@@ -375,7 +433,14 @@ mod tests {
             };
             device.secret("password", "correct horse");
             device.secret("wrong", "battery staple");
-            let made = ["create", "--argon-memory", "64", "--no-recovery-key"];
+            let key = device.path("owner key");
+            let made = [
+                "create",
+                "--argon-memory",
+                "64",
+                "--save-recovery-key",
+                &key,
+            ];
             device.run("password", &made).unwrap();
             device
         }
@@ -484,6 +549,26 @@ mod tests {
         device.run("password", &["ls"]).unwrap();
     }
 
+    /// In a folder that this device has forgotten, a storage that somebody has put
+    /// beside the known one is a question for the remembered keys as well.
+    #[test]
+    fn remembered_keys_do_not_choose_between_two_storages() {
+        let device = Device::new();
+        device.run("password", &["remember"]).unwrap();
+        fs::remove_dir_all(Path::new(&device.path("state")).join("folders")).unwrap();
+        let other = Device::new();
+        let config = PathBuf::from(device.path("storage")).join("config");
+        for (file, bytes) in common::files_in(other.path("storage/config").as_ref()) {
+            fs::write(config.join(file.file_name().unwrap()), bytes).unwrap();
+        }
+        let refused = device.run("password", &["ls"]).unwrap_err().to_string();
+        assert!(refused.contains("whose storage is meant"), "{refused}");
+        let (name, _) = device.item();
+        let id = name.split(':').nth(1).unwrap();
+        device.run("wrong", &["ls", "--storage-id", id]).unwrap();
+        device.run("wrong", &["ls"]).unwrap();
+    }
+
     #[test]
     fn keys_that_no_longer_open_give_way_to_the_password() {
         let device = Device::new();
@@ -563,48 +648,14 @@ mod tests {
         run(Cli::try_parse_from(all).unwrap(), &device.keys)
     }
 
-    /// Makes Bob a member, through the library: the command line cannot
-    /// invite. Returns the member ids of the first person and of Bob.
-    fn add_bob(device: &Device) -> ([u8; 32], [u8; 32]) {
-        use clatra_core::slots::{Argon2Params, seal_password_slot};
-        use clatra_storage::disk::RealDisk;
-        use clatra_vfs::{Key, Storage, USUAL_ATTEMPTS};
-
-        let disk = || RealDisk::new(device.path("storage"));
-        let bob = Identity::generate();
-        let state = device.path("state");
-        let id = fs::read_dir(&state).unwrap().find_map(|entry| {
-            let name = entry.unwrap().file_name().into_string().unwrap();
-            let id = data_encoding::HEXLOWER.decode(name.as_bytes()).ok();
-            id.and_then(|id| <[u8; 16]>::try_from(id).ok())
-        });
-        let key = Key::Password {
-            password: "correct horse",
-            keyfile: None,
-            max_memory_kib: 1 << 20,
-            max_attempts: USUAL_ATTEMPTS,
-        };
-        let mut alice = Storage::open(disk(), RealDisk::new(&state), &id.unwrap(), &key).unwrap();
-        alice
-            .add_member(bob.signing.verifying_key(), bob.kem.public_key())
-            .unwrap();
-        let alice_id = alice.own_id();
-        drop(alice);
-        fs::create_dir_all(device.path("bob")).unwrap();
-        let key = Key::Identity(&bob);
-        let mut offers = Storage::<_, RealDisk>::offers(disk(), &key, None).unwrap();
-        let local = RealDisk::new(device.path("bob"));
-        let mut joined = Storage::accept_offer(disk(), local, offers.remove(0)).unwrap();
-        let params = Argon2Params {
-            m_kib: Argon2Params::MIN_M_KIB,
-            t: Argon2Params::MIN_T,
-            p: 1,
-            salt: [7; 16],
-        };
-        let slots = |me: &_| Ok(vec![seal_password_slot("bob's own", None, params, me)?]);
-        joined.replace_slots(slots).unwrap();
+    /// Makes Bob an Editor. Returns the id of the first person, and Bob.
+    fn add_bob(device: &Device) -> ([u8; 32], Identity) {
+        let key = fs::read_to_string(device.path("owner key")).unwrap();
+        let (folder, state) = (device.path("storage").into(), device.path("state").into());
+        let owner = common::Owner::new(folder, state, "correct horse", &key);
+        let bob = owner.add(device.path("bob").as_ref(), "bob's own", Role::Editor);
         device.secret("bob password", "bob's own");
-        (alice_id, bob.id())
+        (owner.open().own_id(), bob)
     }
 
     /// One item for each state directory and storage: who opens there with
@@ -615,12 +666,16 @@ mod tests {
         let (_, bob) = add_bob(&device);
         device.run("password", &["remember"]).unwrap();
         let (_, alices) = device.item();
-        device
-            .run("bob password", &["remember", "--no-remembered"])
-            .unwrap();
+        // The device knows whose it is, so that is said.
+        let refused = device.run("bob password", &["remember", "--no-remembered"]);
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("--member"), "{refused}");
+        let print = fingerprint_groups(&common::fingerprint(&bob));
+        let args = ["remember", "--no-remembered", "--member", &print];
+        device.run("bob password", &args).unwrap();
         let (name, bobs) = device.item();
         assert_ne!(alices, bobs);
-        assert!(name.ends_with(&data_encoding::HEXLOWER.encode(&bob)));
+        assert!(name.ends_with(&data_encoding::HEXLOWER.encode(&bob.id())));
         device.run("wrong", &["ls"]).unwrap();
     }
 
@@ -630,6 +685,7 @@ mod tests {
     fn two_members_on_one_login_do_not_take_each_other_s_keys() {
         let device = Device::new();
         let (alice, bob) = add_bob(&device);
+        let bob = bob.id();
         device.run("password", &["remember"]).unwrap();
         as_bob(&device, &["remember"]).unwrap();
         // Each has an item, with the keys of that person.

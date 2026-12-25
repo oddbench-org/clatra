@@ -1,0 +1,397 @@
+//! What a person is told about who has access: what has happened, and what has to
+//! happen before anything can be written.
+
+use std::collections::BTreeSet;
+
+use clatra_core::{
+    fingerprint::fingerprint_groups,
+    people::{Id, Locked, Role, Unheard},
+};
+use clatra_storage::{Outcome, layout::AccessKind};
+use clatra_vfs::{BookNews, Fingerprint, Missing, News, NotMade, Notice, Trace, Wait, Waiting};
+
+use crate::{access::can_open, alarm::time, failure::Failure, names::escape, session::Open};
+
+/// Of what there can be many, so much is listed. Of the rest only the number is
+/// said: anybody who can write to the folder can leave thousands of files.
+pub const MOST_SHOWN: usize = 3;
+
+/// The word for a role in lists and for scripts.
+pub fn role_word(role: Role) -> &'static str {
+    match role {
+        Role::Owner => "owner",
+        Role::Admin => "admin",
+        Role::Editor => "editor",
+        Role::Viewer => "viewer",
+        Role::Nobody => "nobody",
+    }
+}
+
+fn a_role(role: Role) -> &'static str {
+    match role {
+        Role::Owner => "the owner",
+        Role::Admin => "an Admin",
+        Role::Editor => "an Editor",
+        Role::Viewer => "a Viewer",
+        Role::Nobody => "no member",
+    }
+}
+
+/// Of anybody who is or was a member.
+pub fn name(storage: &Open, id: &Id) -> String {
+    let print = storage.fingerprint_of(id);
+    print.map_or("somebody unknown here".into(), |print| {
+        fingerprint_groups(&print)
+    })
+}
+
+/// The first few of them, and how many more there are.
+pub fn few(all: impl IntoIterator<Item = String>, between: &str) -> String {
+    first(MOST_SHOWN, all, between)
+}
+
+pub fn first(most: usize, all: impl IntoIterator<Item = String>, between: &str) -> String {
+    let mut all = all.into_iter();
+    let mut shown: Vec<String> = all.by_ref().take(most).collect();
+    match all.count() {
+        0 => {}
+        more => shown.push(format!("{more} more")),
+    }
+    shown.join(between)
+}
+
+/// The same with whole sentences, before another one.
+fn few_sentences(all: impl IntoIterator<Item = String>) -> String {
+    let all: Vec<String> = all.into_iter().collect();
+    let end = if all.len() > MOST_SHOWN { "." } else { "" };
+    few(all, " ") + end
+}
+
+/// Why nothing is written now, and who can do what about it.
+pub fn waiting_text(waiting: &Waiting) -> String {
+    let named = |ids: &mut dyn Iterator<Item = Id>| {
+        let names: BTreeSet<_> = ids.filter_map(|id| waiting.name(&id)).collect();
+        few(names.into_iter().map(fingerprint_groups), ", ")
+    };
+    match &waiting.why {
+        Wait::Newer(_) => {
+            "The owner of this storage uses a newer version of Clatra. This one can read it, \
+             but no longer write to it. Update Clatra."
+                .into()
+        }
+        Wait::Missing(missing) => {
+            // One of a later version is there, and waiting for it is of no use.
+            let is_there = |trace: &Trace| matches!(trace, Trace::Newer { is_there: true, .. });
+            let is_away = |one: &&Missing| !one.traces.iter().any(is_there);
+            let away = missing.iter().filter(is_away).count();
+            let mut told = match away {
+                0 => "Not every change to who has access can be read.".to_owned(),
+                1 => "A change to who has access has not arrived.".to_owned(),
+                n => format!("{n} changes to who has access have not arrived."),
+            };
+            let traces: BTreeSet<String> = missing
+                .iter()
+                .flat_map(|one| &one.traces)
+                .map(|trace| trace_text(waiting, trace))
+                .collect();
+            told = format!("{told} {}", few_sentences(traces));
+            let since = missing.iter().filter(is_away);
+            let since = since.filter_map(|one| one.since_ms).min();
+            if let Some(since) = since.and_then(|ms| u64::try_from(ms).ok()) {
+                told = format!("{told} Missing here since {}.", time(since));
+            }
+            told += " It can be the removal of somebody who could then read what you write now.";
+            if away < missing.len() {
+                told += " Update Clatra.";
+            }
+            if away > 0 {
+                told += " Usually syncing brings it within minutes. This version of the program \
+                         cannot go on without it.";
+            }
+            told
+        }
+        Wait::NotAWriter(_) => "You may read this storage, but not change it.".into(),
+        Wait::Unseen(unseen) => format!(
+            "{} A command that writes tells this once and goes on, if it is run at a terminal \
+             without --password-file and --password-fd.",
+            few_sentences(unseen.iter().map(|one| unheard_text(waiting, one)))
+        ),
+        Wait::NotStored => {
+            "A change to who has access is not in the folder yet: this device may not write \
+             there, or the disk is full."
+                .into()
+        }
+        Wait::NoRoot { admins } => {
+            let told = "Who has access was changed on two devices at the same time, so a new \
+                        key is needed before anything can be written.";
+            match admins.is_empty() {
+                true => format!(
+                    "{told} Nobody is an Admin here, so only the owner can make it, and this \
+                     version of the program cannot do that yet."
+                ),
+                false => format!(
+                    "{told} A device of an Admin makes it by itself as soon as it runs: {}.",
+                    named(&mut admins.iter().copied())
+                ),
+            }
+        }
+        Wait::NotComplete => "The storage is not complete yet.".into(),
+        Wait::NotSaved => {
+            "What this device has just seen of who has access could not be saved on it. Is \
+             there room on the disk of its state directory?"
+                .into()
+        }
+    }
+}
+
+/// What an Admin has done that does not count.
+pub fn unheard_text(waiting: &Waiting, unheard: &Unheard) -> String {
+    let name = |id| {
+        let name = waiting.name(id).map(fingerprint_groups);
+        name.unwrap_or_else(|| "somebody unknown here".into())
+    };
+    let (admin, who) = (name(&unheard.admin), name(&unheard.who));
+    let wanted = match unheard.wanted {
+        Role::Nobody => format!("had removed {who}"),
+        role => format!("had made {who} {}", a_role(role)),
+    };
+    format!(
+        "{admin} {wanted}, but the owner had ended their time as an Admin and did not know of \
+         it. So it does not count: {who} is {} as before.",
+        a_role(unheard.now)
+    )
+}
+
+/// How this device knows that something is missing.
+fn trace_text(waiting: &Waiting, trace: &Trace) -> String {
+    let by = |id: &Id| waiting.name(id).map(fingerprint_groups);
+    match trace {
+        Trace::Change(id) | Trace::File { by: id, .. } | Trace::Files { by: id } => {
+            let name = by(id).unwrap_or_else(|| "another member".into());
+            format!("The device of {name} knew it.")
+        }
+        Trace::Newer { newer, is_there } => format!(
+            "{} has made {} with a newer version of Clatra, which this one cannot read.",
+            by(&newer.signer).unwrap_or_else(|| "Somebody".into()),
+            if *is_there { "one" } else { "it" }
+        ),
+        Trace::Unread { path } => format!(
+            "The system does not give what is in {}: perhaps it is not downloaded yet.",
+            escape(path)
+        ),
+        Trace::Lost => "This device had it, and its own copy is gone or damaged.".into(),
+    }
+}
+
+/// Why a change to who has access was not made.
+pub fn not_made(storage: Option<&Open>, why: NotMade) -> Failure {
+    match (why, storage) {
+        (NotMade::Waits(wait), Some(storage)) => storage.waits(wait).into(),
+        (NotMade::Failed(e), _) => e.into(),
+        (NotMade::Refused(why), _) => clatra_vfs::Error::from(why).into(),
+        (NotMade::NotForTheOwner, _) => Failure::new(
+            "a password never opens the owner, only the identity that you use every day. Sign in \
+             with the password that you have, and it can be changed",
+        ),
+        _ => Failure::new("this takes a decision that this version of the program cannot ask for"),
+    }
+}
+
+/// What there is to tell. `None` without words for it: then it is nothing new.
+///
+/// `storage` is not there if it did not open. `is_new` if this folder was in no use
+/// here before: then a change that was finished is the one that makes the storage.
+pub fn notice_text(storage: Option<&Open>, notice: Notice, is_new: bool) -> Option<String> {
+    Some(match notice {
+        Notice::StateWasCut => "warning: the local data about this storage was cut short; an old \
+                                file put back may go unnoticed this time"
+            .into(),
+        Notice::SignedIn { who, role } => signed_in_text(&who, role),
+        Notice::Members { by, people } => members_text(&by, &people),
+        Notice::Access(news) => return news_text(storage, news, is_new),
+        Notice::Recovered {
+            outcome,
+            path,
+            open_to,
+            ..
+        } => {
+            let told = outcome_text(&outcome, path.as_deref());
+            let told = format!("an interrupted change: {told}");
+            if open_to.is_empty() {
+                return Some(told);
+            }
+            let names = few(open_to.iter().map(fingerprint_groups), " and ");
+            let were = if open_to.len() == 1 { "was" } else { "were" };
+            format!(
+                "{told}. It was encrypted before {names} {were} removed, so they can read this \
+                 version. What is written from now on they cannot. `clatra reencrypt` encrypts \
+                 it anew"
+            )
+        }
+        Notice::Finished(count) => format!(
+            "an import was interrupted; {count} of its last files and directories were stored \
+             now. Run the same import again to have the rest"
+        ),
+        Notice::UnderOlderRoot(count) => format!(
+            "{count} of the files and directories of an interrupted import had been encrypted before \
+             somebody was removed, so whoever was removed can read them. What is written from now on \
+             they cannot. `clatra reencrypt` encrypts them anew"
+        ),
+        Notice::Kept(outcome) => {
+            let text = outcome_text(&outcome, None);
+            format!("a change of this device was not stored: {text}; `clatra check` says more")
+        }
+        Notice::Reused { name, .. } => format!(
+            "warning: '{}' is older than an entry seen under this name before. Usually another \
+             device did not know about that one; it can also be an old file put back.",
+            escape(&name)
+        ),
+        Notice::NotRecovered(error) => {
+            format!("interrupted changes could not be finished now ({error}); they are not lost")
+        }
+    })
+}
+
+fn outcome_text(outcome: &Outcome, path: Option<&str>) -> String {
+    match outcome {
+        Outcome::Applied { name, .. } => format!("finished ({})", escape(path.unwrap_or(name))),
+        Outcome::Lost { name, path, .. } => format!(
+            "'{}' was changed elsewhere meanwhile, or whoever made this change may not write any \
+             more. The version in the storage stays; the data of the change is kept in {path}",
+            escape(name)
+        ),
+        Outcome::Damaged { path } => format!("a damaged journal is kept in {path}"),
+    }
+}
+
+/// Another device has changed who has access.
+/// For whoever signs in at a device that does not remember them.
+pub fn signed_in_text(who: &Fingerprint, role: Role) -> String {
+    format!("You are {} ({}).", fingerprint_groups(who), role_word(role))
+}
+
+fn members_text(by: &Fingerprint, people: &[(Fingerprint, Role)]) -> String {
+    let one = |(who, role): &(Fingerprint, Role)| {
+        let who = fingerprint_groups(who);
+        match role {
+            Role::Nobody => format!("{who} was removed"),
+            role => format!("{who} is {} now", a_role(*role)),
+        }
+    };
+    format!(
+        "ACCESS CHANGED by {}: {}. If you do not know why, somebody may know a password.",
+        fingerprint_groups(by),
+        few(people.iter().map(one), "; ")
+    )
+}
+
+fn news_text(storage: Option<&Open>, news: News, is_new: bool) -> Option<String> {
+    Some(match news {
+        News::Book(news) => book_text(news),
+        // Told as what the changes say.
+        News::Arrived(_) => return None,
+        News::Locked(Locked { by, closed_to, .. }) => {
+            let by = storage.map_or("a member".into(), |storage| name(storage, &by));
+            let what = match closed_to.is_empty() {
+                true => "every older key",
+                false => "the new key",
+            };
+            format!(
+                "warning: a change to who has access by {by} does not give you {what}, so some \
+                 files may not open here. Their program is faulty, or they mean it: tell the \
+                 owner of the storage"
+            )
+        }
+        News::Finished { file, is_made } => match (file.kind, is_made) {
+            (AccessKind::Change, true) if is_new => {
+                let has_key = storage.is_some_and(has_recovery_key);
+                let what = match has_key {
+                    true => "Your recovery key and password are",
+                    false => "Your password is",
+                };
+                format!("The storage was made after all. {what} in force.")
+            }
+            (AccessKind::Change, true) => {
+                "A change to who has access that was interrupted is made now.".into()
+            }
+            (AccessKind::Change, false) => {
+                "A change to who has access that was interrupted was not made.".into()
+            }
+            (AccessKind::Ways, true) => "The new password is in force.".into(),
+            (AccessKind::Ways, false) => {
+                "Changing the password was interrupted, and the old one is still in force.".into()
+            }
+        },
+        News::Replaced(_) => "An earlier change of your password that was interrupted was \
+                              replaced by the one after it."
+            .into(),
+        News::NewRoot(_) => "Made a new key for all members, because who has access was changed \
+                             on two devices at the same time."
+            .into(),
+        News::NoNewRoot(why) => format!(
+            "A new key for all members is needed and could not be made: {}",
+            not_made(storage, why)
+        ),
+    })
+}
+
+fn has_recovery_key(storage: &Open) -> bool {
+    let mut members = storage.members().into_iter();
+    members.any(|one| one.role == Role::Owner && can_open(&one))
+}
+
+fn book_text(news: BookNews) -> String {
+    match news {
+        BookNews::PutBack(count) => format!(
+            "{} about who has access {} missing in the folder or damaged, and this device has \
+             put {} back",
+            files(count),
+            if count == 1 { "was" } else { "were" },
+            if count == 1 { "it" } else { "them" },
+        ),
+        BookNews::NotPutBack {
+            files: count,
+            error,
+        } => format!(
+            "Changes to who has access are missing in the folder ({}), and this device may not \
+             put them back: {error}",
+            files(count)
+        ),
+        BookNews::InTheWay { path } => format!(
+            "warning: {} is in the place of a file about who has access. Move it away, so that \
+             this device can put the file back",
+            escape(&path)
+        ),
+        BookNews::Unread { path } => format!(
+            "warning: the system does not give what is in {}: perhaps it is not downloaded yet",
+            escape(&path)
+        ),
+        BookNews::BadCopy(file) => format!(
+            "warning: the copy of {} on this device is damaged and not used",
+            file.path()
+        ),
+        BookNews::NotSaved(error) => format!(
+            "warning: what this device has seen of who has access could not be saved on it \
+             ({error}). So it writes nothing"
+        ),
+    }
+}
+
+fn files(count: usize) -> String {
+    match count {
+        1 => "1 file".into(),
+        n => format!("{n} files"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sentence_that_counts_the_others_has_an_end() {
+        let told = |count| few_sentences((0..count).map(|n| format!("This is {n}.")));
+        assert_eq!(told(3), "This is 0. This is 1. This is 2.");
+        assert_eq!(told(5), "This is 0. This is 1. This is 2. 2 more.");
+    }
+}

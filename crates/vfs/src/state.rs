@@ -11,7 +11,6 @@ use std::{
 };
 
 use clatra_core::{
-    config::DeviceState,
     entry::{EntryFile, EntryMeta},
     memory::{Alarm, EntryMemory, Known},
 };
@@ -39,6 +38,9 @@ pub enum Error {
     InUse,
     /// As [`Error::Missing`], but what is left of the state is still there.
     Damaged,
+    /// An earlier test version has written it, about a storage of its own. Nothing
+    /// opens that any more.
+    Earlier,
 }
 
 impl fmt::Display for Error {
@@ -49,6 +51,10 @@ impl fmt::Display for Error {
             Error::Exists => f.write_str("this device already knows the storage"),
             Error::InUse => f.write_str("another program is using the storage"),
             Error::Damaged => f.write_str("the local data about the storage is damaged"),
+            Error::Earlier => f.write_str(
+                "what this device knows about the storage was written by an earlier test version \
+                 of Clatra, and a storage of that version cannot be opened any more",
+            ),
         }
     }
 }
@@ -70,16 +76,11 @@ impl From<io::Error> for Error {
 pub struct State<L> {
     log: Log<L>,
     storage_id: [u8; 16],
-    /// Until the switch: a storage of the new form has none, and its notes
-    /// instead.
-    device: Option<DeviceState>,
-    is_device_changed: bool,
     /// About who has access.
     pub(crate) notes: Notes,
-    /// Hashes of the configurations this device has made, and marks, see
-    /// [`mark`]; and those of them that are not saved yet.
-    published: BTreeSet<[u8; 32]>,
-    new_published: BTreeSet<[u8; 32]>,
+    /// See [`mark`]; and those of them that are not saved yet.
+    marks: BTreeSet<[u8; 32]>,
+    new_marks: BTreeSet<[u8; 32]>,
     memory: EntryMemory,
     /// The memory to go back to, see [`State::begin_trial`].
     before_trial: Option<EntryMemory>,
@@ -95,29 +96,20 @@ impl<L: Disk> State<L> {
         HEXLOWER.encode(storage_id)
     }
 
-    /// Starts the state of a storage that is new on this device.
-    pub fn create(disk: L, device: DeviceState) -> Result<State<L>, Error> {
-        State::start(disk, device.vault_id, Some(device), Notes::default())
+    /// The path of the state itself on the local disk. Without it there can be copies
+    /// in the directory: making the storage was interrupted, or the state is lost.
+    pub fn log(storage_id: &[u8; 16]) -> String {
+        format!("{}/{LOG}", State::<L>::dir(storage_id))
     }
 
-    /// The same for a storage of the new form. Copies of its files can be in the
-    /// directory already.
-    #[cfg_attr(not(test), expect(dead_code))]
-    pub(crate) fn create_with(
+    /// Starts the state of a storage that is new on this device. Copies of its files
+    /// with who has access can be in the directory already.
+    pub(crate) fn create(
         disk: L,
         storage_id: &[u8; 16],
-        notes: Notes,
-    ) -> Result<State<L>, Error> {
-        State::start(disk, *storage_id, None, notes)
-    }
-
-    fn start(
-        disk: L,
-        storage_id: [u8; 16],
-        device: Option<DeviceState>,
         mut notes: Notes,
     ) -> Result<State<L>, Error> {
-        let dir = State::<L>::dir(&storage_id);
+        let dir = State::<L>::dir(storage_id);
         match disk.create_private_dir(&dir) {
             Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
             _ => disk.sync_dir("")?,
@@ -130,21 +122,18 @@ impl<L: Disk> State<L> {
         }
         let memory = EntryMemory::default();
         let whole = Parts {
-            device: device.clone(),
             notes: &notes.encode(),
-            published: &[],
+            marks: &[],
             memory: &memory.encode(),
         };
-        let log = Log::create(disk, &dir, LOG, &whole.encode(&storage_id))?;
+        let log = Log::create(disk, &dir, LOG, &whole.encode(storage_id))?;
         notes.mark_saved();
         Ok(State {
             log,
-            storage_id,
-            device,
-            is_device_changed: false,
+            storage_id: *storage_id,
             notes,
-            published: BTreeSet::new(),
-            new_published: BTreeSet::new(),
+            marks: BTreeSet::new(),
+            new_marks: BTreeSet::new(),
             memory,
             before_trial: None,
             is_held: false,
@@ -164,13 +153,18 @@ impl<L: Disk> State<L> {
             clatra_storage::Error::Io(e) => missing(Error::Io(e)),
             _ => Error::Damaged,
         })?;
-        let mut device = None;
-        let mut published = BTreeSet::new();
+        if records
+            .iter()
+            .next()
+            .is_some_and(|first| is_earlier(first, storage_id))
+        {
+            return Err(Error::Earlier);
+        }
+        let mut marks = BTreeSet::new();
         let (mut notes, mut changes) = (Vec::new(), Vec::new());
         for record in records.iter() {
             let new = Parts::decode(record, storage_id).ok_or(Error::Damaged)?;
-            published.extend(new.published.iter().copied());
-            device = new.device.or(device);
+            marks.extend(new.marks.iter().copied());
             notes.push(new.notes);
             if !new.memory.is_empty() {
                 changes.push(new.memory);
@@ -179,11 +173,9 @@ impl<L: Disk> State<L> {
         Ok(State {
             log,
             storage_id: *storage_id,
-            device,
-            is_device_changed: false,
             notes: Notes::restore(notes).map_err(|_| Error::Damaged)?,
-            published,
-            new_published: BTreeSet::new(),
+            marks,
+            new_marks: BTreeSet::new(),
             memory: EntryMemory::restore(changes).map_err(|_| Error::Damaged)?,
             before_trial: None,
             is_held: false,
@@ -223,23 +215,6 @@ impl<L: Disk> State<L> {
         self.was_cut
     }
 
-    /// Until the switch, see [`State::has_device`].
-    pub fn device(&self) -> &DeviceState {
-        self.device.as_ref().expect("asked when it was opened")
-    }
-
-    /// Whether it is of a storage of the present form.
-    pub(crate) fn has_device(&self) -> bool {
-        self.device.is_some()
-    }
-
-    /// The state has to be of the same storage.
-    pub fn set_device(&mut self, device: DeviceState) {
-        assert_eq!(device.vault_id, self.storage_id, "another storage");
-        self.is_device_changed |= self.device.as_ref() != Some(&device);
-        self.device = Some(device);
-    }
-
     pub fn memory(&self) -> &EntryMemory {
         &self.memory
     }
@@ -262,10 +237,10 @@ impl<L: Disk> State<L> {
         self.memory.removed(file_id);
     }
 
-    /// From now until [`State::end_trial`] only the notes are saved, and what is
-    /// remembered of entries meanwhile is forgotten then. For looking at entries the way
-    /// a listing does, with one entry judged by those seen before it, when
-    /// only looking was asked for.
+    /// From now until [`State::end_trial`] nothing about entries is saved, and what
+    /// is remembered of them meanwhile is forgotten then. For looking at entries the
+    /// way a listing does, with one entry judged by those seen before it, when only
+    /// looking was asked for. What is noted about who has access is saved.
     pub(crate) fn begin_trial(&mut self) {
         self.before_trial.get_or_insert_with(|| self.memory.clone());
     }
@@ -283,25 +258,13 @@ impl<L: Disk> State<L> {
     }
 
     fn write(&mut self) -> io::Result<()> {
-        let before_trial = self.before_trial.as_ref();
-        let is_trial = before_trial.is_some();
         let hashes = |set: &BTreeSet<[u8; 32]>| set.iter().copied().collect::<Vec<_>>();
-        let device = self.device.clone().filter(|_| self.is_device_changed);
-        let notes = self.notes.changes().unwrap_or_default();
-        // Whoever relies on the notes is told if they are not saved, so they
-        // cannot wait for the end of the trial.
-        let change = match is_trial {
-            true => Parts {
-                device: None,
-                notes,
-                published: &[],
-                memory: &[],
-            },
-            false => Parts {
-                device,
-                notes,
-                published: &hashes(&self.new_published),
-                memory: &self.memory.changes().unwrap_or_default(),
+        let change = Parts {
+            notes: self.notes.changes().unwrap_or_default(),
+            marks: &hashes(&self.new_marks),
+            memory: &match self.before_trial {
+                Some(_) => Vec::new(),
+                None => self.memory.changes().unwrap_or_default(),
             },
         };
         if change.is_empty() {
@@ -309,21 +272,17 @@ impl<L: Disk> State<L> {
         }
         let whole = || {
             let whole = Parts {
-                device: self.device.clone(),
                 notes: &self.notes.encode(),
-                published: &hashes(&self.published),
-                memory: &before_trial.unwrap_or(&self.memory).encode(),
+                marks: &hashes(&self.marks),
+                memory: &self.before_trial.as_ref().unwrap_or(&self.memory).encode(),
             };
             whole.encode(&self.storage_id)
         };
         self.log.add(&change.encode(&self.storage_id), whole)?;
-        self.notes.mark_saved();
-        if is_trial {
-            return Ok(());
-        }
+        // During a trial this one is thrown away afterwards.
         self.memory.mark_saved();
-        self.is_device_changed = false;
-        self.new_published.clear();
+        self.notes.mark_saved();
+        self.new_marks.clear();
         Ok(())
     }
 
@@ -342,25 +301,10 @@ impl<L: Disk> State<L> {
         }
     }
 
-    /// Remembers that this device has made this configuration.
-    pub fn add_published(&mut self, config_hash: [u8; 32]) {
-        if self.published.insert(config_hash) {
-            self.new_published.insert(config_hash);
+    fn add_mark(&mut self, mark: [u8; 32]) {
+        if self.marks.insert(mark) {
+            self.new_marks.insert(mark);
         }
-    }
-
-    pub fn has_published(&self, config_hash: &[u8; 32]) -> bool {
-        self.published.contains(config_hash)
-    }
-
-    /// Remembers that somebody was a member. The folder can stop showing
-    /// the version of the configuration that says so.
-    pub fn add_member(&mut self, member_id: &[u8; 32]) {
-        self.add_published(mark(MEMBER, member_id));
-    }
-
-    pub fn has_member(&self, member_id: &[u8; 32]) -> bool {
-        self.published.contains(&mark(MEMBER, member_id))
     }
 
     /// Remembers that a human has decided to ignore this. That is only for
@@ -368,8 +312,8 @@ impl<L: Disk> State<L> {
     pub(crate) fn ignore(&mut self, what: &Ignorable) {
         for subject in &what.subjects {
             let round = self.round(subject);
-            self.add_published(ignoring(subject, round));
-            self.add_published(ignored(subject, round, what));
+            self.add_mark(ignoring(subject, round));
+            self.add_mark(ignored(subject, round, what));
         }
     }
 
@@ -377,14 +321,14 @@ impl<L: Disk> State<L> {
     /// at the same place.
     pub(crate) fn stop_ignoring(&mut self, what: &Ignorable) {
         for subject in &what.subjects {
-            self.add_published(over(subject, self.round(subject)));
+            self.add_mark(over(subject, self.round(subject)));
         }
     }
 
     pub(crate) fn is_ignored(&self, what: &Ignorable) -> bool {
         what.subjects.iter().all(|subject| {
             let mark = ignored(subject, self.round(subject), what);
-            self.published.contains(&mark)
+            self.marks.contains(&mark)
         })
     }
 
@@ -396,10 +340,10 @@ impl<L: Disk> State<L> {
             Subject::file(&entry.header.file_id),
         ] {
             // Most often nothing was ever ignored.
-            if self.published.contains(&ignoring(&subject, 0)) {
+            if self.marks.contains(&ignoring(&subject, 0)) {
                 let round = self.round(&subject);
-                if self.published.contains(&ignoring(&subject, round)) {
-                    self.add_published(over(&subject, round));
+                if self.marks.contains(&ignoring(&subject, round)) {
+                    self.add_mark(over(&subject, round));
                 }
             }
         }
@@ -410,7 +354,7 @@ impl<L: Disk> State<L> {
     /// ended.
     fn round(&self, subject: &Subject) -> u64 {
         let mut rounds = 0..;
-        let is_open = |round: &u64| !self.published.contains(&over(subject, *round));
+        let is_open = |round: &u64| !self.marks.contains(&over(subject, *round));
         rounds.find(is_open).expect("the marks are finite")
     }
 
@@ -434,7 +378,11 @@ impl<L: Disk> Keeper for State<L> {
     }
 
     fn save(&mut self) -> io::Result<()> {
-        self.write()
+        // What else there is to save can be held, see `State::hold`.
+        match self.notes.changes() {
+            None => Ok(()),
+            Some(_) => self.write(),
+        }
     }
 }
 
@@ -525,12 +473,7 @@ fn over(subject: &Subject, round: u64) -> [u8; 32] {
     )
 }
 
-const MEMBER: &str = "a member seen";
-
-/// What this device remembers about a member or an entry, as a hash that is
-/// kept among those of the configurations made here: a hash of something else
-/// than a configuration never equals one of those, and the records stay as
-/// they were.
+/// Something that this device remembers about an entry, as a hash.
 fn mark(what: &str, of: &[u8]) -> [u8; 32] {
     let hash = Sha256::new()
         .chain_update("clatra local state: ")
@@ -549,34 +492,26 @@ fn lock(disk: &impl Disk, dir: &str) -> Result<Lock, Error> {
 
 /// What one record adds to those before it. Every part can be empty.
 struct Parts<'a> {
-    device: Option<DeviceState>,
     notes: &'a [u8],
-    /// See [`State::published`].
-    published: &'a [[u8; 32]],
+    /// See [`mark`].
+    marks: &'a [[u8; 32]],
     memory: &'a [u8],
 }
 
 impl<'a> Parts<'a> {
     fn is_empty(&self) -> bool {
-        self.device.is_none()
-            && self.notes.is_empty()
-            && self.published.is_empty()
-            && self.memory.is_empty()
+        self.notes.is_empty() && self.marks.is_empty() && self.memory.is_empty()
     }
 
-    /// The storage, the device state, the notes, the hashes, all three with
-    /// their length or number, and the changes of the memory.
+    /// The storage, the notes with their length, the marks with their number, and
+    /// the changes of the memory.
     fn encode(&self, storage_id: &[u8; 16]) -> Vec<u8> {
-        let device = self.device.as_ref().map(DeviceState::encode);
-        let device = device.unwrap_or_default();
         let number = |len: usize| u32::try_from(len).expect("less than fits in a log");
         let mut record = storage_id.to_vec();
-        record.extend(number(device.len()).to_be_bytes());
-        record.extend(device);
         record.extend(number(self.notes.len()).to_be_bytes());
         record.extend(self.notes);
-        record.extend(number(self.published.len()).to_be_bytes());
-        record.extend(self.published.as_flattened());
+        record.extend(number(self.marks.len()).to_be_bytes());
+        record.extend(self.marks.as_flattened());
         record.extend(self.memory);
         record
     }
@@ -588,25 +523,25 @@ impl<'a> Parts<'a> {
             Some((u32::from_be_bytes(*number) as usize, rest))
         };
         let (len, rest) = number(record.strip_prefix(storage_id)?)?;
-        let (device, rest) = rest.split_at_checked(len)?;
-        let (len, rest) = number(rest)?;
         let (notes, rest) = rest.split_at_checked(len)?;
         let (count, rest) = number(rest)?;
-        let (hashes, memory) = rest.split_at_checked(count.checked_mul(32)?)?;
-        let device = match device {
-            [] => None,
-            bytes => Some(DeviceState::decode(bytes).ok()?),
-        };
-        if device.as_ref().is_some_and(|d| d.vault_id != *storage_id) {
-            return None;
-        }
+        let (marks, memory) = rest.split_at_checked(count.checked_mul(32)?)?;
         Some(Parts {
-            device,
             notes,
-            published: hashes.as_chunks().0,
+            marks: marks.as_chunks().0,
             memory,
         })
     }
+}
+
+/// Whether the first record of a state is by an earlier test version. After a
+/// length it had an array with a number and the storage, some of them also with the
+/// storage in front of all. No notes begin like that.
+fn is_earlier(record: &[u8], storage_id: &[u8; 16]) -> bool {
+    let rest = record.strip_prefix(storage_id).unwrap_or(record);
+    rest.get(4..).is_some_and(|array| {
+        array.starts_with(&[0x85]) && array.get(3..19) == Some(&storage_id[..])
+    })
 }
 
 #[cfg(test)]
@@ -628,13 +563,18 @@ mod tests {
         mtime_ms: 0,
     };
 
-    fn device(seq: u64) -> DeviceState {
-        DeviceState {
-            vault_id: ID,
-            epoch: 0,
-            seq,
-            config_hash: [seq as u8; 32],
-        }
+    /// The state of a storage that is new on this device.
+    fn new(disk: &TestDisk) -> Result<State<&TestDisk>, Error> {
+        State::create(disk, &ID, Notes::default())
+    }
+
+    /// Something about who has access.
+    fn arrive(state: &mut State<&TestDisk>) {
+        state.notes.arrive(&[1; 32], 100);
+    }
+
+    fn has_arrived(state: &State<&TestDisk>) -> bool {
+        state.notes.arrived().eq([(&[1; 32], 100)])
     }
 
     fn entry(file_id: u8, version: u64) -> EntryFile {
@@ -666,10 +606,10 @@ mod tests {
     #[test]
     fn state_survives_reopening() {
         let disk = TestDisk::new();
-        let mut state = State::create(&disk, device(0)).unwrap();
+        let mut state = new(&disk).unwrap();
         state.observe(&entry(1, 3), &FILE).unwrap();
         state.save().unwrap();
-        state.set_device(device(1));
+        arrive(&mut state);
         state.save().unwrap();
         state.reserve(&entry(1, 7)).unwrap();
         // Not saved.
@@ -679,7 +619,7 @@ mod tests {
 
         let mut state = State::open(&disk, &ID).unwrap();
         assert!(!state.was_cut());
-        assert_eq!(*state.device(), device(1));
+        assert!(has_arrived(&state));
         assert_eq!((version(&state, 1), version(&state, 2)), (7, 0));
         let old = state.observe(&entry(1, 2), &FILE);
         assert_eq!(old, Err(Alarm::Rollback));
@@ -688,25 +628,59 @@ mod tests {
     #[test]
     fn saving_nothing_writes_nothing() {
         let disk = TestDisk::new();
-        let mut state = State::create(&disk, device(0)).unwrap();
+        let mut state = new(&disk).unwrap();
         state.observe(&entry(1, 3), &FILE).unwrap();
-        state.set_device(device(1));
+        arrive(&mut state);
         state.save().unwrap();
         disk.fail_after(0, Fault::PowerLoss);
-        state.set_device(device(1));
+        arrive(&mut state);
         state.observe(&entry(1, 3), &FILE).unwrap();
         state.save().unwrap();
+    }
+
+    /// Also when the log is written anew, as after a failure.
+    #[test]
+    fn trial_saves_what_is_noted_and_nothing_of_the_entries() {
+        for fails in [false, true] {
+            let disk = TestDisk::new();
+            let mut state = new(&disk).unwrap();
+            state.observe(&entry(1, 3), &FILE).unwrap();
+            state.save().unwrap();
+            state.observe(&entry(2, 4), &FILE).unwrap();
+            state.begin_trial();
+            state.observe(&entry(1, 5), &FILE).unwrap();
+            arrive(&mut state);
+            if fails {
+                disk.fail_after(0, Fault::Once);
+            }
+            state.save().unwrap();
+            assert!(!disk.resume(), "the fault has happened");
+            assert_eq!(version(&state, 1), 5);
+            state.end_trial();
+            assert_eq!((version(&state, 1), version(&state, 2)), (3, 4));
+            let copy = TestDisk::new();
+            copy.create_dir(&State::<&TestDisk>::dir(&ID)).unwrap();
+            for (path, bytes) in disk.files() {
+                copy.create(&path, &bytes).unwrap();
+            }
+            let saved = State::open(&copy, &ID).unwrap();
+            assert!(has_arrived(&saved));
+            assert_eq!(version(&saved, 1), 3);
+
+            // What was there before the trial is saved after it as usual.
+            state.save().unwrap();
+            drop(state);
+            let state = State::open(&disk, &ID).unwrap();
+            assert_eq!((version(&state, 1), version(&state, 2)), (3, 4));
+        }
     }
 
     #[test]
     fn lost_state_is_not_a_new_one() {
         let disk = TestDisk::new();
         assert!(matches!(State::open(&disk, &ID), Err(Error::Missing)));
-        drop(State::create(&disk, device(0)).unwrap());
-        assert!(matches!(
-            State::create(&disk, device(0)),
-            Err(Error::Exists)
-        ));
+        drop(new(&disk).unwrap());
+        assert!(matches!(new(&disk), Err(Error::Exists)));
         assert!(matches!(State::open(&disk, &[6; 16]), Err(Error::Missing)));
 
         let path = format!("{}/{LOG}", State::<&TestDisk>::dir(&ID));
@@ -714,20 +688,15 @@ mod tests {
         disk.write_at(&path, good.len() as u64 / 2, b"damage")
             .unwrap();
         assert!(matches!(State::open(&disk, &ID), Err(Error::Damaged)));
-        assert!(matches!(
-            State::create(&disk, device(0)),
-            Err(Error::Exists)
-        ));
+        assert!(matches!(new(&disk), Err(Error::Exists)));
         disk.set_len(&path, 0).unwrap();
         assert!(matches!(State::open(&disk, &ID), Err(Error::Damaged)));
         disk.remove_file(&path).unwrap();
         assert!(matches!(State::open(&disk, &ID), Err(Error::Missing)));
-        State::create(&disk, device(0)).unwrap();
+        new(&disk).unwrap();
 
         // The state of another storage, put here by mistake.
-        let mut other = device(0);
-        other.vault_id = [6; 16];
-        drop(State::create(&disk, other).unwrap());
+        drop(State::create(&disk, &[6; 16], Notes::default()).unwrap());
         let from = format!("{}/{LOG}", State::<&TestDisk>::dir(&[6; 16]));
         disk.rename(&from, &path).unwrap();
         assert!(matches!(State::open(&disk, &ID), Err(Error::Damaged)));
@@ -736,7 +705,7 @@ mod tests {
     #[test]
     fn read_error_is_not_a_missing_state() {
         let disk = TestDisk::new();
-        drop(State::create(&disk, device(0)).unwrap());
+        drop(new(&disk).unwrap());
         let mut failed = 0;
         for step in 0.. {
             disk.fail_read_after(step);
@@ -755,9 +724,10 @@ mod tests {
     fn second_program_is_refused() {
         let dir = TempDir::new();
         let disk = RealDisk::new(dir.path());
-        let state = State::create(&disk, device(0)).unwrap();
+        let state = State::create(&disk, &ID, Notes::default()).unwrap();
         assert!(matches!(State::open(&disk, &ID), Err(Error::InUse)));
-        assert!(matches!(State::create(&disk, device(0)), Err(Error::InUse)));
+        let second = State::create(&disk, &ID, Notes::default());
+        assert!(matches!(second, Err(Error::InUse)));
         drop(state);
         let state = State::open(&disk, &ID).unwrap();
         assert!(matches!(State::open(&disk, &ID), Err(Error::InUse)));
@@ -774,29 +744,29 @@ mod tests {
                 disk.fail_after(step, Fault::PowerLoss);
                 let mut saved = None;
                 let _ = (|| -> Result<(), Error> {
-                    let mut state = State::create(&disk, device(0))?;
-                    saved = Some((0, 0));
+                    let mut state = new(&disk)?;
+                    saved = Some((false, 0));
                     state.reserve(&entry(1, 1))?;
-                    saved = Some((0, 1));
-                    state.set_device(device(1));
+                    saved = Some((false, 1));
+                    arrive(&mut state);
                     state.observe(&entry(1, 1), &FILE).unwrap();
                     state.reserve(&entry(1, 2))?;
-                    saved = Some((1, 2));
+                    saved = Some((true, 2));
                     Ok(())
                 })();
                 is_reached |= !disk.resume();
                 disk.restart(seed);
                 let found = match State::open(&disk, &ID) {
-                    Ok(state) => Some((state.device().seq, version(&state, 1))),
+                    Ok(state) => Some((has_arrived(&state), version(&state, 1))),
                     Err(Error::Missing) => None,
                     Err(e) => panic!("{step} {seed}: {e:?}"),
                 };
                 // Both parts of one change are there, or none.
-                let steps = [None, Some((0, 0)), Some((0, 1)), Some((1, 2))];
+                let steps = [None, Some((false, 0)), Some((false, 1)), Some((true, 2))];
                 assert!(steps.contains(&found), "{found:?}");
                 assert!(found >= saved, "{step} {seed}: {found:?} < {saved:?}");
                 if found.is_none() {
-                    State::create(&disk, device(0)).unwrap();
+                    new(&disk).unwrap();
                 }
             }
             if !is_reached {
@@ -816,11 +786,11 @@ mod tests {
         for fault in [Fault::PowerLoss, Fault::Once] {
             for step in 0.. {
                 let disk = TestDisk::new();
-                let mut state = State::create_with(&disk, &ID, notes.clone()).unwrap();
+                let mut state = State::create(&disk, &ID, notes.clone()).unwrap();
                 assert_eq!(state.notes.changes(), None);
                 state.notes.go_on_without(missing);
                 state.observe(&entry(1, 3), &FILE).unwrap();
-                state.add_member(&[2; 32]);
+                state.add_mark([2; 32]);
                 disk.fail_after(step, fault);
                 let saved = Keeper::save(&mut state).is_ok();
                 assert_eq!(state.notes.changes().is_none(), saved);
@@ -832,7 +802,7 @@ mod tests {
                 assert!(state.notes.arrived().eq([(&[1; 32], 100)]));
                 let has_answer = state.notes.goes_on_without(&missing);
                 assert_eq!(version(&state, 1), if has_answer { 3 } else { 0 });
-                assert_eq!(state.has_member(&[2; 32]), has_answer);
+                assert_eq!(state.marks.contains(&[2; 32]), has_answer);
                 assert!(has_answer || !saved);
                 assert!(fault == Fault::PowerLoss || saved);
                 if is_over {
@@ -853,11 +823,10 @@ mod tests {
     #[test]
     fn notes_of_a_later_program_or_of_another_storage_are_damage() {
         let disk = TestDisk::new();
-        let mut state = State::create_with(&disk, &ID, Notes::default()).unwrap();
+        let mut state = State::create(&disk, &ID, Notes::default()).unwrap();
         let later = Parts {
-            device: None,
             notes: &[0xff],
-            published: &[],
+            marks: &[],
             memory: &[],
         };
         let later = later.encode(&ID);
@@ -866,19 +835,39 @@ mod tests {
         assert!(matches!(State::open(&disk, &ID), Err(Error::Damaged)));
 
         // And the state of another storage, put here by mistake.
-        drop(State::create_with(&disk, &[6; 16], Notes::default()).unwrap());
+        drop(State::create(&disk, &[6; 16], Notes::default()).unwrap());
         let path = |id| format!("{}/{LOG}", State::<&TestDisk>::dir(id));
         disk.rename(&path(&[6; 16]), &path(&ID)).unwrap();
         assert!(matches!(State::open(&disk, &ID), Err(Error::Damaged)));
+    }
+
+    /// Both forms that there have been. It is no damage, so nothing offers to put it
+    /// aside: that would help nobody.
+    #[test]
+    fn state_of_an_earlier_version_is_said_to_be_one() {
+        // As `DeviceState` was written: a version, the storage, two numbers, a hash.
+        let device = [&[0x85, 1, 0x50][..], &ID, &[0, 0, 0x58, 32], &[7; 32]].concat();
+        let len = (device.len() as u32).to_be_bytes();
+        let record = [&len[..], &device, &[0; 4]].concat();
+        let with_storage = [&ID[..], &record, &[0; 4]].concat();
+        for record in [record, with_storage] {
+            let disk = TestDisk::new();
+            let dir = State::<&TestDisk>::dir(&ID);
+            disk.create_dir(&dir).unwrap();
+            Log::create(&disk, &dir, LOG, &record).unwrap();
+            assert!(matches!(State::open(&disk, &ID), Err(Error::Earlier)));
+            let aside = State::set_aside(&disk, &ID);
+            assert!(matches!(aside, Err(Error::Earlier)));
+        }
     }
 
     #[test]
     fn failed_save_is_repeated() {
         for step in 0..8 {
             let disk = TestDisk::new();
-            let mut state = State::create(&disk, device(0)).unwrap();
+            let mut state = new(&disk).unwrap();
             disk.fail_after(step, Fault::PowerLoss);
-            state.set_device(device(1));
+            arrive(&mut state);
             let result = state.reserve(&entry(1, 4));
             disk.resume();
             if result.is_err() {
@@ -887,21 +876,7 @@ mod tests {
             drop(state);
             disk.restart(step as u64);
             let state = State::open(&disk, &ID).unwrap();
-            assert_eq!((state.device().seq, version(&state, 1)), (1, 4));
+            assert_eq!((has_arrived(&state), version(&state, 1)), (true, 4));
         }
-    }
-
-    #[test]
-    fn notes_are_saved_during_a_trial_and_the_memory_is_not() {
-        let disk = TestDisk::new();
-        let mut state = State::create_with(&disk, &ID, Notes::default()).unwrap();
-        state.begin_trial();
-        state.memory.reserve(&entry(1, 4));
-        state.notes.go_on_without(What::Change([7; 32]));
-        Keeper::save(&mut state).unwrap();
-        drop(state);
-        let state = State::open(&disk, &ID).unwrap();
-        assert!(state.notes.goes_on_without(&What::Change([7; 32])));
-        assert_eq!(version(&state, 1), 0);
     }
 }

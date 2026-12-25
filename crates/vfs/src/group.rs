@@ -2,7 +2,6 @@
 //! See [`clatra_storage::Group`] for the order and for what a crash leaves.
 
 use clatra_core::{
-    access::Access,
     change::create_directory,
     entry::{EntryFile, EntryMeta},
     file::File,
@@ -75,13 +74,13 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         mtime_ms: i64,
         entry: T,
     ) -> Result<bool, Error> {
-        self.finish_changes()?;
+        self.before_adding()?;
         self.check_known(group, dir)?;
         let spot = self.spot(dir, name)?;
         if spot.hash.is_some() {
             return Ok(false);
         }
-        let mut file = File::create(&self.access, &self.may_write()?)?;
+        let mut file = File::create(&self.people, &self.may_write()?)?;
         let nothing = |_| -> Result<Vec<u8>, Error> { Err(Error::BlocksMissing) };
         file.write(0, content, nothing)?;
         let file_id = *file.file_id();
@@ -126,7 +125,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         mtime_ms: i64,
         entry: T,
     ) -> Result<Option<Dir>, Error> {
-        self.finish_changes()?;
+        self.before_adding()?;
         self.check_known(group, dir)?;
         let spot = self.spot(dir, name)?;
         if spot.hash.is_some() {
@@ -154,10 +153,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         added?;
         self.state.reserve_soon(&signed);
+        let mut inner = dir.clone();
+        inner.ids.push(dir_id);
+        let h = &signed.header;
+        inner.signed.push((h.signer, h.hash()));
         group.members.push((entry, signed, meta));
-        let mut ids = dir.ids.clone();
-        ids.push(dir_id);
-        Ok(Some(Dir { ids }))
+        Ok(Some(inner))
     }
 
     /// Stores the entries of a group. Returns those that are not stored; all
@@ -170,9 +171,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// Saves what this device remembers unless that is held, see
     /// [`Storage::hold_saves`].
     pub fn store_group<T>(&mut self, group: Group<T>) -> Vec<NotStored<T>> {
-        // The other change may have arrived since the entries were added.
-        let root = match self.may_write() {
-            Ok(writer) => writer.root().change,
+        // Somebody may have been removed since the entries were added.
+        let looked = self.finish_changes();
+        let root = looked.and_then(|()| Ok(self.may_write()?.root().change));
+        let root = match root {
+            Ok(root) => root,
             Err(error) => {
                 let entries = group.members.into_iter().map(|(entry, ..)| entry);
                 return not_stored(entries.collect(), error).into_iter().collect();
@@ -211,15 +214,25 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         failed
     }
 
+    /// Who has access is not looked at for every entry: [`Storage::store_group`]
+    /// does that once for all of them.
+    fn before_adding(&mut self) -> Result<(), Error> {
+        match self.is_unfinished {
+            true => self.finish_changes(),
+            false => Ok(()),
+        }
+    }
+
     /// Whether the directory is there, or is to be in this group. If it was
     /// in an earlier one and is not stored, nothing would lead to what is put
     /// in it.
     fn check_known<T>(&self, group: &Group<T>, dir: &Dir) -> Result<(), Error> {
         let id = dir.id();
-        let is_known = id == self.access.storage_id()
+        let is_known = id == self.id()
             || group.stored.has_directory(id)
             || self.state.memory().parent_of(id).is_some();
-        is_known.then_some(()).ok_or(Error::DirectoryMissing)
+        is_known.then_some(()).ok_or(Error::DirectoryMissing)?;
+        self.check_way(dir)
     }
 }
 
@@ -237,12 +250,12 @@ mod tests {
     use std::collections::HashMap;
 
     use clatra_core::header::verify_header;
-    use clatra_storage::testing::Fault;
+    use clatra_storage::testing::{Fault, TestDisk};
     use sha2::{Digest, Sha256};
 
     use super::*;
     use crate::{
-        Kind, Notice, Problem,
+        Key, Kind, Notice, Problem,
         testing::{Person, Test, World},
     };
 
@@ -683,16 +696,72 @@ mod tests {
             bob.add(&mut s).unwrap();
         }
 
-        // Again it goes. Somebody new changes nothing: they get all roots.
-        let mut group = Group::default();
-        fill(&mut s, &mut group, ["dir", "in", "f"]);
-        carol.add(&mut s).unwrap();
-        assert!(s.store_group(group).is_empty());
+        // Again it goes, once somebody new has brought another root.
+        for is_new in [true, false] {
+            let mut group = Group::default();
+            fill(&mut s, &mut group, ["dir", "in", "f"]);
+            if is_new {
+                carol.add(&mut s).unwrap();
+            }
+            assert_eq!(s.store_group(group).is_empty(), !is_new);
+        }
         assert_eq!(all(&mut s).len(), 3);
-        let current = s.access.current_root().change;
+        let current = s.root_in_use();
         for item in s.list(&root).unwrap().items {
             assert_eq!(item.entry.header.root, current);
         }
+    }
+
+    /// The device that fills the group hears of a removal by another one only when it
+    /// looks again.
+    #[test]
+    fn group_is_not_stored_after_a_removal_on_another_device() {
+        let (world, bob, local) = (World::with_push(), Person::new(), TestDisk::new());
+        let mut s = world.create();
+        bob.add(&mut s).unwrap();
+        let mut other = world.second(&local);
+        let root = s.root();
+        let mut group = Group::default();
+        assert!(s.add_file(&mut group, &root, "f", b"1", 1, "f").unwrap());
+        other.revoke(&[bob.id()]).unwrap();
+        let failed = s.store_group(group);
+        assert!(
+            matches!(failed[0].error, Error::AccessChanged),
+            "{failed:?}"
+        );
+        assert!(s.list(&root).unwrap().items.is_empty());
+    }
+
+    /// What it changes can be in the place of what is added.
+    #[test]
+    fn interrupted_change_is_finished_before_anything_is_added() {
+        let mut count = 0;
+        for step in 0..LIMIT {
+            let world = World::with_push();
+            let mut s = world.create();
+            let root = s.root();
+            let mut edit = s.create_file(&root, "a").unwrap();
+            s.write(&mut edit, 0, b"at first").unwrap();
+            s.commit(&mut edit, 1, u64::MAX).unwrap();
+            s.write(&mut edit, 0, b"changed").unwrap();
+            world.disk.fail_after(step, Fault::PowerLoss);
+            let is_over = s.commit(&mut edit, 2, u64::MAX).is_ok();
+            drop(s);
+            world.disk.resume();
+            if is_over {
+                assert!(count > 0);
+                return;
+            }
+            let (id, identity) = (world.id(), world.identity());
+            let (key, told) = (Key::Identity(&identity), &mut Vec::new());
+            let s = Storage::open_to_look(&world.disk, &world.local, &id, &key, None, told);
+            let mut s = s.unwrap();
+            count += usize::from(s.is_unfinished);
+            let mut group = Group::default();
+            assert!(s.add_file(&mut group, &root, "b", b"", 1, ()).unwrap());
+            assert!(!s.is_unfinished, "step {step}");
+        }
+        panic!("it never ends");
     }
 
     #[test]

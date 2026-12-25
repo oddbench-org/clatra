@@ -14,8 +14,8 @@ use zeroize::Zeroizing;
 
 use crate::{
     commands::{
-        UNFINISHED, copy_out, is_alarm, ms_of, not_reserved, now, open_regular, problem_text,
-        put_file, system_time,
+        CHUNK, UNFINISHED, check_here, copy_out, is_alarm, ms_of, not_reserved, now, open_regular,
+        problem_text, put_file, system_time,
     },
     failure::ALARM,
     failure::Failure,
@@ -56,28 +56,12 @@ pub struct Export {
 }
 
 pub fn import(storage: &mut Open, args: &Import) -> Result<(), Failure> {
-    // Once, not for each thing there is to copy.
-    if storage.is_split() {
-        return Err(Error::Unsettled.into());
-    }
+    check_here(storage, &storage.root())?;
     let dir = storage.find_dir(&args.to)?;
-    // Saved once at the end, before anything is reported as done.
-    storage.hold_saves();
-    let mut import = Importing {
-        can_group: storage.can_group()?,
-        storage,
-        group: Group::default(),
-        failed: BTreeSet::new(),
-    };
+    check_here(storage, &dir)?;
+    let mut import = Importing::new(storage)?;
     let imported = import.dir(&args.from, &dir);
-    import.store_group();
-    let failed = import.failed.len();
-    storage.save()?;
-    imported?;
-    match failed {
-        0 => Ok(()),
-        n => Err(Failure::new(format!("{n} entries were not imported"))),
-    }
+    import.finish(imported)
 }
 
 const DIRECTORY_FAILED: &str = "its directory was not imported";
@@ -90,16 +74,58 @@ struct Importing<'a> {
     group: Group<PathBuf>,
     /// Told already. What is in such a directory is not looked at.
     failed: BTreeSet<PathBuf>,
+    /// So many of them only have to be encrypted again. That is told once.
+    sealed_before: usize,
+    /// Nothing more can be written.
+    stopped: Option<Failure>,
 }
 
 impl Importing<'_> {
+    fn new(storage: &mut Open) -> Result<Importing<'_>, Failure> {
+        // Saved once at the end, before anything is reported as done.
+        storage.hold_saves();
+        Ok(Importing {
+            can_group: storage.can_group()?,
+            storage,
+            group: Group::default(),
+            failed: BTreeSet::new(),
+            sealed_before: 0,
+            stopped: None,
+        })
+    }
+
+    /// Stores what is left, and says what is missing.
+    fn finish(mut self, imported: Result<(), Failure>) -> Result<(), Failure> {
+        self.store_group();
+        self.storage.save()?;
+        imported?;
+        if let Some(why) = self.stopped {
+            return Err(why.after_a_part("the import"));
+        }
+        let (n, sealed) = (self.failed.len(), self.sealed_before);
+        match (n, sealed) {
+            (0, _) => Ok(()),
+            (_, 0) => Err(Failure::new(format!("{n} entries were not imported"))),
+            _ if n == sealed => Err(Failure::new(format!(
+                "{n} entries were not imported: who has access has changed meanwhile, and they \
+                 were encrypted for those who had it before. Run the same command again, and what \
+                 is missing is stored"
+            ))),
+            _ => Err(Failure::new(format!(
+                "{n} entries were not imported. {sealed} of them were encrypted for those who had \
+                 access before it changed meanwhile: run the same command again, and these are \
+                 stored. What stopped the others is said above"
+            ))),
+        }
+    }
+
     fn dir(&mut self, from: &Path, dir: &Dir) -> Result<(), Failure> {
         let mut entries: Vec<_> = fs::read_dir(from)?.collect::<Result<_, _>>()?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             // It was in a group, and only now is it known that it is not
             // stored.
-            if self.failed.contains(from) {
+            if self.failed.contains(from) || self.stopped.is_some() {
                 break;
             }
             let path = entry.path();
@@ -107,8 +133,10 @@ impl Importing<'_> {
                 Ok(name) => self.one(&path, dir, &name),
                 Err(_) => Err(Failure::new("the name is not Unicode")),
             };
-            if let Err(e) = result {
-                self.fail(path, &e);
+            match result {
+                Ok(()) => {}
+                Err(e) if e.ends_writing() => self.stopped = Some(e),
+                Err(e) => self.fail(path, &e),
             }
         }
         Ok(())
@@ -131,8 +159,13 @@ impl Importing<'_> {
         }
         if meta.is_file() {
             let (mut file, mtime) = open_regular(path, false)?;
-            if self.group_file(path, dir, name, &mut file, mtime)? {
+            if self.group_file(path, dir, name, &mut file, mtime)?
+                || is_there(self.storage, dir, name, &mut file, mtime)?
+            {
                 return Ok(());
+            }
+            if self.can_group {
+                self.store_group_before(path)?;
             }
             return put_file(self.storage, dir, name, &mut file, mtime);
         }
@@ -157,11 +190,13 @@ impl Importing<'_> {
             Err(Error::NotFound) => self.storage.create_dir(dir, name, mtime)?,
             item => item?,
         };
-        Ok(self.storage.enter(dir, &item)?)
+        let inner = self.storage.enter(dir, &item)?;
+        check_here(self.storage, &inner)?;
+        Ok(inner)
     }
 
     /// `false` if the file has to be stored by itself: it is large, or not
-    /// new, or groups are not possible here. The group is stored then.
+    /// new, or groups are not possible here.
     fn group_file(
         &mut self,
         path: &Path,
@@ -188,7 +223,6 @@ impl Importing<'_> {
             }
             file.rewind()?;
         }
-        self.store_group_before(path)?;
         Ok(false)
     }
 
@@ -211,11 +245,64 @@ impl Importing<'_> {
     fn store_group(&mut self) {
         let group = std::mem::take(&mut self.group);
         for failed in self.storage.store_group(group) {
-            for path in failed.entries {
-                self.fail(path, &failed.error);
+            let is_sealed_before = matches!(failed.error, Error::AccessChanged);
+            let error = Failure::from(failed.error);
+            if is_sealed_before {
+                self.sealed_before += failed.entries.len();
+            }
+            // One reason for all of them is said once, at the end.
+            if is_sealed_before || error.ends_writing() {
+                self.failed.extend(failed.entries);
+            } else {
+                for path in failed.entries {
+                    self.fail(path, &error);
+                }
+            }
+            if error.ends_writing() {
+                self.stopped = Some(error);
             }
         }
     }
+}
+
+/// Whether this very file is in the storage already, as after an import that was
+/// interrupted. If it cannot be read there, it is not, and is stored again.
+fn is_there(
+    storage: &mut Open,
+    dir: &Dir,
+    name: &str,
+    file: &mut File,
+    mtime: i64,
+) -> Result<bool, Failure> {
+    let Ok(item) = storage.get(dir, name) else {
+        return Ok(false);
+    };
+    let len = file.metadata()?.len();
+    let is_alike = matches!(item.meta, EntryMeta::File { size, mtime_ms }
+        if (size, mtime_ms) == (len, mtime));
+    let is_same = is_alike && is_content(storage, &item, file)?;
+    file.rewind()?;
+    Ok(is_same)
+}
+
+fn is_content(storage: &Open, item: &Item, file: &mut File) -> Result<bool, Failure> {
+    let Ok(content) = storage.open_file(item) else {
+        return Ok(false);
+    };
+    let mut ours = Zeroizing::new(vec![0; CHUNK]);
+    let mut offset = 0;
+    while offset < content.size() {
+        let Ok(theirs) = storage.read(&content, offset, CHUNK).map(Zeroizing::new) else {
+            return Ok(false);
+        };
+        let ours = &mut ours[..theirs.len()];
+        // Also if the file has become shorter just now.
+        if theirs.is_empty() || file.read_exact(ours).is_err() || *ours != theirs[..] {
+            return Ok(false);
+        }
+        offset += theirs.len() as u64;
+    }
+    Ok(true)
 }
 
 /// What to make locally, in order: a directory before what is in it.
@@ -423,4 +510,224 @@ fn make_link(target: &str, at: &Path) -> Result<(), Failure> {
 fn make_link(_: &str, at: &Path) -> Result<(), Failure> {
     eprintln!("{}: links are not made on this system, left out", shown(at));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use clap::Parser;
+    use clatra_core::people::Role;
+
+    use super::*;
+    use crate::common::{Owner, Place, files_in, open, storage_in};
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(flatten)]
+        import: Import,
+    }
+
+    /// Somebody is removed while files wait in a group. They are not stored, for the
+    /// one who was removed could read them. The same command again stores them, and
+    /// nothing else.
+    #[test]
+    fn second_import_stores_what_the_first_one_could_not_and_nothing_twice() {
+        let place = Place::new();
+        let owner = place.owner();
+        let carol = owner.add(&place.path("carol"), "carol's", Role::Editor);
+        let tree = place.path("tree");
+        fs::create_dir_all(tree.join("d/inner")).unwrap();
+        fs::write(tree.join("a"), "first").unwrap();
+        fs::write(tree.join("b"), vec![7; MOST_GROUPED as usize + 1]).unwrap();
+        fs::write(tree.join("d/inner/c"), "last").unwrap();
+        fs::write(tree.join("d/e"), "").unwrap();
+        let id = storage_in(&place.path("state"));
+        let open = || {
+            open(
+                &place.path("storage"),
+                &place.path("state"),
+                &id,
+                "correct horse",
+            )
+        };
+
+        let mut storage = open();
+        let root = storage.root();
+        let mut import = Importing::new(&mut storage).unwrap();
+        import.dir(&tree, &root).unwrap();
+        let can_group = import.can_group;
+        // On another device of theirs, as this one is in use.
+        let elsewhere = Owner {
+            state: place.path("elsewhere"),
+            ..place.owner()
+        };
+        elsewhere.first_opening();
+        elsewhere.remove(&carol);
+        let refused = import.finish(Ok(()));
+        let names = |storage: &mut Open, dir: &str| {
+            let dir = storage.find_dir(dir).unwrap();
+            let items = storage.list(&dir).unwrap().items.into_iter();
+            items.map(|item| item.name).collect::<Vec<_>>()
+        };
+        if can_group {
+            let why = refused.unwrap_err().to_string();
+            assert!(why.starts_with("4 entries were not imported"), "{why}");
+            assert!(why.contains("what is missing is stored"), "{why}");
+            // The large one went by itself, after those before it.
+            assert_eq!(names(&mut storage, ""), ["a", "b"]);
+        }
+        drop(storage);
+
+        let line = ["import", "--storage", ".", tree.to_str().unwrap()];
+        let args = Line::try_parse_from(line).unwrap().import;
+        let stored = || {
+            let files = files_in(&place.path("storage")).into_iter();
+            files.collect::<BTreeMap<_, _>>()
+        };
+        let before = stored();
+        import_again(&mut open(), &args);
+        let after = stored();
+        assert!(before.iter().all(|(file, bytes)| after[file] == *bytes));
+        let new = after.keys().filter(|file| !before.contains_key(*file));
+        // Four headers, and content where there is any.
+        assert_eq!(new.count(), if can_group { 5 } else { 0 });
+        let mut storage = open();
+        assert_eq!(names(&mut storage, ""), ["a", "b", "d"]);
+        assert_eq!(names(&mut storage, "d"), ["e", "inner"]);
+        assert_eq!(names(&mut storage, "d/inner"), ["c"]);
+        import_again(&mut storage, &args);
+        assert!(stored() == after);
+
+        // Another content is stored, also if only that is another.
+        let time = fs::metadata(tree.join("a")).unwrap().modified().unwrap();
+        fs::write(tree.join("a"), "FIRST").unwrap();
+        let changed = File::options().write(true).open(tree.join("a")).unwrap();
+        changed.set_modified(time).unwrap();
+        import_again(&mut storage, &args);
+        let item = storage.get(&root, "a").unwrap();
+        let content = storage.open_file(&item).unwrap();
+        assert_eq!(storage.read(&content, 0, 9).unwrap(), b"FIRST");
+        let changed = stored();
+        let same = after
+            .iter()
+            .filter(|(file, bytes)| changed[*file] == **bytes);
+        assert_eq!(
+            (same.count(), changed.len()),
+            (after.len() - 2, after.len())
+        );
+    }
+
+    /// What the same command can bring to an end, and what will stop it again.
+    #[test]
+    fn import_promises_only_what_the_next_one_can_store() {
+        let place = Place::new();
+        let owner = place.owner();
+        let carol = owner.add(&place.path("carol"), "carol's", Role::Editor);
+        let tree = place.path("tree");
+        fs::create_dir(&tree).unwrap();
+        for name in ["a", "b", ".clatra-part-c"] {
+            fs::write(tree.join(name), name).unwrap();
+        }
+        let id = storage_in(&place.path("state"));
+        let state = place.path("state");
+        let mut storage = open(&place.path("storage"), &state, &id, "correct horse");
+        let root = storage.root();
+        let mut import = Importing::new(&mut storage).unwrap();
+        if !import.can_group {
+            return;
+        }
+        import.dir(&tree, &root).unwrap();
+        let elsewhere = Owner {
+            state: place.path("elsewhere"),
+            ..place.owner()
+        };
+        elsewhere.first_opening();
+        elsewhere.remove(&carol);
+        let why = import.finish(Ok(())).unwrap_err().to_string();
+        assert!(
+            why.starts_with("3 entries were not imported. 2 of them"),
+            "{why}"
+        );
+        assert!(why.contains("again, and these are stored"), "{why}");
+        assert!(!why.contains("what is missing is stored"), "{why}");
+        let args = ["import", "--storage", ".", tree.to_str().unwrap()];
+        let args = Line::try_parse_from(args).unwrap().import;
+        let why = super::import(&mut storage, &args).unwrap_err().to_string();
+        assert_eq!(why, "1 entries were not imported");
+        let items = storage.list(&root).unwrap().items.into_iter();
+        assert_eq!(items.map(|item| item.name).collect::<Vec<_>>(), ["a", "b"]);
+    }
+
+    /// Bob may write no more once a part of his import is stored. It stops there, with
+    /// one reason and not with one for each file. Only what can end by itself is worth
+    /// another try.
+    #[test]
+    fn import_stops_when_nothing_more_can_be_written() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Now {
+            Viewer,
+            Nobody,
+            Missing,
+        }
+        let cases = [Now::Viewer, Now::Nobody, Now::Missing];
+        for (now, is_large) in cases
+            .into_iter()
+            .flat_map(|now| [(now, false), (now, true)])
+        {
+            let place = Place::new();
+            let owner = place.owner();
+            let state = place.path("bob");
+            let bob = owner.add(&state, "bob's", Role::Editor);
+            let [first, rest] = ["first", "rest"].map(|name| place.path(name));
+            for dir in [&first, &rest] {
+                fs::create_dir(dir).unwrap();
+            }
+            fs::write(first.join("a"), "stored").unwrap();
+            let len = if is_large {
+                MOST_GROUPED as usize + 1
+            } else {
+                1
+            };
+            fs::write(rest.join("b"), vec![7; len]).unwrap();
+            fs::write(rest.join("c"), "small").unwrap();
+
+            let id = storage_in(&state);
+            let mut storage = open(&place.path("storage"), &state, &id, "bob's");
+            let root = storage.root();
+            let mut import = Importing::new(&mut storage).unwrap();
+            import.dir(&first, &root).unwrap();
+            import.store_group();
+            let config = place.path("storage/config");
+            match now {
+                Now::Viewer => owner.set_role(&bob, Role::Viewer),
+                Now::Nobody => owner.remove(&bob),
+                // Only the second one arrives.
+                Now::Missing => {
+                    let before = files_in(&config);
+                    owner.add(&place.path("carol"), "carol's", Role::Editor);
+                    let mut late = files_in(&config);
+                    late.retain(|file, _| !before.contains_key(file));
+                    owner.add(&place.path("dan"), "dan's", Role::Editor);
+                    late.keys().for_each(|file| fs::remove_file(file).unwrap());
+                }
+            }
+            import.dir(&rest, &root).unwrap();
+            assert!(import.failed.is_empty(), "{:?}", import.failed);
+            let stopped = import.finish(Ok(())).unwrap_err().to_string();
+            assert!(stopped.starts_with("the import stopped"), "{stopped}");
+            let why = match now {
+                Now::Viewer => "You may read this storage",
+                Now::Nobody => "You are no longer a member",
+                Now::Missing => "has not arrived",
+            };
+            assert!(stopped.contains(why), "{stopped}");
+            let is_worth_it = stopped.contains("Run the same command again later");
+            assert_eq!(is_worth_it, now == Now::Missing, "{stopped}");
+        }
+    }
+
+    fn import_again(storage: &mut Open, args: &Import) {
+        import(storage, args).unwrap();
+    }
 }

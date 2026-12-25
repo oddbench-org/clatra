@@ -1493,6 +1493,9 @@ mod tests {
         fn failed_flushes(&self) -> usize {
             self.disk.failed_flushes()
         }
+        fn failed_reads(&self) -> usize {
+            self.disk.failed_reads()
+        }
         fn lock(&self, path: &str) -> io::Result<Lock> {
             self.disk.lock(path)
         }

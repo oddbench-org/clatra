@@ -110,6 +110,15 @@ impl<D: Disk> Store<D> {
         self.listing(CONFIGS, NodeKind::File, AccessFile::parse)
     }
 
+    /// Whether there is any change under its own name. If the folder cannot be read,
+    /// that says nothing, and there can be some.
+    pub fn has_changes(&self) -> bool {
+        match self.access_files() {
+            Ok(found) => found.items.iter().any(|f| f.kind == AccessKind::Change),
+            Err(e) => e.kind() != ErrorKind::NotFound,
+        }
+    }
+
     pub fn access_file_len(&self, file: &AccessFile) -> io::Result<u64> {
         self.disk.len(&file.path())
     }
@@ -639,6 +648,26 @@ pub(crate) mod tests {
                 return;
             }
         }
+    }
+
+    /// Ways to sign in alone do not say that the storage is here. A folder that does not
+    /// open says nothing.
+    #[test]
+    fn there_are_changes_or_there_can_be_some() {
+        let store = Store::new(TestDisk::new());
+        assert!(!store.has_changes());
+        store.disk.create_dir(CONFIGS).unwrap();
+        assert!(!store.has_changes());
+        let hash = [5; 32];
+        let [ways, change] =
+            [AccessKind::Ways, AccessKind::Change].map(|kind| AccessFile { kind, hash });
+        store.disk.create(&ways.path(), b"ways").unwrap();
+        assert!(!store.has_changes());
+        store.disk.set_readable(CONFIGS, false);
+        assert!(store.has_changes());
+        store.disk.set_readable(CONFIGS, true);
+        store.disk.create(&change.path(), b"a change").unwrap();
+        assert!(store.has_changes());
     }
 
     /// The sync client has not flushed the folder, so the store has to, even

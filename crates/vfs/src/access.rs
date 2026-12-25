@@ -1,47 +1,48 @@
-//! Creating and opening a storage, and following its configuration.
+//! Making and opening a storage, and keeping up with who has access to it.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
-    io::ErrorKind,
-    iter,
+    io::{self, ErrorKind},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use clatra_core::{
-    access::{Writer, change_of_epoch},
-    config::{Config, DeviceState, EpochAccess, Member, Trust, advance, create_vault},
-    entry::open_entry,
-    fingerprint::{FINGERPRINT_LEN, fingerprint_bytes},
-    header::VerifyingKey,
-    slots::{
-        Argon2Params, Identity, Slot, SlotPayload, keyfile_slot_identity, password_slot_identity,
-        recovery_slot_identity, with_root,
-    },
-    types::{FormatError, Secret},
-    update::{End, find_update},
+    access::{Access, Writer},
+    entry::{EntryFile, EntryMeta, open_entry},
+    fingerprint::FINGERPRINT_LEN,
+    identity::Identity,
+    people::{Id, PublicKeys, Role},
+    types::Secret,
 };
-use clatra_storage::{Changes, Outcome, Store, disk::Disk, layout::ConfigName};
+use clatra_storage::{Changes, Copies, Outcome, Store, disk::Disk, layout::AccessFile};
 
 use crate::{
     Dir, Error,
-    state::{self, State},
+    book::{self, Book, Trace, Traces, Wait},
+    headers::see_finished,
+    people::{self, Desk, Founding, News, Offer, Offers, People},
+    state::State,
 };
 
 /// A sensible limit for [`Key::Password`].
 pub const USUAL_ATTEMPTS: u32 = 64;
+
+/// What people compare to know each other, see [`clatra_core::fingerprint`].
+pub type Fingerprint = [u8; FINGERPRINT_LEN];
 
 /// What a person has to open a storage.
 pub enum Key<'a> {
     Password {
         password: &'a str,
         keyfile: Option<&'a [u8]>,
-        /// More than this is refused before anything is computed: the
-        /// configuration is not verified yet at that moment.
+        /// More than this is refused before anything is computed: at that moment
+        /// nothing shows yet that it is the right storage.
         max_memory_kib: u32,
-        /// Limits the work to so many computations with all that memory. Slots
-        /// are tried before the configuration is verified, or may come from a
-        /// member who was revoked since, so somebody can put many there to keep
-        /// the device busy. After [`Error::TooManySlots`] a human can decide to
-        /// spend more time.
+        /// Limits the work to so many computations with all that memory. Anybody
+        /// who can write to the folder can leave a storage of their own there, and
+        /// every member can have many passwords, to keep the device busy. After
+        /// [`Error::TooManySlots`] a human can decide to spend more time.
         max_attempts: u32,
     },
     Recovery(&'a Secret<32>),
@@ -49,30 +50,41 @@ pub enum Key<'a> {
     Identity(&'a Identity),
 }
 
-/// Something to show to the user after opening.
+/// Something to show to the user.
 #[derive(Debug)]
 pub enum Notice {
     /// See [`State::was_cut`].
     StateWasCut,
-    /// A newer configuration exists, but not all versions before it are here.
-    MissingHistory,
-    /// A newer configuration cannot be used: it is damaged or forged.
-    BadConfig { seq: u64 },
-    /// Somebody else has changed who has access. Show it: a stranger with a
-    /// stolen password can also add members.
+    /// Whom the key has opened. This device did not remember who signs in here: a
+    /// shared password can open somebody who has put it on their own identity.
+    SignedIn { who: Fingerprint, role: Role },
+    /// Another device has changed who has access. Show it: a stranger with a
+    /// stolen password can do that too.
     Members {
-        added: Vec<[u8; 32]>,
-        removed: Vec<[u8; 32]>,
-        by: [u8; 32],
+        by: Fingerprint,
+        /// What they are from now on. `Nobody` was removed.
+        people: Vec<(Fingerprint, Role)>,
     },
+    /// Something else about who has access.
+    Access(News),
     /// What became of a change that was interrupted.
-    Recovered { file_id: [u8; 16], outcome: Outcome },
+    Recovered {
+        file_id: [u8; 16],
+        outcome: Outcome,
+        /// The path of the entry by names, if it was finished and the way to it can
+        /// be read.
+        path: Option<String>,
+        /// These are no members any more and can read this version. It had been
+        /// encrypted before this device knew that, and was finished all the same:
+        /// parts of the file could have been overwritten already.
+        open_to: Vec<Fingerprint>,
+    },
     /// So many of the new entries that were being stored together were still
     /// stored, see [`crate::Group`]. There can be more that were not.
     Finished(usize),
-    /// So many of all that was finished are under an older root: whoever was
-    /// removed since they were made can read them. [`Storage::old_entries`]
-    /// finds them.
+    /// So many entries of such groups can be read by somebody who is no member any
+    /// more: they had been encrypted before this device knew that.
+    /// [`Storage::old_entries`] finds them.
     UnderOlderRoot(usize),
     /// A change of this device that was interrupted and could not be finished.
     /// Its sealed data is kept, and nothing reads it.
@@ -85,272 +97,295 @@ pub enum Notice {
     NotRecovered(Error),
 }
 
-/// Somebody who was a member.
-pub(crate) struct Former {
-    pub key: VerifyingKey,
-    /// The last root as a member. An entry under a later one is a forgery,
-    /// even if it has a valid wrapped key: that can be copied from another
-    /// entry.
-    /// Until the switch the names of roots tell which is later.
-    pub last_root: [u8; 32],
-    /// Hash of the first configuration without them.
-    pub removed_by: [u8; 32],
+/// Why nothing is written now, with the names of everybody whom that is about.
+#[derive(Debug, PartialEq)]
+pub struct Waiting {
+    pub why: Wait,
+    names: BTreeMap<Id, Fingerprint>,
 }
 
-/// Why a newer configuration cannot be used.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Behind {
-    MissingHistory,
-    BadConfig {
-        seq: u64,
-    },
-    /// See [`Storage::is_split`].
-    Split,
-}
-
-/// One of the versions of the configuration where access was changed on two
-/// devices, see [`Storage::competing`].
-pub struct Competing {
-    /// Its file, as a path in the folder of the storage.
-    pub path: String,
-    /// How many of the others it follows.
-    pub depth: usize,
-    /// The fingerprint of the member who signed it.
-    pub signer: [u8; FINGERPRINT_LEN],
-    /// The fingerprints of the members it adds and removes.
-    pub added: Vec<[u8; FINGERPRINT_LEN]>,
-    pub removed: Vec<[u8; FINGERPRINT_LEN]>,
-    /// This device has accepted it.
-    pub is_in_use: bool,
-}
-
-/// A storage that this device does not know yet.
-pub struct Offer {
-    config: Config,
-    me: SlotPayload,
-    trust: Trust,
-}
-
-impl Offer {
-    /// `Trust::CompareFingerprint` needs a human: anybody can make a storage
-    /// that opens with a public key.
-    pub fn trust(&self) -> &Trust {
-        &self.trust
-    }
-
-    pub fn storage_id(&self) -> &[u8; 16] {
-        &self.config.vault_id
+impl Waiting {
+    /// Of a person in `why`; for a change, of whoever has signed it. `None` if
+    /// this device does not know them.
+    pub fn name(&self, id: &Id) -> Option<&Fingerprint> {
+        self.names.get(id)
     }
 }
 
 /// An open storage.
 pub struct Storage<D, L> {
     pub(crate) changes: Changes<D, L>,
-    pub(crate) config: Config,
-    pub(crate) me: SlotPayload,
-    /// What `config` and the root in `me` answer to entries and files.
-    pub(crate) access: EpochAccess,
-    behind: Option<Behind>,
-    /// Everybody who was a member before, some still are.
-    pub(crate) former: BTreeMap<[u8; 32], Former>,
-    /// Whether every version of the configuration back to the first is here.
-    /// If not, the folder does not say who else was a member.
-    pub(crate) is_history_whole: bool,
+    /// Who has access, and the keys of whoever has opened it.
+    pub(crate) people: People<L>,
     pub(crate) notices: Vec<Notice>,
     /// What the checks have found out about names in another case, so that
     /// the next one does not look for them again.
     pub(crate) searched: crate::check::Searched,
     /// There can be changes that only [`Changes::recover`] can finish.
     pub(crate) is_unfinished: bool,
+    /// No change is in `config/`, and something was interrupted. So the storage can still
+    /// be on its way. Until there is one, that waits and nothing is put back: afterwards
+    /// nobody could tell any more that the rest may be missing too.
+    is_away: bool,
     /// Dropped last: it holds the lock.
     pub(crate) state: State<L>,
 }
 
+/// What was finished of the changes that had been interrupted.
+#[derive(Default)]
+struct Finished {
+    /// Those in the journal, by the id of the file.
+    changes: Vec<([u8; 16], Outcome, Option<Opens>)>,
+    /// So many entries of groups have got their names now.
+    named: usize,
+    /// The root of each entry of these groups that has its name.
+    grouped: Vec<Id>,
+    /// What their headers have shown about who has access.
+    news: Vec<News>,
+}
+
+/// A finished entry that opens.
+struct Opens {
+    name: String,
+    root: Id,
+}
+
+/// How a storage is opened of which this device has a state.
+struct Start<'a> {
+    id: &'a [u8; 16],
+    key: &'a Key<'a>,
+    member: Option<&'a Fingerprint>,
+    /// This device had no state before. So all is new to it, and nothing has to be
+    /// told as a change.
+    is_first: bool,
+    /// Finish what was interrupted, and put back what is missing.
+    finishing: bool,
+}
+
+/// What there is of any storage in a folder. Nothing of it is proven: it only says
+/// which state of this device to use.
+///
+/// `NoStorage` if there is nothing of one. See also [`Traces::is_only_old`].
+pub fn traces<D: Disk>(disk: D) -> Result<Traces, Error> {
+    Traces::read(&Store::new(disk))
+}
+
+/// The Owner of each storage in a folder whose first change is here. That is what
+/// people know a storage by: anybody can put another one beside it.
+pub fn owners<D: Disk>(disk: D) -> Result<BTreeMap<[u8; 16], Fingerprint>, Error> {
+    let owners = book::owners(&Store::new(disk))?.into_iter();
+    Ok(owners.map(|(id, keys)| (id, keys.fingerprint())).collect())
+}
+
+/// Whether [`Storage::create`] can make a storage in this folder. Nothing is
+/// written, so this comes before the person gets a recovery key.
+pub fn can_be_made<D: Disk, L: Disk>(
+    disk: D,
+    local: &L,
+    in_spite_of: &BTreeSet<AccessFile>,
+) -> Result<(), Error> {
+    people::is_free(&Store::new(disk), local, in_spite_of)
+}
+
+/// `OldStorage` if [`Traces::is_only_old`], unless this device `knows` the storage by
+/// a copy of a change: then it can put back what was here.
+fn refuse_old<D: Disk>(
+    store: &Store<D>,
+    knows: impl FnOnce() -> io::Result<bool>,
+) -> Result<(), Error> {
+    let has_old = store.configs().is_ok_and(|found| !found.items.is_empty());
+    match has_old && !knows()? && Traces::read(store)?.is_only_old() {
+        true => Err(Error::OldStorage),
+        false => Ok(()),
+    }
+}
+
 impl<D: Disk, L: Disk + Clone> Storage<D, L> {
-    /// Makes a storage in an empty place. `slots` returns the ways to open it.
-    pub fn create(
-        disk: D,
-        local: L,
-        padding: bool,
-        slots: impl FnOnce(&SlotPayload) -> Result<Vec<Slot>, FormatError>,
-    ) -> Result<Storage<D, L>, Error> {
+    /// Makes a storage in an empty place. For the errors see [`people::create`].
+    ///
+    /// The person has to have the recovery key before this is called, and to keep
+    /// it after `Unfinished`.
+    pub fn create(disk: D, local: L, founding: &Founding<'_>) -> Result<Storage<D, L>, Error> {
         let store = Store::new(disk);
-        match store.configs() {
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-            Ok(found) if found.items.is_empty() => {}
-            Ok(_) => return Err(Error::StorageExists),
-        }
-        let me = SlotPayload {
-            root: Secret::random(),
-            identity: Identity::generate(),
+        let state = |id: &_, notes| Ok(State::create(local.clone(), id, notes)?);
+        let founded = people::create(&store, local.clone(), founding, state)?;
+        let start = Start {
+            id: &founded.storage_id,
+            key: &founded.me.key(),
+            member: None,
+            is_first: true,
+            finishing: true,
         };
-        let first = Member {
-            verifying_key: me.identity.signing.verifying_key(),
-            kem_public: me.identity.kem.public_key(),
-            slots: slots(&me)?,
-        };
-        if first.slots.is_empty() {
-            return Err(FormatError::InvalidSuccessor.into());
-        }
-        let config = create_vault(padding, first, &me);
-        // The configuration is last: without it there is no storage.
-        store.create_directory(&config.vault_id)?;
-        let name = ConfigName::new(config.seq, &config.hash());
-        store.put_config(&name, &config.encode())?;
-        let state = State::create(local.clone(), DeviceState::of(&config))?;
-        Storage::start(store, local, state, config, me, true)
+        // If the first change could not be put into the folder, that is tried again
+        // here, and told if it fails again.
+        let started = Storage::start(store, local, founded.state, &start, &mut Vec::new());
+        started.map_err(|_| Error::Unfinished(founded.storage_id))
     }
 
     /// Opens a storage this device knows. If the state is missing, go on with
     /// [`Storage::offers`].
-    pub fn open(disk: D, local: L, id: &[u8; 16], key: &Key) -> Result<Storage<D, L>, Error> {
-        Storage::open_with(disk, local, id, key, true)
+    ///
+    /// With `member` only the ways of this person are tried. Without, `WhichMember`
+    /// can come out, see [`People::open`].
+    ///
+    /// If it does not open, `told` gets what there is to show all the same: it is
+    /// not told again.
+    pub fn open(
+        disk: D,
+        local: L,
+        id: &[u8; 16],
+        key: &Key<'_>,
+        member: Option<&Fingerprint>,
+        told: &mut Vec<Notice>,
+    ) -> Result<Storage<D, L>, Error> {
+        let start = Start {
+            id,
+            key,
+            member,
+            is_first: false,
+            finishing: true,
+        };
+        Storage::open_known(disk, local, &start, told)
     }
 
     /// As [`Storage::open`], for somebody who only wants to look: changes that
-    /// were interrupted wait. To finish one can overwrite what another device
-    /// has stored since and has arrived only in part. A method that changes
-    /// entries still finishes them first.
+    /// were interrupted wait, and nothing is put back into the folder. To finish one
+    /// can overwrite what another device has stored since and has arrived only in
+    /// part. A method that changes entries still finishes them first.
     pub fn open_to_look(
         disk: D,
         local: L,
         id: &[u8; 16],
-        key: &Key,
+        key: &Key<'_>,
+        member: Option<&Fingerprint>,
+        told: &mut Vec<Notice>,
     ) -> Result<Storage<D, L>, Error> {
-        Storage::open_with(disk, local, id, key, false)
+        let start = Start {
+            id,
+            key,
+            member,
+            is_first: false,
+            finishing: false,
+        };
+        Storage::open_known(disk, local, &start, told)
     }
 
-    fn open_with(
+    fn open_known(
         disk: D,
         local: L,
-        id: &[u8; 16],
-        key: &Key,
-        finishing: bool,
+        start: &Start<'_>,
+        told: &mut Vec<Notice>,
     ) -> Result<Storage<D, L>, Error> {
         let store = Store::new(disk);
-        let mut state = State::open(local.clone(), id)?;
-        if !state.has_device() {
-            return Err(state::Error::Damaged.into());
-        }
-        let is_current = |c: &Config| c.hash() == state.device().config_hash;
-        let mut available = configs(&store)?;
-        // The key is for this storage, whatever else is in the folder.
-        available.retain(|config| config.vault_id == *id);
-        let current = available.iter().find(|c| is_current(c)).cloned();
-        let config = current.ok_or(Error::ConfigMissing)?;
-        let identity = match unlock([&config], key) {
-            // The password may have been changed on another device.
-            Err(error @ (Error::WrongKey | Error::TooMuchMemory { .. })) => {
-                let newer = successors(&config, &available);
-                unlock(&newer, key).map_err(|e| match e {
-                    Error::TooManySlots => e,
-                    _ => error,
-                })?
-            }
-            identity => identity?,
+        // First: a state of such a storage is of an earlier version as well, and
+        // nothing that could be said about it would help.
+        let copies = Copies::new(local.clone(), start.id);
+        refuse_old(&store, || people::has_a_change(&copies))?;
+        let state = State::open(local.clone(), start.id)?;
+        Storage::start(store, local, state, start, told)
+    }
+
+    /// What can be opened here on a device without a state, see
+    /// [`people::offers`]. Show whose storage it is, see [`Offer::owner`]: anybody
+    /// can make one that opens with a password they know.
+    pub fn offers(
+        disk: D,
+        key: &Key<'_>,
+        storage: Option<&[u8; 16]>,
+        member: Option<&Fingerprint>,
+    ) -> Result<Offers, Error> {
+        let store = Store::new(disk);
+        refuse_old(&store, || Ok(false))?;
+        people::offers(&store, key, storage, member)
+    }
+
+    /// Opens an offered storage and remembers it.
+    pub fn accept_offer(disk: D, local: L, offer: &Offer) -> Result<Storage<D, L>, Error> {
+        let id = &offer.storage_id;
+        let state = State::create(local.clone(), id, Default::default())?;
+        let start = Start {
+            id,
+            key: &offer.me.key(),
+            member: None,
+            is_first: true,
+            // What an earlier state has left is not finished by a first look.
+            finishing: false,
         };
-        let (config, notices) = catch_up(&mut state, config, &available, &identity)?;
-        let me = payload(&config, identity).map_err(|e| match e {
-            FormatError::NotAMember => Error::WrongKey,
-            _ => Error::ConfigDamaged,
-        })?;
-        // The state vouches for the signer, but the MAC is not a part of the
-        // hash it remembers.
-        config.open(&me).map_err(|_| Error::ConfigDamaged)?;
-        let mut storage = Storage::start(store, local, state, config, me, finishing)?;
-        storage.notices.splice(0..0, notices);
-        Ok(storage)
-    }
-
-    /// What can be opened here on a device without a state. Usually one offer;
-    /// more if somebody has put another configuration there or a part of the
-    /// history is missing.
-    ///
-    /// With `storage`, only that storage is looked at: the key is not tried
-    /// on what somebody else has put into the folder.
-    pub fn offers(disk: D, key: &Key, storage: Option<&[u8; 16]>) -> Result<Vec<Offer>, Error> {
-        let mut found = configs(&Store::new(disk))?;
-        found.retain(|config| storage.is_none_or(|id| config.vault_id == *id));
-        if found.is_empty() {
-            return Err(Error::NoStorage);
-        }
-        // With a new password the newest one is right.
-        found.sort_by_key(|c| std::cmp::Reverse(c.seq));
-        let identity = unlock(&found, key)?;
-        let mut usable = Vec::new();
-        for config in found {
-            let Ok(me) = payload(&config, Identity::from_seed(&identity.seed())) else {
-                continue;
-            };
-            if let Ok(trust) = config.open(&me) {
-                usable.push(Offer { config, me, trust });
-            }
-        }
-        // From the first version the history is checked like on other devices,
-        // so a later fork or a planted successor is noticed.
-        let hashes: Vec<_> = usable.iter().map(|o| o.config.hash()).collect();
-        usable.retain(|o| {
-            o.config
-                .prev_hash
-                .is_none_or(|prev| !hashes.contains(&prev))
-        });
-        usable.sort_by_key(|o| o.trust != Trust::SignedBySelf);
-        if usable.is_empty() {
-            return Err(Error::WrongKey);
-        }
-        Ok(usable)
-    }
-
-    /// Opens an offered storage and remembers it. Compare the fingerprint
-    /// first, see [`Offer::trust`].
-    pub fn accept_offer(disk: D, local: L, offer: Offer) -> Result<Storage<D, L>, Error> {
-        let state = State::create(local.clone(), DeviceState::of(&offer.config))?;
-        // What an earlier state has left is not finished by a first look.
-        Storage::start(
-            Store::new(disk),
-            local,
-            state,
-            offer.config,
-            offer.me,
-            false,
-        )
+        Storage::start(Store::new(disk), local, state, &start, &mut Vec::new())
     }
 
     fn start(
         store: Store<D>,
         local: L,
-        state: State<L>,
-        config: Config,
-        me: SlotPayload,
-        finishing: bool,
+        mut state: State<L>,
+        start: &Start<'_>,
+        told: &mut Vec<Notice>,
     ) -> Result<Storage<D, L>, Error> {
-        let dir = State::<L>::dir(&config.vault_id);
+        let dir = State::<L>::dir(start.id);
         let journal = format!("{dir}/journal");
         match local.create_dir(&journal) {
             Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
             _ => local.sync_dir(&dir)?,
         }
+        if state.was_cut() {
+            told.push(Notice::StateWasCut);
+        }
+        let is_remembered = state.notes.member().is_some();
+        // No change of this storage was here before: an earlier first opening was
+        // interrupted. That nobody is remembered does not say it, for the Owner never is,
+        // and after a cut nobody knows what was told.
+        let had_nothing = !is_remembered && state.notes.arrived().next().is_none();
+        let is_new = start.is_first || (had_nothing && !state.was_cut());
+        let mut news = Vec::new();
+        let mut desk = Desk {
+            store: &store,
+            state: &mut state,
+            now_ms: now_ms(),
+            tell: &mut |one| news.push(one),
+        };
+        let opened = People::open(&mut desk, local.clone(), start.id, start.key, start.member);
+        // Nobody here has seen anything that could have changed since.
+        if is_new {
+            news.retain(|one| !matches!(one, News::Arrived(_)));
+        }
+        let people = match opened {
+            Ok(people) => people,
+            Err(e) => {
+                let book = Book::look_only(&store, start.id).ok();
+                told.extend(notices(news, book.as_ref()));
+                return Err(e);
+            }
+        };
+        told.extend(notices(news, Some(people.book())));
         let mut storage = Storage {
             changes: Changes::new(store, local, journal),
-            access: EpochAccess::new(&config, &me.root)?,
-            config,
-            me,
-            behind: None,
-            former: BTreeMap::new(),
-            is_history_whole: false,
+            people,
             notices: Vec::new(),
             searched: Default::default(),
             is_unfinished: true,
+            is_away: false,
             state,
         };
-        if storage.state.was_cut() {
-            storage.notices.push(Notice::StateWasCut);
+        if !start.is_first && !is_remembered {
+            let me = storage.own_id();
+            let role = storage.role_of(&me);
+            let who = storage.fingerprint_of(&me);
+            told.extend(who.map(|who| Notice::SignedIn { who, role }));
         }
-        // First: whoever is no member any more may finish nothing, and what is
-        // finished under an older root is told.
-        storage.refresh()?;
-        storage.recover(finishing)?;
+        // Earlier ones first: what is set aside now is in both lists.
+        let kept = storage.changes.kept()?;
+        told.extend(kept.into_iter().map(Notice::Kept));
+        if start.finishing {
+            storage.settle();
+        }
+        let may_finish = storage.may_write().is_ok() || storage.waits_for_the_rest();
+        if !start.finishing || !may_finish {
+            storage.is_unfinished = storage.changes.is_unfinished()?;
+        } else if let Err(e) = storage.finish_files() {
+            // Reading is still possible.
+            storage.notices.push(Notice::NotRecovered(e));
+        }
+        storage.notices.splice(0..0, told.drain(..));
         Ok(storage)
     }
 }
@@ -361,134 +396,139 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         std::mem::take(&mut self.notices)
     }
 
-    pub fn config(&self) -> &Config {
-        &self.config
+    pub fn id(&self) -> &[u8; 16] {
+        self.people.storage_id()
     }
 
-    /// A newer configuration exists that cannot be used yet, see
-    /// [`Notice::MissingHistory`] and [`Notice::BadConfig`].
-    pub fn is_behind(&self) -> bool {
-        matches!(
-            self.behind,
-            Some(Behind::MissingHistory | Behind::BadConfig { .. })
-        )
-    }
-
-    /// The number of the newer version that cannot be used, if that is why
-    /// this device [is behind](Storage::is_behind).
-    pub(crate) fn bad_version(&self) -> Option<u64> {
-        match self.behind {
-            Some(Behind::BadConfig { seq }) => Some(seq),
-            _ => None,
-        }
-    }
-
-    /// Access was changed on two devices at the same time: two versions of
-    /// the configuration follow the same one. The storage is read as before,
-    /// and nothing that writes to it goes through, see [`Error::Unsettled`].
-    pub fn is_split(&self) -> bool {
-        self.behind == Some(Behind::Split)
-    }
-
-    /// While [`Storage::is_split`], the versions after the one where the two
-    /// part: each is followed by those made from it. Empty otherwise.
-    pub fn competing(&self) -> Result<Vec<Competing>, Error> {
-        let available = configs(self.changes.store())?;
-        let End::Split(after) = find_update(&self.config, &available).end else {
-            return Ok(Vec::new());
-        };
-        let all = available.iter().chain([&self.config]);
-        let by_hash: BTreeMap<_, _> = all.map(|c| (c.hash(), c)).collect();
-        let before = |c: &Config| c.prev_hash.and_then(|h| by_hash.get(&h).copied());
-        let in_use = iter::successors(Some(&self.config), |c| before(c));
-        let in_use: BTreeSet<_> = in_use.map(Config::hash).collect();
-        let listed: BTreeSet<_> = after.iter().map(Config::hash).collect();
-        // By the listed version they follow, the one in use last.
-        let mut next: BTreeMap<Option<[u8; 32]>, Vec<&Config>> = BTreeMap::new();
-        for version in &after {
-            let parent = version.prev_hash.filter(|h| listed.contains(h));
-            next.entry(parent).or_default().push(version);
-        }
-        for versions in next.values_mut() {
-            versions.sort_by_cached_key(|c| (in_use.contains(&c.hash()), c.hash()));
-        }
-
-        let print = |m: &Member| fingerprint_bytes(&m.kem_public, &m.verifying_key);
-        let only_in = |a: &Config, b: &Config| -> Vec<_> {
-            let is_new = |m: &&Member| b.members.iter().all(|o| o.id() != m.id());
-            a.members.iter().filter(is_new).map(print).collect()
-        };
-        let first = next.remove(&None).unwrap_or_default();
-        let mut todo: Vec<_> = first.into_iter().map(|c| (c, 0)).collect();
-        let mut found = Vec::new();
-        while let Some((version, depth)) = todo.pop() {
-            let hash = version.hash();
-            let follow = next.remove(&Some(hash)).unwrap_or_default();
-            todo.extend(follow.into_iter().map(|c| (c, depth + 1)));
-            let previous = before(version).ok_or(Error::ConfigMissing)?;
-            let signer = previous.members.iter().find(|m| m.id() == version.signer);
-            found.push(Competing {
-                path: ConfigName::new(version.seq, &hash).path(),
-                depth,
-                signer: print(signer.ok_or(FormatError::NotAMember)?),
-                added: only_in(version, previous),
-                removed: only_in(previous, version),
-                is_in_use: in_use.contains(&hash),
-            });
-        }
-        Ok(found)
-    }
-
-    fn recover(&mut self, finishing: bool) -> Result<(), Error> {
-        // Earlier ones first: what is set aside now is in both lists.
-        let kept = self.changes.kept()?;
-        self.notices.extend(kept.into_iter().map(Notice::Kept));
-        // Looked at before `refresh` has: nothing may be written first.
-        let available = configs(self.changes.store())?;
-        if let End::Split(_) = find_update(&self.config, &available).end {
-            self.behind = Some(Behind::Split);
-        }
-        if !finishing || self.may_write().is_err() {
-            self.is_unfinished = self.changes.is_unfinished()?;
-        } else if let Err(e) = self.finish_changes() {
-            // Reading is still possible.
-            self.notices.push(Notice::NotRecovered(e));
-        }
+    /// Reads what is new about who has access. Then it finishes what was
+    /// interrupted of that, puts back what is missing in the folder, and makes a new
+    /// key for all if one is due. Call it when syncing has brought something;
+    /// everything that writes begins with it.
+    ///
+    /// `Revoked` if this person has no access any more.
+    pub fn refresh(&mut self) -> Result<(), Error> {
+        self.look()?;
+        self.settle();
         Ok(())
+    }
+
+    /// The same, and an error if this device may not write now. Everything that
+    /// writes asks by itself; this is for a program that has much to write and wants
+    /// to say it once.
+    pub fn prepare_to_write(&mut self) -> Result<(), Error> {
+        self.finish_changes()
+    }
+
+    /// The first half of [`Storage::refresh`], which writes nothing into the folder.
+    pub(crate) fn look(&mut self) -> Result<(), Error> {
+        self.with_people(|people, desk| people.look(desk))
+    }
+
+    fn settle(&mut self) {
+        let has_changes = self.changes.store().has_changes();
+        self.is_away = !has_changes && self.changes.is_unfinished().unwrap_or(true);
+        if !self.is_away {
+            self.with_people(|people, desk| people.settle(desk));
+        }
+    }
+
+    /// Has `act` do something with who has access, and keeps what there is to tell.
+    pub(crate) fn with_people<T>(
+        &mut self,
+        act: impl FnOnce(&mut People<L>, &mut Desk<'_, D>) -> T,
+    ) -> T {
+        let mut news = Vec::new();
+        let mut desk = Desk {
+            store: self.changes.store(),
+            state: &mut self.state,
+            now_ms: now_ms(),
+            tell: &mut |one| news.push(one),
+        };
+        let result = act(&mut self.people, &mut desk);
+        let book = self.people.book();
+        self.notices.extend(notices(news, Some(book)));
+        result
     }
 
     /// Who signs what this device writes now, and under which root; an error if
     /// it may not write. Everything that writes, deletes or renames in the
     /// storage comes here first, usually by way of [`Storage::finish_changes`];
     /// only [`Storage::repair`] decides for itself.
-    ///
-    /// Nothing else may make a [`Writer`], see `clippy.toml`.
-    #[expect(clippy::disallowed_methods)]
     pub(crate) fn may_write(&self) -> Result<Writer<'_>, Error> {
-        if self.is_split() {
-            return Err(Error::Unsettled);
-        }
-        let root = self.access.current_root();
-        Ok(Writer::new(&self.me.identity, root))
+        let writer = self.people.may_write(&self.state.notes);
+        writer.map_err(|why| self.waits(why))
     }
 
-    /// Finishes interrupted changes, if there can be any and if this device
-    /// may write. Every method that changes entries begins with it.
-    ///
-    /// Also after an error it is told what was finished before.
+    /// [`crate::NotMade::Waits`] as an error, with the names of all whom it is about.
+    pub fn waits(&self, why: Wait) -> Error {
+        // The same as a look says.
+        if why == Wait::NotAWriter(Role::Nobody) {
+            return Error::Revoked;
+        }
+        let ids: Vec<Id> = match &why {
+            Wait::Missing(missing) => {
+                let traces = missing.iter().flat_map(|one| &one.traces);
+                let id = |trace: &Trace| match trace {
+                    Trace::Change(id)
+                    | Trace::File { by: id, .. }
+                    | Trace::Files { by: id }
+                    | Trace::Newer {
+                        newer: clatra_core::people::NewerChange { signer: id, .. },
+                        ..
+                    } => Some(*id),
+                    Trace::Unread { .. } | Trace::Lost => None,
+                };
+                traces.filter_map(id).collect()
+            }
+            Wait::Newer(newer) => newer.iter().map(|one| one.signer).collect(),
+            Wait::Unseen(unseen) => unseen.iter().flat_map(|one| [one.admin, one.who]).collect(),
+            Wait::NoRoot { admins } => admins.clone(),
+            Wait::NotComplete | Wait::NotSaved | Wait::NotAWriter(_) | Wait::NotStored => {
+                Vec::new()
+            }
+        };
+        let book = self.people.book();
+        let who = |id: &Id| book.changes().get(id).map_or(*id, |change| change.signer);
+        let names = ids
+            .iter()
+            .filter_map(|id| Some((*id, name_in(book, &who(id))?)));
+        Error::Waits(Box::new(Waiting {
+            names: names.collect(),
+            why,
+        }))
+    }
+
+    /// Looks who has access now, and finishes interrupted changes, if there can be
+    /// any and if this device may write. Every method that changes entries begins
+    /// with it.
     pub(crate) fn finish_changes(&mut self) -> Result<(), Error> {
+        self.refresh()?;
+        self.finish_files()
+    }
+
+    /// See [`Storage::is_away`]. Who may not write anyway waits for something else.
+    fn waits_for_the_rest(&self) -> bool {
+        self.is_away
+            && match self.may_write() {
+                Ok(_) => true,
+                Err(Error::Waits(waiting)) => waiting.why == Wait::NotStored,
+                Err(_) => false,
+            }
+    }
+
+    fn finish_files(&mut self) -> Result<(), Error> {
+        if self.waits_for_the_rest() {
+            self.is_unfinished = true;
+            return Err(Error::WasAway);
+        }
         self.may_write()?;
         if !self.is_unfinished {
             return Ok(());
         }
-        let (mut older, mut named) = (0, 0);
-        let result = self.finish_and_count(&mut older, &mut named);
-        let told = [
-            (named, Notice::Finished(named)),
-            (older, Notice::UnderOlderRoot(older)),
-        ];
-        let told = told.into_iter().filter(|(count, _)| *count > 0);
-        self.notices.extend(told.map(|(_, notice)| notice));
+        let mut finished = Finished::default();
+        let result = self.finish_and_note(&mut finished);
+        // Also after an error it is told what was finished before.
+        self.tell(finished);
         // Nobody was told that the entries of a group are stored, so an error
         // there stops no other change.
         if let Err(e) = result? {
@@ -499,412 +539,245 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(())
     }
 
-    /// Counts the finished entries that are under an older root, and those of
-    /// groups that have got their names. The inner error is of the groups.
-    fn finish_and_count(
-        &mut self,
-        older: &mut usize,
-        named: &mut usize,
-    ) -> Result<Result<(), Error>, Error> {
+    /// The inner error is of the groups.
+    fn finish_and_note(&mut self, finished: &mut Finished) -> Result<Result<(), Error>, Error> {
         let Storage {
             changes,
-            access,
+            people,
             state,
-            notices,
             ..
         } = self;
         let store = changes.store();
-        let current = access.current_root().change;
+        let news = &mut finished.news;
+        let people = RefCell::new(people);
         // Remembers what was finished, so that the entry before it cannot come
         // back unnoticed. If anything is wrong with the entry, reading it will
         // tell.
-        let mut look = |state: &mut State<L>, dir_id: &[u8; 16], name: &str, is_flushed| {
-            let bytes = match store.read_entry(dir_id, name) {
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        let mut look = |state: &mut State<L>, dir_id: &[u8; 16], disk_name: &str, is_flushed| {
+            let bytes = match store.read_entry(dir_id, disk_name) {
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
                 bytes => bytes?,
             };
-            if let Ok((entry, _, meta)) = open_entry(access, dir_id, name, &bytes) {
-                *older += usize::from(entry.header.root != current);
-                // What is remembered and gone would look like a deleted entry.
-                if is_flushed {
-                    let _ = state.observe(&entry, &meta);
-                }
+            let mut people = people.borrow_mut();
+            let mut desk = Desk {
+                store,
+                state,
+                now_ms: now_ms(),
+                tell: &mut |one| news.push(one),
+            };
+            see_finished(&mut people, &mut desk, dir_id, disk_name, &bytes);
+            let opened = open_entry(&**people, dir_id, disk_name, &bytes);
+            let Ok((entry, name, meta)) = opened else {
+                return Ok(None);
+            };
+            // What is remembered and gone would look like a deleted entry.
+            if is_flushed {
+                let _ = state.observe(&entry, &meta);
             }
-            Ok::<_, Error>(())
+            let root = entry.header.root;
+            Ok::<_, Error>(Some(Opens { name, root }))
+        };
+        // It can be the change of somebody else who used this device before.
+        let counts = |header: &[u8]| {
+            let entry = EntryFile::decode(header);
+            entry.is_ok_and(|entry| {
+                let h = &entry.header;
+                people.borrow().counts(&h.signer, &h.hash())
+            })
         };
         // Each is saved before its journal is gone.
-        changes.recover(|file_id, outcome| {
+        changes.recover(counts, |file_id, outcome| {
+            let mut found = None;
             if let Outcome::Applied { dir_id, name } = &outcome {
-                look(state, dir_id, name, true)?;
+                found = look(state, dir_id, name, true)?;
                 state.save()?;
             }
-            notices.push(Notice::Recovered { file_id, outcome });
+            finished.changes.push((file_id, outcome, found));
             Ok::<_, Error>(())
         })?;
         Ok(changes.recover_groups(|entries| {
-            *named += entries.iter().filter(|entry| entry.is_new).count();
+            finished.named += entries.iter().filter(|entry| entry.is_new).count();
             for entry in entries {
-                look(state, &entry.dir_id, &entry.name, entry.is_flushed)?;
+                let found = look(state, &entry.dir_id, &entry.name, entry.is_flushed)?;
+                finished.grouped.extend(found.map(|entry| entry.root));
             }
             state.save()?;
             Ok(())
         }))
     }
 
-    /// Accepts newer versions of the configuration that have arrived. Call it
-    /// when syncing has brought something.
-    pub fn refresh(&mut self) -> Result<(), Error> {
-        let available = configs(self.changes.store())?;
-        let behind = self.follow(&available);
-        // Also what was accepted before an error, which matters more.
-        let saved = self.state.save();
-        let behind = behind?;
-        saved?;
-        if behind != self.behind {
-            self.notices.extend(behind.and_then(|behind| match behind {
-                Behind::MissingHistory => Some(Notice::MissingHistory),
-                Behind::BadConfig { seq } => Some(Notice::BadConfig { seq }),
-                // Said for as long as it lasts, not only once.
-                Behind::Split => None,
-            }));
-        }
-        self.behind = behind;
-        (self.former, self.is_history_whole) = former_members(&self.config, &available);
-        self.access.set_former(keys(&self.former));
-        // Whoever can write to the folder can take old versions away, and
-        // with them the trace of somebody whose access was taken away.
-        let current = self.config.members.iter().map(|m| m.id());
-        for id in current.chain(self.former.keys().copied()) {
-            self.state.add_member(&id);
-        }
-        self.state.save()?;
-        Ok(())
-    }
-
-    /// Goes over to the last version that can be used, also if an error
-    /// follows after it.
-    fn follow(&mut self, available: &[Config]) -> Result<Option<Behind>, Error> {
-        let update = find_update(&self.config, available);
-        let mut end = Ok(match update.end {
-            End::UpToDate => None,
-            End::MissingHistory => Some(Behind::MissingHistory),
-            End::Split(_) => Some(Behind::Split),
-        });
-        let mut reached: Option<(Config, SlotPayload, DeviceState)> = None;
-        for next in update.versions {
-            let (current, device) = match &reached {
-                Some((config, _, device)) => (config, device),
-                None => (&self.config, self.state.device()),
-            };
-            match self.open_next(current, device, &next) {
-                Ok(Some((me, device))) => {
-                    if !self.state.has_published(&next.hash()) {
-                        self.notices.extend(members_notice(current, &next));
-                    }
-                    reached = Some((next, me, device));
-                }
-                Ok(None) => {
-                    end = Ok(Some(Behind::BadConfig { seq: next.seq }));
-                    break;
-                }
-                Err(e) => {
-                    end = Err(e);
-                    break;
-                }
+    fn tell(&mut self, finished: Finished) {
+        let news = notices(finished.news, Some(self.people.book()));
+        self.notices.extend(news);
+        for (file_id, outcome, found) in finished.changes {
+            let mut open_to = Vec::new();
+            let mut path = None;
+            if let (Outcome::Applied { dir_id, .. }, Some(Opens { name, root })) = (&outcome, found)
+            {
+                path = self.path_to(dir_id).map(|dir| format!("{dir}{name}"));
+                open_to = self.former_holders(&root);
             }
-        }
-        if let Some((config, me, device)) = reached {
-            // Only for the last one: it derives the keys of all epochs.
-            let mut access = EpochAccess::new(&config, &me.root)?;
-            // Until `refresh` has looked who else is one by now.
-            access.set_former(keys(&self.former));
-            self.state.set_device(device);
-            (self.config, self.me, self.access) = (config, me, access);
-        }
-        end
-    }
-
-    /// `None` if the configuration cannot be used.
-    fn open_next(
-        &self,
-        current: &Config,
-        device: &DeviceState,
-        next: &Config,
-    ) -> Result<Option<(SlotPayload, DeviceState)>, Error> {
-        let device = advance(device, current, next)?;
-        let identity = Identity::from_seed(&self.me.identity.seed());
-        let opened = payload(next, identity).and_then(|me| {
-            // All that `EpochAccess::new` asks for.
-            next.open(&me)?;
-            next.name_key(&me.root)?;
-            Ok(me)
-        });
-        match opened {
-            Err(FormatError::NotAMember) => Err(Error::Revoked),
-            Err(_) => Ok(None),
-            Ok(me) => Ok(Some((me, device))),
-        }
-    }
-}
-
-/// All configurations whose content fits their names; others are not ours.
-/// If there are none, says whether one is of another version of the program.
-pub(crate) fn configs<D: Disk>(store: &Store<D>) -> Result<Vec<Config>, Error> {
-    let found = store.configs().map_err(|e| match e.kind() {
-        ErrorKind::NotFound => Error::NoStorage,
-        _ => Error::Io(e),
-    })?;
-    let (mut configs, mut other) = (Vec::new(), None);
-    for name in found.items {
-        let bytes = match store.read_config(&name) {
-            // Deleted meanwhile, or a planted giant.
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::FileTooLarge) => continue,
-            bytes => bytes?,
-        };
-        match Config::decode(&bytes) {
-            Ok(config) if ConfigName::new(config.seq, &config.hash()) == name => {
-                configs.push(config);
-            }
-            Err(e @ (FormatError::UnknownSuite(_) | FormatError::UnknownVersion(_))) => {
-                other = Some(e);
-            }
-            _ => {}
-        }
-    }
-    if configs.is_empty() {
-        return Err(other.map_or(Error::NoStorage, Error::OtherVersion));
-    }
-    Ok(configs)
-}
-
-/// Goes back through the history. Each version names the hash of the one
-/// before, so nobody can add anything to it.
-///
-/// Also says whether it got back to the first version.
-fn former_members(current: &Config, available: &[Config]) -> (BTreeMap<[u8; 32], Former>, bool) {
-    let by_hash: BTreeMap<_, _> = available.iter().map(|c| (c.hash(), c)).collect();
-    let mut former = BTreeMap::new();
-    let mut config = current;
-    while let Some(previous) = config.prev_hash.and_then(|h| by_hash.get(&h)) {
-        let removed_by = config.hash();
-        for member in &previous.members {
-            // The latest membership counts, if there were several.
-            former.entry(member.id()).or_insert_with(|| Former {
-                key: member.verifying_key.clone(),
-                last_root: change_of_epoch(previous.epoch),
-                removed_by,
+            self.notices.push(Notice::Recovered {
+                file_id,
+                outcome,
+                path,
+                open_to,
             });
         }
-        config = previous;
+        let is_open = |root: &&Id| self.is_open_to_former(root);
+        let open = finished.grouped.iter().filter(is_open).count();
+        let told = [
+            (finished.named, Notice::Finished(finished.named)),
+            (open, Notice::UnderOlderRoot(open)),
+        ];
+        let told = told.into_iter().filter(|(count, _)| *count > 0);
+        self.notices.extend(told.map(|(_, notice)| notice));
     }
-    (former, config.prev_hash.is_none())
+
+    /// The names from the root to this directory, each with a `/` after it. `None`
+    /// if this device does not know the way, or an entry on it does not open.
+    pub(crate) fn path_to(&self, dir_id: &[u8; 16]) -> Option<String> {
+        let ids = self.ancestors(&Dir::of(vec![*dir_id]));
+        if ids.last() != Some(self.id()) {
+            return None;
+        }
+        let mut path = String::new();
+        for pair in ids.windows(2) {
+            let (inner, dir) = (pair[0], pair[1]);
+            let store = self.changes.store();
+            let names = store.entries(&dir).ok()?.items;
+            let name = names.iter().find_map(|disk_name| {
+                let bytes = store.read_entry(&dir, disk_name).ok()?;
+                let opened = open_entry(&self.people, &dir, disk_name, &bytes).ok();
+                let (_, name, meta) = opened?;
+                let is_it = matches!(meta, EntryMeta::Directory { dir_id, .. } if dir_id == inner);
+                is_it.then_some(name)
+            });
+            path = format!("{}/{path}", name?);
+        }
+        Some(path)
+    }
 }
 
-fn keys(former: &BTreeMap<[u8; 32], Former>) -> BTreeMap<[u8; 32], VerifyingKey> {
-    let keys = former.iter().map(|(id, f)| (*id, f.key.clone()));
-    keys.collect()
+/// How this person is shown. `None` if no change that is here has their keys.
+pub(crate) fn name_in(book: &Book, who: &Id) -> Option<Fingerprint> {
+    book.keys_of(who).map(PublicKeys::fingerprint)
 }
 
-fn members_notice(before: &Config, after: &Config) -> Option<Notice> {
-    let missing_in = |a: &Config, b: &Config| -> Vec<_> {
-        let ids = b.members.iter().map(Member::id);
-        ids.filter(|id| a.members.iter().all(|m| m.id() != *id))
-            .collect()
-    };
-    let (added, removed) = (missing_in(before, after), missing_in(after, before));
-    let by = after.signer;
-    let is_same = added.is_empty() && removed.is_empty();
-    (!is_same).then_some(Notice::Members { added, removed, by })
-}
-
-/// The configuration this device remembers may not know these keys yet: their
-/// person was added since, or has new ones. Goes on to the first version that
-/// does; every step is signed by a member of the version before.
-fn catch_up<L: Disk>(
-    state: &mut State<L>,
-    mut config: Config,
-    available: &[Config],
-    identity: &Identity,
-) -> Result<(Config, Vec<Notice>), Error> {
-    let id = identity.id();
-    let has_me = |config: &Config| config.members.iter().any(|m| m.id() == id);
+/// What is to be shown of the news. What a change says that has arrived is taken
+/// from `book`, and one that does not count says nothing.
+fn notices(news: Vec<News>, book: Option<&Book>) -> Vec<Notice> {
     let mut notices = Vec::new();
-    if has_me(&config) {
-        return Ok((config, notices));
-    }
-    let mut device = state.device().clone();
-    for next in find_update(&config, available).versions {
-        device = advance(&device, &config, &next)?;
-        notices.extend(members_notice(&config, &next));
-        config = next;
-        if has_me(&config) {
-            state.set_device(device);
-            return Ok((config, notices));
-        }
-    }
-    Err(Error::WrongKey)
-}
-
-/// Verified versions after `current`, also those of which none is taken.
-fn successors(current: &Config, available: &[Config]) -> Vec<Config> {
-    let update = find_update(current, available);
-    let mut versions = update.versions;
-    if let End::Split(competing) = update.end {
-        versions.extend(competing);
-    }
-    versions
-}
-
-/// Everything that decides whether a key opens the identity in a slot. The root
-/// does not belong here: it changes with every epoch.
-///
-/// Cheap ones come first, so that a few expensive slots do not use up the limit.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Attempt<'a> {
-    cost: u64,
-    /// Memory, passes, lanes and salt of a password.
-    params: Option<(u32, u32, u32, [u8; 16])>,
-    wrapped: &'a [u8],
-}
-
-/// Finds whose key it is. Versions share slots, so each is tried only once: a
-/// password takes about a second.
-fn unlock<'a>(configs: impl IntoIterator<Item = &'a Config>, key: &Key) -> Result<Identity, Error> {
-    if let Key::Identity(identity) = key {
-        return Ok(Identity::from_seed(&identity.seed()));
-    }
-    let mut attempts: BTreeMap<Attempt, &Slot> = BTreeMap::new();
-    for config in configs {
-        for slot in config.members.iter().flat_map(|m| &m.slots) {
-            let (params, wrapped) = match (key, slot) {
-                (
-                    Key::Password { .. },
-                    Slot::Password {
-                        params, wrapped, ..
-                    },
-                ) => (Some(params), wrapped),
-                (Key::Recovery(_), Slot::Recovery { wrapped, .. })
-                | (Key::Keyfile(_), Slot::Keyfile { wrapped, .. }) => (None, wrapped),
-                _ => continue,
-            };
-            let attempt = Attempt {
-                cost: params.map_or(0, |p| u64::from(p.m_kib) * u64::from(p.t)),
-                params: params.map(|p| (p.m_kib, p.t, p.p, p.salt)),
-                wrapped,
-            };
-            attempts.insert(attempt, slot);
-        }
-    }
-    let (mut needed_kib, mut spent) = (None, 0);
-    for (attempt, slot) in attempts {
-        let identity = match key {
-            Key::Password {
-                password,
-                keyfile,
-                max_memory_kib,
-                max_attempts,
-            } => {
-                let m_kib = attempt.params.map_or(0, |p| p.0);
-                if m_kib > *max_memory_kib {
-                    needed_kib = needed_kib.max(Some(m_kib));
-                    continue;
-                }
-                spent += attempt.cost;
-                let one = u64::from(Argon2Params::MIN_T) * u64::from(*max_memory_kib);
-                if spent > one.saturating_mul((*max_attempts).into()) {
-                    return Err(Error::TooManySlots);
-                }
-                password_slot_identity(password, *keyfile, slot)
-            }
-            Key::Recovery(key) => recovery_slot_identity(key, slot),
-            Key::Keyfile(file) => keyfile_slot_identity(file, slot),
-            Key::Identity(_) => unreachable!("returned above"),
+    for one in news {
+        let News::Arrived(changes) = one else {
+            notices.push(Notice::Access(one));
+            continue;
         };
-        if let Ok(identity) = identity {
-            return Ok(identity);
+        let Some((book, view)) = book.and_then(|book| Some((book, book.view()?))) else {
+            continue;
+        };
+        let changes = changes.iter().filter(|change| view.counts(change));
+        for change in changes.filter_map(|change| book.changes().get(change)) {
+            let people = change.people.iter();
+            let people: Vec<_> = people
+                .filter_map(|about| Some((name_in(book, &about.who)?, about.role)))
+                .collect();
+            if let Some(by) = name_in(book, &change.signer).filter(|_| !people.is_empty()) {
+                notices.push(Notice::Members { by, people });
+            }
         }
     }
-    Err(match needed_kib {
-        Some(needed_kib) => Error::TooMuchMemory { needed_kib },
-        None => Error::WrongKey,
-    })
+    notices
 }
 
-/// The root in any slot of a member is sealed to their identity.
-pub(crate) fn payload(config: &Config, identity: Identity) -> Result<SlotPayload, FormatError> {
-    let id = identity.id();
-    let member = config.members.iter().find(|m| m.id() == id);
-    let slots = &member.ok_or(FormatError::NotAMember)?.slots;
-    let slot = slots.first().ok_or(FormatError::Malformed)?;
-    with_root(identity, slot)
+/// Only to be shown: nothing depends on the clock of the device.
+fn now_ms() -> i64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |since| {
+        i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use clatra_core::{
-        config::{add_member, replace_slots, rotate},
-        slots::{fingerprint, seal_password_slot, seal_recipient_slot},
+        identity::{Argon2Cost, Argon2Params},
+        people::NewWay,
     };
-    use clatra_storage::testing::{Fault, TestDisk};
+    use clatra_storage::{
+        layout::{AccessFile, AccessKind, ConfigName},
+        testing::{Fault, TestDisk},
+    };
 
     use super::*;
     use crate::{
-        Item,
-        notes::Notes,
-        state,
-        testing::{Person, Test, World, put_file},
+        BookNews, By, Item, state,
+        testing::{Person, Test, World, open_on, owners_key},
     };
 
-    fn publish(disk: &TestDisk, config: &Config) {
-        let name = ConfigName::new(config.seq, &config.hash());
-        Store::new(disk)
-            .put_config(&name, &config.encode())
-            .unwrap();
+    const COST: Argon2Cost = Argon2Cost {
+        m_kib: Argon2Params::MIN_M_KIB,
+        t: Argon2Params::MIN_T,
+        p: 4,
+    };
+
+    fn password(password: &str, max_memory_kib: u32) -> Key<'_> {
+        Key::Password {
+            password,
+            keyfile: None,
+            max_memory_kib,
+            max_attempts: USUAL_ATTEMPTS,
+        }
     }
 
-    fn member(identity: &Identity, root: &Secret<32>) -> Member {
-        let vk = identity.signing.verifying_key();
-        Member::recipient(vk, identity.kem.public_key(), root)
+    fn found<'a>(world: &'a World, ways: &[NewWay<'_>]) -> Result<Test<'a>, Error> {
+        let founding = Founding {
+            recovery_key: Some(&owners_key()),
+            ways,
+            role: Role::Editor,
+            padding: false,
+            in_spite_of: &BTreeSet::new(),
+        };
+        Storage::create(&world.disk, &world.local, &founding)
     }
 
-    fn device<'a>(
-        world: &'a World,
-        local: &'a TestDisk,
-        identity: &Identity,
-    ) -> Result<Test<'a>, Error> {
-        let mut offers =
-            Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(identity), None)?;
-        assert_eq!(offers.len(), 1);
-        Storage::accept_offer(&world.disk, local, offers.remove(0))
+    fn offers(world: &World, key: &Key<'_>) -> Result<Offers, Error> {
+        Storage::<_, &TestDisk>::offers(&world.disk, key, Some(&world.id()), None)
+    }
+
+    fn save(s: &mut Test<'_>, dir: &Dir, name: &str, content: &[u8]) -> Result<Item, Error> {
+        let mut edit = match s.get(dir, name) {
+            Ok(item) => s.edit_file(dir, &item)?,
+            Err(_) => s.create_file(dir, name)?,
+        };
+        s.write(&mut edit, 0, content)?;
+        s.commit(&mut edit, 5, u64::MAX)
+    }
+
+    fn load(s: &mut Test<'_>, dir: &Dir, name: &str) -> Vec<u8> {
+        let item = s.get(dir, name).unwrap();
+        let content = s.open_file(&item).unwrap();
+        s.read(&content, 0, 1 << 20).unwrap()
     }
 
     #[test]
     fn password_opens_a_storage() {
-        let (disk, local) = (TestDisk::new(), TestDisk::new());
-        let params = Argon2Params {
-            m_kib: Argon2Params::MIN_M_KIB,
-            t: Argon2Params::MIN_T,
-            p: 4,
-            salt: [1; 16],
+        let world = World::new();
+        let way = NewWay::Password {
+            text: "secret",
+            key_file: None,
+            cost: COST,
         };
-        let slots = |me: &SlotPayload| {
-            seal_password_slot("secret", None, params, me).map(|slot| vec![slot])
-        };
-        let s = Storage::create(&disk, &local, false, slots).unwrap();
-        let id = s.config().vault_id;
+        let s = found(&world, &[way]).unwrap();
+        let id = *s.id();
         drop(s);
-        let open = |password, max_memory_kib| {
-            let key = Key::Password {
-                password,
-                keyfile: None,
-                max_memory_kib,
-                max_attempts: USUAL_ATTEMPTS,
-            };
-            Storage::open(&disk, &local, &id, &key).map(drop)
+        let open = |text, max_memory_kib| {
+            let key = password(text, max_memory_kib);
+            Storage::open(&world.disk, &world.local, &id, &key, None, &mut Vec::new()).map(drop)
         };
-        open("secret", Argon2Params::MIN_M_KIB).unwrap();
+        open("secret", COST.m_kib).unwrap();
         assert!(matches!(open("other", u32::MAX), Err(Error::WrongKey)));
-        let refused = open("secret", Argon2Params::MIN_M_KIB - 1);
+        let refused = open("secret", COST.m_kib - 1);
         assert!(matches!(
             refused,
             Err(Error::TooMuchMemory { needed_kib: 65_536 })
@@ -914,292 +787,275 @@ mod tests {
     #[test]
     fn nothing_is_made_up_when_something_is_missing() {
         let world = World::new();
-        let key = Identity::generate();
-        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key), None);
-        assert!(matches!(offers.err(), Some(Error::NoStorage)));
+        let stranger = Identity::generate();
+        let stranger = Key::Identity(&stranger);
+        assert!(matches!(
+            offers(&world, &stranger).err(),
+            Some(Error::NoStorage)
+        ));
+        assert!(matches!(traces(&world.disk).err(), Some(Error::NoStorage)));
         let s = world.create();
-        let config = s.config().clone();
         assert!(matches!(
             world.try_open().err(),
             Some(Error::State(state::Error::InUse))
         ));
         drop(s);
-        let again = Storage::create(&world.disk, &world.local, false, |_| Ok(vec![]));
+        let again = found(&world, &[]);
         assert!(matches!(again.err(), Some(Error::StorageExists)));
-        let offers = Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key), None);
-        assert!(matches!(offers.err(), Some(Error::WrongKey)));
-
-        let name = ConfigName::new(0, &config.hash());
-        let store = Store::new(&world.disk);
-        // A file under a wrong name is not used.
-        store
-            .put_config(&ConfigName::new(1, &config.hash()), &config.encode())
-            .unwrap();
-        store.put_config(&name, b"damage").unwrap();
-        assert!(matches!(world.try_open().err(), Some(Error::NoStorage)));
-        publish(&world.disk, &config);
-        world.open();
-        // The hash in the state does not cover the MAC.
-        let mut forged = config.clone();
-        forged.mac[0] ^= 1;
-        publish(&world.disk, &forged);
-        let result = world.try_open().err();
-        assert!(matches!(result, Some(Error::ConfigDamaged)));
-        publish(&world.disk, &config);
-        let other = Storage::open(&world.disk, &world.local, &world.id(), &Key::Identity(&key));
+        let place = can_be_made(&world.disk, &&world.local, &BTreeSet::new());
+        assert!(matches!(place, Err(Error::StorageExists)));
+        let offered = offers(&world, &stranger).unwrap();
+        assert!(offered.open.is_empty() && !offered.can_be_more);
+        let closed = &offered.closed[..];
+        assert!(matches!(closed, [(id, Error::WrongKey)] if *id == world.id()));
+        let other = world.try_open_with(&stranger);
         assert!(matches!(other.err(), Some(Error::WrongKey)));
-        let unknown = Storage::open(
-            &world.disk,
-            &TestDisk::new(),
-            &world.id(),
-            &Key::Identity(&key),
-        )
-        .map(drop);
-        assert!(matches!(unknown, Err(Error::State(state::Error::Missing))));
-        // Until the switch: a state of the new form does not belong to it.
-        let local = TestDisk::new();
-        drop(State::create_with(&local, &world.id(), Notes::default()).unwrap());
-        let key = Key::Identity(&key);
-        let other = Storage::open(&world.disk, &local, &world.id(), &key).map(drop);
-        assert!(matches!(other, Err(Error::State(state::Error::Damaged))));
+        let empty = TestDisk::new();
+        let unknown = open_on(&world, &empty, &stranger);
+        assert!(matches!(
+            unknown.err(),
+            Some(Error::State(state::Error::Missing))
+        ));
     }
 
-    /// Suite 1 is what storages got by default before.
+    /// Whatever else is there would not help, unless this device can put it back.
     #[test]
-    fn a_storage_of_another_version_is_said_to_be_one() {
+    fn storage_of_an_earlier_version_is_said_to_be_one() {
+        let world = World::new();
+        let store = Store::new(&world.disk);
+        let old = ConfigName::new(0, &[7; 32]);
+        store.put_config(&old, b"whatever it says").unwrap();
+        let key = Identity::generate();
+        let key = Key::Identity(&key);
+        let is_old = |error: Option<Error>| matches!(error, Some(Error::OldStorage));
+        assert!(traces(&world.disk).unwrap().is_only_old());
+        assert!(is_old(offers(&world, &key).err()));
+        assert!(is_old(world.try_open_with(&key).err()));
+        let place = can_be_made(&world.disk, &&world.local, &BTreeSet::new());
+        assert!(is_old(place.err()));
+
+        // Beside one that can be opened it is a stray file.
         let world = World::new();
         drop(world.create());
-        let store = Store::new(&world.disk);
-        let name = store.configs().unwrap().items.remove(0);
-        let good = store.read_config(&name).unwrap();
-        let key = world.identity();
-        let offers = || Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&key), None);
-        // The version is after the start of the array, the suite after the
-        // id that follows it.
-        assert_eq!((good[1], good[19]), (1, 2));
-        let changed = |at: usize, value| {
-            let mut bytes = good.clone();
-            bytes[at] = value;
-            bytes
-        };
-        for (bytes, what) in [
-            (changed(19, 1), "unknown algorithm suite 1"),
-            (changed(1, 2), "unknown format version 2"),
-        ] {
-            store.put_config(&name, &bytes).unwrap();
-            let said = format!("this storage was made by another version of Clatra ({what})");
-            assert_eq!(world.try_open().err().unwrap().to_string(), said);
-            assert_eq!(offers().err().unwrap().to_string(), said);
-        }
-        // One that can be read wins over one beside it.
-        store.put_config(&name, &good).unwrap();
-        let beside = ConfigName::new(1, &[7; 32]);
-        store.put_config(&beside, &changed(19, 1)).unwrap();
+        Store::new(&world.disk).put_config(&old, b"left").unwrap();
         world.open();
-        assert_eq!(offers().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn new_device_compares_the_fingerprint_of_another_signer() {
-        let world = World::new();
-        let s = world.create();
-        let (alice, bob) = (world.identity(), Identity::generate());
-        let offers =
-            Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&alice), None).unwrap();
-        assert_eq!(*offers[0].trust(), Trust::SignedBySelf);
-
-        publish(
-            &world.disk,
-            &add_member(&s.config, &s.me, member(&bob, &s.me.root)).unwrap(),
-        );
-        // Somebody else makes a storage that opens with the same public key.
-        let mallory = World::new();
-        let fake = mallory.create();
-        publish(
-            &world.disk,
-            &add_member(&fake.config, &fake.me, member(&bob, &fake.me.root)).unwrap(),
-        );
-        let offers =
-            Storage::<_, &TestDisk>::offers(&world.disk, &Key::Identity(&bob), None).unwrap();
-        assert_eq!(offers.len(), 2);
-        for offer in &offers {
-            let signer = if *offer.storage_id() == world.id() {
-                &alice
-            } else {
-                &fake.me.identity
-            };
-            let print = fingerprint(&signer.kem.public_key(), &signer.signing.verifying_key());
-            assert_eq!(*offer.trust(), Trust::CompareFingerprint(print));
+        let found = traces(&world.disk).unwrap();
+        assert_eq!(found.storages, [world.id()].into());
+        assert!(found.has_old && !found.is_only_old());
+        let new = offers(&world, &Key::Identity(&world.identity())).unwrap();
+        assert_eq!(new.open.len(), 1);
+        // One is on its way as long as there is any part of it.
+        let (changes, ways): (Vec<_>, Vec<_>) = world
+            .access_files()
+            .into_iter()
+            .filter(|(path, _)| *path != old.path())
+            .partition(|(path, _)| path.ends_with(".clc"));
+        assert!(!changes.is_empty() && !ways.is_empty());
+        for part in [&ways, &changes] {
+            for (path, _) in part {
+                world.disk.remove_file(path).unwrap();
+            }
+            assert!(!traces(&world.disk).unwrap().is_only_old());
+            for (path, bytes) in part {
+                world.disk.create(path, bytes).unwrap();
+            }
         }
-    }
-
-    #[test]
-    fn new_epoch_is_followed_and_old_files_stay_readable() {
-        let world = World::new();
-        let (carol_disk, bob_disk) = (TestDisk::new(), TestDisk::new());
-        let (bob, carol) = (Identity::generate(), Identity::generate());
-        let mut s = world.create();
-        let root = s.root();
-        put_file(&s, &root, "a", b"text", 0);
-        let with_bob = add_member(&s.config, &s.me, member(&bob, &s.me.root)).unwrap();
-        let both = add_member(&with_bob, &s.me, member(&carol, &s.me.root)).unwrap();
-        publish(&world.disk, &with_bob);
-        publish(&world.disk, &both);
-        let (bobs, mut carols) = (
-            device(&world, &bob_disk, &bob).unwrap(),
-            device(&world, &carol_disk, &carol).unwrap(),
-        );
-        assert_eq!((bobs.config.seq, carols.config.seq), (2, 2));
-
-        let (next, _) = rotate(&both, &s.me, &[bob.id()]).unwrap();
-        publish(&world.disk, &next);
-        for storage in [&mut s, &mut carols] {
-            storage.take_notices();
-            storage.refresh().unwrap();
-            let notices = storage.take_notices();
-            assert!(
-                // The first device also missed the additions.
-                matches!(
-                    notices.last(),
-                    Some(Notice::Members { added, removed, .. })
-                        if added.is_empty() && removed[..] == [bob.id()]
-                ),
-                "{notices:?}"
-            );
-            assert_eq!((storage.config.seq, storage.config.epoch), (3, 1));
-            let item = storage.get(&root, "a").unwrap();
-            let file = storage.open_file(&item).unwrap();
-            assert_eq!(storage.read(&file, 0, 9).unwrap(), b"text");
+        for (path, _) in &changes {
+            world.disk.remove_file(path).unwrap();
         }
-        // After a restart too.
-        drop(carols);
-        let key = Key::Identity(&carol);
-        let carols = Storage::open(&world.disk, &carol_disk, &world.id(), &key).unwrap();
-        assert_eq!(carols.config.epoch, 1);
-        drop(bobs);
-        let key = Key::Identity(&bob);
-        let bobs = Storage::open(&world.disk, &bob_disk, &world.id(), &key);
-        assert!(matches!(bobs.err(), Some(Error::Revoked)));
+        let error = world.try_open_with(&key).err();
+        assert!(error.is_some() && !is_old(error));
     }
 
+    /// Whoever can write to the folder can empty `config/` and leave such a file.
     #[test]
-    fn damaged_newer_configuration_changes_nothing() {
-        let world = World::new();
-        let mut s = world.create();
-        let bob = Identity::generate();
-        let next = add_member(&s.config, &s.me, member(&bob, &s.me.root)).unwrap();
-        let mut bad = next.clone();
-        // Not covered by the hash and so by the name of the file.
-        bad.mac[0] ^= 1;
-        publish(&world.disk, &bad);
-        s.refresh().unwrap();
-        let notices = s.take_notices();
+    fn file_of_an_earlier_version_stops_no_device_with_copies() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        drop(bob.join(&world, &mut a));
+        save(&mut a, &root, "file", b"content").unwrap();
+        drop(a);
+        let config = world.access_files();
+        for path in config.keys() {
+            world.disk.remove_file(path).unwrap();
+        }
+        let old = ConfigName::new(0, &[7; 32]);
+        Store::new(&world.disk).put_config(&old, b"left").unwrap();
+        assert!(traces(&world.disk).unwrap().is_only_old());
+        let is_old = |error: Option<Error>| matches!(error, Some(Error::OldStorage));
+        // Not for one that never had the storage.
+        let new = Key::Identity(&bob.identity);
+        assert!(is_old(offers(&world, &new).err()));
+
+        // Whoever only looks puts nothing back.
+        let (id, key) = (world.id(), world.identity());
+        let key = Key::Identity(&key);
+        let local = &world.local;
+        let look = Storage::open_to_look(&world.disk, local, &id, &key, None, &mut Vec::new());
+        assert_eq!(load(&mut look.unwrap(), &root, "file"), b"content");
+        assert!(is_old(offers(&world, &new).err()));
+        let place = can_be_made(&world.disk, &local, &BTreeSet::new());
+        assert!(matches!(place.err(), Some(Error::StorageExists)));
+
+        assert_eq!(load(&mut world.open(), &root, "file"), b"content");
+        let there = world.access_files();
         assert!(
-            matches!(notices[..], [Notice::BadConfig { seq: 1 }]),
+            config
+                .iter()
+                .all(|(path, bytes)| there.get(path) == Some(bytes))
+        );
+        assert_eq!(offers(&world, &new).unwrap().open.len(), 1);
+    }
+
+    /// One that this device has begun to make is told apart, whatever lies beside it.
+    #[test]
+    fn unfinished_storage_is_found_beside_a_file_of_an_earlier_version() {
+        let world = World::new();
+        drop(world.create());
+        for (path, _) in world.disk.files() {
+            if !path.ends_with(".clw") {
+                world.disk.remove_file(&path).unwrap();
+            }
+        }
+        let place = || can_be_made(&world.disk, &&world.local, &BTreeSet::new()).err();
+        let is_begun = |e| matches!(e, Some(Error::Unfinished(id)) if id == world.id());
+        assert!(is_begun(place()));
+        let old = ConfigName::new(0, &[7; 32]);
+        Store::new(&world.disk).put_config(&old, b"left").unwrap();
+        assert!(is_begun(place()));
+    }
+
+    /// Whoever can write to the folder can put more storages there.
+    #[test]
+    fn owners_tell_the_storages_in_a_folder_apart() {
+        let (world, other) = (World::new(), World::new());
+        assert!(matches!(owners(&world.disk).err(), Some(Error::NoStorage)));
+        let mut a = world.create();
+        // Other changes of the Owner are there too.
+        let renewed = a.agree(By::Owner(owners_key().secret()), &crate::Plan::default());
+        assert!(renewed.unwrap().trouble.is_none());
+        drop(other.create());
+        let of = |world: &World| {
+            let owners = owners(&world.disk).unwrap();
+            assert_eq!(owners.len(), 1);
+            owners[&world.id()]
+        };
+        let (mine, theirs) = (of(&world), of(&other));
+        assert_ne!(mine, theirs);
+        let listed = a.members();
+        let owner = listed.iter().find(|one| one.role == Role::Owner);
+        assert_eq!(owner.unwrap().fingerprint, mine);
+
+        world.bring(&other.access_files());
+        let both = [(world.id(), mine), (other.id(), theirs)].into();
+        assert_eq!(owners(&world.disk).unwrap(), both);
+        // One that is damaged says nothing.
+        for (path, bytes) in other.access_files() {
+            world.disk.remove_file(&path).unwrap();
+            let half = &bytes[..bytes.len() / 2];
+            world.disk.create(&path, half).unwrap();
+        }
+        assert_eq!(owners(&world.disk).unwrap(), [(world.id(), mine)].into());
+    }
+
+    #[test]
+    fn new_root_is_followed_and_old_files_stay_readable() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut c = carol.join(&world, &mut a);
+        let mut b = bob.join(&world, &mut a);
+        assert!(b.take_notices().is_empty(), "all of it is new here");
+        save(&mut a, &root, "a", b"text").unwrap();
+        let old = a.root_in_use();
+        c.refresh().unwrap();
+        c.take_notices();
+
+        a.revoke(&[bob.id()]).unwrap();
+        assert!(a.take_notices().is_empty(), "it was made here");
+        c.refresh().unwrap();
+        let is_told = |notices: &[Notice]| {
+            matches!(notices, [Notice::Members { by, people }]
+                if *by == world.fingerprint()
+                    && people[..] == [(bob.fingerprint(), Role::Nobody)])
+        };
+        let notices = c.take_notices();
+        assert!(is_told(&notices), "{notices:?}");
+        assert_eq!(c.root_in_use(), a.root_in_use());
+        assert_ne!(c.root_in_use(), old);
+        for s in [&mut a, &mut c] {
+            assert_eq!(load(s, &root, "a"), b"text");
+        }
+        // After a restart too, and nothing is told twice.
+        drop(c);
+        let mut c = open_on(&world, &carol.local, &Key::Identity(&carol.identity)).unwrap();
+        assert!(c.take_notices().is_empty());
+        assert_eq!(load(&mut c, &root, "a"), b"text");
+
+        // Whoever does not get in any more is told what has happened.
+        b.take_notices();
+        drop(b);
+        let mut told = Vec::new();
+        let (id, key) = (world.id(), Key::Identity(&bob.identity));
+        let opened = Storage::open(&world.disk, &bob.local, &id, &key, None, &mut told);
+        assert!(matches!(opened.err(), Some(Error::Revoked)));
+        assert!(is_told(&told), "{told:?}");
+    }
+
+    #[test]
+    fn change_that_is_not_whole_changes_nothing() {
+        let world = World::new();
+        let mut a = world.create();
+        let local = TestDisk::new();
+        let mut other = world.second(&local);
+        let before = world.access_files();
+        Person::new().add_as(Role::Viewer, &mut a).unwrap();
+        let new = world.hold_back(&before);
+        let mut parts = new.clone();
+        for bytes in parts.values_mut() {
+            bytes.truncate(bytes.len() / 2);
+        }
+        world.bring(&parts);
+        other.refresh().unwrap();
+        assert!(other.take_notices().is_empty());
+        assert_eq!(other.members().len(), 2);
+        for path in new.keys() {
+            world.disk.remove_file(path).unwrap();
+        }
+        world.bring(&new);
+        other.refresh().unwrap();
+        let notices = other.take_notices();
+        assert!(
+            matches!(notices[..], [Notice::Members { .. }]),
             "{notices:?}"
         );
-        assert_eq!(s.config.seq, 0);
-        // Reported once, but remembered.
-        s.refresh().unwrap();
-        assert!(s.take_notices().is_empty() && s.is_behind());
-        publish(&world.disk, &next);
-        s.refresh().unwrap();
-        assert_eq!(s.config.seq, 1);
-        assert!(!s.is_behind());
-
-        // Two steps ahead, with a hole.
-        let third = add_member(&next, &s.me, member(&Identity::generate(), &s.me.root)).unwrap();
-        let fourth = add_member(&third, &s.me, member(&Identity::generate(), &s.me.root)).unwrap();
-        publish(&world.disk, &fourth);
-        s.refresh().unwrap();
-        assert!(matches!(
-            s.take_notices()[..],
-            [Notice::Members { .. }, Notice::MissingHistory]
-        ));
-        // The gap is filled, but the next one is damaged.
-        let mut bad = fourth.clone();
-        bad.mac[0] ^= 1;
-        publish(&world.disk, &bad);
-        publish(&world.disk, &third);
-        s.refresh().unwrap();
-        assert!(matches!(
-            s.take_notices()[..],
-            [Notice::Members { .. }, Notice::BadConfig { seq: 3 }]
-        ));
-        assert_eq!((s.config.seq, s.is_behind()), (2, true));
-        publish(&world.disk, &fourth);
-        drop(s);
-        publish(&world.disk, &third);
-        assert_eq!(world.open().config.seq, 3);
+        assert_eq!(other.members().len(), 3);
     }
 
     #[test]
-    fn accepted_configuration_must_be_there() {
+    fn what_is_missing_is_put_back() {
         let world = World::new();
-        let mut s = world.create();
-        let next = add_member(&s.config, &s.me, member(&Identity::generate(), &s.me.root)).unwrap();
-        publish(&world.disk, &next);
-        s.refresh().unwrap();
-        drop(s);
-        let name = ConfigName::new(1, &next.hash());
-        world.disk.remove_file(&name.path()).unwrap();
-        assert!(matches!(world.try_open().err(), Some(Error::ConfigMissing)));
-    }
-
-    #[test]
-    fn interrupted_change_is_finished_at_opening() {
-        use clatra_storage::{Place, Signed, Via};
-        let world = World::new();
-        let s = world.create();
-        let root = s.root();
-        let entry = put_file(&s, &root, "a", b"text", 0);
-        let item = s.find_item(&root, "a");
-        let bytes = entry.encode();
-        let place = Place {
-            dir_id: *root.id(),
-            name: item.disk_name(),
-            current: Some(
-                sha2::Digest::finalize(sha2::Digest::chain_update(
-                    <sha2::Sha256 as sha2::Digest>::new(),
-                    &bytes,
-                ))
-                .into(),
-            ),
-            file_id: entry.header.file_id,
-        };
-        let signed = Signed {
-            sealed_len: crate::write::sealed_len(),
-            len: 24 + 4 + 16,
-        };
-        let update = s.changes.update(place, signed, Via::Journal).unwrap();
-        world.disk.fail_after(0, Fault::PowerLoss);
-        let pending = update.finish(&bytes, signed.len);
-        assert!(matches!(pending, Err(clatra_storage::Error::Pending(_))));
-        world.disk.resume();
-        drop(s);
-        let mut s = world.open();
-        let notices = s.take_notices();
+        let mut a = world.create();
+        Person::new().add(&mut a).unwrap();
+        drop(a);
+        let all = world.access_files();
+        world.hold_back(&BTreeMap::new());
+        assert!(world.access_files().is_empty());
+        // Not by somebody who only looks.
+        let (id, key) = (world.id(), world.identity());
+        let key = Key::Identity(&key);
+        let look =
+            Storage::open_to_look(&world.disk, &world.local, &id, &key, None, &mut Vec::new());
+        drop(look.unwrap());
+        assert!(world.access_files().is_empty());
+        let notices = world.open().take_notices();
+        assert_eq!(world.access_files(), all);
         assert!(
-            matches!(
-                notices[..],
-                [Notice::Recovered {
-                    outcome: Outcome::Applied { .. },
-                    ..
-                }]
-            ),
+            matches!(notices[..], [Notice::Access(News::Book(BookNews::PutBack(count)))]
+                if count == all.len()),
             "{notices:?}"
         );
-        assert!(s.take_notices().is_empty());
-    }
-
-    fn store(s: &mut Test<'_>, name: &str, content: &[u8]) -> Result<Item, Error> {
-        let root = s.root();
-        let mut edit = match s.get(&root, name) {
-            Ok(item) => s.edit_file(&root, &item)?,
-            Err(_) => s.create_file(&root, name)?,
-        };
-        s.write(&mut edit, 0, content)?;
-        s.commit(&mut edit, 5, u64::MAX)
     }
 
     /// Their change would replace a good version by one that nobody accepts.
@@ -1208,10 +1064,11 @@ mod tests {
         let world = World::new();
         let bob = Person::new();
         let mut a = world.create();
-        store(&mut a, "a", b"old").unwrap();
+        let root = a.root();
+        save(&mut a, &root, "a", b"old").unwrap();
         let mut b = bob.join(&world, &mut a);
         world.disk.fail_after(0, Fault::ReadOnly);
-        let result = store(&mut b, "a", b"new");
+        let result = save(&mut b, &root, "a", b"new");
         assert!(matches!(
             result,
             Err(Error::Storage(clatra_storage::Error::Pending(_)))
@@ -1221,10 +1078,406 @@ mod tests {
         a.revoke(&[bob.id()]).unwrap();
         let before = world.disk.files();
         let key = Key::Identity(&bob.identity);
-        let opened = Storage::open(&world.disk, &bob.local, &world.id(), &key);
+        let opened = open_on(&world, &bob.local, &key);
         assert!(matches!(opened.err(), Some(Error::Revoked)));
         assert!(world.disk.files() == before);
-        a.get(&a.root(), "a").unwrap();
+        assert_eq!(load(&mut a, &root, "a"), b"old");
+    }
+
+    #[test]
+    fn change_of_somebody_who_was_removed_is_not_finished_for_another() {
+        let world = World::new();
+        let (bob, carol) = (Person::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        save(&mut a, &root, "a", b"old").unwrap();
+        drop(carol.join(&world, &mut a));
+        let mut b = bob.join(&world, &mut a);
+        world.disk.fail_after(0, Fault::ReadOnly);
+        let result = save(&mut b, &root, "a", b"new");
+        assert!(matches!(
+            result,
+            Err(Error::Storage(clatra_storage::Error::Pending(_)))
+        ));
+        world.disk.resume();
+        drop(b);
+        a.revoke(&[bob.id()]).unwrap();
+        // She uses the device now.
+        let mut c = open_on(&world, &bob.local, &Key::Identity(&carol.identity)).unwrap();
+        let lost = |notice: &Notice| match notice {
+            Notice::Recovered { outcome, .. } => matches!(outcome, Outcome::Lost { .. }),
+            _ => false,
+        };
+        assert!(c.take_notices().iter().any(lost));
+        assert_eq!(c.kept().unwrap().len(), 1);
+        assert_eq!(load(&mut a, &root, "a"), b"old");
+        assert_eq!(load(&mut c, &root, "a"), b"old");
+    }
+
+    /// Bob has made a new root and written under it, at the moment when the Owner has
+    /// ended his office. What was interrupted is then all that keeps his change.
+    #[test]
+    fn finished_entry_that_alone_keeps_its_root_is_remembered() {
+        for is_group in [false, true] {
+            let (world, mut bob) = (World::with_push(), Person::new());
+            bob.local = world.disk.beside();
+            let mut a = world.create();
+            let owner = owners_key();
+            let by_owner = By::Owner(owner.secret());
+            let root = a.root();
+            let mut b = bob.join(&world, &mut a);
+            a.set_role(by_owner, &[bob.id()], Role::Admin).unwrap();
+            b.refresh().unwrap();
+            save(&mut b, &root, "f", b"first").unwrap();
+            let old = b.get(&root, "f").unwrap();
+            let before: BTreeMap<_, _> = world.disk.files().into_iter().collect();
+            b.revoke(&[]).unwrap();
+            let his = b.root_in_use();
+            if is_group {
+                let group = group_of(&mut b, &["g".into(), "h".into()]);
+                world.disk.fail_after(steps_of_a_group(), Fault::PowerLoss);
+                assert_eq!(b.store_group(group).len(), 2);
+            } else {
+                world.disk.fail_after(0, Fault::ReadOnly);
+                let result = save(&mut b, &root, "f", b"SECOND");
+                assert!(matches!(
+                    result,
+                    Err(Error::Storage(clatra_storage::Error::Pending(_)))
+                ));
+            }
+            drop(b);
+            for disk in [&world.disk, &bob.local] {
+                disk.restart(0);
+                disk.settle();
+            }
+            // Of all that the Owner sees nothing.
+            let mut new = world.disk.files();
+            new.retain(|(path, _)| !before.contains_key(path));
+            for (path, _) in &new {
+                world.disk.remove_file(path).unwrap();
+            }
+            a.set_role(by_owner, &[bob.id()], Role::Editor).unwrap();
+            for (path, bytes) in &new {
+                world.disk.create(path, bytes).unwrap();
+            }
+
+            let mut b = open_on(&world, &bob.local, &Key::Identity(&bob.identity)).unwrap();
+            assert!(b.people.root(&his).is_some(), "{is_group}");
+            let store = b.changes.store();
+            let mut count = 0;
+            for disk_name in &store.entries(root.id()).unwrap().items {
+                let bytes = store.read_entry(root.id(), disk_name).unwrap();
+                let h = EntryFile::decode(&bytes).unwrap().header;
+                if h.root == his {
+                    let known = b.state.memory().known_file(&h.file_id);
+                    assert_eq!(known.map(|known| known.version), Some(h.version));
+                    count += 1;
+                }
+            }
+            assert_eq!(count, if is_group { 2 } else { 1 });
+            if is_group {
+                continue;
+            }
+            // Somebody puts the old header back, before anything was listed.
+            let store = b.changes.store();
+            let bytes = old.entry.encode();
+            store.put_entry(root.id(), old.disk_name(), &bytes).unwrap();
+            let problems = b.list(&root).unwrap().problems;
+            assert!(matches!(problems[..], [_]), "{problems:?}");
+            assert!(
+                matches!(problems[0].why, crate::Why::Alarm(_)),
+                "{problems:?}"
+            );
+        }
+    }
+
+    /// If this device put its copies back into `config/`, nothing would say any more that
+    /// the rest is not here. A sync client can make the folder before it brings the files.
+    #[test]
+    fn what_was_interrupted_waits_while_nothing_is_in_config() {
+        for (is_group, has_folder) in [(false, false), (false, true), (true, false)] {
+            let world = World::with_push();
+            let mut a = world.create();
+            let root = a.root();
+            save(&mut a, &root, "a", b"the good old one").unwrap();
+            if is_group {
+                let group = group_of(&mut a, &["f".into(), "g".into()]);
+                world.disk.fail_after(steps_of_a_group(), Fault::PowerLoss);
+                assert_eq!(a.store_group(group).len(), 2);
+            } else {
+                world.disk.fail_after(0, Fault::ReadOnly);
+                let result = save(&mut a, &root, "a", b"THE");
+                assert!(matches!(
+                    result,
+                    Err(Error::Storage(clatra_storage::Error::Pending(_)))
+                ));
+            }
+            world.disk.restart(0);
+            world.disk.settle();
+            assert!(a.changes.is_unfinished().unwrap());
+            drop(a);
+
+            // Everything is on its way again. So far the folder of the root is here.
+            let all = world.disk.files();
+            for (path, _) in &all {
+                world.disk.remove_file(path).unwrap();
+            }
+            if !has_folder {
+                world.disk.remove_dir("config").unwrap();
+            }
+            // However often somebody looks.
+            for _ in 0..3 {
+                let mut a = world.open();
+                assert!(world.disk.files().is_empty());
+                let told = a.take_notices();
+                let waits = |one: &Notice| matches!(one, Notice::NotRecovered(Error::WasAway));
+                assert_eq!(told.iter().filter(|one| waits(one)).count(), 1, "{told:?}");
+                // It would be the same to write something else now.
+                for _ in 0..2 {
+                    let result = save(&mut a, &root, "new", b"new");
+                    assert!(matches!(result, Err(Error::WasAway)), "{result:?}");
+                }
+                assert!(a.kept().unwrap().is_empty() && a.changes.is_unfinished().unwrap());
+            }
+
+            // A program that goes on running sees that all has arrived.
+            let mut running = world.open();
+            let _ = world.disk.create_dir("config");
+            for (path, bytes) in &all {
+                world.disk.create(path, bytes).unwrap();
+            }
+            if !is_group {
+                save(&mut running, &root, "more", b"more").unwrap();
+                assert_eq!(load(&mut running, &root, "a"), b"THE good old one");
+            }
+            drop(running);
+            let mut a = world.open();
+            assert!(a.kept().unwrap().is_empty());
+            let is_finished = |one: &Notice| match one {
+                Notice::Recovered { outcome, .. } => matches!(outcome, Outcome::Applied { .. }),
+                Notice::Finished(count) => *count > 0,
+                _ => false,
+            };
+            let told = a.take_notices();
+            assert_eq!(told.iter().any(is_finished), is_group, "{told:?}");
+            let old: &[u8] = if is_group {
+                b"the good old one"
+            } else {
+                b"THE good old one"
+            };
+            assert_eq!(load(&mut a, &root, "a"), old);
+            save(&mut a, &root, "new", b"new").unwrap();
+        }
+    }
+
+    /// The blocks are overwritten in their place, so after an interruption the journal can
+    /// have the only whole version.
+    #[test]
+    fn half_overwritten_file_is_whole_again_when_all_has_arrived() {
+        let old: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
+        let new: Vec<u8> = (0..200_000u32).map(|n| (n % 241) as u8).collect();
+        let mut count = 0;
+        for step in 0.. {
+            let world = World::new();
+            let mut a = world.create();
+            let root = a.root();
+            save(&mut a, &root, "a", &old).unwrap();
+            world.disk.fail_after(step, Fault::ReadOnly);
+            let result = save(&mut a, &root, "a", &new);
+            world.disk.resume();
+            drop(a);
+            if result.is_ok() {
+                break;
+            }
+            let all = world.disk.files();
+            for (path, _) in &all {
+                world.disk.remove_file(path).unwrap();
+            }
+            drop(world.open());
+            drop(world.open());
+            for (path, bytes) in &all {
+                world.disk.create(path, bytes).unwrap();
+            }
+            assert_eq!(load(&mut world.open(), &root, "a"), new, "{step}");
+            count += 1;
+        }
+        assert!(count > 5, "{count}");
+    }
+
+    /// The folder was taken away, and nothing arrives any more: a person says so.
+    #[test]
+    fn repair_puts_config_back_while_something_waits_for_it() {
+        let world = World::new();
+        let mut a = world.create();
+        let root = a.root();
+        save(&mut a, &root, "a", b"the good old one").unwrap();
+        world.disk.fail_after(0, Fault::ReadOnly);
+        assert!(save(&mut a, &root, "a", b"THE").is_err());
+        world.disk.resume();
+        drop(a);
+        let config = world.access_files();
+        for path in config.keys() {
+            world.disk.remove_file(path).unwrap();
+        }
+        let (id, key) = (world.id(), world.identity());
+        let key = Key::Identity(&key);
+        let look =
+            Storage::open_to_look(&world.disk, &world.local, &id, &key, None, &mut Vec::new());
+        let mut look = look.unwrap();
+        let report = look.check(false).unwrap();
+        let mut safe = report
+            .findings
+            .iter()
+            .filter(|f| f.fix() == crate::Fix::Safe);
+        let gone = safe.next().unwrap();
+        assert!(safe.next().is_none());
+        world.disk.fail_after(0, Fault::ReadOnly);
+        let result = look.repair(gone);
+        assert!(matches!(result, Err(Error::WasAway)), "{result:?}");
+        world.disk.resume();
+        look.repair(gone).unwrap();
+        assert_eq!(world.access_files(), config);
+        // To look finishes nothing.
+        assert!(look.changes.is_unfinished().unwrap());
+        drop(look);
+        assert_eq!(load(&mut world.open(), &root, "a"), b"THE good old one");
+    }
+
+    /// Without anything interrupted nothing waits.
+    #[test]
+    fn storage_without_config_is_written_to_again() {
+        let world = World::new();
+        let root = world.create().root();
+        for path in world.access_files().into_keys() {
+            world.disk.remove_file(&path).unwrap();
+        }
+        world.disk.remove_dir("config").unwrap();
+        let mut a = world.open();
+        let waits = |one: &Notice| matches!(one, Notice::NotRecovered(_));
+        assert!(!a.take_notices().iter().any(waits));
+        save(&mut a, &root, "a", b"content").unwrap();
+        // What is interrupted from now on waits for nothing.
+        world.disk.fail_after(0, Fault::ReadOnly);
+        assert!(save(&mut a, &root, "a", b"CONTENT").is_err());
+        world.disk.resume();
+        assert!(a.changes.is_unfinished().unwrap());
+        save(&mut a, &root, "b", b"more").unwrap();
+        assert_eq!(load(&mut a, &root, "a"), b"CONTENT");
+    }
+
+    /// If this device cannot see whether anything was interrupted, there can be something.
+    #[test]
+    fn nothing_is_put_back_while_the_journal_cannot_be_read() {
+        let world = World::new();
+        let mut a = world.create();
+        let journal = format!("{}/journal", data_encoding::HEXLOWER.encode(&world.id()));
+        for path in world.access_files().into_keys() {
+            world.disk.remove_file(&path).unwrap();
+        }
+        world.local.set_readable(&journal, false);
+        a.refresh().unwrap();
+        assert!(world.access_files().is_empty());
+        world.local.set_readable(&journal, true);
+        a.refresh().unwrap();
+        assert!(!world.access_files().is_empty());
+    }
+
+    /// Who may only read has nothing to wait for, whatever was interrupted before.
+    #[test]
+    fn viewer_does_not_wait_for_config() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        save(&mut b, &root, "a", b"content").unwrap();
+        world.disk.fail_after(0, Fault::ReadOnly);
+        assert!(save(&mut b, &root, "a", b"CONTENT").is_err());
+        world.disk.resume();
+        assert!(b.changes.is_unfinished().unwrap());
+        a.set_role(By::Me, &[bob.id()], Role::Viewer).unwrap();
+        b.refresh().unwrap();
+        for path in world.access_files().into_keys() {
+            world.disk.remove_file(&path).unwrap();
+        }
+        let result = save(&mut b, &root, "b", b"more");
+        let may_only_read = Wait::NotAWriter(Role::Viewer);
+        assert!(
+            matches!(&result, Err(Error::Waits(waiting)) if waiting.why == may_only_read),
+            "{result:?}"
+        );
+    }
+
+    /// How many steps a group of two files takes up to the point where it gives the
+    /// names. That depends a little on the folders that its blocks happen to need.
+    fn steps_of_a_group() -> usize {
+        let (world, mut last) = (World::with_push(), 0);
+        let mut s = world.create();
+        for step in 0..100 {
+            let group = group_of(&mut s, &[format!("f{step}"), format!("g{step}")]);
+            world.disk.fail_after(step, Fault::PowerLoss);
+            let is_stored = s.store_group(group).is_empty();
+            world.disk.resume();
+            if is_stored {
+                break;
+            }
+            last = step;
+        }
+        last - 3
+    }
+
+    fn group_of(s: &mut Test<'_>, names: &[String]) -> crate::Group<()> {
+        let (root, mut group) = (s.root(), crate::Group::default());
+        for name in names {
+            assert!(s.add_file(&mut group, &root, name, b"f", 1, ()).unwrap());
+        }
+        group
+    }
+
+    /// The names of a group are given, and flushing them fails. If a power loss takes
+    /// them away then, they do not look like deleted entries.
+    #[test]
+    fn name_that_can_still_be_lost_is_not_remembered() {
+        let steps_of_a_group = steps_of_a_group();
+        let mut lost = 0;
+        for (step, seed) in (0..).flat_map(|step| (0..4).map(move |seed| (step, seed))) {
+            let world = World::with_push();
+            let mut s = world.create();
+            let group = group_of(&mut s, &["f".into(), "g".into()]);
+            world.disk.fail_after(steps_of_a_group, Fault::PowerLoss);
+            assert_eq!(s.store_group(group).len(), 2);
+            drop(s);
+            world.disk.restart(seed);
+            world.disk.settle();
+            world.disk.fail_after(step, Fault::Once);
+            let is_failed = match world.try_open() {
+                Ok(mut s) => {
+                    let mut told = s.take_notices().into_iter();
+                    told.any(|notice| matches!(notice, Notice::NotRecovered(_)))
+                }
+                Err(_) => true,
+            };
+            let is_over = world.disk.resume();
+            world.disk.restart(seed);
+            let key = world.identity();
+            let s = Storage::open_to_look(
+                &world.disk,
+                &world.local,
+                &world.id(),
+                &Key::Identity(&key),
+                None,
+                &mut Vec::new(),
+            );
+            let mut s = s.unwrap();
+            let root = s.root();
+            let count = s.list(&root).unwrap().items.len();
+            lost += usize::from(is_failed && count < 2);
+            let known = s.state.memory().known().count();
+            assert_eq!(known, count, "step {step}, seed {seed}");
+            if is_over {
+                break;
+            }
+        }
+        assert!(lost > 0, "no name was taken away");
     }
 
     /// Three changes in the journal and a group in its list. Finishing them
@@ -1234,51 +1487,27 @@ mod tests {
     /// `None` is a read that fails.
     fn told_and_known_whatever_fails(fault: Option<Fault>, is_local: bool) {
         const NAMES: [&str; 3] = ["a", "b", "c"];
-        // Up to the names of a group. How many steps it takes depends a little on
-        // the folders that its blocks happen to need.
-        let steps_of_a_group = {
-            let (world, mut last) = (World::with_push(), 0);
-            let mut s = world.create();
-            for step in 0..100 {
-                let root = s.root();
-                let mut group = crate::Group::default();
-                for name in ["f", "g"] {
-                    let name = format!("{name}{step}");
-                    assert!(s.add_file(&mut group, &root, &name, b"f", 1, ()).unwrap());
-                }
-                world.disk.fail_after(step, Fault::PowerLoss);
-                let is_stored = s.store_group(group).is_empty();
-                world.disk.resume();
-                if is_stored {
-                    break;
-                }
-                last = step;
-            }
-            last - 3
-        };
+        let steps_of_a_group = steps_of_a_group();
         let mut steps = 0;
         for step in 0.. {
             let at = format!("{fault:?}, local {is_local}, step {step}");
             let world = World::with_push();
-            let (bob, carol) = (Person::new(), Person::new());
+            let (bob, local) = (Person::new(), TestDisk::new());
             let mut s = world.create();
             let root = s.root();
             drop(bob.join(&world, &mut s));
-            let mut other = carol.join(&world, &mut s);
+            let mut other = world.second(&local);
             for name in NAMES {
-                store(&mut s, name, b"old").unwrap();
+                save(&mut s, &root, name, b"old").unwrap();
             }
-            let mut group = crate::Group::default();
-            for name in ["f", "g"] {
-                assert!(s.add_file(&mut group, &root, name, b"f", 1, ()).unwrap());
-            }
+            let group = group_of(&mut s, &["f".into(), "g".into()]);
             world.disk.fail_after(steps_of_a_group, Fault::PowerLoss);
             assert_eq!(s.store_group(group).len(), 2);
             world.disk.restart(step as u64);
             let old = world.disk.files();
             for name in NAMES {
                 world.disk.fail_after(0, Fault::ReadOnly);
-                let result = store(&mut s, name, b"new");
+                let result = save(&mut s, &root, name, b"new");
                 let is_pending = matches!(
                     result,
                     Err(Error::Storage(clatra_storage::Error::Pending(_)))
@@ -1315,9 +1544,16 @@ mod tests {
             let (mut files, mut grouped, mut older) = (Vec::new(), 0, 0);
             for notice in &told {
                 match notice {
-                    Notice::Recovered { file_id, outcome } => {
+                    Notice::Recovered {
+                        file_id,
+                        outcome,
+                        open_to,
+                        ..
+                    } => {
                         assert!(matches!(outcome, Outcome::Applied { .. }), "{at}: {told:?}");
+                        assert_eq!(open_to[..], [bob.fingerprint()], "{at}");
                         files.push(*file_id);
+                        older += 1;
                     }
                     Notice::Finished(count) => grouped += count,
                     Notice::UnderOlderRoot(count) => older += count,
@@ -1347,7 +1583,14 @@ mod tests {
             } else {
                 items.len()
             };
-            let is_told = grouped >= now - named_before && older >= all;
+            // One that was told can be told again if a power loss took it away, or if it
+            // was unclear whether it was given.
+            let is_once = fault.is_none() || is_local && fault == Some(Fault::Once);
+            let is_right = match is_once {
+                true => grouped == now - named_before,
+                false => grouped >= now - named_before,
+            };
+            let is_told = is_right && older >= all;
             assert!(
                 is_told,
                 "{at}: {named_before} then {now} of a group, {told:?}"
@@ -1398,171 +1641,340 @@ mod tests {
         told_and_known_whatever_fails(None, false);
     }
 
+    /// Without it a cut state would be taken for a whole one, also if nothing opens.
     #[test]
-    fn creation_can_be_interrupted_anywhere() {
-        for step in 0.. {
-            for seed in 0..3 {
-                let world = World::new();
-                world.disk.fail_after(step, Fault::PowerLoss);
-                let slots = |me: &SlotPayload| {
-                    let pk = me.identity.kem.public_key();
-                    Ok(vec![seal_recipient_slot(&pk, &me.root)])
-                };
-                let made = Storage::create(&world.disk, &world.local, false, slots).is_ok();
-                let is_over = world.disk.resume();
-                world.disk.restart(seed);
-                let is_there = Store::new(&world.disk)
-                    .configs()
-                    .is_ok_and(|c| !c.items.is_empty());
-                assert!(is_there || !made);
-                if !is_there {
-                    world.create();
-                }
-                if is_over {
-                    assert!(made && step > 5);
-                    return;
+    fn state_that_was_cut_is_told_whether_the_storage_opens_or_not() {
+        let world = World::new();
+        let mut s = world.create();
+        s.create_dir(&s.root(), "d", 1).unwrap();
+        drop(s);
+        let log = State::<&TestDisk>::log(&world.id());
+        let bytes = world.local.read(&log, u64::MAX).unwrap();
+        world.local.remove_file(&log).unwrap();
+        world.local.create(&log, &bytes[..bytes.len() - 1]).unwrap();
+        let (me, stranger) = (world.identity(), Identity::generate());
+        for (who, opens) in [(&stranger, false), (&me, true)] {
+            let mut told = Vec::new();
+            let key = Key::Identity(who);
+            let (disk, local) = (&world.disk, &world.local);
+            let s = Storage::open_to_look(disk, local, &world.id(), &key, None, &mut told);
+            assert_eq!(s.is_ok(), opens);
+            told.extend(s.into_iter().flat_map(|mut s| s.take_notices()));
+            assert!(matches!(told[..], [Notice::StateWasCut]), "{told:?}");
+        }
+    }
+
+    #[test]
+    fn whoever_signs_in_is_shown_if_the_device_does_not_remember_them() {
+        let world = World::new();
+        let made = world.create().take_notices();
+        assert!(made.is_empty(), "{made:?}");
+        let local = TestDisk::new();
+        drop(State::create(&local, &world.id(), Default::default()).unwrap());
+        let key = world.identity();
+        let open = || {
+            let opened = open_on(&world, &local, &Key::Identity(&key));
+            opened.unwrap().take_notices()
+        };
+        let me = (world.fingerprint(), Role::Admin);
+        let signed_in = || {
+            let told = open().into_iter().filter_map(|notice| match notice {
+                Notice::SignedIn { who, role } => Some((who, role)),
+                _ => None,
+            });
+            told.collect::<Vec<_>>()
+        };
+        assert_eq!(signed_in(), [me]);
+        assert_eq!(signed_in(), []);
+    }
+
+    /// The state can be there before anybody has signed in: the program was stopped, or
+    /// the password was wrong.
+    #[test]
+    fn nothing_is_news_on_a_device_where_nobody_has_signed_in() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        bob.add(&mut a).unwrap();
+        let local = TestDisk::new();
+        drop(State::create(&local, &world.id(), Default::default()).unwrap());
+        let news = |notices: Vec<Notice>| {
+            let is_news = |notice: &Notice| matches!(notice, Notice::Members { .. });
+            notices.into_iter().filter(is_news).count()
+        };
+        let mut told = Vec::new();
+        let (disk, id) = (&world.disk, world.id());
+        let nobody = Identity::generate();
+        let key = Key::Identity(&nobody);
+        let refused = Storage::open(disk, &local, &id, &key, None, &mut told).map(drop);
+        assert!(refused.is_err());
+        assert_eq!(news(told), 0);
+        let key = world.identity();
+        let open = || open_on(&world, &local, &Key::Identity(&key)).unwrap();
+        assert_eq!(news(open().take_notices()), 0);
+        a.revoke(&[bob.id()]).unwrap();
+        assert_eq!(news(open().take_notices()), 1);
+    }
+
+    fn has_news(notices: &[Notice]) -> bool {
+        let is_news = |notice: &Notice| matches!(notice, Notice::Members { .. });
+        notices.iter().any(is_news)
+    }
+
+    /// Who signs in as the Owner alone is not remembered.
+    #[test]
+    fn what_has_changed_is_told_to_the_owner_too() {
+        let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+        let mut a = world.create();
+        let me = a.own_id();
+        let mine = a.people.book().ways().iter().find(|file| file.member == me);
+        let (kind, hash) = (AccessKind::Ways, mine.unwrap().hash);
+        let path = AccessFile { kind, hash }.path();
+        // Without this file the key does not open their person for every day.
+        world.disk.remove_file(&path).unwrap();
+        let owner = owners_key();
+        let key = Key::Recovery(owner.secret());
+        let offers = offers(&world, &key).unwrap();
+        let s = Storage::accept_offer(&world.disk, &local, &offers.open[0]).unwrap();
+        assert_eq!(s.role_of(&s.own_id()), Role::Owner);
+        drop(s);
+        bob.add(&mut a).unwrap();
+        let news = || has_news(&open_on(&world, &local, &key).unwrap().take_notices());
+        assert_eq!([news(), news()], [true, false]);
+    }
+
+    #[test]
+    fn what_has_changed_is_told_after_a_cut() {
+        let (world, bob) = (World::new(), Person::new());
+        let key = world.create().own_identity().unwrap();
+        let log = State::<&TestDisk>::log(&world.id());
+        let bytes = world.local.read(&log, u64::MAX).unwrap();
+        let other = TestDisk::new();
+        bob.add(&mut world.second(&other)).unwrap();
+        let mut count = 0;
+        for cut in 1..bytes.len() {
+            world.local.remove_file(&log).unwrap();
+            world.local.create(&log, &bytes[..cut]).unwrap();
+            let Ok(mut s) = open_on(&world, &world.local, &Key::Identity(&key)) else {
+                continue;
+            };
+            let told = s.take_notices();
+            // At the end of a record nobody can see it.
+            if matches!(told[0], Notice::StateWasCut) {
+                assert!(has_news(&told), "{cut}: {told:?}");
+                count += 1;
+            }
+        }
+        assert!(count > 200, "{count}");
+    }
+
+    /// Who is named in the message.
+    #[test]
+    fn whom_a_missing_change_is_about_is_named() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        let before = world.access_files();
+        a.revoke(&[]).unwrap();
+        save(&mut a, &root, "a", b"text").unwrap();
+        world.hold_back(&before);
+        b.list(&root).unwrap();
+        let Err(Error::Waits(waiting)) = b.prepare_to_write() else {
+            panic!("it knows of a change that is not here")
+        };
+        assert!(matches!(waiting.why, Wait::Missing(_)));
+        assert_eq!(waiting.name(&a.own_id()), Some(&world.fingerprint()));
+        assert_eq!(waiting.name(&bob.id()), None);
+    }
+
+    /// What has become of who has access between an interruption and the next start.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Meanwhile {
+        Nothing,
+        Added,
+        Removed,
+        /// Bob was removed, and of that only a later change has arrived.
+        Missing,
+    }
+
+    /// Interrupts a change of `docs/plan.txt` after so many steps. Gives what the
+    /// next start says about it, and `None` if nothing was interrupted.
+    fn interrupted(step: usize, meanwhile: Meanwhile) -> Option<Vec<(Option<String>, usize)>> {
+        let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+        let mut a = world.create();
+        bob.add(&mut a).unwrap();
+        let mut other = world.second(&local);
+        let docs = a.create_dir(&a.root(), "docs", 1).unwrap();
+        let docs = a.enter(&a.root(), &docs).unwrap();
+        save(&mut a, &docs, "plan.txt", &[1; 100_000]).unwrap();
+        world.disk.settle();
+        world.disk.fail_after(step, Fault::PowerLoss);
+        let result = save(&mut a, &docs, "plan.txt", &[2; 100_000]);
+        drop(a);
+        let was_enough = world.disk.resume();
+        world.disk.restart(step as u64);
+        world.local.restart(step as u64);
+        if was_enough {
+            assert!(result.is_ok());
+            return None;
+        }
+
+        let before = world.access_files();
+        let mut held = BTreeMap::new();
+        match meanwhile {
+            Meanwhile::Nothing => {}
+            Meanwhile::Added => Person::new().add(&mut other).unwrap(),
+            Meanwhile::Removed => other.revoke(&[bob.id()]).unwrap(),
+            Meanwhile::Missing => {
+                other.revoke(&[bob.id()]).unwrap();
+                held = world.hold_back(&before);
+                other.revoke(&[]).unwrap();
+                // Settling has put it back.
+                for path in held.keys() {
+                    let _ = world.disk.remove_file(path);
                 }
             }
         }
-    }
-
-    fn params(salt: u8) -> Argon2Params {
-        Argon2Params {
-            m_kib: Argon2Params::MIN_M_KIB,
-            t: Argon2Params::MIN_T,
-            p: 4,
-            salt: [salt; 16],
+        let folder = world.disk.files();
+        let mut a = world.open();
+        if meanwhile == Meanwhile::Missing {
+            // Nothing is finished before it is known under which conditions.
+            assert!(world.disk.files() == folder, "step {step}");
+            let notices = a.take_notices();
+            let is_about_it =
+                |n: &Notice| matches!(n, Notice::Recovered { .. } | Notice::NotRecovered(_));
+            assert!(!notices.iter().any(is_about_it), "{notices:?}");
+            world.bring(&held);
+            a.prepare_to_write().unwrap();
         }
-    }
-
-    fn password(password: &str) -> Key<'_> {
-        Key::Password {
-            password,
-            keyfile: None,
-            max_memory_kib: Argon2Params::MIN_M_KIB,
-            max_attempts: USUAL_ATTEMPTS,
+        let mut told = Vec::new();
+        for notice in a.take_notices() {
+            let Notice::Recovered {
+                outcome,
+                path,
+                open_to,
+                ..
+            } = notice
+            else {
+                continue;
+            };
+            if !matches!(outcome, Outcome::Applied { .. }) {
+                assert!(path.is_none() && open_to.is_empty());
+                continue;
+            }
+            assert_eq!(load(&mut a, &docs, "plan.txt"), [2; 100_000]);
+            assert!(open_to.is_empty() || open_to == [bob.fingerprint()]);
+            told.push((path, open_to.len()));
+            // The next version is not for him.
+            save(&mut a, &docs, "plan.txt", b"3").unwrap();
+            let item = a.get(&docs, "plan.txt").unwrap();
+            assert_eq!(item.entry.header.root, a.root_in_use());
         }
-    }
-
-    fn with_password<'a>(disk: &'a TestDisk, local: &'a TestDisk) -> Test<'a> {
-        let slots = |me: &SlotPayload| {
-            seal_password_slot("secret", None, params(1), me).map(|slot| vec![slot])
-        };
-        Storage::create(disk, local, false, slots).unwrap()
+        Some(told)
     }
 
     #[test]
-    fn copied_slots_do_not_hide_the_real_one() {
-        let (disk, local) = (TestDisk::new(), TestDisk::new());
-        let s = with_password(&disk, &local);
-        let mallory = World::new();
-        let fake = mallory.create();
-        let real = s.config.members[0].slots[0].clone();
-        let mut other_salt = real.clone();
-        let mut other_root = real.clone();
-        if let Slot::Password { params, .. } = &mut other_salt {
-            params.salt[0] ^= 1;
+    fn change_finished_after_a_removal_says_who_can_read_it() {
+        for (meanwhile, can_read) in [
+            (Meanwhile::Nothing, 0),
+            // Bob is a member, and nobody else can read it.
+            (Meanwhile::Added, 0),
+            (Meanwhile::Removed, 1),
+            (Meanwhile::Missing, 1),
+        ] {
+            let mut count = 0;
+            for step in 0.. {
+                let Some(told) = interrupted(step, meanwhile) else {
+                    break;
+                };
+                for (path, open_to) in told {
+                    let at = format!("{meanwhile:?}, step {step}");
+                    assert_eq!(path.as_deref(), Some("docs/plan.txt"), "{at}");
+                    assert_eq!(open_to, can_read, "{at}");
+                    count += 1;
+                }
+            }
+            assert!(count > 2, "{meanwhile:?}: {count}");
         }
-        if let (Slot::Password { root, .. }, Slot::Recipient { root: fake }) =
-            (&mut other_root, &fake.config.members[0].slots[0])
-        {
-            *root = fake.clone();
-        }
-        let next = replace_slots(&fake.config, &fake.me, vec![other_salt, other_root]).unwrap();
-        publish(&disk, &next);
-        let offers = Storage::<_, &TestDisk>::offers(&disk, &password("secret"), None).unwrap();
-        assert_eq!(offers.len(), 1);
-        assert_eq!(*offers[0].storage_id(), s.config.vault_id);
     }
 
+    /// Either it opens with the key that was handed over before, or a new one can
+    /// be made in its place.
     #[test]
-    fn work_before_anything_is_verified_is_limited() {
-        let (disk, local) = (TestDisk::new(), TestDisk::new());
-        let s = with_password(&disk, &local);
-        let Slot::Password { wrapped, root, .. } = s.config.members[0].slots[0].clone() else {
-            panic!("a password slot was asked for")
-        };
-        let copy = |salt, t| Slot::Password {
-            params: Argon2Params {
-                t,
-                // Tried before the real one if they cost the same.
-                p: 1,
-                ..params(salt)
-            },
-            wrapped: wrapped.clone(),
-            root: root.clone(),
-        };
-        let limited = |password, max_attempts| Key::Password {
-            password,
-            keyfile: None,
-            max_memory_kib: Argon2Params::MIN_M_KIB,
-            max_attempts,
-        };
-        let offers =
-            |max| Storage::<_, &TestDisk>::offers(&disk, &limited("secret", max), None).map(drop);
-        // Expensive ones come last, though the configuration is newer.
-        let slots = (2..9).map(|salt| copy(salt, Argon2Params::MAX_T)).collect();
-        let next = replace_slots(&s.config, &s.me, slots).unwrap();
-        publish(&disk, &next);
-        offers(2).unwrap();
-        let wrong = Storage::<_, &TestDisk>::offers(&disk, &limited("other", 2), None);
-        assert!(matches!(wrong.err(), Some(Error::TooManySlots)));
-        // As cheap as the real one; with more time it is found.
-        let slots = (2..6).map(|salt| copy(salt, Argon2Params::MIN_T)).collect();
-        publish(&disk, &replace_slots(&next, &s.me, slots).unwrap());
-        assert!(matches!(offers(2).err(), Some(Error::TooManySlots)));
-        offers(5).unwrap();
+    fn creation_can_be_interrupted_anywhere() {
+        let owner = owners_key();
+        let mut were = BTreeSet::new();
+        for (step, seed) in (0..).flat_map(|step| (0..3).map(move |seed| (step, seed))) {
+            let world = World::new();
+            world.disk.fail_after(step, Fault::PowerLoss);
+            let made = found(&world, &[]).map(|s| *s.id());
+            let is_over = world.disk.resume();
+            world.disk.restart(seed);
+            world.local.restart(seed);
+            // Its ways can be there and do no harm.
+            let left = traces(&world.disk).map_or_default(|traces| traces.ways);
+            let id = match &made {
+                Ok(id) | Err(Error::Unfinished(id)) => Some(*id),
+                Err(_) => None,
+            };
+            let key = Key::Recovery(owner.secret());
+            let open = |id: [u8; 16]| {
+                Storage::open(&world.disk, &world.local, &id, &key, None, &mut Vec::new())
+            };
+            match id.map(open) {
+                Some(Ok(mut s)) => {
+                    s.create_dir(&s.root(), "d", 1).unwrap();
+                    were.insert(("opens", made.is_ok()));
+                }
+                opened => {
+                    assert!(made.is_err(), "step {step}");
+                    let founding = Founding {
+                        recovery_key: Some(&owner),
+                        ways: &[],
+                        role: Role::Editor,
+                        padding: false,
+                        in_spite_of: &left,
+                    };
+                    drop(opened);
+                    Storage::create(&world.disk, &world.local, &founding).unwrap();
+                    were.insert(("new", false));
+                }
+            }
+            if is_over {
+                assert!(made.is_ok() && step > 5);
+                break;
+            }
+        }
+        assert!(were.contains(&("opens", true)) && were.contains(&("new", false)));
+    }
 
-        // Also on a device that knows the storage.
-        let id = s.config.vault_id;
+    /// The Owner's key alone does what the Owner has to do.
+    #[test]
+    fn recovery_key_opens_both_identities() {
+        let world = World::new();
+        let s = found(&world, &[]).unwrap();
+        let (id, me) = (*s.id(), s.own_id());
         drop(s);
-        let open = |key| Storage::open(&disk, &local, &id, &key).map(drop);
-        assert!(matches!(
-            open(limited("other", 2)),
-            Err(Error::TooManySlots)
-        ));
-        open(limited("secret", 2)).unwrap();
-    }
-
-    #[test]
-    fn new_password_opens_a_device_that_is_behind() {
-        let (disk, local, second) = (TestDisk::new(), TestDisk::new(), TestDisk::new());
-        let mut s = with_password(&disk, &local);
-        let id = s.config.vault_id;
-        let offer = Storage::<_, &TestDisk>::offers(&disk, &password("secret"), None)
-            .unwrap()
-            .remove(0);
-        drop(Storage::accept_offer(&disk, &second, offer).unwrap());
-        let slot = seal_password_slot("changed", None, params(2), &s.me).unwrap();
-        publish(&disk, &replace_slots(&s.config, &s.me, vec![slot]).unwrap());
-        s.refresh().unwrap();
-
-        let wrong = Storage::open(&disk, &second, &id, &password("other"));
-        assert!(matches!(wrong.err(), Some(Error::WrongKey)));
-        let opened = Storage::open(&disk, &second, &id, &password("changed")).unwrap();
-        assert_eq!(opened.config.seq, 1);
-        // Also if somebody else's slot needs too much memory.
-        drop(opened);
-        let mut state = State::open(&second, &id).unwrap();
-        let mut large = params(3);
-        large.m_kib *= 2;
-        let slot = seal_password_slot("large", None, large, &s.me).unwrap();
-        let third = replace_slots(&s.config, &s.me, vec![slot]).unwrap();
-        publish(&disk, &third);
-        state.set_device(DeviceState::of(&third));
-        state.save().unwrap();
-        drop(state);
-        let known = Storage::open(&disk, &second, &id, &password("again"));
-        assert!(matches!(known.err(), Some(Error::TooMuchMemory { .. })));
-        let me = payload(&third, Identity::from_seed(&s.me.identity.seed())).unwrap();
-        let slot = seal_password_slot("again", None, params(4), &me).unwrap();
-        publish(&disk, &replace_slots(&third, &me, vec![slot]).unwrap());
-        let opened = Storage::open(&disk, &second, &id, &password("again")).unwrap();
-        assert_eq!(opened.config.seq, 3);
-
-        // Once it has caught up, the old one is of no use.
-        drop(opened);
-        let old = Storage::open(&disk, &second, &id, &password("secret"));
-        assert!(matches!(old.err(), Some(Error::WrongKey)));
+        let (owner, bob) = (owners_key(), Person::new());
+        let key = Key::Recovery(owner.secret());
+        let mut told = Vec::new();
+        let mut s = Storage::open(&world.disk, &world.local, &id, &key, None, &mut told).unwrap();
+        // The one for every day signs files, and may not add an Admin.
+        assert_eq!((s.own_id(), s.role_of(&me)), (me, Role::Editor));
+        s.create_dir(&s.root(), "d", 1).unwrap();
+        assert!(bob.add_as(Role::Admin, &mut s).is_err());
+        let admin = clatra_core::people::NewEntry {
+            keys: PublicKeys::of(&bob.identity).into(),
+            role: Role::Admin,
+            files: None,
+            mark: false,
+        };
+        let plan = crate::Plan {
+            people: vec![admin],
+            ..Default::default()
+        };
+        let stored = s.agree(By::Owner(owner.secret()), &plan).unwrap();
+        assert!(stored.trouble.is_none());
+        assert_eq!(s.role_of(&bob.id()), Role::Admin);
     }
 }

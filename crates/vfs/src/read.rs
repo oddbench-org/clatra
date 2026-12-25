@@ -3,7 +3,7 @@
 use std::io::ErrorKind;
 
 use clatra_core::{
-    access::{Access, verify_file},
+    access::Access,
     blocks::BLOCK_SIZE,
     entry::{
         EntryFile, EntryKind, EntryMeta, check_directory, open_entry, open_entry_of_former_member,
@@ -11,21 +11,38 @@ use clatra_core::{
     file::File,
     memory::{Acceptance, Alarm, Cause},
     names::{encrypt_existing_name, shorten},
+    people::Id,
     types::FormatError,
 };
 use clatra_storage::{BlockFile, Store, disk::Disk};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Notice, Storage, access::Former, state::Ignorable, write::sealed_len};
+use crate::{Error, Notice, Storage, state::Ignorable, write::sealed_len};
 
 /// A directory and the way to it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Dir {
     /// Ids from the root to this directory.
     pub(crate) ids: Vec<[u8; 16]>,
+    /// Who has signed the entries on the way, each with the hash of its header.
+    pub(crate) signed: Vec<(Id, [u8; 32])>,
 }
 
+impl PartialEq for Dir {
+    fn eq(&self, other: &Dir) -> bool {
+        self.ids == other.ids
+    }
+}
+
+impl Eq for Dir {}
+
 impl Dir {
+    /// Of which only this is known.
+    pub(crate) fn of(ids: Vec<[u8; 16]>) -> Dir {
+        let signed = Vec::new();
+        Dir { ids, signed }
+    }
+
     /// Of the directory itself. The same one is never found at two paths.
     pub fn id(&self) -> &[u8; 16] {
         self.ids.last().expect("at least the root")
@@ -112,16 +129,14 @@ pub enum Why {
     /// `Rollback` or `Conflict`; or `Leftover` if the newer entry of the file
     /// is not where it was seen.
     Alarm(Alarm),
-    /// Damaged, forged, or signed by somebody who is not a member.
+    /// Damaged or forged.
     Invalid(FormatError),
     /// See [`Error::NewerConfig`].
     NewerConfig,
-    /// Written under a version of the configuration that this device does not
-    /// use, while there are two, see [`Storage::is_split`].
-    Unsettled,
-    /// See [`Error::FormerMember`]. `is_known` if the access was taken away on
-    /// this device and it had accepted exactly this entry before. Otherwise a
-    /// human has to look at it: see [`Storage::sign_again`].
+    /// See [`Error::FormerMember`]. `is_known` if this device had accepted exactly
+    /// this entry before. That says when it was here, and not that it was made
+    /// before its signer lost the right: this device can have heard of that late.
+    /// See [`Storage::sign_again`].
     FormerMember {
         is_known: bool,
     },
@@ -196,8 +211,15 @@ pub(crate) type Found = (EntryFile, String, EntryMeta, [u8; 32]);
 
 impl<D: Disk, L: Disk> Storage<D, L> {
     pub fn root(&self) -> Dir {
-        Dir {
-            ids: vec![*self.access.storage_id()],
+        Dir::of(vec![*self.id()])
+    }
+
+    /// Whether the folder of a directory is here. It can arrive after what leads to
+    /// it, and before that nothing can be stored in it.
+    pub fn is_here(&self, dir: &Dir) -> Result<bool, Error> {
+        match self.changes.store().entries(dir.id()) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            found => Ok(found.map(|_| true)?),
         }
     }
 
@@ -217,6 +239,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
             found => found?,
         };
+        self.see_all_in(dir.id(), &found);
         listing
             .problems
             .extend(found.other.into_iter().map(|path| Problem {
@@ -251,21 +274,22 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 // Deleted meanwhile.
                 Ok(None) => continue,
                 Err(Error::NewerConfig) => (None, Why::NewerConfig),
-                Err(Error::Unsettled) => (None, Why::Unsettled),
                 Err(Error::FormerMember) => {
                     let store = self.changes.store();
                     // It was there a moment ago.
                     let Ok(bytes) = store.read_entry(dir.id(), &disk_name) else {
                         continue;
                     };
-                    let Ok((found, signer)) = self.open_former(dir, &disk_name, &bytes) else {
-                        continue;
-                    };
-                    hash = Some(found.3);
-                    let file_id = &found.0.header.file_id;
-                    let is_known = self.state.has_published(&signer.removed_by)
-                        && self.state.memory().is_current(file_id, &found.3);
-                    (Some(found.1), Why::FormerMember { is_known })
+                    let its_hash = Sha256::digest(&bytes).into();
+                    hash = Some(its_hash);
+                    let is_known = EntryFile::decode(&bytes).is_ok_and(|entry| {
+                        let memory = self.state.memory();
+                        memory.is_current(&entry.header.file_id, &its_hash)
+                    });
+                    // Its root can be one that is not here.
+                    let found = self.open_former(dir, &disk_name, &bytes).ok();
+                    let name = found.map(|(_, name, ..)| name);
+                    (name, Why::FormerMember { is_known })
                 }
                 Err(Error::Format(e)) => (None, Why::Invalid(e)),
                 Err(Error::Io(e)) => (None, Why::Io(e)),
@@ -328,8 +352,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     /// One entry of a directory.
     pub fn get(&mut self, dir: &Dir, name: &str) -> Result<Item, Error> {
-        let enc_name = encrypt_existing_name(self.access.name_key(), dir.id(), name)?;
+        let enc_name = encrypt_existing_name(self.people.name_key(), dir.id(), name)?;
         let disk_name = &on_disk(&enc_name);
+        self.see(dir.id(), disk_name);
         let found = self.find(dir, disk_name).map_err(unusable)?;
         let found = found.ok_or(Error::NotFound)?;
         let item = match self.admit(dir, disk_name, found) {
@@ -354,9 +379,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             return Err(Error::NotFound);
         }
         check_directory(dir_id, &dir.ids)?;
-        let mut ids = dir.ids.clone();
-        ids.push(*dir_id);
-        Ok(Dir { ids })
+        let mut inner = dir.clone();
+        inner.ids.push(*dir_id);
+        let h = &item.entry.header;
+        inner.signed.push((h.signer, h.hash()));
+        Ok(inner)
     }
 
     /// Follows directories from the root; `/` separates them.
@@ -374,10 +401,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if h.kind != EntryKind::File {
             return Err(Error::NotAFile);
         }
-        let file = File::open(&self.access, &item.entry);
-        let file = file.map_err(FormatError::in_present_words)?;
         Ok(Content {
-            file,
+            file: File::open(&self.people, &item.entry)?,
             blocks: BlockFile {
                 file_id: h.file_id,
                 sealed_len: sealed_len(),
@@ -469,9 +494,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             bytes => bytes?,
         };
-        let (entry, name, meta) = match open_entry(&self.access, dir.id(), disk_name, &bytes) {
+        let (entry, name, meta) = match open_entry(&self.people, dir.id(), disk_name, &bytes) {
             Ok(opened) => opened,
-            Err(e) => return self.judge(dir, disk_name, &bytes, e).map(Some),
+            Err(FormatError::DoesNotCount) => {
+                return self.judge_former(dir, disk_name, &bytes).map(Some);
+            }
+            Err(e) => return Err(e.into()),
         };
         if let EntryMeta::Directory { dir_id, .. } = &meta {
             check_directory(dir_id, &dir.ids)?;
@@ -482,31 +510,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// Whether this is an entry by somebody whose entries are used.
     pub(crate) fn does_count(&self, entry: &EntryFile) -> bool {
         let h = &entry.header;
-        self.access.counts(&h.signer, &h.hash())
+        self.people.counts(&h.signer, &h.hash())
     }
 
-    /// What to say of an entry that does not open.
-    ///
-    /// Until the switch the root and the signer come before everything else,
-    /// whatever `error` is: in the present format an entry with two faults is
-    /// told by these.
-    fn judge(
-        &self,
-        dir: &Dir,
-        disk_name: &str,
-        bytes: &[u8],
-        error: FormatError,
-    ) -> Result<Found, Error> {
-        let Ok(entry) = EntryFile::decode(bytes) else {
-            return Err(error.into());
+    /// What to say of an entry whose signature is right and does not count.
+    fn judge_former(&self, dir: &Dir, disk_name: &str, bytes: &[u8]) -> Result<Found, Error> {
+        let found = match self.open_former(dir, disk_name, bytes) {
+            // It says enough that nobody uses it.
+            Err(FormatError::UnknownRoot) => return Err(Error::FormerMember),
+            found => found?,
         };
-        if self.access.root(&entry.header.root).is_none() {
-            return Err(self.judge_root(dir, disk_name, &entry)?);
-        }
-        if self.does_count(&entry) {
-            return Err(error.into());
-        }
-        let (found, _) = self.open_former(dir, disk_name, bytes)?;
         // What is older than the entry in effect is no different from any
         // other: a trace of a move or an alarm.
         match self.state.memory().check(&found.0, &found.2) {
@@ -515,45 +528,19 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
     }
 
-    /// An entry signed by a former member, and who that was.
+    /// An entry signed by somebody who may not write files, or not any more.
     pub(crate) fn open_former(
         &self,
         dir: &Dir,
         disk_name: &str,
         bytes: &[u8],
-    ) -> Result<(Found, &Former), FormatError> {
-        let header = EntryFile::decode(bytes)?.header;
-        let signer = self.former.get(&header.signer);
-        let signer = signer.ok_or(FormatError::NotAMember)?;
-        if header.root > signer.last_root {
-            return Err(FormatError::NotAMember);
-        }
+    ) -> Result<Found, FormatError> {
         let (entry, name, meta) =
-            open_entry_of_former_member(&self.access, dir.id(), disk_name, bytes)?;
+            open_entry_of_former_member(&self.people, dir.id(), disk_name, bytes)?;
         if let EntryMeta::Directory { dir_id, .. } = &meta {
             check_directory(dir_id, &dir.ids)?;
         }
-        Ok(((entry, name, meta, Sha256::digest(bytes).into()), signer))
-    }
-
-    /// An entry under a root that is not here. Anybody can write that into a
-    /// header, so by itself it can be a forgery.
-    fn judge_root(
-        &self,
-        dir: &Dir,
-        disk_name: &str,
-        entry: &EntryFile,
-    ) -> Result<Error, FormatError> {
-        entry.check_place(dir.id(), disk_name)?;
-        if !self.does_count(entry) {
-            return Err(FormatError::NotAMember);
-        }
-        verify_file(&self.access, &entry.header, &entry.signature)?;
-        // While there are two versions, waiting brings nothing.
-        match self.is_split() {
-            true => Ok(Error::Unsettled),
-            false => Ok(Error::NewerConfig),
-        }
+        Ok((entry, name, meta, Sha256::digest(bytes).into()))
     }
 
     /// Reads an entry without remembering it.
@@ -628,10 +615,19 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             let Ok(bytes) = store.read_entry(&dir_id, &name) else {
                 continue;
             };
-            if let Ok((entry, ..)) = open_entry(&self.access, &dir_id, &name, &bytes)
-                && entry.header.file_id == old.header.file_id
-                && entry.header.version > old.header.version
-            {
+            let newer = match open_entry(&self.people, &dir_id, &name, &bytes) {
+                Ok((entry, ..)) => Some(entry),
+                // Somebody whose files count has signed it. It is told where it is.
+                Err(FormatError::UnknownRoot) => {
+                    let entry = EntryFile::decode(&bytes).ok();
+                    entry.filter(|entry| entry.check_place(&dir_id, &name).is_ok())
+                }
+                Err(_) => None,
+            };
+            if newer.is_some_and(|newer| {
+                newer.header.file_id == old.header.file_id
+                    && newer.header.version > old.header.version
+            }) {
                 return Ok(None);
             }
             // It may wait to be signed again after a revocation.
@@ -648,13 +644,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
 #[cfg(test)]
 mod tests {
-    use clatra_core::{
-        access::change_of_epoch,
-        config::{replace_slots, rotate},
-        header::sign_header,
-        names::encrypt_name,
-        slots::{Identity, SlotPayload},
-    };
+    use clatra_core::{header::sign_header, names::encrypt_name, people::Role};
+    use clatra_storage::testing::TestDisk;
 
     use super::*;
     use crate::testing::{
@@ -873,122 +864,200 @@ mod tests {
 
         // The header came before the folder.
         s.changes.store().remove_directory(&[9; 16]).unwrap();
-        let early = Dir {
-            ids: vec![*root.id(), [9; 16]],
-        };
+        let early = Dir::of(vec![*root.id(), [9; 16]]);
         let listing = s.list(&early).unwrap();
         assert!(matches!(listing.problems[0].why, Why::NotHere));
     }
 
-    /// Whoever starts an epoch wraps the root before it for everybody. If that
-    /// is something else, waiting does not help.
     #[test]
-    fn entry_under_a_root_that_was_not_passed_on_is_damaged() {
-        let world = World::new();
-        let mut s = world.create();
-        let root = s.root();
-        put_file(&s, &root, "old", b"", 0);
-        let (mut next, root_key) = rotate(&s.config, &s.me, &[]).unwrap();
-        next.wrapped_prev_roots[0][0] ^= 1;
-        // Signed again: somebody who does this has the keys for it.
-        let me = SlotPayload {
-            root: root_key,
-            identity: Identity::from_seed(&s.me.identity.seed()),
-        };
-        let slots = next.members[0].slots.clone();
-        let next = replace_slots(&next, &me, slots).unwrap();
-        s.use_config(next, me.root);
-        put_file(&s, &root, "new", b"", 0);
-        let listing = s.list(&root).unwrap();
-        assert_eq!(names(&listing), ["new"]);
-        assert!(matches!(
-            listing.problems[..],
-            [Problem {
-                why: Why::Invalid(FormatError::AuthFailed),
-                ..
-            }]
-        ));
-    }
-
-    #[test]
-    fn entry_of_an_epoch_to_come_is_not_called_damaged() {
-        let world = World::new();
-        let mut s = world.create();
-        let root = s.root();
-        let (next, root_key) = rotate(&s.config, &s.me, &[]).unwrap();
-        let before = s.use_config(next, root_key);
-        put_file(&s, &root, "a", b"", 0);
-        s.use_config(before.0, before.1);
+    fn entry_under_a_root_to_come_is_not_called_damaged() {
+        let (world, local) = (World::new(), TestDisk::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut s = world.second(&local);
+        let before = world.access_files();
+        a.revoke(&[]).unwrap();
+        put_file(&a, &root, "a", b"", 0);
+        let new = world.hold_back(&before);
         let listing = s.list(&root).unwrap();
         assert!(matches!(listing.problems[0].why, Why::NewerConfig));
         assert!(matches!(s.get(&root, "a"), Err(Error::NewerConfig)));
 
-        // Anybody can write a large number.
-        let store = s.changes.store();
+        // Anybody can write down the name of a change, or of a member.
         let name = &listing.problems[0].disk_name;
-        let good = EntryFile::decode(&store.read_entry(root.id(), name).unwrap()).unwrap();
-        let mut forged = good.clone();
-        forged.header.root = change_of_epoch(2);
+        let store = s.changes.store();
+        let bytes = store.read_entry(root.id(), name).unwrap();
+        let mut forged = EntryFile::decode(&bytes).unwrap();
+        forged.header.root = [2; 32];
         store.put_entry(root.id(), name, &forged.encode()).unwrap();
-        let invalid = |s: &mut crate::testing::Test<'_>| match s.get(&root, "a") {
-            Err(Error::Unusable(e)) => e,
-            result => panic!("{result:?}"),
-        };
-        assert_eq!(invalid(&mut s), FormatError::BadSignature);
+        assert!(matches!(
+            s.get(&root, "a"),
+            Err(Error::Unusable(FormatError::BadSignature))
+        ));
+        // Nobody can tell this from the entry of a member who is not known yet.
         forged.header.signer = [1; 32];
         let store = s.changes.store();
         store.put_entry(root.id(), name, &forged.encode()).unwrap();
-        assert_eq!(invalid(&mut s), FormatError::NotAMember);
+        assert!(matches!(s.get(&root, "a"), Err(Error::NewerConfig)));
+
+        store_again(&s, &root, name, &bytes);
+        world.bring(&new);
+        s.refresh().unwrap();
+        assert_eq!(names(&s.list(&root).unwrap()), ["a"]);
     }
 
-    /// The epoch comes before the name: nobody knows yet what else is new
-    /// there.
+    /// A sync client can have given it another name.
     #[test]
-    fn unreadable_name_in_an_epoch_to_come_is_not_called_damaged() {
+    fn entry_under_a_root_to_come_waits_wherever_it_lies() {
+        let (world, local) = (World::new(), TestDisk::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut s = world.second(&local);
+        let before = world.access_files();
+        a.revoke(&[]).unwrap();
+        let bytes = put_file(&a, &root, "a", b"", 0).encode();
+        world.hold_back(&before);
+        let (_, name) = s.disk_name(&root, "b").unwrap();
+        let store = s.changes.store();
+        store.put_entry(root.id(), &name, &bytes).unwrap();
+        let problems = s.list(&root).unwrap().problems;
+        assert_eq!(problems.len(), 2);
+        for problem in problems {
+            assert!(matches!(problem.why, Why::NewerConfig), "{problem:?}");
+        }
+    }
+
+    /// What a move has left is no alarm as long as the newer entry is there, also if
+    /// its root has not arrived. But it has to be in its place: anybody can make a
+    /// copy of it.
+    #[test]
+    fn entry_under_a_root_to_come_explains_what_a_move_has_left() {
+        let (world, local) = (World::new(), TestDisk::new());
+        let mut a = world.create();
+        let root = a.root();
+        put_file(&a, &root, "a", b"text", 0);
+        let old = a.get(&root, "a").unwrap();
+        a.rename(&root, &old, &root, "b", 1).unwrap();
+        let mut s = world.second(&local);
+        s.list(&root).unwrap();
+        let before = world.access_files();
+        a.revoke(&[]).unwrap();
+        let item = a.get(&root, "b").unwrap();
+        let mut edit = a.edit_file(&root, &item).unwrap();
+        a.write(&mut edit, 0, b"more").unwrap();
+        a.commit(&mut edit, 5, u64::MAX).unwrap();
+        world.hold_back(&before);
+
+        store_again(&s, &root, old.disk_name(), &old.entry.encode());
+        let left = |listing: Listing| {
+            let problems = listing.problems.into_iter();
+            let is_left = |p: &Problem| matches!(p.why, Why::Alarm(Alarm::Leftover));
+            (listing.items.len(), problems.filter(is_left).count())
+        };
+        assert_eq!(left(s.list(&root).unwrap()), (0, 0));
+        let store = s.changes.store();
+        let bytes = store.read_entry(root.id(), item.disk_name()).unwrap();
+        store.remove_entry(root.id(), item.disk_name()).unwrap();
+        let (_, elsewhere) = s.disk_name(&root, "elsewhere").unwrap();
+        store_again(&s, &root, &elsewhere, &bytes);
+        assert_eq!(left(s.list(&root).unwrap()), (0, 1));
+    }
+
+    fn store_again(s: &crate::testing::Test<'_>, dir: &Dir, name: &str, bytes: &[u8]) {
+        s.changes.store().put_entry(dir.id(), name, bytes).unwrap();
+    }
+
+    /// The root comes before the name: nobody knows yet what else is new there.
+    #[test]
+    fn unreadable_name_under_a_root_to_come_is_not_called_damaged() {
         let world = World::new();
-        let mut s = world.create();
+        let s = world.create();
         let root = s.root();
-        let (next, root_key) = rotate(&s.config, &s.me, &[]).unwrap();
-        let before = s.use_config(next, root_key);
         let mut entry = put_file(&s, &root, "a", b"", 0);
-        s.use_config(before.0, before.1);
+        let known = entry.header.root;
         // Encrypted for another directory, so it does not decrypt in this one.
-        let name = encrypt_name(s.access.name_key(), &[9; 16], "a").unwrap();
-        let mut put = |epoch| {
+        let name = encrypt_name(s.people.name_key(), &[9; 16], "a").unwrap();
+        let mut put = |change| {
             let h = &mut entry.header;
-            h.root = change_of_epoch(epoch);
+            h.root = change;
             h.enc_name_hash = Sha256::digest(&name).into();
-            entry.signature = sign_header(h, s.access.storage_id(), &s.may_write().unwrap());
-            let store = s.changes.store();
-            store.put_entry(root.id(), &name, &entry.encode()).unwrap();
+            entry.signature = sign_header(h, s.id(), &s.may_write().unwrap());
+            store_again(&s, &root, &name, &entry.encode());
             s.find(&root, &name).err()
         };
-        assert!(matches!(put(1), Some(Error::NewerConfig)));
-        let known = put(0);
+        assert!(matches!(put([9; 32]), Some(Error::NewerConfig)));
+        let known = put(known);
         assert!(
             matches!(known, Some(Error::Format(FormatError::AuthFailed))),
             "{known:?}"
         );
     }
 
-    /// Who signed comes before whether the signature is right: nothing by a
-    /// former member is waited for.
+    /// Nothing by a former member is waited for, whatever root it names.
     #[test]
-    fn former_member_in_an_epoch_to_come_is_no_member_whatever_the_signature() {
+    fn former_member_under_a_root_to_come_is_a_former_member() {
         let (world, carol) = (World::new(), Person::new());
         let mut s = world.create();
         let root = s.root();
         let c = carol.join(&world, &mut s);
         let mut entry = put_file(&c, &root, "a", b"", 0);
         s.revoke(&[carol.id()]).unwrap();
-        // Not signed again, so the signature is not that of this header.
-        entry.header.root = change_of_epoch(s.config.epoch + 1);
         let (_, name) = s.disk_name(&root, "a").unwrap();
-        let store = s.changes.store();
-        store.put_entry(root.id(), &name, &entry.encode()).unwrap();
+        entry.header.root = [9; 32];
+        // Whether the signature is right comes first.
+        store_again(&s, &root, &name, &entry.encode());
         let result = s.find(&root, &name).err();
-        let expected = matches!(result, Some(Error::Format(FormatError::NotAMember)));
+        let expected = matches!(result, Some(Error::Format(FormatError::BadSignature)));
         assert!(expected, "{result:?}");
+        entry.signature = sign_header(&entry.header, s.id(), &c.people.writer_anyway());
+        store_again(&s, &root, &name, &entry.encode());
+        assert!(matches!(s.find(&root, &name), Err(Error::FormerMember)));
+        // Its name cannot be read either, and it is told all the same.
+        let listing = s.list(&root).unwrap();
+        assert!(matches!(
+            listing.problems[..],
+            [Problem {
+                name: None,
+                hash: Some(_),
+                why: Why::FormerMember { is_known: false },
+                ..
+            }]
+        ));
+    }
+
+    /// The change of an Admin who is none any more does not count. If somebody has
+    /// written under its root, everybody keeps it for that, and opens it with the
+    /// header. That goes for a listing, for one entry, and for a place to write at.
+    #[test]
+    fn header_opens_the_root_that_only_it_keeps() {
+        let looks: [fn(&mut crate::testing::Test<'_>, &Dir) -> bool; 3] = [
+            |s, dir| names(&s.list(dir).unwrap()) == ["a"],
+            |s, dir| s.get(dir, "a").is_ok(),
+            |s, dir| matches!(s.create_file(dir, "a"), Err(Error::Exists)),
+        ];
+        for look in looks {
+            let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+            let mut a = world.create();
+            let root = a.root();
+            let owner = crate::testing::owners_key();
+            let by_owner = crate::By::Owner(owner.secret());
+            let mut b = bob.join(&world, &mut a);
+            a.set_role(by_owner, &[bob.id()], Role::Admin).unwrap();
+            let before = world.access_files();
+            b.refresh().unwrap();
+            // At the same moment the Owner ends his office and he makes a new root.
+            b.revoke(&[]).unwrap();
+            let his = b.root_in_use();
+            let of_b = world.hold_back(&before);
+            a.set_role(by_owner, &[bob.id()], Role::Editor).unwrap();
+            world.bring(&of_b);
+            // It is the only file here.
+            put_file(&b, &root, "a", b"", 0);
+            let mut c = world.second(&local);
+            assert!(c.people.root(&his).is_none());
+            assert!(look(&mut c, &root));
+            assert!(c.people.root(&his).is_some());
+        }
     }
 
     #[test]

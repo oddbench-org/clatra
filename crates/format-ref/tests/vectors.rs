@@ -210,7 +210,7 @@ fn headers_are_read() {
     assert_eq!(entries, 3);
 }
 
-/// What the present configuration derives, until the switch.
+/// What the configuration of the earlier form derives.
 #[test]
 fn keys_of_epochs() {
     let mut epochs = 0;

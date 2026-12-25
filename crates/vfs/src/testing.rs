@@ -1,21 +1,28 @@
 //! A storage for tests, and entries written past the checks of a client.
 
-use std::cell::RefCell;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use clatra_core::{
-    access::{Access, Writer},
-    config::{Config, EpochAccess},
+    access::Access,
     entry::{EntryFile, EntryMeta, seal_meta},
     file::{File, Target},
     header::{FileHeader, merkle_root, sign_header, wrap_file_key},
+    identity::Identity,
     names::{encrypt_existing_name, shorten},
-    slots::{Identity, seal_recipient_slot},
+    people::{Id, NewEntry, NewWay, PublicKeys, RecoveryKey, Role, replace_ways},
     types::Secret,
 };
 use clatra_storage::{disk::Disk, testing::TestDisk};
 use sha2::{Digest, Sha256};
 
-use crate::{Dir, Error, Key, Problem, Storage, Why, read::on_disk};
+use crate::{
+    By, Dir, Error, Fingerprint, Founding, Key, NotMade, Plan, Problem, Storage, Stored, ToTell,
+    Why, read::on_disk,
+};
 
 pub type Test<'a> = Storage<&'a TestDisk, &'a TestDisk>;
 
@@ -60,14 +67,19 @@ impl World {
         }
     }
 
+    /// Whoever opens it is an Admin, as after the first invitation, and signs in
+    /// with their keys or with [`owners_key`].
     pub fn create(&self) -> Test<'_> {
-        let storage = Storage::create(&self.disk, &self.local, false, |me| {
-            *self.seed.borrow_mut() = Some(me.identity.seed());
-            let slot = seal_recipient_slot(&me.identity.kem.public_key(), &me.root);
-            Ok(vec![slot])
-        });
-        let storage = storage.unwrap();
-        *self.id.borrow_mut() = storage.config().vault_id;
+        let founding = Founding {
+            recovery_key: Some(&owners_key()),
+            ways: &[],
+            role: Role::Admin,
+            padding: false,
+            in_spite_of: &BTreeSet::new(),
+        };
+        let storage = Storage::create(&self.disk, &self.local, &founding).unwrap();
+        *self.seed.borrow_mut() = Some(storage.own_identity().unwrap().seed());
+        *self.id.borrow_mut() = *storage.id();
         storage
     }
 
@@ -79,14 +91,73 @@ impl World {
         *self.id.borrow()
     }
 
+    /// Of [`World::identity`].
+    pub fn fingerprint(&self) -> Fingerprint {
+        PublicKeys::of(&self.identity()).fingerprint()
+    }
+
     pub fn open(&self) -> Test<'_> {
         self.try_open().unwrap()
     }
 
     pub fn try_open(&self) -> Result<Test<'_>, Error> {
-        let key = self.identity();
-        Storage::open(&self.disk, &self.local, &self.id(), &Key::Identity(&key))
+        self.try_open_with(&Key::Identity(&self.identity()))
     }
+
+    pub fn try_open_with(&self, key: &Key<'_>) -> Result<Test<'_>, Error> {
+        open_on(self, &self.local, key)
+    }
+
+    /// What is in the folder about who has access, by the paths.
+    pub fn access_files(&self) -> BTreeMap<String, Vec<u8>> {
+        let files = self.disk.files().into_iter();
+        files
+            .filter(|(path, _)| path.starts_with("config/"))
+            .collect()
+    }
+
+    /// Takes everything about who has access out of the folder that is not in
+    /// `before`, as if it had not arrived yet, and gives it back.
+    pub fn hold_back(&self, before: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+        let mut new = self.access_files();
+        new.retain(|path, _| !before.contains_key(path));
+        for path in new.keys() {
+            self.disk.remove_file(path).unwrap();
+        }
+        new
+    }
+
+    /// Now it has arrived.
+    pub fn bring(&self, files: &BTreeMap<String, Vec<u8>>) {
+        for (path, bytes) in files {
+            self.disk.create(path, bytes).unwrap();
+        }
+    }
+
+    /// Another device of the same person, for the first time.
+    pub fn second<'a>(&'a self, local: &'a TestDisk) -> Test<'a> {
+        first_look(self, local, &self.identity())
+    }
+}
+
+/// Opens the storage on a device that knows it.
+pub fn open_on<'a>(
+    world: &'a World,
+    local: &'a TestDisk,
+    key: &Key<'_>,
+) -> Result<Test<'a>, Error> {
+    Storage::open(&world.disk, local, &world.id(), key, None, &mut Vec::new())
+}
+
+fn first_look<'a>(world: &'a World, local: &'a TestDisk, who: &Identity) -> Test<'a> {
+    let (key, id) = (Key::Identity(who), world.id());
+    let offers = Storage::<_, &TestDisk>::offers(&world.disk, &key, Some(&id), None).unwrap();
+    Storage::accept_offer(&world.disk, local, &offers.open[0]).unwrap()
+}
+
+/// What opens the Owner of every storage that is made here.
+pub fn owners_key() -> RecoveryKey {
+    RecoveryKey::fixed([1; 32])
 }
 
 /// What [`Storage::sign_known_again`] has done.
@@ -99,18 +170,60 @@ pub struct SignedAgain {
 }
 
 impl<D: Disk, L: Disk> Storage<D, L> {
-    /// Goes over to another configuration and its root, which are not in the
-    /// storage. Returns those before.
-    pub fn use_config(&mut self, config: Config, root: Secret<32>) -> (Config, Secret<32>) {
-        self.access = EpochAccess::new(&config, &root).unwrap();
-        let config = std::mem::replace(&mut self.config, config);
-        (config, std::mem::replace(&mut self.me.root, root))
+    /// Makes a change by a person who agrees to whatever they are told.
+    pub fn agree(&mut self, by: By<'_>, plan: &Plan) -> Result<Stored, NotMade> {
+        let mut told = ToTell::default();
+        loop {
+            match self.change(by, plan, &told) {
+                Err(NotMade::NotTold(more)) if *more != told => told = *more,
+                stored => return stored,
+            }
+        }
+    }
+
+    /// Gives these people a role, or takes theirs away.
+    pub fn set_role(&mut self, by: By<'_>, who: &[Id], role: Role) -> Result<(), NotMade> {
+        let changes = self.people.book().changes().values();
+        let known: Vec<_> = changes.flat_map(|change| change.keys.clone()).collect();
+        let entry = |id| NewEntry {
+            keys: Arc::clone(
+                known
+                    .iter()
+                    .find(|keys| keys.id() == id)
+                    .expect("known here"),
+            ),
+            role,
+            // None of their files stays valid.
+            files: (role < Role::Editor).then(|| [].into_iter().collect()),
+            mark: false,
+        };
+        let plan = Plan {
+            people: who.iter().map(entry).collect(),
+            ..Plan::default()
+        };
+        let stored = self.agree(by, &plan)?;
+        assert!(
+            stored.trouble.is_none() && !stored.has_no_effect,
+            "{stored:?}"
+        );
+        Ok(())
+    }
+
+    /// Takes the access of these people away, with everything they have written.
+    /// With nobody it is a new root for all.
+    pub fn revoke(&mut self, who: &[Id]) -> Result<(), NotMade> {
+        self.set_role(By::Me, who, Role::Nobody)
+    }
+
+    /// The change whose root is used for writing now.
+    pub fn root_in_use(&self) -> Id {
+        self.may_write().unwrap().root().change
     }
 
     /// The full encrypted name and the one on the disk. A character that is not
     /// known is no hindrance here.
     pub fn disk_name(&self, dir: &Dir, name: &str) -> Result<(String, String), Error> {
-        let full = encrypt_existing_name(self.access.name_key(), dir.id(), name)?;
+        let full = encrypt_existing_name(self.people.name_key(), dir.id(), name)?;
         let disk_name = on_disk(&full);
         Ok((full, disk_name))
     }
@@ -148,21 +261,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 }
 
-/// Also while a client may not write.
-#[expect(clippy::disallowed_methods)]
-fn writer<'a>(s: &'a Test<'_>) -> Writer<'a> {
-    Writer::new(&s.me.identity, s.access.current_root())
-}
-
 /// Stores a new file whose version is one above `version`.
 pub fn put_file(s: &Test<'_>, dir: &Dir, name: &str, content: &[u8], version: u64) -> EntryFile {
     let (enc_name, disk_name) = s.disk_name(dir, name).unwrap();
-    let mut file = File::create(&s.access, &writer(s)).unwrap();
+    let writer = s.people.writer_anyway();
+    let mut file = File::create(&s.people, &writer).unwrap();
     let none = |_| -> Result<Vec<u8>, Error> { panic!("nothing is stored yet") };
     file.write(0, content, none).unwrap();
     let target = Target {
-        access: &s.access,
-        writer: writer(s),
+        access: &s.people,
+        writer,
         dir_id: *dir.id(),
         enc_name: &enc_name,
         mtime_ms: 1,
@@ -213,8 +321,7 @@ pub fn put_dir_entry(
     version: u64,
 ) {
     let (enc_name, disk_name) = s.disk_name(dir, name).unwrap();
-    let cfg = &s.config;
-    let writer = writer(s);
+    let writer = s.people.writer_anyway();
     let key = Secret::random();
     let meta = EntryMeta::Directory {
         dir_id,
@@ -231,10 +338,10 @@ pub fn put_dir_entry(
         meta_enc: seal_meta(&key, &file_id, &meta).unwrap(),
         wrapped_file_key: wrap_file_key(&writer, &file_id, &key),
         merkle_root: merkle_root(&[]),
-        signer: s.me.identity.id(),
+        signer: writer.signer().id(),
     };
     let entry = EntryFile {
-        signature: sign_header(&header, &cfg.vault_id, &writer),
+        signature: sign_header(&header, s.id(), &writer),
         header,
         long_name: shorten(&enc_name).map(|_| enc_name),
         leaves: Vec::new(),
@@ -263,22 +370,40 @@ impl Person {
         self.identity.id()
     }
 
+    pub fn fingerprint(&self) -> Fingerprint {
+        PublicKeys::of(&self.identity).fingerprint()
+    }
+
     pub fn join<'a>(&'a self, world: &'a World, by: &mut Test<'_>) -> Test<'a> {
-        self.add(by).unwrap();
-        let key = Key::Identity(&self.identity);
-        let mut offers = Storage::<_, &TestDisk>::offers(&world.disk, &key, None).unwrap();
-        Storage::accept_offer(&world.disk, &self.local, offers.remove(0)).unwrap()
+        self.join_as(Role::Editor, world, by)
     }
 
-    pub fn add(&self, by: &mut Test<'_>) -> Result<(), Error> {
-        let key = self.identity.signing.verifying_key();
-        by.add_member(key, self.identity.kem.public_key())
+    pub fn join_as<'a>(&'a self, role: Role, world: &'a World, by: &mut Test<'_>) -> Test<'a> {
+        self.add_as(role, by).unwrap();
+        first_look(world, &self.local, &self.identity)
     }
-}
 
-/// Stores a version of the configuration as another device would.
-pub fn put_config(world: &World, config: &clatra_core::config::Config) {
-    let name = clatra_storage::layout::ConfigName::new(config.seq, &config.hash());
-    let store = clatra_storage::Store::new(&world.disk);
-    store.put_config(&name, &config.encode()).unwrap();
+    /// Makes an Editor of this person.
+    pub fn add(&self, by: &mut Test<'_>) -> Result<(), NotMade> {
+        self.add_as(Role::Editor, by)
+    }
+
+    /// Gives this person a role, and a key file to sign in with.
+    pub fn add_as(&self, role: Role, by: &mut Test<'_>) -> Result<(), NotMade> {
+        let ways = [NewWay::KeyFile(&[7; 32])];
+        let ways = replace_ways(&self.identity, by.id(), &[], |_| false, &ways);
+        let plan = Plan {
+            people: vec![NewEntry {
+                keys: Arc::new(PublicKeys::of(&self.identity)),
+                role,
+                files: None,
+                mark: false,
+            }],
+            ways: vec![ways.unwrap()],
+            ..Plan::default()
+        };
+        let stored = by.agree(By::Me, &plan)?;
+        assert!(stored.trouble.is_none(), "{stored:?}");
+        Ok(())
+    }
 }

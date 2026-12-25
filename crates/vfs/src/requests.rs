@@ -7,7 +7,7 @@
 //! version of the program neither leaves nor answers one; `check` tells what
 //! is there.
 
-use clatra_core::slots::{Identity, Slot};
+use clatra_core::people::{Id, Role};
 use clatra_storage::disk::Disk;
 
 use crate::Storage;
@@ -24,64 +24,43 @@ pub(crate) enum Asks {
     /// be shown as a new one.
     FormerMember,
     /// Its keys may have belonged to a member before: this device has not
-    /// seen them, but not every version of the configuration is in the
-    /// folder, so nobody can tell. To be treated as a former member.
+    /// seen them, but a change to who has access is missing, so nobody can tell.
+    /// To be treated as a former member.
     Unknown,
 }
 
 impl<D: Disk, L: Disk> Storage<D, L> {
-    pub(crate) fn asks(&self, member_id: &[u8; 32]) -> Asks {
-        let is_member = self.config.members.iter().any(|m| m.id() == *member_id);
-        // By what the folder shows, and by what this device has seen: old
-        // versions of the configuration can be taken out of the folder.
-        let was_member = self.former.contains_key(member_id) || self.state.has_member(member_id);
-        match (is_member, was_member) {
-            (true, _) => Asks::Answered,
-            (false, true) => Asks::FormerMember,
-            (false, false) if !self.is_history_whole => Asks::Unknown,
-            (false, false) => Asks::Pending,
+    pub(crate) fn asks(&self, member_id: &Id) -> Asks {
+        let book = self.people.book();
+        // Also by changes that do not count, and by copies of what somebody has
+        // taken out of the folder.
+        let is_known = book.keys_of(member_id).is_some();
+        match self.role_of(member_id) {
+            Role::Nobody if is_known => Asks::FormerMember,
+            Role::Nobody if !book.missing(&self.state.notes).is_empty() => Asks::Unknown,
+            Role::Nobody => Asks::Pending,
+            _ => Asks::Answered,
         }
-    }
-
-    /// The ways in which this person opens the storage now. To change one of
-    /// them and keep the others, use [`Storage::change_slots`].
-    pub fn own_slots(&self) -> &[Slot] {
-        let id = self.me.identity.id();
-        let me = self.config.members.iter().find(|m| m.id() == id);
-        me.map_or(&[], |me| &me.slots)
-    }
-
-    /// The keys of this person, which open the storage without a password.
-    /// Only to keep them where the platform keeps secrets, if the person
-    /// asks for that.
-    pub fn own_identity(&self) -> Identity {
-        Identity::from_seed(&self.me.identity.seed())
-    }
-
-    /// The member id of this person.
-    pub fn own_id(&self) -> [u8; 32] {
-        self.me.identity.id()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use clatra_core::{Secret, request::Request, slots::seal_recovery_slot};
-    use clatra_storage::{Store, layout};
+    use clatra_core::people::Request;
+    use clatra_storage::{Store, layout, testing::TestDisk};
 
     use super::*;
     use crate::{
-        Fix, Kind,
-        testing::{Person, World},
+        Fix, Key, Kind,
+        testing::{Person, Test, World, open_on},
     };
 
     /// A request as a program that can ask would leave it.
     fn leave(world: &World, person: &Person, name: Option<&str>) -> Request {
-        let request = Request::new(world.id(), &person.identity, 1, name).unwrap();
+        let request = Request::make(&person.identity, &world.id(), 1, name, None);
+        let (bytes, request) = request.unwrap();
         let store = Store::new(&world.disk);
-        store
-            .put_request(&request.stem(), &request.encode())
-            .unwrap();
+        store.put_request(&request.stem(), &bytes).unwrap();
         request
     }
 
@@ -121,15 +100,15 @@ mod tests {
         let long = layout::request_path(&"0b".repeat(16));
         // A real request, but of another storage.
         let dave = Person::new();
-        let strange = Request::new([9; 16], &dave.identity, 1, None).unwrap();
+        let strange = Request::make(&dave.identity, &[9; 16], 1, None, None);
+        let (bytes, strange) = strange.unwrap();
         let store = a.changes.store();
-        store
-            .put_request(&strange.stem(), &strange.encode())
-            .unwrap();
+        store.put_request(&strange.stem(), &bytes).unwrap();
         let strange = layout::request_path(&strange.stem());
         let note = "request/notes.txt";
         world.disk.create(&junk, b"junk").unwrap();
-        world.disk.create(&long, &[0; 8193]).unwrap();
+        let too_long = [0; clatra_core::people::MAX_REQUEST_LEN + 1];
+        world.disk.create(&long, &too_long).unwrap();
         world.disk.create(note, b"x").unwrap();
 
         let report = a.check(false).unwrap();
@@ -163,14 +142,16 @@ mod tests {
         let mut a = world.create();
         let stem = "ab".repeat(16);
         // Version 2 of the request, of a newer client.
-        a.changes.store().put_request(&stem, &[0x81, 0x02]).unwrap();
+        a.changes
+            .store()
+            .put_request(&stem, &[8 << 4 | 8, 2, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
         // And one of this version of which only the start has arrived.
         let bob = Person::new();
-        let whole = Request::new(world.id(), &bob.identity, 1, None).unwrap();
+        let whole = Request::make(&bob.identity, &world.id(), 1, None, None);
+        let (bytes, whole) = whole.unwrap();
         let store = a.changes.store();
-        store
-            .put_request(&whole.stem(), &whole.encode()[..4000])
-            .unwrap();
+        store.put_request(&whole.stem(), &bytes[..4000]).unwrap();
         let report = a.check(false).unwrap();
         let mut found: Vec<_> = report.findings.iter().map(|f| (f.kind, f.fix())).collect();
         found.sort_by_key(|(kind, _)| kind.name());
@@ -220,39 +201,44 @@ mod tests {
     #[test]
     fn former_member_is_known_when_history_is_withheld() {
         let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let local = TestDisk::new();
         let mut a = world.create();
+        drop(world.second(&local));
+        let before = world.access_files();
         bob.add(&mut a).unwrap();
-        let with_bob = layout::ConfigName::new(a.config().seq, &a.config().hash());
         a.revoke(&[bob.id()]).unwrap();
-        // Two more changes, so that the device is well past it.
-        a.replace_slots(|me| Ok(vec![seal_recovery_slot(&Secret::random(), me)]))
-            .unwrap();
-        assert_eq!(a.asks(&bob.id()), Asks::FormerMember);
+        // The provider withholds the two changes about Bob, and puts his old
+        // request back.
+        world.hold_back(&before);
+        a.revoke(&[]).unwrap();
         drop(a);
-        // The provider withholds the version in which Bob was a member, and
-        // puts his old request back.
-        world.disk.remove_file(&with_bob.path()).unwrap();
         leave(&world, &bob, Some("Robert"));
-        let mut a = world.open();
-        // This device has seen him.
-        assert_eq!(a.asks(&bob.id()), Asks::FormerMember);
-
-        // Of somebody it has not seen it cannot tell, with a gap in the
-        // history, and says so.
         leave(&world, &carol, None);
-        assert_eq!(a.asks(&carol.id()), Asks::Unknown);
-        let report = a.check(false).unwrap();
-        let notes = report
-            .findings
-            .iter()
-            .filter(|f| f.kind == Kind::PendingRequest);
-        let details: Vec<_> = notes.map(|f| &*f.detail).collect();
-        assert_eq!(details.len(), 2, "{report:?}");
-        assert!(details.iter().any(|d| d.contains("may be a former member")));
+
+        // Whom this device has never seen it cannot tell from a former member,
+        // and says so.
+        let key = world.identity();
+        let mut other = open_on(&world, &local, &Key::Identity(&key)).unwrap();
+        for person in [&bob, &carol] {
+            assert_eq!(other.asks(&person.id()), Asks::Unknown);
+        }
+        let details = |s: &mut Test<'_>| -> Vec<String> {
+            let findings = s.check(false).unwrap().findings.into_iter();
+            let asking = findings.filter(|f| f.kind == Kind::PendingRequest);
+            asking.map(|f| f.detail).collect()
+        };
+        let there = details(&mut other);
+        // The one that made them has seen him, and nothing is missing for it. It puts
+        // back what is missing for the others.
+        let mut a = world.open();
+        assert_eq!(a.asks(&bob.id()), Asks::FormerMember);
+        assert_eq!(a.asks(&carol.id()), Asks::Pending);
+        let here = details(&mut a);
+        assert_eq!((here.len(), there.len()), (2, 2));
         assert!(
-            details
-                .iter()
+            here.iter()
                 .any(|d| d.contains("a former member asks again"))
         );
+        assert!(there.iter().all(|d| d.contains("may be a former member")));
     }
 }

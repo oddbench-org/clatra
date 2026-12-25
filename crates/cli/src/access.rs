@@ -5,27 +5,29 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use clatra_core::{
-    config::Member,
-    fingerprint::{
-        FINGERPRINT_LEN, fingerprint_bytes, fingerprint_groups, fingerprint_link, fingerprint_words,
-    },
-    slots::{Argon2Params, Slot, seal_password_slot},
-    types::Secret,
+    fingerprint::{fingerprint_groups, fingerprint_link, fingerprint_words},
+    identity::{Argon2Cost, Argon2Params},
+    people::{Role, WayKind},
 };
+use clatra_storage::layout::AccessFile;
+use clatra_vfs::{Error, Fingerprint, Member, NewWays, NobodyElseKnowsIt};
 use data_encoding::HEXLOWER;
 
 use crate::{
+    access_text::{not_made, role_word},
     failure::Failure,
     keys::{self, KeyStore},
     place,
     qr::{self, Qr},
     secret::NewSource,
-    session::{Open, Opening, parse_id},
+    session::{Open, Opening, owner_of, parse_id},
 };
 
 #[derive(Subcommand)]
 pub enum Members {
-    /// Lists who can open the storage, by the fingerprints of their keys.
+    /// Lists who can open the storage and what they may do, by the
+    /// fingerprints of their keys. The owner has a second one, for the keys
+    /// that they sign files with every day.
     List {
         #[command(flatten)]
         open: Opening,
@@ -36,11 +38,15 @@ pub enum Members {
         #[arg(long)]
         words: bool,
     },
-    /// Shows your own fingerprint, for a device that opens the storage for
-    /// the first time and asks who has signed it.
+    /// Shows your own fingerprint.
     Fingerprint {
         #[command(flatten)]
         open: Opening,
+        /// Shows that of the owner instead, to send to somebody who opens the
+        /// storage for the first time: they compare it with what is shown
+        /// there, or give it with --owner.
+        #[arg(long)]
+        of_owner: bool,
         /// Also shows the link as a QR code, for a phone to read off the
         /// screen. Blocks are drawn for a terminal with light text on a
         /// dark background; `--qr=invert` is for a light one.
@@ -72,100 +78,189 @@ struct Cost {
 }
 
 impl Cost {
-    /// With a salt of its own: the same password must not give the same key.
-    fn params(&self, slots: &[Slot]) -> Result<Argon2Params, Failure> {
-        let now = slots.iter().find_map(|slot| match slot {
-            Slot::Password { params, .. } => Some((params.m_kib, params.t)),
+    fn of(&self, ways: &[WayKind]) -> Result<Argon2Cost, Failure> {
+        let now = ways.iter().find_map(|way| match way {
+            WayKind::Password(cost) => Some((cost.m_kib, cost.t)),
             _ => None,
         });
         let (m_kib, t) = now.unwrap_or((256 * 1024, 3));
-        let params = Argon2Params {
+        let cost = Argon2Cost {
             m_kib: self
                 .argon_memory
                 .map_or(m_kib, |mib| mib.saturating_mul(1024)),
             t: self.argon_passes.unwrap_or(t),
             p: 1,
-            salt: *Secret::<16>::random().expose(),
         };
-        params.validate().map_err(|e| {
-            Failure::new(format!(
-                "{e:?}: memory is {} to {} MiB, passes {} to {}",
-                Argon2Params::MIN_M_KIB / 1024,
-                Argon2Params::MAX_M_KIB / 1024,
-                Argon2Params::MIN_T,
-                Argon2Params::MAX_T
-            ))
-        })?;
-        Ok(params)
+        check_cost(cost)?;
+        Ok(cost)
     }
 }
 
-fn prints(member: &Member) -> [u8; FINGERPRINT_LEN] {
-    fingerprint_bytes(&member.kem_public, &member.verifying_key)
+/// Whether a password can be made at this cost, as far as that shows before.
+pub fn check_cost(cost: Argon2Cost) -> Result<(), Failure> {
+    cost.validate().map_err(|e| {
+        Failure::new(format!(
+            "{e:?}: memory is {} to {} MiB, passes {} to {}",
+            Argon2Params::MIN_M_KIB / 1024,
+            Argon2Params::MAX_M_KIB / 1024,
+            Argon2Params::MIN_T,
+            Argon2Params::MAX_T
+        ))
+    })?;
+    // The program would end in the middle otherwise.
+    let len = usize::try_from(cost.m_kib).unwrap_or(usize::MAX);
+    let room = Vec::<u8>::new().try_reserve_exact(len.saturating_mul(1024));
+    room.map_err(|_| {
+        Failure::new(format!(
+            "there are no {} MiB of memory for a try of the password: give less with \
+             --argon-memory",
+            cost.m_kib / 1024
+        ))
+    })
 }
 
-fn slot_kind(slot: &Slot) -> &'static str {
-    match slot {
-        Slot::Password { .. } => "password",
-        Slot::Recovery { .. } => "recovery key",
-        Slot::Keyfile { .. } => "key file",
-        Slot::Recipient { .. } => "keys on a device",
+/// Somebody who can open the storage. The owner has two identities, or more after
+/// changes on two devices at once, and is one person. But if nothing opens the keys of
+/// the Owner, nobody has them, and that identity is there by itself.
+pub struct Person {
+    /// By which others know them comes first. It is never the only one of the
+    /// owner's person.
+    identities: Vec<Member>,
+}
+
+impl Person {
+    pub fn role(&self) -> Role {
+        self.identities[0].role
     }
+
+    pub fn fingerprint(&self) -> Fingerprint {
+        self.identities[0].fingerprint
+    }
+
+    fn is_me(&self) -> bool {
+        self.identities.iter().any(|one| one.is_me)
+    }
+
+    /// Whether these are the keys of the Owner and nobody can have them, as far as this
+    /// device knows.
+    pub fn is_lost(&self) -> bool {
+        self.role() == Role::Owner && !self.identities.iter().any(can_open)
+    }
+
+    fn opens_with(&self) -> Vec<&'static str> {
+        let mut words = Vec::new();
+        for way in self.identities.iter().flat_map(|one| &one.ways) {
+            let word = match way {
+                WayKind::Password(_) => "password",
+                WayKind::Recovery => "recovery key",
+                WayKind::KeyFile => "key file",
+                WayKind::Unknown => "something that this version does not know",
+                // It opens nothing, and no program makes it.
+                WayKind::NotForTheOwner => {
+                    "a password or key file that is not tried, since the owner may not have one"
+                }
+            };
+            if !words.contains(&word) {
+                words.push(word);
+            }
+        }
+        words
+    }
+}
+
+/// Whether there is a way to the keys of a member that can be tried, at least by another
+/// version of the program.
+pub fn can_open(member: &Member) -> bool {
+    let mut ways = member.ways.iter();
+    ways.any(|way| !matches!(way, WayKind::NotForTheOwner))
+}
+
+/// Everybody who can open the storage, the owner first.
+pub fn people(storage: &Open) -> Vec<Person> {
+    persons(storage.members())
+}
+
+fn persons(members: Vec<Member>) -> Vec<Person> {
+    let mut people: Vec<Person> = Vec::new();
+    for member in members {
+        let mut owner = people.iter_mut();
+        let owner = owner.find(|one| one.role() == Role::Owner && !one.is_lost());
+        match owner {
+            Some(owner) if member.is_owners => owner.identities.push(member),
+            _ => people.push(Person {
+                identities: vec![member],
+            }),
+        }
+    }
+    people
 }
 
 pub fn list(storage: &Open, json: bool, words: bool) -> Result<(), Failure> {
-    let config = storage.config();
-    let me = storage.own_id();
+    let people = people(storage);
     if json {
         // Nothing here needs escaping: digits, letters and spaces of ASCII.
-        let members: Vec<String> = config
-            .members
-            .iter()
-            .map(|member| {
-                let print = prints(member);
-                let kinds: Vec<_> = member.slots.iter().map(slot_kind).collect();
-                format!(
-                    "{{\"fingerprint\":\"{}\",\"link\":\"{}\",\"words\":\"{}\",\"you\":{},\
-                     \"opens_with\":[{}]}}",
-                    fingerprint_groups(&print),
-                    fingerprint_link(&print),
-                    fingerprint_words(&print),
-                    member.id() == me,
-                    kinds
-                        .iter()
-                        .map(|k| format!("\"{k}\""))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            })
-            .collect();
+        let list = |items: Vec<String>| format!("[{}]", items.join(","));
+        let prints = |one: &Member| {
+            format!(
+                "\"fingerprint\":\"{}\",\"link\":\"{}\",\"words\":\"{}\",\"role\":\"{}\"",
+                fingerprint_groups(&one.fingerprint),
+                fingerprint_link(&one.fingerprint),
+                fingerprint_words(&one.fingerprint),
+                role_word(one.role)
+            )
+        };
+        let members = people.iter().map(|person| {
+            let (first, others) = person.identities.split_first().expect("at least one");
+            let others = others.iter().map(|one| format!("{{{}}}", prints(one)));
+            let ways = person.opens_with().into_iter();
+            format!(
+                "{{{},\"you\":{},\"every_day\":{},\"opens_with\":{}}}",
+                prints(first),
+                person.is_me(),
+                list(others.collect()),
+                list(ways.map(|way| format!("\"{way}\"")).collect())
+            )
+        });
         println!(
-            "{{\"storage\":\"{}\",\"members\":[{}]}}",
-            HEXLOWER.encode(&config.vault_id),
-            members.join(",")
+            "{{\"storage\":\"{}\",\"members\":{}}}",
+            HEXLOWER.encode(storage.id()),
+            list(members.collect())
         );
         return Ok(());
     }
-    for member in &config.members {
-        let print = prints(member);
-        let you = if member.id() == me { "  (you)" } else { "" };
-        println!("{}{you}", fingerprint_groups(&print));
-        if words {
-            println!("  words       {}", fingerprint_words(&print));
+    for person in &people {
+        let you = if person.is_me() { "  (you)" } else { "" };
+        for (number, one) in person.identities.iter().enumerate() {
+            let print = &one.fingerprint;
+            let (groups, role) = (fingerprint_groups(print), role_word(one.role));
+            match number {
+                0 => println!("{groups}  {role}{you}"),
+                _ => println!("  every day   {groups}  {role}"),
+            }
+            if words {
+                println!("  words       {}", fingerprint_words(print));
+            }
+            println!("  link        {}", fingerprint_link(print));
         }
-        println!("  link        {}", fingerprint_link(&print));
-        let kinds: Vec<_> = member.slots.iter().map(slot_kind).collect();
-        println!("  opens with  {}", kinds.join(", "));
+        let ways = person.opens_with();
+        match (ways.as_slice(), person.is_lost()) {
+            ([], true) => println!(
+                "  opens with  nothing: there never was a recovery key, or it has not arrived yet"
+            ),
+            ([], false) => println!("  opens with  nothing that is here"),
+            _ => println!("  opens with  {}", ways.join(", ")),
+        }
     }
     Ok(())
 }
 
-/// One's own fingerprint, in the forms that people send.
-pub fn fingerprint(storage: &Open, qr: Option<Qr>) -> Result<(), Failure> {
-    let me = storage.own_id();
-    let me = storage.config().members.iter().find(|m| m.id() == me);
-    let me = me.ok_or_else(|| Failure::new("you are not a member"))?;
-    let print = prints(me);
+/// A fingerprint in the forms that people send.
+pub fn fingerprint(storage: &Open, of_owner: bool, qr: Option<Qr>) -> Result<(), Failure> {
+    let print = match of_owner {
+        true => owner_of(storage),
+        false => storage.fingerprint_of(&storage.own_id()),
+    };
+    let print = print.ok_or_else(|| Failure::new("the keys are not known here"))?;
     println!("  link    {}", fingerprint_link(&print));
     println!("  words   {}", fingerprint_words(&print));
     println!("  groups  {}", fingerprint_groups(&print));
@@ -198,8 +293,14 @@ pub struct Forget {
 }
 
 pub fn remember(storage: &Open, state: &Path, keys: &dyn KeyStore) -> Result<(), Failure> {
-    let id = storage.config().vault_id;
-    keys::remember(keys, state, &id, &storage.own_identity())?;
+    let id = *storage.id();
+    let identity = storage.own_identity().ok_or_else(|| {
+        Failure::new(
+            "the keys of the owner are never kept on a device, and the recovery key opened \
+             nothing else here. Open the storage with your password for this",
+        )
+    })?;
+    keys::remember(keys, state, &id, &identity)?;
     eprintln!(
         "This device now opens storage {} without the password.\n\
          - The keys are in the key store of this device, guarded by your login session only. \
@@ -208,8 +309,9 @@ pub fn remember(storage: &Open, state: &Path, keys: &dyn KeyStore) -> Result<(),
          - On Linux and Windows every program that runs as you can read them without \
          asking. On macOS the keychain usually asks before another program reads them.\n\
          - Whoever gets them can open the storage, also after you change your password. \
-         To shut them out, export your files, import them into a new storage, and stop using \
-         this one.\n\
+         This version of the program cannot shut them out: export your files, import them \
+         into a new storage, and stop using this one.\n\
+         - The recovery key, which makes you the owner, is never kept on a device.\n\
          - They are not copied to your other devices.\n\
          - Changing your password still asks for the present one or the recovery key.\n\
          - Deleting the state directory does not remove them: run `forget` first.\n\
@@ -279,27 +381,110 @@ pub fn forget(state: &Path, args: &Forget, keys: &dyn KeyStore) -> Result<(), Fa
 }
 
 pub fn password(storage: &mut Open, args: &Password) -> Result<(), Failure> {
-    let params = args.cost.params(storage.own_slots())?;
+    let me = storage.members().into_iter().find(|one| one.is_me);
+    let cost = args.cost.of(&me.map(|me| me.ways).unwrap_or_default())?;
     let new = args.new.password(&args.open.source)?;
-    storage.change_slots(|me, now| {
-        // Beside the other ways: replacing takes all of them.
-        let others = now.iter().filter(|s| !matches!(s, Slot::Password { .. }));
-        let mut slots: Vec<_> = others.cloned().collect();
-        slots.push(seal_password_slot(&new, None, params, me)?);
-        Ok(slots)
-    })?;
-    eprintln!("The password is changed. A recovery key works as before.");
+    let ways = NewWays::Password {
+        text: &new,
+        key_file: None,
+        cost,
+        // That it is of no use otherwise is said below.
+        old: NobodyElseKnowsIt,
+    };
+    let stored = storage.set_ways(ways);
+    let stored = stored.map_err(|why| not_made(Some(storage), why))?;
+    let error = stored.trouble.as_ref().map(Error::to_string);
+    let error = error.unwrap_or_else(|| "no reason was given".into());
+    if stored.made.is_empty() {
+        return Err(Failure::new(match stored.unclear.is_empty() {
+            true => format!("the password is not changed: {error}"),
+            false => format!(
+                "the disk does not say whether the password was changed ({error}). The next \
+                 command on this device says it"
+            ),
+        }));
+    }
+    let where_ = match stored.trouble {
+        None => "The password is changed.",
+        Some(_) => "The password is changed on this device.",
+    };
+    eprintln!("{where_} A recovery key works as before.");
+    if !stored.unread_ways.is_empty() {
+        let path = stored.unread_ways.first().map(AccessFile::path);
+        eprintln!(
+            "warning: {} files about how members sign in could not be read, for example {}. If \
+             one of them is yours, the old password still opens the storage. Change it once \
+             more when syncing is over",
+            stored.unread_ways.len(),
+            path.unwrap_or_default()
+        );
+    }
     eprintln!(
         "Devices on which you ran `remember` open the storage as before, without any \
          password: what they keep does not depend on it. `forget`, run on such a device, \
          ends that."
     );
     eprintln!(
-        "The old password is not shut out: it still opens the storage on a device that has \
-         not opened it before. Whoever knows it and can get at the folder reads everything, \
-         also what is written from now on, and can change files as you if they can write to \
-         the folder. If somebody may know it, export your files, import them into a new \
-         storage, and stop using this one."
+        "The old password is not shut out for good. From now on this program does not use it, \
+         but what it opens stays in the folder. So whoever knows it and has the folder can still \
+         open the storage by taking the newer file away: they read everything, also what is \
+         written from now on, and can change files as you if they can write to the folder. If \
+         somebody else may know it, a new password is no help. Export your files, import them \
+         into a new storage, and stop using this one."
     );
-    Ok(())
+    match stored.trouble {
+        None => Ok(()),
+        Some(_) => Err(Failure::new(format!(
+            "the new password is not in the folder yet, because it could not be put there \
+             ({error}). Until then your other devices still want the old one, and this device \
+             wants the new one. The next command here stores it"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owner(ways: &[WayKind]) -> Member {
+        Member {
+            id: Default::default(),
+            fingerprint: Default::default(),
+            role: Role::Owner,
+            is_owners: false,
+            is_me: false,
+            ways: ways.to_vec(),
+        }
+    }
+
+    #[test]
+    fn password_that_the_owner_may_not_have_is_told() {
+        let people = persons(vec![owner(&[WayKind::Recovery, WayKind::NotForTheOwner])]);
+        let ways = people[0].opens_with();
+        assert_eq!((ways[0], ways.len()), ("recovery key", 2));
+        assert!(ways[1].contains("is not tried"));
+    }
+
+    /// Anybody who had the keys of the owner once can have left the other one.
+    #[test]
+    fn whoever_uses_the_storage_is_the_owner_only_with_a_key_for_that() {
+        let every_day = |is_owners| Member {
+            role: Role::Editor,
+            is_owners,
+            is_me: true,
+            ..owner(&[WayKind::Recovery])
+        };
+        for (ways, is_lost) in [
+            (&[][..], true),
+            (&[WayKind::NotForTheOwner], true),
+            (&[WayKind::Recovery], false),
+            (&[WayKind::Unknown], false),
+        ] {
+            let people = persons(vec![owner(ways), every_day(true), every_day(false)]);
+            assert_eq!(people.len(), if is_lost { 3 } else { 2 }, "{ways:?}");
+            assert_eq!(people[0].is_me(), !is_lost, "{ways:?}");
+            assert_eq!(people[0].is_lost(), is_lost, "{ways:?}");
+            assert!(people[1..].iter().all(|one| one.is_me() && !one.is_lost()));
+        }
+    }
 }

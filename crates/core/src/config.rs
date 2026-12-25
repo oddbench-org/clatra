@@ -1,4 +1,5 @@
-//! Storage configuration: members, epochs and the signed version chain.
+//! Storage configuration: members, epochs and the signed version chain. That is
+//! the earlier form, which no program uses any more; see [`crate::people`].
 
 use std::{collections::BTreeMap, ops::RangeInclusive};
 
@@ -78,7 +79,7 @@ pub struct Config {
     pub seq: u64,
     /// `None` only in the first version.
     pub prev_hash: Option<[u8; 32]>,
-    /// Until the switch: has to be in [`THRESHOLD_RANGE`] and to stay as it is,
+    /// Has to be in [`THRESHOLD_RANGE`] and to stay as it is,
     /// but does nothing. Names keep to [`SHORTEN_THRESHOLD`].
     pub shorten_threshold: u16,
     pub padding: bool,

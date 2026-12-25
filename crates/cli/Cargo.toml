@@ -25,6 +25,9 @@ sha2 = "0.11.0"
 unicode-normalization = "0.1.26"
 zeroize = "1.9.2"
 
+[dev-dependencies]
+clatra-core = { path = "../core", features = ["testing"] }
+
 # The key stores of the platforms, for the command line client only. The
 # libraries stay free of them.
 [target.'cfg(target_os = "macos")'.dependencies]
