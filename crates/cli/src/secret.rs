@@ -3,6 +3,7 @@
 
 use std::{
     cell::RefCell,
+    env,
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     path::{Path, PathBuf},
@@ -295,9 +296,16 @@ pub trait Terminal {
     /// See [`ask`].
     fn ask(&mut self, question: &str) -> Result<Option<Zeroizing<String>>, Failure>;
 
-    /// Takes what was shown off the screen and out of its history, as far as the
-    /// terminal allows.
-    fn clear(&mut self) -> Result<(), Failure>;
+    /// Asks the terminal to take what was shown off the screen and out of its
+    /// history. `false` if it would not understand that.
+    fn clear(&mut self) -> io::Result<bool>;
+
+    /// Whether what the program prints is seen here, and does not go to a file or to
+    /// another program.
+    fn shows_output(&self) -> bool;
+
+    /// Prints a line with a secret on the standard output.
+    fn print(&mut self, line: &str) -> io::Result<()>;
 }
 
 /// The one that this program was started from.
@@ -308,12 +316,33 @@ impl Terminal for Real {
         ask(question)
     }
 
-    fn clear(&mut self) -> Result<(), Failure> {
-        if let Some((_, mut output)) = terminal() {
-            output.write_all(b"\x1b[3J\x1b[2J\x1b[H")?;
-            output.flush()?;
+    fn clear(&mut self) -> io::Result<bool> {
+        // A console of Windows shows the characters instead, unless some program has
+        // changed that.
+        let is_able = cfg!(unix)
+            && env::var_os("TERM").is_some_and(|name| !name.is_empty() && name != "dumb");
+        match terminal() {
+            Some((_, mut output)) if is_able => {
+                output.write_all(b"\x1b[3J\x1b[2J\x1b[H")?;
+                output.flush()?;
+                Ok(true)
+            }
+            _ => Ok(false),
         }
-        Ok(())
+    }
+
+    fn shows_output(&self) -> bool {
+        io::stdout().is_terminal()
+    }
+
+    fn print(&mut self, line: &str) -> io::Result<()> {
+        // In one piece with its end: then nothing of it stays in the buffer.
+        let mut whole = Zeroizing::new(String::with_capacity(line.len() + 1));
+        whole.push_str(line);
+        whole.push('\n');
+        let mut out = io::stdout().lock();
+        out.write_all(whole.as_bytes())?;
+        out.flush()
     }
 }
 

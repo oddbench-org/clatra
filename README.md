@@ -52,7 +52,7 @@ The password is asked every time, at the terminal, or read with `--password-file
 
 | Command | What it does |
 | --- | --- |
-| `create` | Makes a new storage with a password and a recovery key. The recovery key makes you the owner, so at a terminal you type it back before anything is made. A script gets it on the standard output with `--recovery-key`, or in a new file with `--save-recovery-key FILE`. This version cannot replace it later |
+| `create` | Makes a new storage with a password and a recovery key. The recovery key makes you the owner, so at a terminal you type it back before anything is made. With `--recovery-key` it goes to the standard output, for a script or into a file, and with `--save-recovery-key FILE` into a new file, which on Unix only you can read. On Windows such a file has no protection of its own: whoever can open the folder it is in can read it. This version cannot replace it later |
 | `status` | Shows the id of the storage, its owner, who you are and what you may do, how many members there are, and why nothing can be written now, if that is so. With `--full` it reads every directory and counts what a former member can still read. `--json` is for scripts |
 | `ls`, `cat`, `put`, `mkdir`, `rm`, `mv` | Work on single files and directories |
 | `import`, `export` | Copy a directory tree in or out. After an `import` that did not store everything, run the same command again: it leaves what is there already with the same size, time and content, stores what is missing, and replaces what is different |
@@ -68,7 +68,7 @@ The password is asked every time, at the terminal, or read with `--password-file
 | `reencrypt [PATH]` | Encrypts again what is still under keys that a former member knows. It can be interrupted and repeated |
 | `licenses` | Shows the notices of third-party parts |
 
-Without a recovery key a storage has no owner: nobody can ever be invited to it, nobody who learns the password can be shut out, and a forgotten password loses everything. So `create` makes one unless you say `--no-recovery-key`, and at a terminal type that you want none. Whoever has the key owns the storage for good.
+A storage that was made without a recovery key has an owner in name only, whose keys are lost from the start: nobody can ever be invited to it, nobody who learns the password can be shut out, and a forgotten password loses everything. So `create` makes one unless you say `--no-recovery-key`, and at a terminal type that you want none. Whoever has the key owns the storage for good.
 
 When a device opens a storage for the first time, it shows whose storage that is, by the fingerprint of the owner. Compare it with them over another channel, or give it with `--owner`, and then no other storage is opened: whoever can write to the folder can put one of their own there. If the password opens more than one member or storage, or opens one while files of others have not arrived yet, the program asks who you are. It also asks once somebody has been removed: it can have been their password. In a folder that is new to the device it asks which storage you mean if there are several and it knows one of them. Without a terminal it opens nothing and names the options: `--owner` says whose storage is meant, `--member` who you are. Afterwards the device remembers it.
 

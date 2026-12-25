@@ -59,7 +59,22 @@ pub fn prepare(state: &Path, storage: &Path) -> Result<(), Failure> {
 
 /// Whether something is in a folder or is that folder, wherever links lead.
 pub fn is_inside(path: &Path, folder: &Path) -> Result<bool, Failure> {
-    Ok(resolve(path)?.starts_with(resolve(folder)?))
+    let (path, folder) = (resolve(path)?, resolve(folder)?);
+    Ok(path.starts_with(&folder) || path.ancestors().any(|dir| is_same(dir, &folder)))
+}
+
+/// A folder can have another name that is no link: where it is mounted once more, and
+/// on a Mac under `/System/Volumes/Data`.
+#[cfg(unix)]
+fn is_same(one: &Path, other: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let which = |path| fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    which(one).is_some_and(|one| Some(one) == which(other))
+}
+
+#[cfg(not(unix))]
+fn is_same(_: &Path, _: &Path) -> bool {
+    false
 }
 
 /// The service that seems to copy what is at this path to other places, by the names

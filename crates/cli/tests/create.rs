@@ -288,6 +288,50 @@ fn recovery_key_is_saved_to_a_new_file_outside_the_storage() {
     ok(out);
 }
 
+/// The folder has a second name there, and that is no link.
+#[cfg(target_os = "macos")]
+#[test]
+fn storage_folder_is_known_by_its_other_name() {
+    let place = Place::new();
+    let real = fs::canonicalize(place.path("storage")).unwrap();
+    let other = std::path::Path::new("/System/Volumes/Data");
+    let other = other.join(real.strip_prefix("/").unwrap());
+    let key = other.join("key").to_str().unwrap().to_owned();
+    let (code, told) = refused(place.create(&["--save-recovery-key", &key]));
+    assert!(code == 1 && told.contains("inside the storage"), "{told}");
+    let mut create = place.command("password", &["create", "--no-recovery-key"]);
+    let words: Vec<_> = create.get_args().map(ToOwned::to_owned).collect();
+    let state = words.iter().position(|word| word == "--state-dir").unwrap();
+    create = Command::new(create.get_program());
+    create.args(&words[..=state]).arg(other.join("state"));
+    let (code, told) = refused(create.output().unwrap());
+    assert!(code == 1 && told.contains("inside the storage"), "{told}");
+    assert!(place.is_empty());
+}
+
+/// A limit on the size of files stands in for a full disk.
+#[cfg(unix)]
+#[test]
+fn key_that_could_not_be_saved_leaves_nothing() {
+    let place = Place::new();
+    let key = place.path("key").to_str().unwrap().to_owned();
+    let args = [
+        "create",
+        "--argon-memory",
+        "64",
+        "--save-recovery-key",
+        &key,
+    ];
+    let create = place.command("password", &args);
+    let mut limited = Command::new("sh");
+    limited.args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$@\"", "sh"]);
+    limited.arg(create.get_program()).args(create.get_args());
+    let (code, why) = refused(limited.output().unwrap());
+    assert!(code == 1 && why.contains("could not be saved"), "{why}");
+    assert!(place.is_empty() && !place.path("key").exists());
+    ok(place.create(&args[3..]));
+}
+
 /// Without one there is no owner to invite anybody, but the storage works.
 #[test]
 fn storage_without_a_recovery_key_has_no_way_to_its_owner() {
@@ -379,4 +423,95 @@ fn nobody_gets_a_key_for_a_folder_that_may_only_be_read() {
     assert!(why.contains("may only be read"), "{why}");
     fs::set_permissions(place.path("storage"), mode(0o755)).unwrap();
     ok(place.create(&["--recovery-key"]));
+}
+
+/// The Explorer sets this on folders that it shows in a way of its own, and it does not
+/// keep anybody from writing.
+#[cfg(windows)]
+#[test]
+fn mark_of_the_explorer_is_not_in_the_way() {
+    let place = Place::new();
+    let folder = place.path("storage");
+    let mut marked = fs::metadata(&folder).unwrap().permissions();
+    marked.set_readonly(true);
+    fs::set_permissions(&folder, marked).unwrap();
+    ok(place.create(&["--recovery-key"]));
+}
+
+/// The storage is made, and only what comes after it fails. Whoever reads that must not
+/// throw the key away.
+#[test]
+fn storage_that_was_made_is_said_to_be_when_something_else_fails() {
+    let place = Place::new();
+    fs::create_dir_all(place.path("state")).unwrap();
+    // In the place where the device remembers what is in which folder.
+    fs::write(place.path("state/folders"), "").unwrap();
+    let out = place.create(&["--recovery-key"]);
+    let key = text(&out.stdout);
+    let (code, why) = refused(out);
+    assert_eq!(code, 1, "{why}");
+    assert!(why.contains("Made storage"), "{why}");
+    assert!(
+        why.contains("the storage is made, and its keys are in force"),
+        "{why}"
+    );
+    fs::remove_file(place.path("state/folders")).unwrap();
+    place.secret("key", &key);
+    ok(place
+        .command("key", &["ls", "--recovery"])
+        .output()
+        .unwrap());
+}
+
+/// The folder takes the ways to sign in and then nothing more, as when a disk is full.
+/// So nobody else has the storage, and it is not said to be made.
+#[cfg(unix)]
+#[test]
+fn storage_that_did_not_reach_the_folder_is_not_said_to_be_made() {
+    use std::{os::unix::fs::PermissionsExt, thread};
+    let mode = |mode| fs::Permissions::from_mode(mode);
+    let count = |config: &PathBuf, ending: &str| {
+        let found = fs::read_dir(config).into_iter().flatten();
+        let is_one = |name: &std::ffi::OsString| name.to_string_lossy().ends_with(ending);
+        found
+            .filter(|e| is_one(&e.as_ref().unwrap().file_name()))
+            .count()
+    };
+    // The moment can be missed.
+    for _ in 0..20 {
+        let place = Place::new();
+        let config = place.path("storage/config");
+        let mut child = place
+            .command(
+                "password",
+                &["create", "--argon-memory", "64", "--recovery-key"],
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        while count(&config, ".clw") < 2 && child.try_wait().unwrap().is_none() {
+            thread::yield_now();
+        }
+        fs::set_permissions(&config, mode(0o555)).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let is_missed = count(&config, ".clc") > 0 || fs::write(config.join("probe"), "").is_ok();
+        fs::set_permissions(&config, mode(0o755)).unwrap();
+        if is_missed {
+            continue;
+        }
+        let key = text(&out.stdout);
+        let (_, why) = refused(out);
+        assert!(!why.contains("Made storage"), "{why}");
+        assert!(why.contains("Keep the recovery key"), "{why}");
+        // The next command puts it there.
+        ok(place.run(&["ls"]));
+        assert_eq!(count(&config, ".clc"), 1);
+        place.secret("key", &key);
+        ok(place
+            .command("key", &["ls", "--recovery"])
+            .output()
+            .unwrap());
+        return;
+    }
 }

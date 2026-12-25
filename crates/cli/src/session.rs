@@ -948,8 +948,16 @@ mod tests {
             Ok(Some(Zeroizing::new(self.answer.clone())))
         }
 
-        fn clear(&mut self) -> Result<(), Failure> {
+        fn clear(&mut self) -> std::io::Result<bool> {
             unreachable!("nothing here is secret")
+        }
+
+        fn shows_output(&self) -> bool {
+            unreachable!("nothing is printed")
+        }
+
+        fn print(&mut self, _: &str) -> std::io::Result<()> {
+            unreachable!("nothing is printed")
         }
     }
 
