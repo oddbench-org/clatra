@@ -323,6 +323,11 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             told.push(Notice::StateWasCut);
         }
         let is_remembered = state.notes.member().is_some();
+        // No change of this storage was here before: an earlier first opening was
+        // interrupted. That nobody is remembered does not say it, for the Owner never is,
+        // and after a cut nobody knows what was told.
+        let had_nothing = !is_remembered && state.notes.arrived().next().is_none();
+        let is_new = start.is_first || (had_nothing && !state.was_cut());
         let mut news = Vec::new();
         let mut desk = Desk {
             store: &store,
@@ -331,9 +336,8 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             tell: &mut |one| news.push(one),
         };
         let opened = People::open(&mut desk, local.clone(), start.id, start.key, start.member);
-        // Also if an earlier first opening was interrupted, or the key opened nobody:
-        // then nobody here has seen anything that could have changed since.
-        if start.is_first || !is_remembered {
+        // Nobody here has seen anything that could have changed since.
+        if is_new {
             news.retain(|one| !matches!(one, News::Arrived(_)));
         }
         let people = match opened {
@@ -657,7 +661,7 @@ mod tests {
         people::NewWay,
     };
     use clatra_storage::{
-        layout::ConfigName,
+        layout::{AccessFile, AccessKind, ConfigName},
         testing::{Fault, TestDisk},
     };
 
@@ -1297,6 +1301,58 @@ mod tests {
         assert_eq!(news(open().take_notices()), 0);
         a.revoke(&[bob.id()]).unwrap();
         assert_eq!(news(open().take_notices()), 1);
+    }
+
+    fn has_news(notices: &[Notice]) -> bool {
+        let is_news = |notice: &Notice| matches!(notice, Notice::Members { .. });
+        notices.iter().any(is_news)
+    }
+
+    /// Who signs in as the Owner alone is not remembered.
+    #[test]
+    fn what_has_changed_is_told_to_the_owner_too() {
+        let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+        let mut a = world.create();
+        let me = a.own_id();
+        let mine = a.people.book().ways().iter().find(|file| file.member == me);
+        let (kind, hash) = (AccessKind::Ways, mine.unwrap().hash);
+        let path = AccessFile { kind, hash }.path();
+        // Without this file the key does not open their person for every day.
+        world.disk.remove_file(&path).unwrap();
+        let owner = owners_key();
+        let key = Key::Recovery(owner.secret());
+        let offers = offers(&world, &key).unwrap();
+        let s = Storage::accept_offer(&world.disk, &local, &offers.open[0]).unwrap();
+        assert_eq!(s.role_of(&s.own_id()), Role::Owner);
+        drop(s);
+        bob.add(&mut a).unwrap();
+        let news = || has_news(&open_on(&world, &local, &key).unwrap().take_notices());
+        assert_eq!([news(), news()], [true, false]);
+    }
+
+    #[test]
+    fn what_has_changed_is_told_after_a_cut() {
+        let (world, bob) = (World::new(), Person::new());
+        let key = world.create().own_identity().unwrap();
+        let log = State::<&TestDisk>::log(&world.id());
+        let bytes = world.local.read(&log, u64::MAX).unwrap();
+        let other = TestDisk::new();
+        bob.add(&mut world.second(&other)).unwrap();
+        let mut count = 0;
+        for cut in 1..bytes.len() {
+            world.local.remove_file(&log).unwrap();
+            world.local.create(&log, &bytes[..cut]).unwrap();
+            let Ok(mut s) = open_on(&world, &world.local, &Key::Identity(&key)) else {
+                continue;
+            };
+            let told = s.take_notices();
+            // At the end of a record nobody can see it.
+            if matches!(told[0], Notice::StateWasCut) {
+                assert!(has_news(&told), "{cut}: {told:?}");
+                count += 1;
+            }
+        }
+        assert!(count > 200, "{count}");
     }
 
     /// Who is named in the message.
