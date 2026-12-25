@@ -123,10 +123,10 @@ pub struct Storage<D, L> {
     pub(crate) searched: crate::check::Searched,
     /// There can be changes that only [`Changes::recover`] can finish.
     pub(crate) is_unfinished: bool,
-    /// There was no `config/` when this device looked, and there is one now only
-    /// because it has put its copies back. So the rest can still be on its way, and what
-    /// was interrupted before waits until the storage is opened again.
-    was_away: bool,
+    /// No change is in `config/`, and something was interrupted. So the storage can still
+    /// be on its way. Until there is one, that waits and nothing is put back: afterwards
+    /// nobody could tell any more that the rest may be missing too.
+    is_away: bool,
     /// Dropped last: it holds the lock.
     pub(crate) state: State<L>,
 }
@@ -363,7 +363,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             notices: Vec::new(),
             searched: Default::default(),
             is_unfinished: true,
-            was_away: false,
+            is_away: false,
             state,
         };
         if !start.is_first && !is_remembered {
@@ -378,7 +378,8 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         if start.finishing {
             storage.settle();
         }
-        if !start.finishing || storage.may_write().is_err() {
+        let may_finish = storage.may_write().is_ok() || storage.waits_for_the_rest();
+        if !start.finishing || !may_finish {
             storage.is_unfinished = storage.changes.is_unfinished()?;
         } else if let Err(e) = storage.finish_files() {
             // Reading is still possible.
@@ -424,9 +425,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     fn settle(&mut self) {
-        let is_away = |e: io::Error| e.kind() == ErrorKind::NotFound;
-        self.was_away |= self.changes.store().configs().is_err_and(is_away);
-        self.with_people(|people, desk| people.settle(desk));
+        let has_changes = self.changes.store().has_changes();
+        self.is_away = !has_changes && self.changes.is_unfinished().unwrap_or(true);
+        if !self.is_away {
+            self.with_people(|people, desk| people.settle(desk));
+        }
     }
 
     /// Has `act` do something with who has access, and keeps what there is to tell.
@@ -503,17 +506,24 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.finish_files()
     }
 
+    /// See [`Storage::is_away`]. Who may not write anyway waits for something else.
+    fn waits_for_the_rest(&self) -> bool {
+        self.is_away
+            && match self.may_write() {
+                Ok(_) => true,
+                Err(Error::Waits(waiting)) => waiting.why == Wait::NotStored,
+                Err(_) => false,
+            }
+    }
+
     fn finish_files(&mut self) -> Result<(), Error> {
-        self.may_write()?;
-        if self.was_away {
-            self.is_unfinished = self.changes.is_unfinished()?;
-        }
-        if !self.is_unfinished {
-            self.was_away = false;
-            return Ok(());
-        }
-        if self.was_away {
+        if self.waits_for_the_rest() {
+            self.is_unfinished = true;
             return Err(Error::WasAway);
+        }
+        self.may_write()?;
+        if !self.is_unfinished {
+            return Ok(());
         }
         let mut finished = Finished::default();
         let result = self.finish_and_note(&mut finished);
@@ -1181,11 +1191,11 @@ mod tests {
         }
     }
 
-    /// This device puts its copies back into `config/`. That does not mean that the
-    /// rest is here.
+    /// If this device put its copies back into `config/`, nothing would say any more that
+    /// the rest is not here. A sync client can make the folder before it brings the files.
     #[test]
-    fn what_was_interrupted_waits_while_config_is_not_there() {
-        for is_group in [false, true] {
+    fn what_was_interrupted_waits_while_nothing_is_in_config() {
+        for (is_group, has_folder) in [(false, false), (false, true), (true, false)] {
             let world = World::with_push();
             let mut a = world.create();
             let root = a.root();
@@ -1212,25 +1222,35 @@ mod tests {
             for (path, _) in &all {
                 world.disk.remove_file(path).unwrap();
             }
-            world.disk.remove_dir("config").unwrap();
-            let mut a = world.open();
-            assert!(!world.access_files().is_empty());
-            let told = a.take_notices();
-            let waits = |one: &Notice| matches!(one, Notice::NotRecovered(Error::WasAway));
-            assert_eq!(told.iter().filter(|one| waits(one)).count(), 1, "{told:?}");
-            // It would be the same to write something else now.
-            for _ in 0..2 {
-                let result = save(&mut a, &root, "new", b"new");
-                assert!(matches!(result, Err(Error::WasAway)), "{result:?}");
+            if !has_folder {
+                world.disk.remove_dir("config").unwrap();
             }
-            assert!(a.kept().unwrap().is_empty() && a.changes.is_unfinished().unwrap());
-            drop(a);
-
-            for (path, bytes) in &all {
-                if world.disk.len(path).is_err() {
-                    world.disk.create(path, bytes).unwrap();
+            // However often somebody looks.
+            for _ in 0..3 {
+                let mut a = world.open();
+                assert!(world.disk.files().is_empty());
+                let told = a.take_notices();
+                let waits = |one: &Notice| matches!(one, Notice::NotRecovered(Error::WasAway));
+                assert_eq!(told.iter().filter(|one| waits(one)).count(), 1, "{told:?}");
+                // It would be the same to write something else now.
+                for _ in 0..2 {
+                    let result = save(&mut a, &root, "new", b"new");
+                    assert!(matches!(result, Err(Error::WasAway)), "{result:?}");
                 }
+                assert!(a.kept().unwrap().is_empty() && a.changes.is_unfinished().unwrap());
             }
+
+            // A program that goes on running sees that all has arrived.
+            let mut running = world.open();
+            let _ = world.disk.create_dir("config");
+            for (path, bytes) in &all {
+                world.disk.create(path, bytes).unwrap();
+            }
+            if !is_group {
+                save(&mut running, &root, "more", b"more").unwrap();
+                assert_eq!(load(&mut running, &root, "a"), b"THE good old one");
+            }
+            drop(running);
             let mut a = world.open();
             assert!(a.kept().unwrap().is_empty());
             let is_finished = |one: &Notice| match one {
@@ -1239,7 +1259,7 @@ mod tests {
                 _ => false,
             };
             let told = a.take_notices();
-            assert!(told.iter().any(is_finished), "{told:?}");
+            assert_eq!(told.iter().any(is_finished), is_group, "{told:?}");
             let old: &[u8] = if is_group {
                 b"the good old one"
             } else {
@@ -1248,6 +1268,79 @@ mod tests {
             assert_eq!(load(&mut a, &root, "a"), old);
             save(&mut a, &root, "new", b"new").unwrap();
         }
+    }
+
+    /// The blocks are overwritten in their place, so after an interruption the journal can
+    /// have the only whole version.
+    #[test]
+    fn half_overwritten_file_is_whole_again_when_all_has_arrived() {
+        let old: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
+        let new: Vec<u8> = (0..200_000u32).map(|n| (n % 241) as u8).collect();
+        let mut count = 0;
+        for step in 0.. {
+            let world = World::new();
+            let mut a = world.create();
+            let root = a.root();
+            save(&mut a, &root, "a", &old).unwrap();
+            world.disk.fail_after(step, Fault::ReadOnly);
+            let result = save(&mut a, &root, "a", &new);
+            world.disk.resume();
+            drop(a);
+            if result.is_ok() {
+                break;
+            }
+            let all = world.disk.files();
+            for (path, _) in &all {
+                world.disk.remove_file(path).unwrap();
+            }
+            drop(world.open());
+            drop(world.open());
+            for (path, bytes) in &all {
+                world.disk.create(path, bytes).unwrap();
+            }
+            assert_eq!(load(&mut world.open(), &root, "a"), new, "{step}");
+            count += 1;
+        }
+        assert!(count > 5, "{count}");
+    }
+
+    /// The folder was taken away, and nothing arrives any more: a person says so.
+    #[test]
+    fn repair_puts_config_back_while_something_waits_for_it() {
+        let world = World::new();
+        let mut a = world.create();
+        let root = a.root();
+        save(&mut a, &root, "a", b"the good old one").unwrap();
+        world.disk.fail_after(0, Fault::ReadOnly);
+        assert!(save(&mut a, &root, "a", b"THE").is_err());
+        world.disk.resume();
+        drop(a);
+        let config = world.access_files();
+        for path in config.keys() {
+            world.disk.remove_file(path).unwrap();
+        }
+        let (id, key) = (world.id(), world.identity());
+        let key = Key::Identity(&key);
+        let look =
+            Storage::open_to_look(&world.disk, &world.local, &id, &key, None, &mut Vec::new());
+        let mut look = look.unwrap();
+        let report = look.check(false).unwrap();
+        let mut safe = report
+            .findings
+            .iter()
+            .filter(|f| f.fix() == crate::Fix::Safe);
+        let gone = safe.next().unwrap();
+        assert!(safe.next().is_none());
+        world.disk.fail_after(0, Fault::ReadOnly);
+        let result = look.repair(gone);
+        assert!(matches!(result, Err(Error::WasAway)), "{result:?}");
+        world.disk.resume();
+        look.repair(gone).unwrap();
+        assert_eq!(world.access_files(), config);
+        // To look finishes nothing.
+        assert!(look.changes.is_unfinished().unwrap());
+        drop(look);
+        assert_eq!(load(&mut world.open(), &root, "a"), b"THE good old one");
     }
 
     /// Without anything interrupted nothing waits.
@@ -1270,6 +1363,48 @@ mod tests {
         assert!(a.changes.is_unfinished().unwrap());
         save(&mut a, &root, "b", b"more").unwrap();
         assert_eq!(load(&mut a, &root, "a"), b"CONTENT");
+    }
+
+    /// If this device cannot see whether anything was interrupted, there can be something.
+    #[test]
+    fn nothing_is_put_back_while_the_journal_cannot_be_read() {
+        let world = World::new();
+        let mut a = world.create();
+        let journal = format!("{}/journal", data_encoding::HEXLOWER.encode(&world.id()));
+        for path in world.access_files().into_keys() {
+            world.disk.remove_file(&path).unwrap();
+        }
+        world.local.set_readable(&journal, false);
+        a.refresh().unwrap();
+        assert!(world.access_files().is_empty());
+        world.local.set_readable(&journal, true);
+        a.refresh().unwrap();
+        assert!(!world.access_files().is_empty());
+    }
+
+    /// Who may only read has nothing to wait for, whatever was interrupted before.
+    #[test]
+    fn viewer_does_not_wait_for_config() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        save(&mut b, &root, "a", b"content").unwrap();
+        world.disk.fail_after(0, Fault::ReadOnly);
+        assert!(save(&mut b, &root, "a", b"CONTENT").is_err());
+        world.disk.resume();
+        assert!(b.changes.is_unfinished().unwrap());
+        a.set_role(By::Me, &[bob.id()], Role::Viewer).unwrap();
+        b.refresh().unwrap();
+        for path in world.access_files().into_keys() {
+            world.disk.remove_file(&path).unwrap();
+        }
+        let result = save(&mut b, &root, "b", b"more");
+        let may_only_read = Wait::NotAWriter(Role::Viewer);
+        assert!(
+            matches!(&result, Err(Error::Waits(waiting)) if waiting.why == may_only_read),
+            "{result:?}"
+        );
     }
 
     /// How many steps a group of two files takes up to the point where it gives the

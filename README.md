@@ -110,7 +110,7 @@ For `check` and `repair` three of them say how it stands:
 
 A device that only ever runs `check` does not learn which files there are: only listing or opening them does that. If somebody then takes away the header of a file, `check` can only say that nothing names its content (`orphan-blocks`, a note). A device that has listed the file says `header-missing`, which is no note.
 
-`check`, `repair` and `ignore` do not finish a change of this device that was interrupted, and say `unfinished`. Any other command that opens the storage does. Do that when syncing is over: if the content of a newer version is here and its header is not, finishing can cut that content short. If the folder `config/` was not there, the storage may still be arriving: then the change waits, and a command that would write ends with exit code 6. Run it again when syncing is over. `check` puts nothing back: it says that `config` is `missing`, which is no note here, and goes on with the rest.
+`check`, `repair` and `ignore` do not finish a change of this device that was interrupted, and say `unfinished`. Any other command that opens the storage does. Do that when syncing is over: if the content of a newer version is here and its header is not, finishing can cut that content short. If nothing is in the folder `config/`, the storage may still be arriving: then the change waits, nothing is put back there, and a command that would write ends with exit code 6. Run it again when syncing is over. If it still says so, `clatra repair` puts back what belongs into `config/`. `check` puts nothing back: it says that `config` is `missing`, which is no note here, and goes on with the rest.
 
 `clatra help COMMAND` explains each of them. Some things to know:
 

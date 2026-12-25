@@ -1343,8 +1343,16 @@ fn interrupted_change_waits_for_the_storage() {
         assert_eq!(code(&first), 6, "{step}: {why}");
         assert!(why.contains("they are not lost"), "{step}: {why}");
         assert!(
-            why.contains("The folder `config/` was not here"),
+            why.contains("Nothing is in the folder `config/`"),
             "{step}: {why}"
+        );
+        // However often, until a person says that nothing is on its way any more.
+        assert_eq!(code(&put()), 6);
+        assert!(!place.path("storage/config").exists());
+        let repaired = text(&place.run("alice", &["repair"]).stdout);
+        assert!(
+            repaired.starts_with("repaired  missing         config: "),
+            "{step}: {repaired}"
         );
         // Nothing was stored, and the next command brings the change to its end.
         let (code, why) = refused(place.run("alice", &["cat", "x"]));
@@ -1382,20 +1390,26 @@ fn status_says_that_an_interrupted_change_waits() {
         if stored.is_ok() {
             break;
         }
+        let (here, away) = (place.path("storage/config"), place.path("config"));
+        fs::rename(&here, &away).unwrap();
         for (args, why) in [
             (
                 &["status"][..],
-                "writing  The folder `config/` was not here",
+                "writing  Nothing is in the folder `config/`",
             ),
             (&["status", "--json"], "\"waits\":\"config-missing\""),
         ] {
-            fs::remove_dir_all(place.path("storage/config")).unwrap();
             let out = place.run("alice", args);
             let is_waiting = text(&out.stderr).contains("they are not lost");
             let shown = ok(out);
             assert!(shown.contains(&HEXLOWER.encode(&id)), "{step}: {shown}");
             assert_eq!(shown.contains(why), is_waiting, "{step}: {shown}");
             told += u32::from(is_waiting);
+        }
+        // If nothing waits, the device has put it back by itself.
+        match here.exists() {
+            true => fs::remove_dir_all(&away).unwrap(),
+            false => fs::rename(&away, &here).unwrap(),
         }
         // Finishes it, for the next round.
         ok(place.run("alice", &["ls"]));

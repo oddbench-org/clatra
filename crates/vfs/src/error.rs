@@ -106,9 +106,9 @@ pub enum Error {
     /// The folder of the directory is not here yet, so nobody knows what is in
     /// it.
     DirectoryMissing,
-    /// There was no `config/`, so perhaps nothing of the storage was here. What was
-    /// interrupted waits, and nothing is written before that. Open the storage again
-    /// when syncing is over.
+    /// There is nothing in `config/`, so perhaps nothing of the storage is here yet. What
+    /// was interrupted waits, and nothing is written before that. If nothing arrives any
+    /// more, [`crate::Storage::repair`] puts it back.
     WasAway,
     /// The change needs to store this many bytes, more than allowed.
     TooLarge {
@@ -186,7 +186,7 @@ impl fmt::Display for Error {
             Error::ConsentNeeded => "this can be a rollback, and that was not agreed to",
             Error::DirectoryMissing => "the directory is not here yet",
             Error::WasAway => {
-                "the folder `config/` was not here, so the storage may still be arriving"
+                "nothing is in the folder `config/`, so the storage may still be arriving"
             }
             Error::Alarm(Alarm::Rollback) => "an older version was put back",
             Error::Alarm(Alarm::Conflict) => "two versions contradict each other",

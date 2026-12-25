@@ -621,17 +621,34 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         let top = self.changes.store().top()?;
         self.others(&mut scan, top);
-        match self.changes.store().access_files() {
-            Err(e) if e.kind() == ErrorKind::NotFound || is_in_the_way(&e) => {
-                // This device has opened the storage from its copies.
-                scan.blind += 1;
-                let detail = "the folder with who has access is not here: it is still on its way, \
-                              or somebody has taken it away. This device has copies, and puts \
-                              them back when the storage is opened for anything but a look";
-                // No device deletes it.
-                scan.add(Kind::Missing, None, "config".into(), detail.into())
-                    .is_note = false;
-            }
+        let access = self.changes.store().access_files();
+        let is_in_the_way = access.as_ref().is_err_and(is_in_the_way);
+        if is_in_the_way || !self.changes.store().has_changes() {
+            // This device has opened the storage from its copies.
+            scan.blind += 1;
+            let is_waiting = !is_in_the_way && self.changes.is_unfinished()?;
+            let puts_back = match is_waiting {
+                true => {
+                    "and a change that was interrupted waits: if syncing is over, `repair` puts \
+                         them back"
+                }
+                false => "and puts them back when the storage is opened for anything but a look",
+            };
+            let detail = format!(
+                "who has access is not here: it is still on its way, or somebody has taken it \
+                 away. This device has copies, {puts_back}"
+            );
+            let path = layout::CONFIGS;
+            let finding = scan.add(Kind::Missing, None, path.into(), detail);
+            // No device deletes it.
+            finding.is_note = false;
+            finding.right_name = is_waiting.then(|| RightName {
+                path: path.into(),
+                hash: None,
+            });
+        }
+        match access {
+            Err(e) if is_in_the_way || e.kind() == ErrorKind::NotFound => {}
             found => {
                 let mut others = found?.other;
                 for old in self.changes.store().configs()?.items {
@@ -1937,6 +1954,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// Gives a file or a folder the name back that [`Finding::fix`] found for
     /// it, and does nothing else. `InvalidInput` if there is none, `Changed` if
     /// the finding is no longer as it was shown.
+    ///
+    /// If nothing is in `config/` and an interrupted change waits for it, it puts the
+    /// copies of this device back: only a person can know that nothing is on its way any
+    /// more.
     pub fn repair(&mut self, finding: &Finding) -> Result<(), Error> {
         // This writes no content and only gives a name back, perhaps to the very
         // file that something waits for. So nobody waits but whoever was removed.
@@ -1946,6 +1967,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let Some(RightName { path, hash }) = &finding.right_name else {
             return Err(invalid_input("nothing can be repaired here"));
         };
+        if finding.kind == Kind::Missing {
+            self.with_people(|people, desk| people.settle(desk));
+            let is_back = self.changes.store().has_changes();
+            return is_back.then_some(()).ok_or(Error::WasAway);
+        }
         let store = self.changes.store();
         let found = &finding.disk_path;
         if let Some(hash) = hash {
@@ -2925,6 +2951,11 @@ mod tests {
         let report = look().check(true).unwrap();
         assert!(kinds(&report).contains(&Kind::Missing) && !report.is_complete);
         world.disk.remove_file("config").unwrap();
+        // A sync client can make the folder first.
+        world.disk.create_dir("config").unwrap();
+        let report = look().check(true).unwrap();
+        assert_eq!(kinds(&report), [Kind::Missing]);
+        assert!(!report.findings[0].is_note && !report.is_complete);
 
         let report = world.open().check(true).unwrap();
         assert!(

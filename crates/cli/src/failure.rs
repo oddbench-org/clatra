@@ -118,9 +118,10 @@ fn code_of(waiting: &Waiting) -> u8 {
 }
 
 /// Of [`Error::WasAway`].
-pub const WAS_AWAY: &str = "The folder `config/` was not here, so the storage may still be arriving, and \
+pub const WAS_AWAY: &str = "Nothing is in the folder `config/`, so the storage may still be arriving, and \
                         a change of this device that was interrupted waits for that. When syncing is \
-                        over, run the command again";
+                        over, run the command again. If it still says this, `clatra repair` puts \
+                        back what belongs there";
 
 /// The way out for somebody with a storage of an earlier test version.
 const ANOTHER_ONE: &str = "Only the program it was made with can read it. `clatra create` makes a \
