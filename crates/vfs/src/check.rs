@@ -1071,8 +1071,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     /// A file that has no name of the format. In the folders where headers,
-    /// blocks and versions of the configuration are it can be one of them
-    /// that a sync client has put aside, so its content is looked at.
+    /// blocks and files of who has access are it can be one of them that a
+    /// sync client has put aside, so its content is looked at.
     fn judge_beside(&self, scan: &mut Scan, path: String) {
         let (kind, what) = match is_aside(&path) {
             true => (Kind::Tmp, "left by an interrupted write"),

@@ -269,8 +269,8 @@ fn what_comes_before_its_header_is_a_note() {
     assert_eq!(load(&mut b, &root, "film").unwrap(), b"a large file");
 }
 
-/// The configuration that made somebody a member can come after their files.
-/// To ignore one does not keep it from being used then.
+/// The change that made somebody a member can come after their files. To
+/// ignore one does not keep it from being used then.
 #[test]
 fn ignored_file_of_an_editor_who_is_not_known_as_one_yet_is_used_later() {
     let (world, bob) = (World::new(), Person::new());

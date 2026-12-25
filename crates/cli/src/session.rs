@@ -747,7 +747,7 @@ fn tell_closed(offers: &Offers) {
 fn why_nothing_opens(offers: Offers) -> Failure {
     let rank = |why: &Error| match why {
         Error::TooMuchMemory { .. } => 0,
-        Error::TooManySlots => 1,
+        Error::TooManyPasswords => 1,
         Error::Revoked => 2,
         Error::OwnerHasNoWays => 3,
         Error::WrongKey => 4,

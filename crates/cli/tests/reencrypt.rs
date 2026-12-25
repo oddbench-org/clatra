@@ -114,8 +114,8 @@ impl Place {
         clatra_core::fingerprint::parse_fingerprint(link.unwrap()).unwrap()
     }
 
-    /// Names of the versions of the configuration in a folder.
-    fn versions(&self, folder: &str) -> BTreeSet<String> {
+    /// Names of the files of who has access in a folder.
+    fn access_files(&self, folder: &str) -> BTreeSet<String> {
         let files = fs::read_dir(self.path(folder).join("config")).unwrap();
         files
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -123,10 +123,10 @@ impl Place {
     }
 
     /// A copy of the folder as somebody has it who never received the
-    /// versions of the configuration after `known`.
+    /// files of who has access that came after `known`.
     fn stale_copy(&self, to: &str, known: &BTreeSet<String>) {
         copy_dir(&self.path("storage"), &self.path(to));
-        for name in self.versions(to).difference(known) {
+        for name in self.access_files(to).difference(known) {
             fs::remove_file(self.path(to).join("config").join(name)).unwrap();
         }
     }
@@ -196,7 +196,7 @@ fn after_a_revocation_the_files_are_encrypted_again_out_of_reach() {
     // One that does not fit into one step.
     let big: Vec<u8> = (0..(64 << 20) + 4097u32).map(|i| (i % 251) as u8).collect();
     place.put("alice", "big", &big);
-    let known = place.versions("storage");
+    let known = place.access_files("storage");
 
     place.owner().remove(&bob);
     let told = ok(place.run("alice", &["status", "--full"]));

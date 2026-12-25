@@ -705,7 +705,7 @@ fn sign_in(book: &Book, key: &Key<'_>, whose: Whose<'_>, share: u32) -> Result<F
     not_tried.retain(|(who, _)| !opened.iter().any(|(_, me)| me.id() == *who));
     let needed_kib = not_tried.iter().filter_map(|(_, needed)| *needed).max();
     let not_tried = match not_tried.iter().any(|(_, needed)| needed.is_none()) {
-        true => Some(Error::TooManySlots),
+        true => Some(Error::TooManyPasswords),
         false => needed_kib.map(|needed_kib| Error::TooMuchMemory { needed_kib }),
     };
     if opened.is_empty() {

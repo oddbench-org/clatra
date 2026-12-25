@@ -347,7 +347,7 @@ fn ways_that_were_not_tried_are_told() {
             Error::TooMuchMemory { needed_kib } => {
                 assert_eq!((*needed_kib, attempts), (DEAR.m_kib, 9));
             }
-            Error::TooManySlots => assert_eq!(attempts, 2),
+            Error::TooManyPasswords => assert_eq!(attempts, 2),
             other => panic!("{other:?}"),
         }
         let opened = device.open(id, &key).err();
@@ -435,7 +435,7 @@ fn only_so_many_storages_and_passwords_are_tried() {
     };
     assert_eq!(with("mine", DEAR.m_kib, 1).unwrap(), who(VIEWER).id());
     let slow = with("slow", DEAR.m_kib, 1);
-    assert!(matches!(slow, Err(Error::TooManySlots)));
+    assert!(matches!(slow, Err(Error::TooManyPasswords)));
     assert_eq!(with("slow", DEAR.m_kib, 2).unwrap(), who(ADMIN).id());
     let slow = with("slow", COST.m_kib, 2);
     assert!(matches!(slow, Err(Error::TooMuchMemory { needed_kib }) if needed_kib == DEAR.m_kib));
@@ -461,7 +461,7 @@ fn only_so_many_storages_and_passwords_are_tried() {
         assert_eq!(found.open[0].storage_id, *ours);
         assert_eq!(found.closed.len(), n + 1);
         let mut why = found.closed.iter().map(|(_, why)| why);
-        assert!(why.all(|why| matches!(why, Error::TooManySlots)));
+        assert!(why.all(|why| matches!(why, Error::TooManyPasswords)));
     }
     let file = [NewWay::KeyFile(&[0x77; 32])];
     for (n, owner) in (4..=MOST_STORAGES + 1).zip(owners) {

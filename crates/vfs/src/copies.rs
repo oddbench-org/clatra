@@ -24,7 +24,7 @@ pub(crate) enum Beside {
     /// has arrived.
     Unparsed,
     /// A header that nobody known here has signed. It can be by a member
-    /// whose configuration has not arrived.
+    /// whose change has not arrived.
     Unsigned,
     /// Byte for byte the entry at this path.
     Same(String),
