@@ -133,22 +133,31 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         &self.store
     }
 
-    /// Finishes the changes that were interrupted. If this fails, nothing is
-    /// lost: call it again, for example when the storage is connected.
+    /// Finishes the changes that were interrupted. Each one is passed to `done`
+    /// as soon as it is made, and only then its journal is cleared. If anything
+    /// fails, nothing is lost: call it again, for example when the storage is
+    /// connected. One that `done` has refused is then made and passed again.
     ///
     /// The program can stop before it has shown the outcomes, so show also
     /// what [`Changes::kept`] returns. `Busy` while anything is being changed.
-    pub fn recover(&self) -> Result<Vec<([u8; 16], Outcome)>, Error> {
+    pub fn recover<E: From<Error>>(
+        &self,
+        mut done: impl FnMut([u8; 16], Outcome) -> Result<(), E>,
+    ) -> Result<(), E> {
         let _claim = self.claim_all()?;
-        let mut outcomes = Vec::new();
-        let sealed = self.journal.sealed()?;
+        let sealed = self.journal.sealed().map_err(Error::Io)?;
         if !sealed.is_empty() {
-            self.journal.flush_names()?;
+            self.journal.flush_names().map_err(Error::Io)?;
         }
         for file_id in sealed {
-            outcomes.push((file_id, self.finish(&file_id)?));
+            let outcome = self.apply(&file_id)?;
+            let is_applied = matches!(outcome, Outcome::Applied { .. });
+            done(file_id, outcome)?;
+            if is_applied {
+                self.journal.remove(&file_id);
+            }
         }
-        Ok(outcomes)
+        Ok(())
     }
 
     /// Whether [`Changes::recover`] or [`Changes::recover_groups`] has something
@@ -356,9 +365,18 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         }
     }
 
-    /// Makes the change from a sealed journal. Everything is done again, even
-    /// if it seems done: it may not have been flushed.
+    /// Makes the change from a sealed journal and clears it.
     fn finish(&self, file_id: &[u8; 16]) -> Result<Outcome, Error> {
+        let outcome = self.apply(file_id)?;
+        if let Outcome::Applied { .. } = outcome {
+            self.journal.remove(file_id);
+        }
+        Ok(outcome)
+    }
+
+    /// Makes the change from a sealed journal, which stays. Everything is done
+    /// again, even if it seems done: it may not have been flushed.
+    fn apply(&self, file_id: &[u8; 16]) -> Result<Outcome, Error> {
         let journal = self.journal.sealed_path(file_id);
         let loaded = match self.journal.load(&journal) {
             Ok(loaded) if loaded.record.file_id == *file_id => loaded,
@@ -400,7 +418,6 @@ impl<D: Disk, L: Disk> Changes<D, L> {
         self.store.cut_blocks(&blocks, loaded.record.blocks_len)?;
         self.store.put_entry(&dir_id, name, &loaded.record.entry)?;
         none_failed_since(self.store.disk(), failed_before)?;
-        self.journal.remove(file_id);
         let name = name.clone();
         Ok(Outcome::Applied { dir_id, name })
     }
@@ -532,6 +549,19 @@ impl<D: Disk, L: Disk> Drop for Update<'_, D, L> {
         if self.has_added {
             let _ = self.take_back();
         }
+    }
+}
+
+#[cfg(test)]
+impl<D: Disk, L: Disk> Changes<D, L> {
+    /// [`Changes::recover`] with all outcomes at the end.
+    pub(crate) fn recover_all(&self) -> Result<Vec<([u8; 16], Outcome)>, Error> {
+        let mut outcomes = Vec::new();
+        self.recover(|file_id, outcome| {
+            outcomes.push((file_id, outcome));
+            Ok::<_, Error>(())
+        })?;
+        Ok(outcomes)
     }
 }
 
@@ -677,12 +707,12 @@ mod tests {
                     disk.resume();
                 }
                 disk.fail_after(seed as usize / 2 % 20, Fault::PowerLoss);
-                let _ = c.recover();
+                let _ = c.recover_all();
                 disk.restart(seed + 100);
-                c.recover().unwrap();
+                c.recover_all().unwrap();
                 disk.restart(seed + 200);
                 check(&c, done);
-                assert_eq!(c.recover().unwrap(), []);
+                assert_eq!(c.recover_all().unwrap(), []);
             }
             if done {
                 assert!(step > 3);
@@ -773,7 +803,7 @@ mod tests {
                     is_over = disk.resume();
                     disk.restart(seed);
                     let c = changes(&disk);
-                    c.recover().unwrap();
+                    c.recover_all().unwrap();
                     let (header, content) = (entry(&c, 1).unwrap(), content(&c));
                     let at = format!("act {n}, step {step}, seed {seed}, done {done}");
                     let is_old = header == CUT && content.starts_with(b"aaaabbbb");
@@ -849,7 +879,7 @@ mod tests {
         let disk = sealed();
         let c = changes(&disk);
         c.store().put_entry(&DIR, &name(1), FOREIGN).unwrap();
-        let outcomes = c.recover().unwrap();
+        let outcomes = c.recover_all().unwrap();
         let [(FILE_ID, Outcome::Lost { path, .. })] = &outcomes[..] else {
             panic!("{outcomes:?}")
         };
@@ -859,7 +889,7 @@ mod tests {
         // The data is kept.
         let kept = disk.read(path, 999).unwrap();
         assert!(kept.windows(4).any(|w| w == b"AAAA"));
-        assert_eq!(c.recover().unwrap(), []);
+        assert_eq!(c.recover_all().unwrap(), []);
     }
 
     #[test]
@@ -871,7 +901,7 @@ mod tests {
             if with_directory {
                 c.store().remove_directory(&DIR).unwrap();
             }
-            let outcomes = c.recover().unwrap();
+            let outcomes = c.recover_all().unwrap();
             assert!(matches!(outcomes[..], [(_, Outcome::Lost { .. })]));
             assert_eq!(entry(&c, 1), None);
         }
@@ -883,8 +913,8 @@ mod tests {
         let c = changes(&disk);
         let empty = TestDisk::new();
         let disconnected = Changes::new(Store::new(&empty), &disk, JOURNAL);
-        assert!(matches!(disconnected.recover(), Err(Error::Io(_))));
-        assert_eq!(c.recover().unwrap().len(), 1);
+        assert!(matches!(disconnected.recover_all(), Err(Error::Io(_))));
+        assert_eq!(c.recover_all().unwrap().len(), 1);
         assert_eq!(content(&c), b"AAAAbbbbcc");
     }
 
@@ -915,7 +945,7 @@ mod tests {
             let disk = prepared();
             disk.create(&path, bytes).unwrap();
             let c = changes(&disk);
-            let outcomes = c.recover().unwrap();
+            let outcomes = c.recover_all().unwrap();
             assert!(matches!(outcomes[..], [(_, Outcome::Damaged { .. })]));
             assert_eq!(
                 (content(&c), entry(&c, 1).unwrap()),
@@ -949,7 +979,7 @@ mod tests {
         let disk = prepared();
         let path = path.replace("02", "03");
         disk.create(&path, &good).unwrap();
-        let outcomes = changes(&disk).recover().unwrap();
+        let outcomes = changes(&disk).recover_all().unwrap();
         assert!(matches!(outcomes[..], [(_, Outcome::Damaged { .. })]));
     }
 
@@ -961,7 +991,7 @@ mod tests {
         assert!(write(&c, (Some(OLD), NEW), Via::Journal, &[b"AAAA"], 0, 10).is_err());
         disk.resume();
         assert_eq!(disk.list(JOURNAL).unwrap().len(), 1);
-        assert_eq!(c.recover().unwrap(), []);
+        assert_eq!(c.recover_all().unwrap(), []);
         assert_eq!(disk.list(JOURNAL).unwrap(), []);
     }
 
@@ -1087,7 +1117,7 @@ mod tests {
                     match result {
                         Ok(()) => {}
                         Err(Error::Pending(_)) => {
-                            let outcomes = c.recover().unwrap();
+                            let outcomes = c.recover_all().unwrap();
                             assert!(matches!(outcomes[..], [(_, Outcome::Applied { .. })]));
                         }
                         Err(Error::Unclear(_)) => {
@@ -1103,7 +1133,7 @@ mod tests {
                     }
                     disk.restart(step as u64);
                     // A journal whose removal was not flushed is repeated.
-                    for (_, outcome) in c.recover().unwrap() {
+                    for (_, outcome) in c.recover_all().unwrap() {
                         assert!(matches!(outcome, Outcome::Applied { .. }));
                     }
                     assert_eq!(entry(&c, 1).unwrap(), NEW);
@@ -1160,7 +1190,7 @@ mod tests {
             let disk = sealed();
             let c = changes(&disk);
             lose(&c);
-            let outcomes = c.recover().unwrap();
+            let outcomes = c.recover_all().unwrap();
             assert!(matches!(outcomes[..], [(_, Outcome::Lost { .. })]));
             assert_eq!(c.store().blocks_len(&FILE).ok(), len);
             assert_eq!(entry(&c, 1).unwrap(), OLD);
@@ -1186,11 +1216,11 @@ mod tests {
                     continue;
                 }
                 if c.delete(&other_at(&two, Some(NEW)), Some(&OTHER)).is_err() {
-                    c.recover().unwrap();
+                    c.recover_all().unwrap();
                     c.delete(&other_at(&two, Some(NEW)), Some(&OTHER)).unwrap();
                 }
                 disk.restart(seed);
-                assert_eq!(c.recover().unwrap(), []);
+                assert_eq!(c.recover_all().unwrap(), []);
                 assert_eq!(entry(&c, 2), None);
                 if is_last && seed == 19 {
                     return;
@@ -1208,9 +1238,9 @@ mod tests {
             c.store().put_entry(&DIR, &name(1), FOREIGN).unwrap();
             disk.settle();
             disk.fail_after(step, Fault::PowerLoss);
-            let done = c.recover().is_ok();
+            let done = c.recover_all().is_ok();
             disk.resume();
-            c.recover().unwrap();
+            c.recover_all().unwrap();
             for _ in 0..2 {
                 let kept = c.kept().unwrap();
                 assert!(
@@ -1277,7 +1307,7 @@ mod tests {
         let result = c.relocate(&at(&one, Some(OLD)), &at(&two, None), NEW, None);
         assert!(matches!(result, Err(Error::Unfinished)));
         assert!(matches!(
-            c.recover().unwrap()[..],
+            c.recover_all().unwrap()[..],
             [(_, Outcome::Applied { .. })]
         ));
     }
@@ -1410,7 +1440,7 @@ mod tests {
                 match round % 4 {
                     0 => c.put(&place, b"put"),
                     1 => c.delete(&place, Some(&FILE)),
-                    2 => c.recover().map(|_| ()),
+                    2 => c.recover_all().map(|_| ()),
                     _ => Err(Error::Busy),
                 }
             };
@@ -1446,10 +1476,10 @@ mod tests {
             .update(at(&name, Some(OLD)), signed_up_to(10), Via::Journal)
             .unwrap();
         update.write_block(0, b"AAAA").unwrap();
-        assert!(matches!(c.recover(), Err(Error::Busy)));
+        assert!(matches!(c.recover_all(), Err(Error::Busy)));
         update.finish(NEW, 10).unwrap();
         assert_eq!(content(&c), b"AAAAbbbbcc");
-        assert_eq!(c.recover().unwrap(), []);
+        assert_eq!(c.recover_all().unwrap(), []);
         // And changes wait for a recovery.
         let own = Busy {
             is_recovering: true,
@@ -1498,7 +1528,7 @@ mod tests {
             };
             change(&mut record);
             c.journal.seal(draft, &record).unwrap();
-            c.recover().unwrap()
+            c.recover_all().unwrap()
         };
         let good = seal(&prepared(), &blocks, |_| {});
         assert!(matches!(good[..], [(_, Outcome::Applied { .. })]));

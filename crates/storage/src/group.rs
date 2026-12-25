@@ -510,40 +510,102 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     }
 
     /// Gives the names that an interrupted group had yet to give, or that a
-    /// power loss has taken back. Returns how many. Do it before anything else
-    /// is changed. `Busy` while anything is being changed.
+    /// power loss has taken back. Do it before anything else is changed. `Busy`
+    /// while anything is being changed.
+    ///
+    /// `done` gets the entries of each list that have their names, before the
+    /// list is removed. If the last flush fails, it gets those that were given
+    /// one now, and then the error is returned.
     ///
     /// Nobody was told that these entries are stored. So each gets one try,
     /// and if its place is taken, its content is not whole or it cannot be
     /// read, its temporary file stays for a check of the storage. After an
-    /// error the list stays: call it again, for example when the storage is
-    /// connected.
-    pub fn recover_groups(&self) -> Result<usize, Error> {
+    /// error, also if it is unclear whether one has its name, the list stays:
+    /// call it again, for example when the storage is connected.
+    pub fn recover_groups<E: From<Error>>(
+        &self,
+        mut done: impl FnMut(Vec<Named>) -> Result<(), E>,
+    ) -> Result<(), E> {
         let _claim = self.claim_all()?;
         let local = &self.journal.disk;
-        let mut named = 0;
-        for (file, kind) in local.list(&self.journal.dir)? {
+        for (file, kind) in local.list(&self.journal.dir).map_err(Error::Io)? {
             if kind != NodeKind::File || !file.ends_with(LIST_EXT) {
                 continue;
             }
-            // An error if the whole storage is gone, for example because the
-            // drive is not connected.
-            self.store.configs()?;
             let found = format!("{}/{file}", self.journal.dir);
-            let bytes = local.read(&found, MAX_LIST_LEN)?;
-            // One that was not written to its end was not used either.
-            let items = decode_list(&bytes).unwrap_or_default();
-            // The program can have stopped before it was flushed, or because
-            // that failed, and then another flush would not tell.
-            let again = self.write_list(&bytes)?;
-            let mut results: Vec<_> = items.iter().map(|_| Ok(false)).collect();
-            let given = self.give_names(&items.iter().collect::<Vec<_>>(), &mut results);
-            let _ = local.remove_file(&again);
-            given?;
-            named += results.iter().filter(|r| matches!(r, Ok(true))).count();
+            let (named, given) = self.name_again(&found)?;
+            if given.is_ok() || !named.is_empty() {
+                done(named)?;
+            }
+            given.map_err(Error::Io)?;
             let _ = local.remove_file(&found);
         }
-        Ok(named)
+        Ok(())
+    }
+
+    /// Gives the names of one list. The entries that have theirs, and whether
+    /// that is flushed; if not, only those that were given one now.
+    fn name_again(&self, list: &str) -> Result<(Vec<Named>, io::Result<()>), Error> {
+        // An error if the whole storage is gone, for example because the
+        // drive is not connected.
+        self.store.configs()?;
+        let local = &self.journal.disk;
+        let bytes = local.read(list, MAX_LIST_LEN)?;
+        // One that was not written to its end was not used either.
+        let items = decode_list(&bytes).unwrap_or_default();
+        // The program can have stopped before it was flushed, or because
+        // that failed, and then another flush would not tell.
+        let again = self.write_list(&bytes)?;
+        let mut results: Vec<_> = items.iter().map(|_| Ok(false)).collect();
+        let given = self.give_names(&items.iter().collect::<Vec<_>>(), &mut results);
+        let _ = local.remove_file(&again);
+        let mut unclear = None;
+        let mut named = Vec::new();
+        for (item, result) in items.into_iter().zip(results) {
+            let (is_new, is_flushed) = match result {
+                Ok(is_new) => (is_new, given.is_ok()),
+                // It can have its name, so it is told, and tried again.
+                Err(Error::Unclear(e)) => {
+                    unclear = Some(e);
+                    (true, false)
+                }
+                Err(_) => continue,
+            };
+            if is_new || is_flushed {
+                named.push(Named {
+                    dir_id: item.dir_id,
+                    name: item.name,
+                    is_new,
+                    is_flushed,
+                });
+            }
+        }
+        let given = given.and_then(|()| unclear.map_or(Ok(()), Err));
+        Ok((named, given))
+    }
+}
+
+/// An entry of an interrupted group that has its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    pub dir_id: [u8; 16],
+    pub name: String,
+    /// It was given now, and not before.
+    pub is_new: bool,
+    /// Otherwise a power loss can still take the name away.
+    pub is_flushed: bool,
+}
+
+#[cfg(test)]
+impl<D: Disk, L: Disk> Changes<D, L> {
+    /// [`Changes::recover_groups`], returning how many names were given now.
+    pub(crate) fn count_recovered(&self) -> Result<usize, Error> {
+        let mut count = 0;
+        self.recover_groups(|named| {
+            count += named.iter().filter(|one| one.is_new).count();
+            Ok::<_, Error>(())
+        })?;
+        Ok(count)
     }
 }
 
@@ -754,7 +816,7 @@ mod tests {
                 (contents, folder.is_ok())
             };
             let before = look();
-            let named = self.changes().recover_groups();
+            let named = self.changes().count_recovered();
             assert_eq!(look(), before, "the recovery has changed more than names");
             named
         }
@@ -967,7 +1029,7 @@ mod tests {
                 world.local.resume();
                 let broken = world.pick(inner_local);
                 broken.fail_after(inner, fault);
-                let first = world.changes().recover_groups();
+                let first = world.changes().count_recovered();
                 let is_through = match fault {
                     Fault::PowerLoss => has_power(broken),
                     _ => broken.resume(),
@@ -1132,7 +1194,7 @@ mod tests {
             let world = World::new();
             world.stop_before_names();
             take(&world, taken, FOREIGN, is_late);
-            let named = world.changes().recover_groups().unwrap();
+            let named = world.changes().count_recovered().unwrap();
             assert_eq!(named, expected.len(), "{at}");
             assert_eq!(world.disk.read(&taken.path(), 99).unwrap(), FOREIGN);
             world.check(&expected, false, &at);
@@ -1181,7 +1243,7 @@ mod tests {
                 let world = World::new();
                 world.stop_before_names();
                 take(&world, e, &e.header(), is_late);
-                assert_eq!(world.changes().recover_groups().unwrap(), 4);
+                assert_eq!(world.changes().count_recovered().unwrap(), 4);
                 world.disk.restart(seed);
                 world.check(&ALL, false, &format!("{e:?}, late {is_late}, seed {seed}"));
             }
@@ -1320,7 +1382,7 @@ mod tests {
                 world.stop_before_names();
                 for _ in 0..3 {
                     world.pick(is_local).fail_after(step, Fault::Once);
-                    if world.changes().recover_groups().is_err() {
+                    if world.changes().count_recovered().is_err() {
                         failures += 1;
                         assert_eq!(world.list_count(), 1, "local {is_local}, step {step}");
                     }
@@ -1342,15 +1404,15 @@ mod tests {
         world.stop_before_names();
         let empty = TestDisk::with_push();
         let away = Changes::new(Store::new(&empty), &world.local, JOURNAL);
-        away.recover_groups().unwrap_err();
+        away.count_recovered().unwrap_err();
         assert_eq!(world.list_count(), 1);
         let c = world.changes();
         let mut group = Group::default();
         let other = Entry { n: 60, ..A };
         other.add(&c, &mut group).unwrap();
-        assert!(matches!(c.recover_groups(), Err(Error::Busy)));
+        assert!(matches!(c.count_recovered(), Err(Error::Busy)));
         drop(group);
-        assert_eq!(c.recover_groups().unwrap(), ALL.len());
+        assert_eq!(c.count_recovered().unwrap(), ALL.len());
         world.check(&ALL, false, "back again");
     }
 
@@ -1620,7 +1682,7 @@ mod tests {
                 let c = Changes::new(Store::new(&meddler), &world.local, JOURNAL);
                 let mut reported = Vec::new();
                 if is_recovery {
-                    c.recover_groups().unwrap();
+                    c.count_recovered().unwrap();
                 } else {
                     reported = store_all(&c, || world.reserve());
                 }

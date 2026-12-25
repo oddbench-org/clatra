@@ -70,6 +70,10 @@ pub enum Notice {
     /// So many of the new entries that were being stored together were still
     /// stored, see [`crate::Group`]. There can be more that were not.
     Finished(usize),
+    /// So many of all that was finished are under an older root: whoever was
+    /// removed since they were made can read them. [`Storage::old_entries`]
+    /// finds them.
+    UnderOlderRoot(usize),
     /// A change of this device that was interrupted and could not be finished.
     /// Its sealed data is kept, and nothing reads it.
     Kept(Outcome),
@@ -343,8 +347,10 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         if storage.state.was_cut() {
             storage.notices.push(Notice::StateWasCut);
         }
-        storage.recover(finishing)?;
+        // First: whoever is no member any more may finish nothing, and what is
+        // finished under an older root is told.
         storage.refresh()?;
+        storage.recover(finishing)?;
         Ok(storage)
     }
 }
@@ -451,18 +457,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(())
     }
 
-    /// Remembers what was finished, so that the entry before it cannot come
-    /// back unnoticed. If anything is wrong with the
-    /// entry, reading it will tell.
-    fn observe_applied(&mut self, dir_id: &[u8; 16], name: &str) {
-        let Ok(bytes) = self.changes.store().read_entry(dir_id, name) else {
-            return;
-        };
-        if let Ok((entry, _, meta)) = open_entry(&self.access, dir_id, name, &bytes) {
-            let _ = self.state.observe(&entry, &meta);
-        }
-    }
-
     /// Who signs what this device writes now, and under which root; an error if
     /// it may not write. Everything that writes, deletes or renames in the
     /// storage comes here first, usually by way of [`Storage::finish_changes`];
@@ -480,30 +474,81 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     /// Finishes interrupted changes, if there can be any and if this device
     /// may write. Every method that changes entries begins with it.
+    ///
+    /// Also after an error it is told what was finished before.
     pub(crate) fn finish_changes(&mut self) -> Result<(), Error> {
         self.may_write()?;
-        if self.is_unfinished {
-            let outcomes = self.changes.recover()?;
-            for (_, outcome) in &outcomes {
-                if let Outcome::Applied { dir_id, name } = outcome {
-                    self.observe_applied(dir_id, name);
+        if !self.is_unfinished {
+            return Ok(());
+        }
+        let (mut older, mut named) = (0, 0);
+        let result = self.finish_and_count(&mut older, &mut named);
+        let told = [
+            (named, Notice::Finished(named)),
+            (older, Notice::UnderOlderRoot(older)),
+        ];
+        let told = told.into_iter().filter(|(count, _)| *count > 0);
+        self.notices.extend(told.map(|(_, notice)| notice));
+        // Nobody was told that the entries of a group are stored, so an error
+        // there stops no other change.
+        if let Err(e) = result? {
+            self.notices.push(Notice::NotRecovered(e));
+        }
+        self.is_unfinished = false;
+        self.state.save()?;
+        Ok(())
+    }
+
+    /// Counts the finished entries that are under an older root, and those of
+    /// groups that have got their names. The inner error is of the groups.
+    fn finish_and_count(
+        &mut self,
+        older: &mut usize,
+        named: &mut usize,
+    ) -> Result<Result<(), Error>, Error> {
+        let Storage {
+            changes,
+            access,
+            state,
+            notices,
+            ..
+        } = self;
+        let store = changes.store();
+        let current = access.current_root().change;
+        // Remembers what was finished, so that the entry before it cannot come
+        // back unnoticed. If anything is wrong with the entry, reading it will
+        // tell.
+        let mut look = |state: &mut State<L>, dir_id: &[u8; 16], name: &str, is_flushed| {
+            let bytes = match store.read_entry(dir_id, name) {
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                bytes => bytes?,
+            };
+            if let Ok((entry, _, meta)) = open_entry(access, dir_id, name, &bytes) {
+                *older += usize::from(entry.header.root != current);
+                // What is remembered and gone would look like a deleted entry.
+                if is_flushed {
+                    let _ = state.observe(&entry, &meta);
                 }
             }
-            let outcomes = outcomes.into_iter();
-            let notice = |(file_id, outcome)| Notice::Recovered { file_id, outcome };
-            self.notices.extend(outcomes.map(notice));
-            // Nobody was told that these are stored, so an error stops no
-            // other change. Their versions are used up, so they are known
-            // when they are seen: nothing has to be remembered here.
-            match self.changes.recover_groups() {
-                Ok(0) => {}
-                Ok(count) => self.notices.push(Notice::Finished(count)),
-                Err(e) => self.notices.push(Notice::NotRecovered(e.into())),
+            Ok::<_, Error>(())
+        };
+        // Each is saved before its journal is gone.
+        changes.recover(|file_id, outcome| {
+            if let Outcome::Applied { dir_id, name } = &outcome {
+                look(state, dir_id, name, true)?;
+                state.save()?;
             }
-            self.is_unfinished = false;
-            self.state.save()?;
-        }
-        Ok(())
+            notices.push(Notice::Recovered { file_id, outcome });
+            Ok::<_, Error>(())
+        })?;
+        Ok(changes.recover_groups(|entries| {
+            *named += entries.iter().filter(|entry| entry.is_new).count();
+            for entry in entries {
+                look(state, &entry.dir_id, &entry.name, entry.is_flushed)?;
+            }
+            state.save()?;
+            Ok(())
+        }))
     }
 
     /// Accepts newer versions of the configuration that have arrived. Call it
@@ -804,9 +849,10 @@ mod tests {
 
     use super::*;
     use crate::{
+        Item,
         notes::Notes,
         state,
-        testing::{Test, World, put_file},
+        testing::{Person, Test, World, put_file},
     };
 
     fn publish(disk: &TestDisk, config: &Config) {
@@ -1144,6 +1190,196 @@ mod tests {
             "{notices:?}"
         );
         assert!(s.take_notices().is_empty());
+    }
+
+    fn store(s: &mut Test<'_>, name: &str, content: &[u8]) -> Result<Item, Error> {
+        let root = s.root();
+        let mut edit = match s.get(&root, name) {
+            Ok(item) => s.edit_file(&root, &item)?,
+            Err(_) => s.create_file(&root, name)?,
+        };
+        s.write(&mut edit, 0, content)?;
+        s.commit(&mut edit, 5, u64::MAX)
+    }
+
+    /// Their change would replace a good version by one that nobody accepts.
+    #[test]
+    fn whoever_was_removed_meanwhile_finishes_nothing() {
+        let world = World::new();
+        let bob = Person::new();
+        let mut a = world.create();
+        store(&mut a, "a", b"old").unwrap();
+        let mut b = bob.join(&world, &mut a);
+        world.disk.fail_after(0, Fault::ReadOnly);
+        let result = store(&mut b, "a", b"new");
+        assert!(matches!(
+            result,
+            Err(Error::Storage(clatra_storage::Error::Pending(_)))
+        ));
+        world.disk.resume();
+        drop(b);
+        a.revoke(&[bob.id()]).unwrap();
+        let before = world.disk.files();
+        let key = Key::Identity(&bob.identity);
+        let opened = Storage::open(&world.disk, &bob.local, &world.id(), &key);
+        assert!(matches!(opened.err(), Some(Error::Revoked)));
+        assert!(world.disk.files() == before);
+        a.get(&a.root(), "a").unwrap();
+    }
+
+    /// Three changes in the journal and a group in its list. Finishing them
+    /// fails at some step; then the program starts again. Whatever was finished
+    /// is told, and is known: the version before it cannot come back.
+    #[test]
+    fn what_was_finished_is_told_and_known_whatever_fails_after_it() {
+        const NAMES: [&str; 3] = ["a", "b", "c"];
+        // Up to the names of a group. How many steps it takes depends a little on
+        // the folders that its blocks happen to need.
+        let steps_of_a_group = {
+            let (world, mut last) = (World::with_push(), 0);
+            let mut s = world.create();
+            for step in 0..100 {
+                let root = s.root();
+                let mut group = crate::Group::default();
+                for name in ["f", "g"] {
+                    let name = format!("{name}{step}");
+                    assert!(s.add_file(&mut group, &root, &name, b"f", 1, ()).unwrap());
+                }
+                world.disk.fail_after(step, Fault::PowerLoss);
+                let is_stored = s.store_group(group).is_empty();
+                world.disk.resume();
+                if is_stored {
+                    break;
+                }
+                last = step;
+            }
+            last - 3
+        };
+        // `None` is a read that fails.
+        let cases = [
+            (Some(Fault::Once), false),
+            (Some(Fault::Once), true),
+            (Some(Fault::PowerLoss), false),
+            (Some(Fault::PowerLoss), true),
+            (None, false),
+        ];
+        for (fault, is_local) in cases {
+            let mut steps = 0;
+            for step in 0.. {
+                let at = format!("{fault:?}, local {is_local}, step {step}");
+                let world = World::with_push();
+                let (bob, carol) = (Person::new(), Person::new());
+                let mut s = world.create();
+                let root = s.root();
+                drop(bob.join(&world, &mut s));
+                let mut other = carol.join(&world, &mut s);
+                for name in NAMES {
+                    store(&mut s, name, b"old").unwrap();
+                }
+                let mut group = crate::Group::default();
+                for name in ["f", "g"] {
+                    assert!(s.add_file(&mut group, &root, name, b"f", 1, ()).unwrap());
+                }
+                world.disk.fail_after(steps_of_a_group, Fault::PowerLoss);
+                assert_eq!(s.store_group(group).len(), 2);
+                world.disk.restart(step as u64);
+                let old = world.disk.files();
+                for name in NAMES {
+                    world.disk.fail_after(0, Fault::ReadOnly);
+                    let result = store(&mut s, name, b"new");
+                    let is_pending = matches!(
+                        result,
+                        Err(Error::Storage(clatra_storage::Error::Pending(_)))
+                    );
+                    assert!(is_pending, "{at}: {name} {result:?}");
+                    world.disk.resume();
+                    // As if clearing the journal had failed.
+                    s.is_unfinished = false;
+                }
+                drop(s);
+                other.revoke(&[bob.id()]).unwrap();
+                // The power loss has left some of the names.
+                let named_before = other.list(&root).unwrap().items.len() - NAMES.len();
+                world.disk.settle();
+                world.local.settle();
+
+                let mut told = Vec::new();
+                let disk = if is_local { &world.local } else { &world.disk };
+                match fault {
+                    Some(fault) => disk.fail_after(step, fault),
+                    None => disk.fail_read_after(step),
+                }
+                if let Ok(mut s) = world.try_open() {
+                    told = s.take_notices();
+                }
+                let is_over = disk.resume();
+                if fault == Some(Fault::PowerLoss) {
+                    world.disk.restart(step as u64);
+                    world.local.restart(step as u64 + 1000);
+                }
+                let mut s = world.open();
+                told.extend(s.take_notices());
+
+                let (mut files, mut grouped, mut older) = (Vec::new(), 0, 0);
+                for notice in &told {
+                    match notice {
+                        Notice::Recovered { file_id, outcome } => {
+                            assert!(matches!(outcome, Outcome::Applied { .. }), "{at}: {told:?}");
+                            files.push(*file_id);
+                        }
+                        Notice::Finished(count) => grouped += count,
+                        Notice::UnderOlderRoot(count) => older += count,
+                        _ => {}
+                    }
+                }
+                // Not with `s`, which would remember what it lists.
+                drop(s);
+                other.refresh().unwrap();
+                let items = other.list(&root).unwrap().items;
+                // An entry of a group gets one try: if that fails, it is not there,
+                // or if it cannot be read, nobody looks whether it was before.
+                let now = items.len() - NAMES.len();
+                let can_fail = matches!(fault, Some(Fault::Once) | None);
+                assert!(now == 2 || can_fail, "{at}");
+                let s = world.open();
+                for item in &items {
+                    let file_id = item.entry.header.file_id;
+                    let is_of_group = ["f", "g"].contains(&item.name.as_str());
+                    assert!(is_of_group || files.contains(&file_id), "{at}: {told:?}");
+                    let is_known = s.state.memory().is_current(&file_id, &item.hash);
+                    let is_unread = is_of_group && fault.is_none();
+                    assert!(is_known || is_unread, "{at}: {} is not known", item.name);
+                }
+                let all = if fault.is_none() {
+                    NAMES.len()
+                } else {
+                    items.len()
+                };
+                let is_told = grouped >= now - named_before && older >= all;
+                assert!(
+                    is_told,
+                    "{at}: {named_before} then {now} of a group, {told:?}"
+                );
+                drop(s);
+                // An old state of the folder is put back.
+                for (path, bytes) in &old {
+                    if !path.starts_with("config") {
+                        let _ = world.disk.remove_file(path);
+                        world.disk.create(path, bytes).unwrap();
+                    }
+                }
+                let mut s = world.open();
+                for name in NAMES {
+                    let found = s.get(&root, name).map(|item| item.entry.header.version);
+                    assert!(matches!(found, Err(Error::Alarm(_))), "{at}: {found:?}");
+                }
+                if is_over {
+                    break;
+                }
+                steps = step;
+            }
+            assert!(steps > 3, "{fault:?} {is_local}");
+        }
     }
 
     #[test]

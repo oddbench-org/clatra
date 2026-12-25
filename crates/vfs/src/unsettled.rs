@@ -457,18 +457,12 @@ fn interrupted_change_waits_until_the_two_are_sorted_out() {
     world.disk.remove_file(&name.path()).unwrap();
     let mut s = world.open();
     let notices = s.take_notices();
-    assert!(
-        matches!(
-            notices[..],
-            [
-                Notice::Recovered {
-                    outcome: Outcome::Applied { .. },
-                    ..
-                },
-                ..
-            ]
-        ),
-        "{notices:?}"
-    );
+    let is_applied = |notice: &Notice| {
+        let Notice::Recovered { outcome, .. } = notice else {
+            return false;
+        };
+        matches!(outcome, Outcome::Applied { .. })
+    };
+    assert!(notices.iter().any(is_applied), "{notices:?}");
     s.create_dir(&root, "d", 1).unwrap();
 }

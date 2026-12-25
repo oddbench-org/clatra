@@ -568,6 +568,11 @@ fn describe(config: &Config, notice: &Notice) -> String {
             "an import was interrupted; {count} of its last files and directories were stored \
              now. Run the same import again to have the rest"
         ),
+        Notice::UnderOlderRoot(count) => format!(
+            "{count} of what was finished now had been encrypted before the last change of who has \
+             access. Whoever was removed since can read it; `clatra reencrypt` writes it again, \
+             but takes nothing back"
+        ),
         Notice::Kept(outcome) => {
             let text = outcome_text(outcome);
             format!("a change of this device was not stored: {text}; `clatra check` says more")
