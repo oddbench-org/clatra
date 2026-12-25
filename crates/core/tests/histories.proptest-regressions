@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d6e4089aa5eafb0339f7f3b74b4929fa4d68266ea63d56a691d5d180050e8119 # shrinks to steps = [Decide { who: 3, role: Editor, take_back: 0, keeps_out: false }, Say { by: 3, who: 4, role: Nobody }, Say { by: 3, who: 5, role: Nobody }, Write { by: 3 }, Arrive { at: 2, which: 592998451294798447 }, Arrive { at: 1, which: 12843941692542267710 }, Decide { who: 2, role: Admin, take_back: 0, keeps_out: true }], lost = None
