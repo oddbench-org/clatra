@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
-    access::RootKeys,
+    access::{self, RootKeys},
     aead::{seal, sealed_len},
     blocks::BLOCK_SIZE,
     cbor::{Reader, Writer},
@@ -281,7 +281,11 @@ impl FileHeader {
     }
 }
 
-pub fn sign_header(h: &FileHeader, vault_id: &[u8; 16], sk: &SigningKey) -> Vec<u8> {
+pub fn sign_header(h: &FileHeader, vault_id: &[u8; 16], writer: &access::Writer<'_>) -> Vec<u8> {
+    sign_with(h, vault_id, &writer.signer().signing)
+}
+
+pub(crate) fn sign_with(h: &FileHeader, vault_id: &[u8; 16], sk: &SigningKey) -> Vec<u8> {
     sk.sign(LABEL_SIGN_FILE, &signed_message(h, vault_id))
 }
 
@@ -309,9 +313,13 @@ pub fn check_length(h: &FileHeader, block_count: u64) -> Result<(), FormatError>
     Ok(())
 }
 
-pub fn wrap_file_key(root: &RootKeys, file_id: &[u8; 16], file_key: &Secret<32>) -> Vec<u8> {
+pub fn wrap_file_key(
+    writer: &access::Writer<'_>,
+    file_id: &[u8; 16],
+    file_key: &Secret<32>,
+) -> Vec<u8> {
     let aad = [LABEL_FILE_KEY.as_bytes(), file_id].concat();
-    seal(&root.file_wrap, &aad, file_key.expose())
+    seal(&writer.root().file_wrap, &aad, file_key.expose())
 }
 
 pub fn unwrap_file_key(
@@ -329,7 +337,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::blocks::seal_block;
+    use crate::{blocks::seal_block, identity::Identity};
 
     const VAULT: [u8; 16] = [9; 16];
 
@@ -363,7 +371,7 @@ mod tests {
         let (sk, vk) = SigningKey::generate();
         let h = header();
         assert_eq!(
-            verify_header(&h, &VAULT, &sign_header(&h, &VAULT, &sk), &vk),
+            verify_header(&h, &VAULT, &sign_with(&h, &VAULT, &sk), &vk),
             Ok(())
         );
         assert_eq!(check_length(&h, 0), Ok(()));
@@ -418,7 +426,7 @@ mod tests {
     fn hybrid_needs_both() {
         let (sk, vk) = SigningKey::generate();
         let h = header();
-        let sig = sign_header(&h, &VAULT, &sk);
+        let sig = sign_with(&h, &VAULT, &sk);
         assert_eq!(sig.len(), SIGNATURE_LEN);
         for i in [0, SIGNATURE_LEN - 64] {
             let mut bad = sig.clone();
@@ -438,7 +446,7 @@ mod tests {
     fn rename_changes_signature() {
         let (sk, vk) = SigningKey::generate();
         let mut h = header();
-        let sig = sign_header(&h, &VAULT, &sk);
+        let sig = sign_with(&h, &VAULT, &sk);
         h.enc_name_hash[0] ^= 1;
         assert_eq!(
             verify_header(&h, &VAULT, &sig, &vk),
@@ -450,7 +458,7 @@ mod tests {
     fn rollback_field() {
         let (sk, vk) = SigningKey::generate();
         let mut h = header();
-        let sig = sign_header(&h, &VAULT, &sk);
+        let sig = sign_with(&h, &VAULT, &sk);
         h.version = 2;
         assert_eq!(
             verify_header(&h, &VAULT, &sig, &vk),
@@ -483,7 +491,8 @@ mod tests {
     fn file_key_is_bound_to_file() {
         let root = RootKeys::of(&Secret::from_bytes([1; 32]), &[0; 16], [7; 32]);
         let file_key = Secret::from_bytes([6; 32]);
-        let wrapped = wrap_file_key(&root, &[1; 16], &file_key);
+        let me = Identity::generate();
+        let wrapped = wrap_file_key(&access::Writer::new(&me, &root), &[1; 16], &file_key);
         let opened = unwrap_file_key(&root, &[1; 16], &wrapped).unwrap();
         assert_eq!(opened.expose(), file_key.expose());
         assert_eq!(
@@ -496,7 +505,7 @@ mod tests {
     fn signature_is_bound_to_the_vault() {
         let (sk, vk) = SigningKey::generate();
         let h = header();
-        let sig = sign_header(&h, &VAULT, &sk);
+        let sig = sign_with(&h, &VAULT, &sk);
         assert_eq!(
             verify_header(&h, &[8; 16], &sig, &vk),
             Err(FormatError::BadSignature)

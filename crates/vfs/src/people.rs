@@ -20,7 +20,7 @@ use std::{
 };
 
 use clatra_core::{
-    access::{Access, RootKeys},
+    access::{Access, RootKeys, Writer},
     fingerprint::FINGERPRINT_LEN,
     header::VerifyingKey,
     identity::{Argon2Cost, Argon2Params, Identity},
@@ -322,23 +322,6 @@ pub(crate) struct Offers {
     pub closed: Vec<([u8; 16], Error)>,
     /// Something cannot be read, so there can be others.
     pub can_be_more: bool,
-}
-
-/// Who signs a file, and the root for it. There is one only while this device may
-/// write, and an open storage gives out the identity in no other way.
-pub(crate) struct Writer<'a> {
-    me: &'a Identity,
-    root: &'a RootKeys,
-}
-
-impl Writer<'_> {
-    pub fn signer(&self) -> &Identity {
-        self.me
-    }
-
-    pub fn root(&self) -> &RootKeys {
-        self.root
-    }
 }
 
 /// Makes a storage in an empty folder. `state` makes the state on this device
@@ -915,7 +898,9 @@ impl<L: Disk> People<L> {
     // Writing files.
 
     /// Who signs a file now, and under which root. Everything that writes a
-    /// header needs this, after a [`People::look`] and a [`People::settle`].
+    /// header needs this, after a [`People::look`] and a [`People::settle`]. An
+    /// open storage gives out the identity in no other way.
+    #[expect(clippy::disallowed_methods)]
     pub fn may_write(&self, notes: &Notes) -> Result<Writer<'_>, Wait> {
         // First, since what is missing can have made a writer of this person.
         if let Some(wait) = self.book.waits_for(notes) {
@@ -945,7 +930,7 @@ impl<L: Disk> People<L> {
         if is_making_a_change || !self.book.is_in_folder(&root.change) {
             return Err(Wait::NotStored);
         }
-        Ok(Writer { me: &self.me, root })
+        Ok(Writer::new(&self.me, root))
     }
 
     /// Whether the person has seen every removal that has no effect.

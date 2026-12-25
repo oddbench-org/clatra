@@ -737,7 +737,7 @@ mod tests {
     use super::*;
     use crate::{
         entry::EntryKind,
-        header::{FileHeader, merkle_root, sign_header},
+        header::{FileHeader, merkle_root, sign_with},
         slots::{Argon2Params, open_recipient_slot, seal_password_slot},
     };
 
@@ -785,7 +785,7 @@ mod tests {
             merkle_root: merkle_root(&[]),
             signer: id(p),
         };
-        let sig = sign_header(&h, &cfg.vault_id, &p.identity.signing);
+        let sig = sign_with(&h, &cfg.vault_id, &p.identity.signing);
         (h, sig)
     }
 
@@ -1355,7 +1355,7 @@ mod tests {
         let (owner, other, cfg) = shared();
         let (mut h, _) = signed_header(&cfg, &other, 0);
         h.signer = id(&owner);
-        let sig = sign_header(&h, &cfg.vault_id, &other.identity.signing);
+        let sig = sign_with(&h, &cfg.vault_id, &other.identity.signing);
         assert_eq!(verify_file(&cfg, &h, &sig), Err(FormatError::BadSignature));
     }
 

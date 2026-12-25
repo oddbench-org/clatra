@@ -9,13 +9,12 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
-    access::{Access, RootKeys, check_root, root_of, verify_file},
+    access::{Access, Writer, check_root, root_of, verify_file},
     aead::sealed_len,
     blocks::{BLOCK_SIZE, open_block, seal_block},
     change::{place_of, sign},
     entry::{EntryFile, EntryKind, EntryMeta, check_size, open_meta, padded_len, seal_meta},
     header::{FileHeader, leaf_hash, unwrap_file_key, wrap_file_key},
-    slots::Identity,
     tree::Tree,
     types::{FormatError, Secret, fill_random},
 };
@@ -78,9 +77,7 @@ pub enum WriteMode {
 /// Where and by whom a file is written.
 pub struct Target<'a> {
     pub access: &'a dyn Access,
-    /// To write under. Whoever has it can read what is written.
-    pub root: &'a RootKeys,
-    pub signer: &'a Identity,
+    pub writer: Writer<'a>,
     pub dir_id: [u8; 16],
     /// Full encrypted name.
     pub enc_name: &'a str,
@@ -133,15 +130,15 @@ impl Prepared<'_> {
 
 impl File {
     /// A new empty file, which does not exist until the first commit. If that
-    /// is under another root than `root`, it also gets another key.
-    pub fn create(access: &dyn Access, root: &RootKeys) -> Result<File, FormatError> {
+    /// is under another root than the one of `writer`, it also gets another key.
+    pub fn create(access: &dyn Access, writer: &Writer<'_>) -> Result<File, FormatError> {
         let mut file_id = [0; 16];
         fill_random(&mut file_id);
         Ok(File {
             file_id,
             padding: access.padding(),
             key: Secret::random(),
-            root: root.change,
+            root: writer.root().change,
             root_key: None,
             place: None,
             version: 0,
@@ -291,10 +288,11 @@ impl File {
     /// What the next commit will do to the stored blocks.
     pub fn write_mode(&self, target: &Target<'_>) -> WriteMode {
         let current = self.root_key.as_ref();
-        let other_key = current.is_some_and(|key| !target.root.wraps_with(key));
+        let root = target.writer.root();
+        let other_key = current.is_some_and(|key| !root.wraps_with(key));
         let plain_len = self.next_plain_len().unwrap_or(0);
         // A former member may know the key under another root.
-        if target.root.change != self.root || other_key {
+        if root.change != self.root || other_key {
             WriteMode::Replace
         } else if self.changed_blocks() > 0 {
             WriteMode::Overwrite
@@ -342,18 +340,14 @@ impl File {
         mut fetch: impl FnMut(u64) -> Result<Vec<u8>, E>,
         mut sink: impl FnMut(u64, &[u8]) -> Result<(), E>,
     ) -> Result<Prepared<'_>, E> {
-        let Target {
-            access,
-            root,
-            signer,
-            ..
-        } = target;
+        let Target { access, writer, .. } = target;
         // Whoever gives no answer about the root this file has by now is older
         // than the file.
         if access.root(&self.root).is_none() {
             return Err(FormatError::EpochRollback.into());
         }
-        check_root(*access, root)?;
+        check_root(*access, writer)?;
+        let root = writer.root();
         if self.place.is_some_and(|place| place != target.place()) {
             return Err(FormatError::Malformed.into());
         }
@@ -399,9 +393,9 @@ impl File {
             version,
             plain_len,
             meta_enc: seal_meta(key, &self.file_id, &meta)?,
-            wrapped_file_key: wrap_file_key(root, &self.file_id, key),
+            wrapped_file_key: wrap_file_key(writer, &self.file_id, key),
             merkle_root: tree.root(),
-            signer: signer.id(),
+            signer: writer.signer().id(),
         };
         let entry = sign(target, header, tree.leaves().to_vec());
         self.used_version = version;
@@ -486,11 +480,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        access::change_of_epoch,
+        access::{RootKeys, change_of_epoch},
         config::{Config, EpochAccess, Member, create_vault, rotate},
         entry::open_entry,
         names::encrypt_name,
-        slots::{SlotPayload, seal_recipient_slot},
+        slots::{Identity, SlotPayload, seal_recipient_slot},
     };
 
     const BLOCK: u64 = BLOCK_SIZE as u64;
@@ -530,7 +524,11 @@ mod tests {
         }
 
         fn create(&self) -> File {
-            File::create(&self.access, self.access.current_root()).unwrap()
+            File::create(&self.access, &self.writer()).unwrap()
+        }
+
+        fn writer(&self) -> Writer<'_> {
+            Writer::new(&self.me.identity, self.access.current_root())
         }
 
         /// Goes on with another configuration and its root.
@@ -557,8 +555,7 @@ mod tests {
         fn target<'a>(&'a self, enc_name: &'a str) -> Target<'a> {
             Target {
                 access: &self.access,
-                root: self.access.current_root(),
-                signer: &self.me.identity,
+                writer: self.writer(),
                 dir_id: self.cfg.vault_id,
                 enc_name,
                 mtime_ms: 5,
@@ -896,7 +893,7 @@ mod tests {
         disk.commit(&mut file);
         let target = Target {
             access: &old,
-            root: old.current_root(),
+            writer: Writer::new(&disk.me.identity, old.current_root()),
             ..disk.target("name")
         };
         let result = file.commit(&target, WriteMode::Append, disk.fetch(), |_, _| Ok(()));
@@ -987,7 +984,7 @@ mod tests {
         disk.follow(rotate(&disk.cfg, &disk.me, &[]).unwrap());
         let root = RootKeys::of(&old, &disk.cfg.vault_id, change_of_epoch(1));
         let target = Target {
-            root: &root,
+            writer: Writer::new(&disk.me.identity, &root),
             ..disk.target("name")
         };
         let mode = file.write_mode(&target);

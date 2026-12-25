@@ -958,7 +958,7 @@ mod tests {
             let h = &mut entry.header;
             h.root = change_of_epoch(epoch);
             h.enc_name_hash = Sha256::digest(&name).into();
-            entry.signature = sign_header(h, s.access.storage_id(), &s.me.identity.signing);
+            entry.signature = sign_header(h, s.access.storage_id(), &s.may_write().unwrap());
             let store = s.changes.store();
             store.put_entry(root.id(), &name, &entry.encode()).unwrap();
             s.find(&root, &name).err()

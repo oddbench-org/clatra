@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     header::{FileHeader, VerifyingKey, verify_header},
+    identity::Identity,
     keys::hkdf_sha512,
     types::{FormatError, Secret},
 };
@@ -33,6 +34,7 @@ pub trait Access {
     fn counts(&self, signer: &[u8; 32], header: &[u8; 32]) -> bool;
 
     /// The keys of the root that `change` brought, see `root` in [`FileHeader`].
+    /// To read what is there: to write under one takes a [`Writer`].
     fn root(&self, change: &[u8; 32]) -> Option<&RootKeys>;
 }
 
@@ -55,6 +57,32 @@ impl RootKeys {
     pub(crate) fn wraps_with(&self, key: &Secret<32>) -> bool {
         let hash = |key: &Secret<32>| CtOutput::<Sha256>::new(Sha256::digest(key.expose()));
         hash(&self.file_wrap) == hash(key)
+    }
+}
+
+/// Who signs an entry, and the root it is written under. Whoever has this root
+/// can read it.
+///
+/// Everything that makes a header demands one, so that nothing is written around
+/// the question whether this person may write now, and under which root. A client
+/// makes them in one place, which has the answer.
+#[derive(Clone, Copy)]
+pub struct Writer<'a> {
+    signer: &'a Identity,
+    root: &'a RootKeys,
+}
+
+impl<'a> Writer<'a> {
+    pub fn new(signer: &'a Identity, root: &'a RootKeys) -> Writer<'a> {
+        Writer { signer, root }
+    }
+
+    pub fn signer(&self) -> &'a Identity {
+        self.signer
+    }
+
+    pub fn root(&self) -> &'a RootKeys {
+        self.root
     }
 }
 
@@ -90,7 +118,8 @@ pub(crate) fn root_of<'a>(
 }
 
 /// Refuses keys to write under that are not those `access` has for this root.
-pub(crate) fn check_root(access: &dyn Access, root: &RootKeys) -> Result<(), FormatError> {
+pub(crate) fn check_root(access: &dyn Access, writer: &Writer<'_>) -> Result<(), FormatError> {
+    let root = writer.root;
     match access.root(&root.change) {
         Some(known) if known.wraps_with(&root.file_wrap) => Ok(()),
         _ => Err(FormatError::AuthFailed),

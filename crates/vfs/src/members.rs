@@ -85,7 +85,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             Ok(()) | Err(Alarm::Reused) => {}
             Err(alarm) => return Err(Error::Alarm(alarm)),
         }
-        let target = self.target_at(&file_id, dir, entry.full_name(&problem.disk_name), 0);
+        let target = self.target_at(&file_id, dir, entry.full_name(&problem.disk_name), 0)?;
         let entry = sign_again(&target, &entry, &signer.key)?;
         self.state.reserve(&entry)?;
         let place = Place {
@@ -104,7 +104,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.finish_changes()?;
         self.refresh()?;
         // The other change may have arrived just now.
-        self.before_writing()?;
+        self.may_write()?;
         if let Some(seq) = self.bad_version() {
             return Err(Error::BadConfig { seq });
         }
@@ -640,7 +640,7 @@ mod tests {
 
     #[test]
     fn forgery_of_the_new_epoch_is_not_signed() {
-        use clatra_core::header::sign_header;
+        use clatra_core::{access::Writer, header::sign_header};
         use sha2::{Digest, Sha256};
         let (world, bob) = (World::new(), Person::new());
         let mut a = world.create();
@@ -657,8 +657,10 @@ mod tests {
         header.signer = bob.id();
         header.version += 1;
         header.enc_name_hash = Sha256::digest(&enc_name).into();
+        #[expect(clippy::disallowed_methods)]
+        let writer = Writer::new(&bob.identity, a.access.current_root());
         let forged = EntryFile {
-            signature: sign_header(&header, &a.config.vault_id, &bob.identity.signing),
+            signature: sign_header(&header, &a.config.vault_id, &writer),
             header,
             long_name: None,
             leaves: item.entry.leaves.clone(),

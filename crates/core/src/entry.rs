@@ -329,7 +329,7 @@ pub fn check_size(size: u64, plain_len: u64, padding: bool) -> Result<(), Format
 mod tests {
     use super::*;
     use crate::{
-        access::{RootKeys, change_of_epoch},
+        access::{RootKeys, Writer, change_of_epoch},
         blocks::seal_block,
         config::{EpochAccess, Member, create_vault},
         header::{leaf_hash, sign_header, wrap_file_key},
@@ -579,6 +579,7 @@ mod tests {
         let name_key = cfg.name_key(&owner.root).unwrap();
         let enc = encrypt_name(&name_key, &cfg.vault_id, "name").unwrap();
         let root = RootKeys::of(&owner.root, &cfg.vault_id, change_of_epoch(0));
+        let writer = Writer::new(&owner.identity, &root);
         let mut e = entry(&enc, 0);
         let h = &mut e.header;
         h.kind = meta.kind();
@@ -587,9 +588,9 @@ mod tests {
         e.leaves = vec![[0; 32]; plain_len.div_ceil(65_536) as usize];
         h.merkle_root = merkle_root(&e.leaves);
         h.meta_enc = seal_meta(&key(), &h.file_id, meta).unwrap();
-        h.wrapped_file_key = wrap_file_key(&root, &h.file_id, &key());
+        h.wrapped_file_key = wrap_file_key(&writer, &h.file_id, &key());
         h.signer = owner.identity.id();
-        e.signature = sign_header(h, &cfg.vault_id, &owner.identity.signing);
+        e.signature = sign_header(h, &cfg.vault_id, &writer);
         (EpochAccess::new(&cfg, &owner.root).unwrap(), enc, e)
     }
 

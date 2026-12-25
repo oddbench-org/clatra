@@ -12,7 +12,7 @@ use std::{
 
 use clatra_core::{
     FormatError, Secret,
-    access::RootKeys,
+    access::{RootKeys, Writer},
     blocks::open_block,
     config::{Config, EpochAccess, Trust, verify_successor},
     entry::{EntryFile, EntryKind, EntryMeta, open_entry, open_meta, padded_len},
@@ -137,7 +137,9 @@ fn keys_of_a_root() {
 /// given out.
 fn wraps_with(root: &Secret<32>, storage_id: &[u8; 16], file_wrap: &Value) -> bool {
     let keys = RootKeys::of(root, storage_id, [0; 32]);
-    let wrapped = wrap_file_key(&keys, &[1; 16], &Secret::from_bytes([2; 32]));
+    let me = Identity::generate();
+    let writer = Writer::new(&me, &keys);
+    let wrapped = wrap_file_key(&writer, &[1; 16], &Secret::from_bytes([2; 32]));
     let aad = [&b"clatra/v1/file-key"[..], &[1; 16]].concat();
     open(&secret(file_wrap), &aad, &wrapped) == Ok(vec![2; 32])
 }

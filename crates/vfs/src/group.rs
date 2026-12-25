@@ -81,11 +81,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if spot.hash.is_some() {
             return Ok(false);
         }
-        let mut file = File::create(&self.access, self.access.current_root())?;
+        let mut file = File::create(&self.access, &self.may_write()?)?;
         let nothing = |_| -> Result<Vec<u8>, Error> { Err(Error::BlocksMissing) };
         file.write(0, content, nothing)?;
         let file_id = *file.file_id();
-        let target = self.target(&file_id, dir, &spot, mtime_ms);
+        let target = self.target(&file_id, dir, &spot, mtime_ms)?;
         let place = Place {
             dir_id: *dir.id(),
             name: &spot.disk_name,
@@ -133,7 +133,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             return Ok(None);
         }
         // It has no id yet that could have used a version.
-        let target = self.target(&[0; 16], dir, &spot, mtime_ms);
+        let target = self.target(&[0; 16], dir, &spot, mtime_ms)?;
         let (signed, meta) = create_directory(&target)?;
         let EntryMeta::Directory { dir_id, .. } = meta else {
             unreachable!("a directory was made");
@@ -167,7 +167,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// [`Storage::hold_saves`].
     pub fn store_group<T>(&mut self, group: Group<T>) -> Vec<NotStored<T>> {
         // The other change may have arrived since the entries were added.
-        if let Err(error) = self.before_writing() {
+        if let Err(error) = self.may_write() {
             let entries = group.members.into_iter().map(|(entry, ..)| entry);
             return not_stored(entries.collect(), error).into_iter().collect();
         }

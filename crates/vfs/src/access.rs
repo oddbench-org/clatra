@@ -7,7 +7,7 @@ use std::{
 };
 
 use clatra_core::{
-    access::change_of_epoch,
+    access::{Writer, change_of_epoch},
     config::{Config, DeviceState, EpochAccess, Member, Trust, advance, create_vault},
     entry::open_entry,
     fingerprint::{FINGERPRINT_LEN, fingerprint_bytes},
@@ -436,7 +436,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if let End::Split(_) = find_update(&self.config, &available).end {
             self.behind = Some(Behind::Split);
         }
-        if !finishing || self.before_writing().is_err() {
+        if !finishing || self.may_write().is_err() {
             self.is_unfinished = self.changes.is_unfinished()?;
         } else if let Err(e) = self.finish_changes() {
             // Reading is still possible.
@@ -457,21 +457,25 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
     }
 
-    /// Whether this device may write to the storage now. Everything that
-    /// writes, deletes or renames there comes here first, usually by way of
-    /// [`Storage::finish_changes`]; only [`Storage::repair`] decides for
-    /// itself.
-    pub(crate) fn before_writing(&mut self) -> Result<(), Error> {
+    /// Who signs what this device writes now, and under which root; an error if
+    /// it may not write. Everything that writes, deletes or renames in the
+    /// storage comes here first, usually by way of [`Storage::finish_changes`];
+    /// only [`Storage::repair`] decides for itself.
+    ///
+    /// Nothing else may make a [`Writer`], see `clippy.toml`.
+    #[expect(clippy::disallowed_methods)]
+    pub(crate) fn may_write(&self) -> Result<Writer<'_>, Error> {
         if self.is_split() {
             return Err(Error::Unsettled);
         }
-        Ok(())
+        let root = self.access.current_root();
+        Ok(Writer::new(&self.me.identity, root))
     }
 
     /// Finishes interrupted changes, if there can be any and if this device
     /// may write. Every method that changes entries begins with it.
     pub(crate) fn finish_changes(&mut self) -> Result<(), Error> {
-        self.before_writing()?;
+        self.may_write()?;
         if self.is_unfinished {
             let outcomes = self.changes.recover()?;
             for (_, outcome) in &outcomes {

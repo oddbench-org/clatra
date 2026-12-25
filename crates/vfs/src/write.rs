@@ -63,7 +63,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// A new file, which does not exist until the first commit.
     pub fn create_file(&mut self, dir: &Dir, name: &str) -> Result<Edit, Error> {
         let spot = self.free_spot(dir, name)?;
-        let file = File::create(&self.access, self.access.current_root())?;
+        let file = File::create(&self.access, &self.may_write()?)?;
         let blocks = BlockFile {
             file_id: *file.file_id(),
             sealed_len: sealed_len(),
@@ -141,8 +141,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         let target = Target {
             access: &self.access,
-            root: self.access.current_root(),
-            signer: &self.me.identity,
+            writer: self.may_write()?,
             dir_id: *edit.dir.id(),
             enc_name: &edit.enc_name,
             mtime_ms,
@@ -229,7 +228,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     pub fn create_dir(&mut self, dir: &Dir, name: &str, mtime_ms: i64) -> Result<Item, Error> {
         let spot = self.free_spot(dir, name)?;
         // It has no id yet that could have used a version.
-        let target = self.target(&[0; 16], dir, &spot, mtime_ms);
+        let target = self.target(&[0; 16], dir, &spot, mtime_ms)?;
         let (entry, meta) = create_directory(&target)?;
         let EntryMeta::Directory { dir_id, .. } = meta else {
             unreachable!("a directory was made");
@@ -254,7 +253,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         mtime_ms: i64,
     ) -> Result<Item, Error> {
         let spot = self.free_spot(dir, name)?;
-        let target = self.target(&[0; 16], dir, &spot, mtime_ms);
+        let target = self.target(&[0; 16], dir, &spot, mtime_ms)?;
         let (entry, meta) = create_symlink(&target, link)?;
         self.put_new(dir, name, spot, entry, meta)
     }
@@ -302,7 +301,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             }
             replaced = self.blocks_of(old)?;
         }
-        let target = self.target(&file_id, to, &spot, mtime_ms);
+        let target = self.target(&file_id, to, &spot, mtime_ms)?;
         let moved = relocate(&target, &item.entry);
         let (entry, meta) = moved.map_err(FormatError::in_present_words)?;
         self.state.reserve(&entry)?;
@@ -531,17 +530,16 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         dir: &Dir,
         spot: &'a Spot,
         mtime_ms: i64,
-    ) -> Target<'a> {
+    ) -> Result<Target<'a>, Error> {
         let used = self.used_version(file_id, dir, &spot.enc_name);
-        Target {
+        Ok(Target {
             access: &self.access,
-            root: self.access.current_root(),
-            signer: &self.me.identity,
+            writer: self.may_write()?,
             dir_id: *dir.id(),
             enc_name: &spot.enc_name,
             mtime_ms,
             version_at_place: used.max(spot.version),
-        }
+        })
     }
 
     /// The place of an entry that stays where it is.
@@ -551,16 +549,15 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         dir: &Dir,
         enc_name: &'a str,
         mtime_ms: i64,
-    ) -> Target<'a> {
-        Target {
+    ) -> Result<Target<'a>, Error> {
+        Ok(Target {
             access: &self.access,
-            root: self.access.current_root(),
-            signer: &self.me.identity,
+            writer: self.may_write()?,
             dir_id: *dir.id(),
             enc_name,
             mtime_ms,
             version_at_place: self.used_version(file_id, dir, enc_name),
-        }
+        })
     }
 
     pub(crate) fn blocks_of(&self, item: &Item) -> Result<Option<BlockFile>, Error> {

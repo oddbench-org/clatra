@@ -310,7 +310,6 @@ impl<'a> Session<'a> {
     fn root(&self) -> Result<Id, Wait> {
         let writer = self.people.may_write(&self.state.notes)?;
         assert_eq!(writer.signer().id(), self.people.me());
-        assert_eq!(writer.root().change, writer.root.change);
         Ok(writer.root().change)
     }
 
