@@ -20,7 +20,7 @@ use std::{
 };
 
 use clatra_core::{
-    access::{Access, RootKeys},
+    access::{Access, RootKeys, Writer},
     fingerprint::FINGERPRINT_LEN,
     header::VerifyingKey,
     identity::{Argon2Cost, Argon2Params, Identity},
@@ -318,27 +318,10 @@ pub(crate) struct Offers {
     pub open: Vec<Offer>,
     /// The storages in which it opens nobody, each with the reason. They have to
     /// be shown too: the one that opens can be a stranger's, and theirs not have
-    /// arrived yet. One that is in `open` as well has ways that were not tried.
+    /// arrived yet. One that is in `open` as well can have others whom it opens.
     pub closed: Vec<([u8; 16], Error)>,
     /// Something cannot be read, so there can be others.
     pub can_be_more: bool,
-}
-
-/// Who signs a file, and the root for it. There is one only while this device may
-/// write, and an open storage gives out the identity in no other way.
-pub(crate) struct Writer<'a> {
-    me: &'a Identity,
-    root: &'a RootKeys,
-}
-
-impl Writer<'_> {
-    pub fn signer(&self) -> &Identity {
-        self.me
-    }
-
-    pub fn root(&self) -> &RootKeys {
-        self.root
-    }
 }
 
 /// Makes a storage in an empty folder. `state` makes the state on this device
@@ -505,7 +488,8 @@ pub(crate) fn offers<D: Disk>(
     let share = storages.len() as u32;
     for storage_id in storages {
         let found = Book::look_only(store, &storage_id).and_then(|book| {
-            let found = sign_in(&book, key, member, share)?;
+            let whose = member.map_or(Whose::Everybody, Whose::Only);
+            let found = sign_in(&book, key, whose, share)?;
             let owner = book.view().and_then(owner_in);
             let owner = owner.and_then(|owner| book.keys_of(&owner));
             Ok((owner.ok_or(Error::NotComplete)?.fingerprint(), found))
@@ -520,7 +504,7 @@ pub(crate) fn offers<D: Disk>(
                     me: Opened(me),
                     role,
                 }));
-                found.not_tried
+                found.others
             }
         };
         offers.closed.extend(failed.map(|e| (storage_id, e)));
@@ -539,34 +523,70 @@ struct Found {
     /// keys are needed for few things.
     members: Vec<(Identity, Role)>,
     /// Why the key can open others too.
-    not_tried: Option<Error>,
+    others: Option<Error>,
 }
 
 impl Found {
     /// Nobody signs in as somebody else without knowing it.
     fn only_one(mut self) -> Result<Identity, Error> {
-        if self.members.len() > 1 || self.not_tried.is_some() {
+        if self.members.len() > 1 || self.others.is_some() {
             let members = self.members.iter();
-            let fingerprints = members.map(|(me, _)| PublicKeys::of(me).fingerprint());
-            return Err(Error::WhichMember(fingerprints.collect()));
+            let members = members.map(|(me, role)| (PublicKeys::of(me).fingerprint(), *role));
+            return Err(Error::WhichMember {
+                members: members.collect(),
+                others: self.others.map(Box::new),
+            });
         }
         Ok(self.members.swap_remove(0).0)
     }
 }
 
+/// Whose ways are tried, by the fingerprint.
+#[derive(Clone, Copy)]
+enum Whose<'a> {
+    Everybody,
+    Only(&'a [u8; FINGERPRINT_LEN]),
+    AllBut(&'a [u8; FINGERPRINT_LEN]),
+}
+
+/// Who signs in on a device that remembers `known`. If the key opens them, nobody
+/// is asked, whatever is missing and whoever else has the same key.
+///
+/// If not, it opens somebody who was not here before. That is always a question:
+/// the one who was here can have been removed by whoever put this key on their
+/// own identity.
+fn sign_in_again(
+    book: &Book,
+    key: &Key<'_>,
+    known: &[u8; FINGERPRINT_LEN],
+) -> Result<Found, Error> {
+    let why = match sign_in(book, key, Whose::Only(known), 1) {
+        Err(why) => why,
+        found => return found,
+    };
+    match sign_in(book, key, Whose::AllBut(known), 1) {
+        // That it does not open them says the least.
+        Ok(found) => Ok(Found {
+            others: match why {
+                Error::WrongKey => found.others.or(Some(why)),
+                _ => Some(why),
+            },
+            members: found.members,
+        }),
+        Err(e) if matches!(why, Error::WrongKey) => Err(e),
+        Err(_) => Err(why),
+    }
+}
+
 /// Whose key it is. A recovery key belongs to one person, who signs in as the
 /// first of those whom it opens. With another key all are given: whoever knows one
-/// that is shared can put it on their own identity.
+/// that is shared can put it on their own identity. They can also hold back the
+/// file of whoever else it opens, so then it matters what is missing.
 ///
 /// `Revoked` if they are nobody any more, `NotComplete` if nothing opens and
 /// something is known to be on its way, see [`Book::is_in_part`]. Of what the key
 /// allows its passwords to cost, this one of `share` storages has its part.
-fn sign_in(
-    book: &Book,
-    key: &Key<'_>,
-    member: Option<&[u8; FINGERPRINT_LEN]>,
-    share: u32,
-) -> Result<Found, Error> {
+fn sign_in(book: &Book, key: &Key<'_>, whose: Whose<'_>, share: u32) -> Result<Found, Error> {
     let view = book.view().ok_or(Error::NotComplete)?;
     let nothing_opens = || match book.is_in_part() {
         true => Error::NotComplete,
@@ -579,7 +599,7 @@ fn sign_in(
                 Role::Nobody => Err(Error::Revoked),
                 role => Ok(Found {
                     members: vec![(Identity::from_seed(&me.seed()), role)],
-                    not_tried: None,
+                    others: None,
                 }),
             };
         }
@@ -592,7 +612,11 @@ fn sign_in(
         Key::Recovery(key) => WayKey::Recovery(key),
         Key::Keyfile(file) => WayKey::KeyFile(file),
     };
-    let is_meant = |keys: &PublicKeys| member.is_none_or(|member| keys.fingerprint() == *member);
+    let is_meant = |keys: &PublicKeys| match whose {
+        Whose::Everybody => true,
+        Whose::Only(member) => keys.fingerprint() == *member,
+        Whose::AllBut(member) => keys.fingerprint() != *member,
+    };
     let known = book.changes().values().flat_map(|change| &change.keys);
     let mut meant = known.filter(|keys| is_meant(keys)).peekable();
     if meant.peek().is_some() && meant.all(|keys| view.role(keys.id()) == Role::Nobody) {
@@ -662,16 +686,30 @@ fn sign_in(
         return Err(not_tried.unwrap_or_else(nothing_opens));
     }
     opened.sort_by_key(|(turn, _)| *turn);
-    if matches!(key, Key::Recovery(_)) {
+    let is_of_one = matches!(key, Key::Recovery(_));
+    if is_of_one {
         opened.truncate(1);
     }
+    // It can have been the key of somebody whom the one it opens now has removed.
+    // Whether it was cannot be found out: anybody can delete the file with their
+    // ways, but not the change. With `AllBut` it is asked in any case.
+    let is_nobody = |keys: &PublicKeys| view.role(keys.id()) == Role::Nobody;
+    let has_former = || {
+        let mut known = book.changes().values().flat_map(|change| &change.keys);
+        matches!(whose, Whose::Everybody) && known.any(|keys| is_nobody(keys))
+    };
+    let doubt = match matches!(whose, Whose::Only(_)) || is_of_one {
+        true => None,
+        false if book.is_in_part() => Some(Error::NotComplete),
+        false => has_former().then_some(Error::Revoked),
+    };
     let members = opened.into_iter().map(|(_, me)| {
         let role = view.role(&me.id());
         (me, role)
     });
     Ok(Found {
         members: members.collect(),
-        not_tried,
+        others: not_tried.or(doubt),
     })
 }
 
@@ -780,7 +818,9 @@ fn finish_copy<D, L: Disk>(
 impl<L: Disk> People<L> {
     /// Opens the storage on a device that has a state for it. With `member` only
     /// the ways of this person are tried, which is quicker, and there is nothing
-    /// to ask: without, `WhichMember` can come out.
+    /// to ask. Without, `WhichMember` can come out, also with only one if ways of
+    /// others can be missing. This device remembers who has signed in and does not
+    /// ask the next time; but not the Owner, who does so for a few things only.
     ///
     /// Nothing is written into the folder: whoever does not only want to look
     /// calls [`People::settle`] next.
@@ -796,7 +836,16 @@ impl<L: Disk> People<L> {
         let (book, looked) = opened?;
         // Also if the key opens nobody: next time it is not new any more.
         tell(desk, looked);
-        let me = sign_in(&book, key, member, 1)?.only_one()?;
+        let known = desk.state.notes().member().copied();
+        let found = match (member, key, &known) {
+            (Some(member), ..) => sign_in(&book, key, Whose::Only(member), 1),
+            (None, Key::Password { .. } | Key::Keyfile(_), Some(known)) => {
+                sign_in_again(&book, key, known)
+            }
+            // These belong to one person.
+            _ => sign_in(&book, key, Whose::Everybody, 1),
+        };
+        let me = found?.only_one()?;
         let roots = book.open_roots(desk.store, &copies, &[&me]);
         let mut people = People {
             storage_id: *storage_id,
@@ -809,6 +858,17 @@ impl<L: Disk> People<L> {
             told_locked: BTreeSet::new(),
         };
         people.take(desk, false);
+        if !is_owner(&people.me(), storage_id) {
+            let notes = desk.state.notes();
+            // Otherwise it was told already that they cannot be saved.
+            let was_saved = notes.changes().is_none();
+            notes.signs_in(&PublicKeys::of(&people.me).fingerprint());
+            if let Err(e) = desk.state.save()
+                && was_saved
+            {
+                (desk.tell)(News::Book(book::News::NotSaved(e)));
+            }
+        }
         Ok(people)
     }
 
@@ -908,7 +968,9 @@ impl<L: Disk> People<L> {
     // Writing files.
 
     /// Who signs a file now, and under which root. Everything that writes a
-    /// header needs this, after a [`People::look`] and a [`People::settle`].
+    /// header needs this, after a [`People::look`] and a [`People::settle`]. An
+    /// open storage gives out the identity in no other way.
+    #[expect(clippy::disallowed_methods)]
     pub fn may_write(&self, notes: &Notes) -> Result<Writer<'_>, Wait> {
         // First, since what is missing can have made a writer of this person.
         if let Some(wait) = self.book.waits_for(notes) {
@@ -938,14 +1000,15 @@ impl<L: Disk> People<L> {
         if is_making_a_change || !self.book.is_in_folder(&root.change) {
             return Err(Wait::NotStored);
         }
-        Ok(Writer { me: &self.me, root })
+        Ok(Writer::new(&self.me, root))
     }
 
     /// Whether the person has seen every removal that has no effect.
     fn has_seen_removals(&self, notes: &Notes) -> Result<(), Wait> {
         let unheard = self.book.view().into_iter().flat_map(View::unheard);
         let removals = unheard.filter(|one| one.wanted < one.now);
-        let unseen = removals.filter(|one| !notes.has_seen_unheard(&one.admin, &one.who));
+        let unseen =
+            removals.filter(|one| !notes.has_seen_unheard(&one.admin, &one.who, &one.ended_by));
         let unseen: Vec<Unheard> = unseen.cloned().collect();
         match unseen.is_empty() {
             true => Ok(()),
@@ -975,7 +1038,8 @@ impl<L: Disk> People<L> {
         shown: &[Unheard],
     ) -> Result<(), Error> {
         for unheard in shown {
-            desk.state.notes().saw_unheard(&unheard.admin, &unheard.who);
+            let notes = desk.state.notes();
+            notes.saw_unheard(&unheard.admin, &unheard.who, &unheard.ended_by);
         }
         Ok(desk.state.save()?)
     }

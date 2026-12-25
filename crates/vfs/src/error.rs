@@ -1,7 +1,10 @@
 use std::{collections::BTreeSet, fmt, io};
 
 use clatra_core::{
-    fingerprint::FINGERPRINT_LEN, memory::Alarm, people::Refusal, types::FormatError,
+    fingerprint::FINGERPRINT_LEN,
+    memory::Alarm,
+    people::{Refusal, Role},
+    types::FormatError,
 };
 use clatra_storage::layout::AccessFile;
 
@@ -44,11 +47,20 @@ pub enum Error {
     /// Nothing opens the Owner here. The recovery key was refused when the storage
     /// was made, or the file with it has not arrived or cannot be read.
     OwnerHasNoWays,
-    /// The password or key file opens these members, by their fingerprints, or
-    /// there are ways of others that were not tried. A person has to say which one
-    /// is meant: somebody who knows a shared password can have put it on their own
-    /// identity.
-    WhichMember(Vec<[u8; FINGERPRINT_LEN]>),
+    /// The password or key file opens these members, and perhaps others. A person
+    /// has to say which one is meant: somebody who knows a shared password can
+    /// have put it on their own identity.
+    WhichMember {
+        /// By their fingerprints. Whoever can do most comes first.
+        members: Vec<([u8; FINGERPRINT_LEN], Role)>,
+        /// Why it can open others too: their ways were not tried, or something is
+        /// not here yet (`NotComplete`). Anybody can leave something that looks
+        /// like that, so it can be so for ever. Or why it does not open the member
+        /// whom this device knows: they are none any more (`Revoked`), or it is not
+        /// theirs (`WrongKey`). A device that knows nobody says `Revoked` if anybody
+        /// was removed: it can have been their key.
+        others: Option<Box<Error>>,
+    },
     /// Nothing fits, but a password slot that needs this much memory was not
     /// tried. On a new device it can also be somebody else's attempt to make
     /// the limit higher.
@@ -89,6 +101,10 @@ pub enum Error {
     /// Members were added or removed since the configuration was looked at, see
     /// [`crate::Notice::Members`]. Decide again with the new list.
     MembersChanged,
+    /// Who has access has changed since this was encrypted, and there is another
+    /// root: somebody who was removed could read it. Nothing of it was stored,
+    /// so do the same again.
+    AccessChanged,
     NotFound,
     NotADirectory,
     NotAFile,
@@ -167,7 +183,7 @@ impl fmt::Display for Error {
                 "nothing here opens the Owner: either there never was a recovery key, or it has \
                  not arrived yet"
             }
-            Error::WhichMember(_) => {
+            Error::WhichMember { .. } => {
                 "this can be the password or key of more than one member, so say who you are"
             }
             Error::TooManySlots => "too many password slots",
@@ -182,6 +198,9 @@ impl fmt::Display for Error {
                  program cannot sort that out."
             }
             Error::MembersChanged => "the members have changed meanwhile",
+            Error::AccessChanged => {
+                "who has access has changed meanwhile, so this was not stored; do the same again"
+            }
             Error::NotFound => "not found",
             Error::NotADirectory => "not a directory",
             Error::NotAFile => "not a file",

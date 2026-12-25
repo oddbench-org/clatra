@@ -70,12 +70,12 @@ pub fn relocate(
     if h.kind != EntryKind::File {
         return Ok((seal(target, h.file_id, &meta, version)?, meta));
     }
-    check_root(target.access, target.root)?;
+    check_root(target.access, &target.writer)?;
     let header = FileHeader {
         parent_dir_id: target.dir_id,
         enc_name_hash: Sha256::digest(target.enc_name).into(),
         version,
-        signer: target.signer.id(),
+        signer: target.writer.signer().id(),
         ..h.clone()
     };
     Ok((sign(target, header, entry.leaves.clone()), meta))
@@ -94,13 +94,13 @@ pub fn sign_again(
 ) -> Result<EntryFile, FormatError> {
     let h = &entry.header;
     verify_header(h, target.access.storage_id(), &entry.signature, signer)?;
-    check_root(target.access, target.root)?;
+    check_root(target.access, &target.writer)?;
     if place_of(h) != target.place() || root_of(target.access, h).is_err() {
         return Err(FormatError::Malformed);
     }
     let header = FileHeader {
         version: next_version(h.version.max(target.version_at_place))?,
-        signer: target.signer.id(),
+        signer: target.writer.signer().id(),
         ..h.clone()
     };
     Ok(sign(target, header, entry.leaves.clone()))
@@ -139,20 +139,20 @@ fn seal(
     meta: &EntryMeta,
     version: u64,
 ) -> Result<EntryFile, FormatError> {
-    check_root(target.access, target.root)?;
+    check_root(target.access, &target.writer)?;
     let key = Secret::random();
     let header = FileHeader {
         kind: meta.kind(),
-        root: target.root.change,
+        root: target.writer.root().change,
         file_id,
         parent_dir_id: target.dir_id,
         enc_name_hash: Sha256::digest(target.enc_name).into(),
         version,
         plain_len: 0,
         meta_enc: seal_meta(&key, &file_id, meta)?,
-        wrapped_file_key: wrap_file_key(target.root, &file_id, &key),
+        wrapped_file_key: wrap_file_key(&target.writer, &file_id, &key),
         merkle_root: merkle_root(&[]),
-        signer: target.signer.id(),
+        signer: target.writer.signer().id(),
     };
     Ok(sign(target, header, Vec::new()))
 }
@@ -160,7 +160,7 @@ fn seal(
 pub(crate) fn sign(target: &Target<'_>, header: FileHeader, leaves: Vec<[u8; 32]>) -> EntryFile {
     let is_long = shorten(target.enc_name).is_some();
     EntryFile {
-        signature: sign_header(&header, target.access.storage_id(), &target.signer.signing),
+        signature: sign_header(&header, target.access.storage_id(), &target.writer),
         header,
         long_name: is_long.then(|| target.enc_name.into()),
         leaves,
@@ -171,7 +171,7 @@ pub(crate) fn sign(target: &Target<'_>, header: FileHeader, leaves: Vec<[u8; 32]
 mod tests {
     use super::*;
     use crate::{
-        access::{Access, RootKeys, change_of_epoch},
+        access::{Access, RootKeys, Writer, change_of_epoch},
         config::{Config, EpochAccess, Member, create_vault, rotate},
         entry::open_entry,
         file::File,
@@ -207,8 +207,7 @@ mod tests {
     ) -> Target<'a> {
         Target {
             access,
-            root: access.current_root(),
-            signer: &me.identity,
+            writer: Writer::new(&me.identity, access.current_root()),
             dir_id,
             enc_name,
             mtime_ms: 7,
@@ -255,7 +254,7 @@ mod tests {
         assert_eq!(result.unwrap_err(), FormatError::BadSignature);
         let old_root = RootKeys::of(&me.root, &cfg.vault_id, change_of_epoch(1));
         let result = create_directory(&Target {
-            root: &old_root,
+            writer: Writer::new(&me.identity, &old_root),
             ..target(&access, &me, [2; 16], &to, 0)
         });
         assert_eq!(result.unwrap_err(), FormatError::AuthFailed);
@@ -300,8 +299,8 @@ mod tests {
     fn renaming_and_signing_again_keep_what_is_sealed() {
         let (cfg, access, me) = vault();
         let name = enc_name(&access, &[1; 16], "name");
-        let mut file = File::create(&access, access.current_root()).unwrap();
         let here = target(&access, &me, [1; 16], &name, 0);
+        let mut file = File::create(&access, &here.writer).unwrap();
         let none = |_| -> Result<Vec<u8>, FormatError> { panic!("nothing is stored") };
         file.write(0, b"content", none).unwrap();
         let mode = file.write_mode(&here);
@@ -316,7 +315,7 @@ mod tests {
         let here = target(&access, &me, [1; 16], &name, 0);
         let key = me.identity.signing.verifying_key();
         let signed = sign_again(&here, &old, &key).unwrap();
-        assert_ne!(here.root.change, old.header.root);
+        assert_ne!(here.writer.root().change, old.header.root);
         for new in [&moved, &signed] {
             let (new_h, old_h) = (&new.header, &old.header);
             assert_eq!(new_h.root, change_of_epoch(0));
@@ -342,7 +341,7 @@ mod tests {
         let here = target(&access, &me, [1; 16], &name, 0);
         let (dir, _) = create_directory(&here).unwrap();
         let h = &dir.header;
-        let key = unwrap_file_key(here.root, &h.file_id, &h.wrapped_file_key).unwrap();
+        let key = unwrap_file_key(here.writer.root(), &h.file_id, &h.wrapped_file_key).unwrap();
         let meta = EntryMeta::File {
             size: 0,
             mtime_ms: 7,
@@ -359,7 +358,7 @@ mod tests {
 
         let unknown = RootKeys::of(&Secret::random(), &cfg.vault_id, change_of_epoch(0));
         let here = Target {
-            root: &unknown,
+            writer: Writer::new(&me.identity, &unknown),
             ..here
         };
         let result = relocate(&here, &file);

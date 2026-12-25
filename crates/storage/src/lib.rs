@@ -15,7 +15,7 @@ pub mod testing;
 
 pub use change::{Changes, Outcome, Place, Signed, Update, Via};
 pub use copies::Copies;
-pub use group::Group;
+pub use group::{Group, Named};
 pub use journal::Error;
 pub use log::{Log, Records};
 pub use store::{

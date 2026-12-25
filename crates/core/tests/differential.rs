@@ -5,15 +5,15 @@ use clatra_format_ref as reference;
 
 /// Writes a storage with one entry using one crate and returns plain bytes.
 ///
-/// The crates differ in how they take the keys of a root and its name, the
-/// `$change`: `$root_keys` makes them from the root and the id of the storage.
+/// The crates differ in how they take the name of a root, the `$change`, and in
+/// what wraps the key of a file and signs its header.
 macro_rules! write_storage {
-    ($lib:ident, $root_keys:expr, $change:expr $(, $padding:expr)?) => {{
+    ($lib:ident, $wrap:expr, $sign:expr, $change:expr $(, $padding:expr)?) => {{
         use $lib::{
             Secret,
             config::{Member, create_vault, rotate},
             entry::{EntryFile, EntryKind, EntryMeta, seal_meta},
-            header::{FileHeader, leaf_hash, merkle_root, sign_header, wrap_file_key},
+            header::{FileHeader, leaf_hash, merkle_root},
             names::{encrypt_name, shorten},
             slots::{Identity, SlotPayload, seal_recovery_slot},
         };
@@ -33,7 +33,6 @@ macro_rules! write_storage {
         let dir = rotated.vault_id;
         let enc =
             encrypt_name(&rotated.name_key(&root).unwrap(), &dir, &"имя ".repeat(20)).unwrap();
-        let keys = $root_keys(&root, &dir);
         let (file_id, file_key) = ([3; 16], Secret::random());
         let block = $lib::blocks::seal_block(&file_key, &file_id, 0, b"content");
         let leaves = vec![leaf_hash(&block)];
@@ -57,13 +56,13 @@ macro_rules! write_storage {
                 },
             )
             .unwrap(),
-            wrapped_file_key: wrap_file_key(&keys, &file_id, &file_key),
+            wrapped_file_key: $wrap(&me.identity, &root, &dir, &file_id, &file_key),
             merkle_root: merkle_root(&leaves),
             signer: me.identity.id(),
         };
         let disk_name = shorten(&enc).unwrap();
         let entry = EntryFile {
-            signature: sign_header(&header, &dir, &me.identity.signing),
+            signature: $sign(&me.identity, &root, &dir, &header),
             header,
             long_name: Some(enc),
             leaves,
@@ -136,6 +135,49 @@ fn reference_root_keys(
     reference::keys::RootKeys::of(root, vault_id)
 }
 
+fn core_wrap(
+    me: &core::slots::Identity,
+    root: &core::Secret<32>,
+    storage_id: &[u8; 16],
+    file_id: &[u8; 16],
+    file_key: &core::Secret<32>,
+) -> Vec<u8> {
+    let keys = core_root_keys(root, storage_id);
+    let writer = core::access::Writer::new(me, &keys);
+    core::header::wrap_file_key(&writer, file_id, file_key)
+}
+
+fn core_sign(
+    me: &core::slots::Identity,
+    root: &core::Secret<32>,
+    storage_id: &[u8; 16],
+    header: &core::header::FileHeader,
+) -> Vec<u8> {
+    let keys = core_root_keys(root, storage_id);
+    let writer = core::access::Writer::new(me, &keys);
+    core::header::sign_header(header, storage_id, &writer)
+}
+
+fn reference_wrap(
+    _: &reference::slots::Identity,
+    root: &reference::Secret<32>,
+    vault_id: &[u8; 16],
+    file_id: &[u8; 16],
+    file_key: &reference::Secret<32>,
+) -> Vec<u8> {
+    let keys = reference_root_keys(root, vault_id);
+    reference::header::wrap_file_key(&keys, file_id, file_key)
+}
+
+fn reference_sign(
+    me: &reference::slots::Identity,
+    _: &reference::Secret<32>,
+    vault_id: &[u8; 16],
+    header: &reference::header::FileHeader,
+) -> Vec<u8> {
+    reference::header::sign_header(header, vault_id, &me.signing)
+}
+
 #[test]
 fn reference_reads_core() {
     read_storage!(
@@ -144,7 +186,8 @@ fn reference_reads_core() {
         reference_root_keys,
         write_storage!(
             core,
-            core_root_keys,
+            core_wrap,
+            core_sign,
             core::access::change_of_epoch(1),
             false
         )
@@ -164,7 +207,8 @@ fn core_reads_reference() {
         core_root_keys,
         write_storage!(
             reference,
-            reference_root_keys,
+            reference_wrap,
+            reference_sign,
             reference::config::root_of_epoch(1)
         )
     );

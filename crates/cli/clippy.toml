@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "clatra_core::access::Writer::new", reason = "whether this device may write is decided in `clatra-vfs` alone" },
+]

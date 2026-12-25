@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 
 use clatra_core::{
-    access::Access,
+    access::{Access, Writer},
     config::{Config, EpochAccess},
     entry::{EntryFile, EntryMeta, seal_meta},
     file::{File, Target},
@@ -148,16 +148,21 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 }
 
+/// Also while a client may not write.
+#[expect(clippy::disallowed_methods)]
+fn writer<'a>(s: &'a Test<'_>) -> Writer<'a> {
+    Writer::new(&s.me.identity, s.access.current_root())
+}
+
 /// Stores a new file whose version is one above `version`.
 pub fn put_file(s: &Test<'_>, dir: &Dir, name: &str, content: &[u8], version: u64) -> EntryFile {
     let (enc_name, disk_name) = s.disk_name(dir, name).unwrap();
-    let mut file = File::create(&s.access, s.access.current_root()).unwrap();
+    let mut file = File::create(&s.access, &writer(s)).unwrap();
     let none = |_| -> Result<Vec<u8>, Error> { panic!("nothing is stored yet") };
     file.write(0, content, none).unwrap();
     let target = Target {
         access: &s.access,
-        root: s.access.current_root(),
-        signer: &s.me.identity,
+        writer: writer(s),
         dir_id: *dir.id(),
         enc_name: &enc_name,
         mtime_ms: 1,
@@ -209,7 +214,7 @@ pub fn put_dir_entry(
 ) {
     let (enc_name, disk_name) = s.disk_name(dir, name).unwrap();
     let cfg = &s.config;
-    let root = s.access.current_root();
+    let writer = writer(s);
     let key = Secret::random();
     let meta = EntryMeta::Directory {
         dir_id,
@@ -217,19 +222,19 @@ pub fn put_dir_entry(
     };
     let header = FileHeader {
         kind: meta.kind(),
-        root: root.change,
+        root: writer.root().change,
         file_id,
         parent_dir_id: *dir.id(),
         enc_name_hash: Sha256::digest(&enc_name).into(),
         version,
         plain_len: 0,
         meta_enc: seal_meta(&key, &file_id, &meta).unwrap(),
-        wrapped_file_key: wrap_file_key(root, &file_id, &key),
+        wrapped_file_key: wrap_file_key(&writer, &file_id, &key),
         merkle_root: merkle_root(&[]),
         signer: s.me.identity.id(),
     };
     let entry = EntryFile {
-        signature: sign_header(&header, &cfg.vault_id, &s.me.identity.signing),
+        signature: sign_header(&header, &cfg.vault_id, &writer),
         header,
         long_name: shorten(&enc_name).map(|_| enc_name),
         leaves: Vec::new(),

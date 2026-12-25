@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "clatra_core::access::Writer::new", reason = "whether this device may write, and under which root, is decided in `may_write` alone" },
+]

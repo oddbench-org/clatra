@@ -1848,7 +1848,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// it, and does nothing else. `InvalidInput` if there is none, `Changed` if
     /// the finding is no longer as it was shown.
     pub fn repair(&mut self, finding: &Finding) -> Result<(), Error> {
-        // Not `before_writing`: this writes no content and only gives a name
+        // Not `may_write`: this writes no content and only gives a name
         // back, perhaps to the very file that something waits for.
         if self.is_split() {
             return Err(Error::Unsettled);

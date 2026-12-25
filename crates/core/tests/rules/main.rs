@@ -252,6 +252,7 @@ fn removal_that_the_lowering_does_not_know_is_unheard() {
         wanted: Nobody,
         now: Editor,
         changes: vec![hash(1)],
+        ended_by: vec![hash(2)],
         files: Some([header(1)].into_iter().collect()),
     };
     assert_eq!(Asked::all_in(&view, &by_w([1, 3])), [expected]);
@@ -311,6 +312,46 @@ fn only_the_last_word_of_a_former_admin_is_unheard() {
     let last: BTreeSet<Id> = unheard.changes.iter().copied().collect();
     assert_eq!(last, [hash(2), hash(4), hash(5)].into());
     assert_eq!(unheard.files.as_deref(), Some(&[header(2)][..]));
+}
+
+/// Whoever has seen that a removal has no effect is told again when the same
+/// Admin removes the same person in another office, but not of the old one when
+/// the Owner lowers them once more. And the former Admin cannot bring it about.
+#[test]
+fn unheard_names_the_lowering_that_ended_the_office() {
+    let is_ended_by = |set: &Made, expected: &[usize]| {
+        let view = set.view();
+        let [unheard] = view.unheard() else {
+            panic!("B said something about W alone");
+        };
+        let ended_by: BTreeSet<Id> = unheard.ended_by.iter().copied().collect();
+        ended_by == expected.iter().map(|at| hash(*at)).collect()
+    };
+    let mut set = Made::storage();
+    set.add(B, &[(W, Nobody)], &[0]);
+    let first = set.add(OWNER, &[(B, Editor)], &[0]);
+    assert!(is_ended_by(&set, &[first]));
+    let raising = set.add(OWNER, &[(B, Admin)], &[0, first]);
+    let second = set.add(OWNER, &[(B, Editor)], &[0, first, raising]);
+    assert!(is_ended_by(&set, &[first]));
+
+    // All that B can still say is from one of the two offices.
+    let mut late = set.clone();
+    late.add(B, &[(W, Viewer)], &[0]);
+    assert!(is_ended_by(&late, &[first]));
+    for _ in 0..3 {
+        late.add(B, &[(W, Nobody)], &[0, first, raising]);
+        assert!(is_ended_by(&late, &[first, second]));
+    }
+
+    // One that knows the first only by way of others.
+    let raising = set.add(OWNER, &[(B, Admin)], &[0, second]);
+    set.add(OWNER, &[(B, Viewer)], &[0, raising]);
+    assert!(is_ended_by(&set, &[first]));
+
+    // Lowered on two devices of the Owner that did not know of each other.
+    let other = set.add(OWNER, &[(B, Viewer)], &[0]);
+    assert!(is_ended_by(&set, &[first, other]));
 }
 
 /// The word would have no effect either if the lowering knew it.

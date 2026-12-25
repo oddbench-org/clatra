@@ -134,8 +134,9 @@ fn answer_does_not_hold_for_something_else() {
 }
 
 /// Spec, "Until somebody answers": every open removal is shown once for each
-/// former Admin and each person, and until then this person writes nothing and
-/// changes nothing. A new root that is due does not wait.
+/// former Admin, each office of theirs and each person, and until then this
+/// person writes nothing and changes nothing. A new root that is due does not
+/// wait.
 #[test]
 fn every_removal_without_effect_is_shown_before_anything_else() {
     let id = &BASE.storage_id;
@@ -144,7 +145,12 @@ fn every_removal_without_effect_is_shown_before_anything_else() {
     let mut session = daily_session(&device);
     let elsewhere = Device::new_with(&device.folder);
     let mut admin = elsewhere.open(id, &Key::Identity(who(ADMIN))).unwrap();
-    for (n, role) in [(VIEWER, Role::Editor), (EDITOR, Role::Viewer)] {
+    // The last one was removed before, in another office.
+    for (n, role) in [
+        (VIEWER, Role::Editor),
+        (EDITOR, Role::Viewer),
+        (VIEWER, Role::Viewer),
+    ] {
         admin.see_removals();
         admin.change(By::Me, &set(who(n), Role::Nobody));
         session.change(By::Owner(&owners), &set(who(ADMIN), role));
@@ -277,7 +283,7 @@ impl Keeper for Meddling<'_, '_> {
     }
 
     fn save(&mut self) -> io::Result<()> {
-        self.state.save()
+        Keeper::save(self.state)
     }
 }
 

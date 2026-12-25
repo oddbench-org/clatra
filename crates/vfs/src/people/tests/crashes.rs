@@ -502,9 +502,9 @@ fn storage_without_a_copy_of_its_first_change_was_not_made() {
     };
     let store = Store::new(&device.folder);
     let made = create(&store, &device.local, &founding, |storage_id, notes| {
-        let state = State::create(&device.local, storage_id, notes);
+        let state = State::create_with(&device.local, storage_id, notes);
         device.local.fail_after(0, Fault::Once);
-        state
+        Ok(state?)
     });
     assert!(!device.local.resume());
     let e = made.map(drop).unwrap_err();
@@ -900,7 +900,7 @@ fn copy_that_was_never_flushed_is_made_again() {
     let dir = format!("{}/config", HEXLOWER.encode(&BASE.storage_id));
     for seed in 0..8 {
         let device = BASE.device();
-        let mut state = State::open(&device.local, &BASE.storage_id)
+        let mut state = open_state(&device.local, &BASE.storage_id)
             .unwrap()
             .unwrap();
         state.notes.makes(&file);

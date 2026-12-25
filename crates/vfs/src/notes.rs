@@ -10,7 +10,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use clatra_core::people::{FileRef, Id, NewerChange};
+use clatra_core::{
+    fingerprint::FINGERPRINT_LEN,
+    people::{FileRef, Id, NewerChange},
+};
 use clatra_storage::layout::{AccessFile, AccessKind};
 
 /// A change that names more missing ones than this stands for all of them. It
@@ -65,8 +68,10 @@ pub(crate) struct Notes {
     /// which it has begun to make them.
     making: Vec<AccessFile>,
     /// The removals without effect that the person has seen: the former Admin,
-    /// and whom they had removed.
-    unheard_seen: BTreeSet<(Id, Id)>,
+    /// whom they had removed, and the change that had ended their office.
+    unheard_seen: BTreeSet<[Id; 3]>,
+    /// By the fingerprint.
+    member: Option<[u8; FINGERPRINT_LEN]>,
     unsaved: Vec<u8>,
 }
 
@@ -127,8 +132,11 @@ impl Notes {
         for file in &self.making {
             write(Event::Making(*file));
         }
-        for (admin, who) in &self.unheard_seen {
-            write(Event::SawUnheard(*admin, *who));
+        for seen in &self.unheard_seen {
+            write(Event::SawUnheard(*seen));
+        }
+        if let Some(member) = self.member {
+            write(Event::SignedIn(member));
         }
         out
     }
@@ -204,8 +212,11 @@ impl Notes {
             Event::MakesNoMore(file) => {
                 self.making.retain(|one| *one != file);
             }
-            Event::SawUnheard(admin, who) => {
-                self.unheard_seen.insert((admin, who));
+            Event::SawUnheard(seen) => {
+                self.unheard_seen.insert(seen);
+            }
+            Event::SignedIn(member) => {
+                self.member = Some(member);
             }
         }
     }
@@ -268,15 +279,33 @@ impl Notes {
     }
 
     /// The person has seen that this former Admin had removed `who` without
-    /// effect.
-    pub fn saw_unheard(&mut self, admin: &Id, who: &Id) {
-        if !self.has_seen_unheard(admin, who) {
-            self.record(Event::SawUnheard(*admin, *who));
+    /// effect, because these changes had ended their office.
+    pub fn saw_unheard(&mut self, admin: &Id, who: &Id, ended_by: &[Id]) {
+        for by in ended_by {
+            let seen = [*admin, *who, *by];
+            if !self.unheard_seen.contains(&seen) {
+                self.record(Event::SawUnheard(seen));
+            }
         }
     }
 
-    pub fn has_seen_unheard(&self, admin: &Id, who: &Id) -> bool {
-        self.unheard_seen.contains(&(*admin, *who))
+    /// Also if the former Admin has signed more of it since. What they did in
+    /// another office has not been seen.
+    pub fn has_seen_unheard(&self, admin: &Id, who: &Id, ended_by: &[Id]) -> bool {
+        let mut ended_by = ended_by.iter();
+        ended_by.all(|by| self.unheard_seen.contains(&[*admin, *who, *by]))
+    }
+
+    /// This device belongs to this member now, until another one signs in.
+    pub fn signs_in(&mut self, member: &[u8; FINGERPRINT_LEN]) {
+        if self.member.as_ref() != Some(member) {
+            self.record(Event::SignedIn(*member));
+        }
+    }
+
+    /// Who has signed in here as the last one.
+    pub fn member(&self) -> Option<&[u8; FINGERPRINT_LEN]> {
+        self.member.as_ref()
     }
 
     // What is missing.
@@ -411,7 +440,9 @@ enum Event {
     Newer(NewerChange),
     Making(AccessFile),
     MakesNoMore(AccessFile),
-    SawUnheard(Id, Id),
+    /// The former Admin, whom they had removed, and what had ended the office.
+    SawUnheard([Id; 3]),
+    SignedIn([u8; FINGERPRINT_LEN]),
 }
 
 impl Event {
@@ -455,7 +486,8 @@ impl Event {
             }
             Event::Making(file) => put(&[&[12, kind(file)], &file.hash]),
             Event::MakesNoMore(file) => put(&[&[13, kind(file)], &file.hash]),
-            Event::SawUnheard(admin, who) => put(&[&[14], admin, who]),
+            Event::SawUnheard([admin, who, by]) => put(&[&[14], admin, who, by]),
+            Event::SignedIn(member) => put(&[&[15], member]),
         }
     }
 
@@ -487,7 +519,8 @@ impl Event {
             }),
             12 => Event::Making(fields.file()?),
             13 => Event::MakesNoMore(fields.file()?),
-            14 => Event::SawUnheard(fields.take()?, fields.take()?),
+            14 => Event::SawUnheard([fields.take()?, fields.take()?, fields.take()?]),
+            15 => Event::SignedIn(fields.take()?),
             _ => return None,
         })
     }
@@ -611,7 +644,9 @@ mod tests {
             |notes| notes.names_no_more(&id(5), &id(8)),
             |notes| [2, 3].map(copy).iter().for_each(|one| notes.makes(one)),
             |notes| notes.makes_no_more(&copy(2)),
-            |notes| notes.saw_unheard(&id(7), &id(8)),
+            |notes| notes.saw_unheard(&id(7), &id(8), &[id(1), id(2)]),
+            |notes| notes.signs_in(&[1; 20]),
+            |notes| notes.signs_in(&[2; 20]),
         ]
     }
 
@@ -655,7 +690,8 @@ mod tests {
             notes.set_missing(&missing, now_ms);
             notes.makes(&copy(3));
             notes.makes_no_more(&copy(2));
-            notes.saw_unheard(&id(7), &id(8));
+            notes.saw_unheard(&id(7), &id(8), &[id(1), id(2)]);
+            notes.signs_in(&[1; 20]);
         };
         look(&mut notes, 1);
         notes.mark_saved();
@@ -664,9 +700,13 @@ mod tests {
         assert_eq!(notes.missing_since(&What::Change(id(2))), Some(1));
         assert_eq!(notes.arrived().collect::<Vec<_>>(), [(&id(1), 1)]);
         assert_eq!(notes.making().collect::<Vec<_>>(), [&copy(3)]);
-        let seen = [(7, 8), (7, 9), (8, 8)];
-        let seen = seen.map(|(admin, who)| notes.has_seen_unheard(&id(admin), &id(who)));
-        assert_eq!(seen, [true, false, false]);
+        let has_seen = |admin, who, ended_by: &[u8]| {
+            let ended_by: Vec<Id> = ended_by.iter().map(|n| id(*n)).collect();
+            notes.has_seen_unheard(&id(admin), &id(who), &ended_by)
+        };
+        assert!(has_seen(7, 8, &[1]) && has_seen(7, 8, &[1, 2]));
+        assert!(!has_seen(7, 9, &[1]) && !has_seen(8, 8, &[1]));
+        assert!(!has_seen(7, 8, &[3]) && !has_seen(7, 8, &[1, 3]));
 
         notes.go_on_without(What::Change(id(2)));
         notes.mark_saved();
@@ -797,7 +837,7 @@ mod tests {
         let kind = |number| [&[number, 2], &[0; 32][..]].concat();
         for wrong in [
             vec![0],
-            vec![15],
+            vec![16],
             vec![255],
             name,
             kind(2),

@@ -81,11 +81,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if spot.hash.is_some() {
             return Ok(false);
         }
-        let mut file = File::create(&self.access, self.access.current_root())?;
+        let mut file = File::create(&self.access, &self.may_write()?)?;
         let nothing = |_| -> Result<Vec<u8>, Error> { Err(Error::BlocksMissing) };
         file.write(0, content, nothing)?;
         let file_id = *file.file_id();
-        let target = self.target(&file_id, dir, &spot, mtime_ms);
+        let target = self.target(&file_id, dir, &spot, mtime_ms)?;
         let place = Place {
             dir_id: *dir.id(),
             name: &spot.disk_name,
@@ -133,7 +133,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             return Ok(None);
         }
         // It has no id yet that could have used a version.
-        let target = self.target(&[0; 16], dir, &spot, mtime_ms);
+        let target = self.target(&[0; 16], dir, &spot, mtime_ms)?;
         let (signed, meta) = create_directory(&target)?;
         let EntryMeta::Directory { dir_id, .. } = meta else {
             unreachable!("a directory was made");
@@ -163,16 +163,28 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// Stores the entries of a group. Returns those that are not stored; all
     /// others are, and survive a power loss.
     ///
+    /// `AccessChanged` for all if there is another root by now. Then nothing of
+    /// them is left. If this device may not write any more, nothing is changed in
+    /// the storage, and what was written of them stays without a name.
+    ///
     /// Saves what this device remembers unless that is held, see
     /// [`Storage::hold_saves`].
     pub fn store_group<T>(&mut self, group: Group<T>) -> Vec<NotStored<T>> {
         // The other change may have arrived since the entries were added.
-        if let Err(error) = self.before_writing() {
-            let entries = group.members.into_iter().map(|(entry, ..)| entry);
-            return not_stored(entries.collect(), error).into_iter().collect();
-        }
+        let root = match self.may_write() {
+            Ok(writer) => writer.root().change,
+            Err(error) => {
+                let entries = group.members.into_iter().map(|(entry, ..)| entry);
+                return not_stored(entries.collect(), error).into_iter().collect();
+            }
+        };
+        let mut signed = group.members.iter().map(|(_, signed, _)| signed);
+        let is_right = signed.all(|signed| signed.header.root == root);
         let state = &mut self.state;
-        let reserve = || Ok::<_, Error>(state.save()?);
+        let reserve = || match is_right {
+            true => Ok(state.save()?),
+            false => Err(Error::AccessChanged),
+        };
         let results = match self.changes.store_group(group.stored, reserve) {
             Ok(results) => results,
             Err(error) => {
@@ -231,7 +243,7 @@ mod tests {
     use super::*;
     use crate::{
         Kind, Notice, Problem,
-        testing::{Test, World},
+        testing::{Person, Test, World},
     };
 
     const LIMIT: usize = 400;
@@ -627,6 +639,60 @@ mod tests {
         assert!(matches!(refused, Err(Error::DirectoryMissing)));
         let refused = s.add_dir(&mut group, &dir, "more", 1, "more");
         assert!(matches!(refused, Err(Error::DirectoryMissing)));
+    }
+
+    /// Whoever was removed in between has the old root. The group was encrypted
+    /// for them, and storing it now would show it to them.
+    #[test]
+    fn group_filled_before_a_removal_is_not_stored_after_it() {
+        let (world, bob, carol) = (World::with_push(), Person::new(), Person::new());
+        let mut s = world.create();
+        let root = s.root();
+        let is_access = |path: &str| path.starts_with("config/");
+        let content = |world: &World| -> Vec<_> {
+            let files = world.disk.files().into_iter();
+            files.filter(|(path, _)| !is_access(path)).collect()
+        };
+        let fill = |s: &mut Test<'_>, group: &mut Group<&'static str>, names: [&'static str; 3]| {
+            let [dir, inner, file] = names;
+            let new = s.add_dir(group, &root, dir, 1, dir).unwrap().unwrap();
+            assert!(s.add_file(group, &new, inner, b"1", 1, inner).unwrap());
+            assert!(s.add_file(group, &root, file, b"2", 1, file).unwrap());
+        };
+        drop(bob.join(&world, &mut s));
+        let before = content(&world);
+        for is_filled_after in [false, true] {
+            let mut group = Group::default();
+            fill(&mut s, &mut group, ["dir", "in", "f"]);
+            assert_ne!(content(&world), before);
+            s.revoke(&[bob.id()]).unwrap();
+            let mut names = vec!["dir", "in", "f"];
+            if is_filled_after {
+                fill(&mut s, &mut group, ["dir 2", "in 2", "f 2"]);
+                names.extend(["dir 2", "in 2", "f 2"]);
+            }
+            let failed = s.store_group(group);
+            let [NotStored { entries, error }] = &failed[..] else {
+                panic!("{failed:?}");
+            };
+            assert!(matches!(error, Error::AccessChanged), "{error:?}");
+            assert_eq!(entries, &names);
+            // Nothing of it is left, also no blocks without a name.
+            assert_eq!(content(&world), before);
+            assert!(s.check(true).unwrap().findings.is_empty());
+            bob.add(&mut s).unwrap();
+        }
+
+        // Again it goes. Somebody new changes nothing: they get all roots.
+        let mut group = Group::default();
+        fill(&mut s, &mut group, ["dir", "in", "f"]);
+        carol.add(&mut s).unwrap();
+        assert!(s.store_group(group).is_empty());
+        assert_eq!(all(&mut s).len(), 3);
+        let current = s.access.current_root().change;
+        for item in s.list(&root).unwrap().items {
+            assert_eq!(item.entry.header.root, current);
+        }
     }
 
     #[test]

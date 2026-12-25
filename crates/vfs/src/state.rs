@@ -21,6 +21,8 @@ use clatra_storage::{
 };
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 
+use crate::{notes::Notes, people::Keeper};
+
 const LOG: &str = "state.log";
 const LOCK: &str = "lock";
 
@@ -67,8 +69,13 @@ impl From<io::Error> for Error {
 #[derive(Debug)]
 pub struct State<L> {
     log: Log<L>,
-    device: DeviceState,
+    storage_id: [u8; 16],
+    /// Until the switch: a storage of the new form has none, and its notes
+    /// instead.
+    device: Option<DeviceState>,
     is_device_changed: bool,
+    /// About who has access.
+    pub(crate) notes: Notes,
     /// Hashes of the configurations this device has made, and marks, see
     /// [`mark`]; and those of them that are not saved yet.
     published: BTreeSet<[u8; 32]>,
@@ -90,8 +97,28 @@ impl<L: Disk> State<L> {
 
     /// Starts the state of a storage that is new on this device.
     pub fn create(disk: L, device: DeviceState) -> Result<State<L>, Error> {
-        let dir = State::<L>::dir(&device.vault_id);
-        match disk.create_dir(&dir) {
+        State::start(disk, device.vault_id, Some(device), Notes::default())
+    }
+
+    /// The same for a storage of the new form. Copies of its files can be in the
+    /// directory already.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn create_with(
+        disk: L,
+        storage_id: &[u8; 16],
+        notes: Notes,
+    ) -> Result<State<L>, Error> {
+        State::start(disk, *storage_id, None, notes)
+    }
+
+    fn start(
+        disk: L,
+        storage_id: [u8; 16],
+        device: Option<DeviceState>,
+        mut notes: Notes,
+    ) -> Result<State<L>, Error> {
+        let dir = State::<L>::dir(&storage_id);
+        match disk.create_private_dir(&dir) {
             Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
             _ => disk.sync_dir("")?,
         }
@@ -102,11 +129,20 @@ impl<L: Disk> State<L> {
             Ok(_) => return Err(Error::Exists),
         }
         let memory = EntryMemory::default();
-        let whole = encode(Some(&device), &BTreeSet::new(), &memory.encode());
+        let whole = Parts {
+            device: device.clone(),
+            notes: &notes.encode(),
+            published: &[],
+            memory: &memory.encode(),
+        };
+        let log = Log::create(disk, &dir, LOG, &whole.encode(&storage_id))?;
+        notes.mark_saved();
         Ok(State {
-            log: Log::create(disk, &dir, LOG, &whole)?,
+            log,
+            storage_id,
             device,
             is_device_changed: false,
+            notes,
             published: BTreeSet::new(),
             new_published: BTreeSet::new(),
             memory,
@@ -130,20 +166,22 @@ impl<L: Disk> State<L> {
         })?;
         let mut device = None;
         let mut published = BTreeSet::new();
-        let mut changes = Vec::new();
+        let (mut notes, mut changes) = (Vec::new(), Vec::new());
         for record in records.iter() {
-            let (new, hashes, change) = decode(record).ok_or(Error::Damaged)?;
-            published.extend(hashes.iter().copied());
-            device = new.or(device);
-            if !change.is_empty() {
-                changes.push(change);
+            let new = Parts::decode(record, storage_id).ok_or(Error::Damaged)?;
+            published.extend(new.published.iter().copied());
+            device = new.device.or(device);
+            notes.push(new.notes);
+            if !new.memory.is_empty() {
+                changes.push(new.memory);
             }
         }
-        let device = device.filter(|d| d.vault_id == *storage_id);
         Ok(State {
             log,
-            device: device.ok_or(Error::Damaged)?,
+            storage_id: *storage_id,
+            device,
             is_device_changed: false,
+            notes: Notes::restore(notes).map_err(|_| Error::Damaged)?,
             published,
             new_published: BTreeSet::new(),
             memory: EntryMemory::restore(changes).map_err(|_| Error::Damaged)?,
@@ -185,15 +223,21 @@ impl<L: Disk> State<L> {
         self.was_cut
     }
 
+    /// Until the switch, see [`State::has_device`].
     pub fn device(&self) -> &DeviceState {
-        &self.device
+        self.device.as_ref().expect("asked when it was opened")
+    }
+
+    /// Whether it is of a storage of the present form.
+    pub(crate) fn has_device(&self) -> bool {
+        self.device.is_some()
     }
 
     /// The state has to be of the same storage.
     pub fn set_device(&mut self, device: DeviceState) {
-        assert_eq!(device.vault_id, self.device.vault_id, "another storage");
-        self.is_device_changed |= device != self.device;
-        self.device = device;
+        assert_eq!(device.vault_id, self.storage_id, "another storage");
+        self.is_device_changed |= self.device.as_ref() != Some(&device);
+        self.device = Some(device);
     }
 
     pub fn memory(&self) -> &EntryMemory {
@@ -218,8 +262,8 @@ impl<L: Disk> State<L> {
         self.memory.removed(file_id);
     }
 
-    /// From now until [`State::end_trial`] nothing is saved, and what is
-    /// remembered meanwhile is forgotten then. For looking at entries the way
+    /// From now until [`State::end_trial`] only the notes are saved, and what is
+    /// remembered of entries meanwhile is forgotten then. For looking at entries the way
     /// a listing does, with one entry judged by those seen before it, when
     /// only looking was asked for.
     pub(crate) fn begin_trial(&mut self) {
@@ -235,17 +279,48 @@ impl<L: Disk> State<L> {
     /// Writes down what has changed; nothing if nothing has. After an error the
     /// changes are kept for the next attempt.
     pub fn save(&mut self) -> Result<(), Error> {
-        if self.before_trial.is_some() {
+        Ok(self.write()?)
+    }
+
+    fn write(&mut self) -> io::Result<()> {
+        let before_trial = self.before_trial.as_ref();
+        let is_trial = before_trial.is_some();
+        let hashes = |set: &BTreeSet<[u8; 32]>| set.iter().copied().collect::<Vec<_>>();
+        let device = self.device.clone().filter(|_| self.is_device_changed);
+        let notes = self.notes.changes().unwrap_or_default();
+        // Whoever relies on the notes is told if they are not saved, so they
+        // cannot wait for the end of the trial.
+        let change = match is_trial {
+            true => Parts {
+                device: None,
+                notes,
+                published: &[],
+                memory: &[],
+            },
+            false => Parts {
+                device,
+                notes,
+                published: &hashes(&self.new_published),
+                memory: &self.memory.changes().unwrap_or_default(),
+            },
+        };
+        if change.is_empty() {
             return Ok(());
         }
-        let changes = self.memory.changes();
-        if changes.is_none() && !self.is_device_changed && self.new_published.is_empty() {
+        let whole = || {
+            let whole = Parts {
+                device: self.device.clone(),
+                notes: &self.notes.encode(),
+                published: &hashes(&self.published),
+                memory: &before_trial.unwrap_or(&self.memory).encode(),
+            };
+            whole.encode(&self.storage_id)
+        };
+        self.log.add(&change.encode(&self.storage_id), whole)?;
+        self.notes.mark_saved();
+        if is_trial {
             return Ok(());
         }
-        let device = self.is_device_changed.then_some(&self.device);
-        let change = encode(device, &self.new_published, &changes.unwrap_or_default());
-        let whole = || encode(Some(&self.device), &self.published, &self.memory.encode());
-        self.log.add(&change, whole)?;
         self.memory.mark_saved();
         self.is_device_changed = false;
         self.new_published.clear();
@@ -350,6 +425,16 @@ impl<L: Disk> State<L> {
     /// before any header is stored.
     pub fn reserve_soon(&mut self, entry: &EntryFile) {
         self.memory.reserve(entry);
+    }
+}
+
+impl<L: Disk> Keeper for State<L> {
+    fn notes(&mut self) -> &mut Notes {
+        &mut self.notes
+    }
+
+    fn save(&mut self) -> io::Result<()> {
+        self.write()
     }
 }
 
@@ -462,37 +547,72 @@ fn lock(disk: &impl Disk, dir: &str) -> Result<Lock, Error> {
         })
 }
 
-/// One record: the length of the device state, the state, the number of
-/// configurations made here, their hashes, changes of the memory. Every part
-/// can be empty.
-fn encode(device: Option<&DeviceState>, published: &BTreeSet<[u8; 32]>, memory: &[u8]) -> Vec<u8> {
-    let device = device.map(DeviceState::encode).unwrap_or_default();
-    let len = u32::try_from(device.len()).expect("a few hashes");
-    let count = u32::try_from(published.len()).expect("each takes a signature");
-    let mut record = [&len.to_be_bytes(), &device[..], &count.to_be_bytes()].concat();
-    record.extend(published.iter().flatten());
-    record.extend(memory);
-    record
+/// What one record adds to those before it. Every part can be empty.
+struct Parts<'a> {
+    device: Option<DeviceState>,
+    notes: &'a [u8],
+    /// See [`State::published`].
+    published: &'a [[u8; 32]],
+    memory: &'a [u8],
 }
 
-type Parts<'a> = (Option<DeviceState>, &'a [[u8; 32]], &'a [u8]);
+impl<'a> Parts<'a> {
+    fn is_empty(&self) -> bool {
+        self.device.is_none()
+            && self.notes.is_empty()
+            && self.published.is_empty()
+            && self.memory.is_empty()
+    }
 
-fn decode(record: &[u8]) -> Option<Parts<'_>> {
-    let (len, rest) = record.split_first_chunk()?;
-    let (device, rest) = rest.split_at_checked(u32::from_be_bytes(*len) as usize)?;
-    let (count, rest) = rest.split_first_chunk()?;
-    let len = (u32::from_be_bytes(*count) as usize).checked_mul(32)?;
-    let (hashes, memory) = rest.split_at_checked(len)?;
-    let device = match device {
-        [] => None,
-        bytes => Some(DeviceState::decode(bytes).ok()?),
-    };
-    Some((device, hashes.as_chunks().0, memory))
+    /// The storage, the device state, the notes, the hashes, all three with
+    /// their length or number, and the changes of the memory.
+    fn encode(&self, storage_id: &[u8; 16]) -> Vec<u8> {
+        let device = self.device.as_ref().map(DeviceState::encode);
+        let device = device.unwrap_or_default();
+        let number = |len: usize| u32::try_from(len).expect("less than fits in a log");
+        let mut record = storage_id.to_vec();
+        record.extend(number(device.len()).to_be_bytes());
+        record.extend(device);
+        record.extend(number(self.notes.len()).to_be_bytes());
+        record.extend(self.notes);
+        record.extend(number(self.published.len()).to_be_bytes());
+        record.extend(self.published.as_flattened());
+        record.extend(self.memory);
+        record
+    }
+
+    /// `None` also if it is of another storage.
+    fn decode(record: &'a [u8], storage_id: &[u8; 16]) -> Option<Parts<'a>> {
+        let number = |bytes: &'a [u8]| {
+            let (number, rest) = bytes.split_first_chunk()?;
+            Some((u32::from_be_bytes(*number) as usize, rest))
+        };
+        let (len, rest) = number(record.strip_prefix(storage_id)?)?;
+        let (device, rest) = rest.split_at_checked(len)?;
+        let (len, rest) = number(rest)?;
+        let (notes, rest) = rest.split_at_checked(len)?;
+        let (count, rest) = number(rest)?;
+        let (hashes, memory) = rest.split_at_checked(count.checked_mul(32)?)?;
+        let device = match device {
+            [] => None,
+            bytes => Some(DeviceState::decode(bytes).ok()?),
+        };
+        if device.as_ref().is_some_and(|d| d.vault_id != *storage_id) {
+            return None;
+        }
+        Some(Parts {
+            device,
+            notes,
+            published: hashes.as_chunks().0,
+            memory,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notes::What;
     use clatra_core::{
         entry::EntryKind,
         header::{FileHeader, SIGNATURE_LEN, merkle_root},
@@ -686,6 +806,72 @@ mod tests {
         }
     }
 
+    /// What a person has decided is in one record with what was seen: neither is
+    /// there without the other. After a single fault all is written anew.
+    #[test]
+    fn notes_are_saved_with_the_memory() {
+        let missing = What::Change([7; 32]);
+        let mut notes = Notes::default();
+        notes.arrive(&[1; 32], 100);
+        for fault in [Fault::PowerLoss, Fault::Once] {
+            for step in 0.. {
+                let disk = TestDisk::new();
+                let mut state = State::create_with(&disk, &ID, notes.clone()).unwrap();
+                assert_eq!(state.notes.changes(), None);
+                state.notes.go_on_without(missing);
+                state.observe(&entry(1, 3), &FILE).unwrap();
+                state.add_member(&[2; 32]);
+                disk.fail_after(step, fault);
+                let saved = Keeper::save(&mut state).is_ok();
+                assert_eq!(state.notes.changes().is_none(), saved);
+                let is_over = disk.resume();
+                drop(state);
+                disk.restart(step as u64);
+
+                let mut state = State::open(&disk, &ID).unwrap();
+                assert!(state.notes.arrived().eq([(&[1; 32], 100)]));
+                let has_answer = state.notes.goes_on_without(&missing);
+                assert_eq!(version(&state, 1), if has_answer { 3 } else { 0 });
+                assert_eq!(state.has_member(&[2; 32]), has_answer);
+                assert!(has_answer || !saved);
+                assert!(fault == Fault::PowerLoss || saved);
+                if is_over {
+                    // They can be all that is new, and then nothing is.
+                    state.notes.arrive(&[7; 32], 200);
+                    Keeper::save(&mut state).unwrap();
+                    assert_eq!(state.notes.changes(), None);
+                    disk.fail_after(0, Fault::PowerLoss);
+                    Keeper::save(&mut state).unwrap();
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Whatever is skipped would be overlooked: an answer, or a change that is
+    /// missing.
+    #[test]
+    fn notes_of_a_later_program_or_of_another_storage_are_damage() {
+        let disk = TestDisk::new();
+        let mut state = State::create_with(&disk, &ID, Notes::default()).unwrap();
+        let later = Parts {
+            device: None,
+            notes: &[0xff],
+            published: &[],
+            memory: &[],
+        };
+        let later = later.encode(&ID);
+        state.log.add(&later, || unreachable!("it fits")).unwrap();
+        drop(state);
+        assert!(matches!(State::open(&disk, &ID), Err(Error::Damaged)));
+
+        // And the state of another storage, put here by mistake.
+        drop(State::create_with(&disk, &[6; 16], Notes::default()).unwrap());
+        let path = |id| format!("{}/{LOG}", State::<&TestDisk>::dir(id));
+        disk.rename(&path(&[6; 16]), &path(&ID)).unwrap();
+        assert!(matches!(State::open(&disk, &ID), Err(Error::Damaged)));
+    }
+
     #[test]
     fn failed_save_is_repeated() {
         for step in 0..8 {
@@ -703,5 +889,19 @@ mod tests {
             let state = State::open(&disk, &ID).unwrap();
             assert_eq!((state.device().seq, version(&state, 1)), (1, 4));
         }
+    }
+
+    #[test]
+    fn notes_are_saved_during_a_trial_and_the_memory_is_not() {
+        let disk = TestDisk::new();
+        let mut state = State::create_with(&disk, &ID, Notes::default()).unwrap();
+        state.begin_trial();
+        state.memory.reserve(&entry(1, 4));
+        state.notes.go_on_without(What::Change([7; 32]));
+        Keeper::save(&mut state).unwrap();
+        drop(state);
+        let state = State::open(&disk, &ID).unwrap();
+        assert!(state.notes.goes_on_without(&What::Change([7; 32])));
+        assert_eq!(version(&state, 1), 0);
     }
 }
