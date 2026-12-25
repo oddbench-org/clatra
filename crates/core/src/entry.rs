@@ -282,7 +282,7 @@ fn open_verified(
     let file_key = unwrap_file_key(root, &h.file_id, &h.wrapped_file_key)?;
     let meta = open_meta(&file_key, &h.file_id, h.kind, &h.meta_enc)?;
     match &meta {
-        EntryMeta::File { size, .. } => check_size(*size, h.plain_len, access.padding())?,
+        EntryMeta::File { size, .. } => check_size(*size, h.plain_len)?,
         EntryMeta::Directory { dir_id, .. } if dir_id == access.storage_id() => {
             return Err(FormatError::Malformed);
         }
@@ -311,14 +311,12 @@ pub fn padded_len(len: u64) -> Option<u64> {
     Some(len.checked_add(mask)? & !mask)
 }
 
-/// Compares the true size with the signed length of the content stream.
-pub fn check_size(size: u64, plain_len: u64, padding: bool) -> Result<(), FormatError> {
-    let expected = if padding {
-        padded_len(size)
-    } else {
-        Some(size)
-    };
-    if expected == Some(plain_len) {
+/// Compares the true size with the signed length of the content stream, which
+/// is the size or its Padmé length. Either is right whatever the storage says
+/// about padding: that can turn out differently when another first change
+/// arrives, and no file may become invalid by it.
+pub fn check_size(size: u64, plain_len: u64) -> Result<(), FormatError> {
+    if plain_len == size || padded_len(size) == Some(plain_len) {
         Ok(())
     } else {
         Err(FormatError::Malformed)
@@ -523,13 +521,10 @@ mod tests {
 
     #[test]
     fn size_must_match_content_length() {
-        assert_eq!(check_size(100, 100, false), Ok(()));
-        assert_eq!(check_size(100, 104, true), Ok(()));
-        for (size, plain_len, padding) in [(100, 104, false), (100, 100, true), (101, 100, false)] {
-            assert_eq!(
-                check_size(size, plain_len, padding),
-                Err(FormatError::Malformed)
-            );
+        assert_eq!(check_size(100, 100), Ok(()));
+        assert_eq!(check_size(100, 104), Ok(()));
+        for (size, plain_len) in [(100, 99), (100, 101), (100, 103), (100, 112), (101, 100)] {
+            assert_eq!(check_size(size, plain_len), Err(FormatError::Malformed));
         }
     }
 

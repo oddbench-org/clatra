@@ -61,6 +61,7 @@ fn every_file_is_tested() {
         "blocks",
         "config",
         "ed25519",
+        "entries",
         "header",
         "invalid",
         "keys",
@@ -583,6 +584,27 @@ impl Access for Device {
     fn root(&self, change: &Id) -> Option<&RootKeys> {
         self.roots.keys(change)
     }
+}
+
+/// Header files that a member reads at their place, with either length that a
+/// file can have, whatever the storage says about padding.
+#[test]
+fn entries() {
+    let mut cases = 0;
+    for v in vectors("entries") {
+        let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
+        let (device, dir) = (Device::of(i), array(&i["dir_id"]));
+        let on_disk = i["disk_name"].as_str().unwrap();
+        let read = open_entry(&device, &dir, on_disk, &hex(&i["file"]));
+        let (entry, found, meta) = read.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(found, text(&e["name_utf8"]), "{name}");
+        assert_eq!(entry.header.plain_len, e["plain_len"], "{name}");
+        let size = e["meta"]["size"].as_u64().unwrap();
+        let mtime_ms = e["meta"]["mtime_ms"].as_i64().unwrap();
+        assert_eq!(meta, EntryMeta::File { size, mtime_ms }, "{name}");
+        cases += 1;
+    }
+    assert_eq!(cases, 4);
 }
 
 #[test]

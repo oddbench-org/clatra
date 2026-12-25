@@ -165,7 +165,7 @@ impl File {
         let EntryMeta::File { size, .. } = meta else {
             return Err(FormatError::Malformed);
         };
-        check_size(size, h.plain_len, access.padding())?;
+        check_size(size, h.plain_len)?;
         let tree = Tree::new(entry.leaves.clone());
         if size > MAX_FILE_SIZE {
             return Err(FormatError::TooLarge);
@@ -722,6 +722,59 @@ mod tests {
             let block = open_block(key, &h.file_id, last, &disk.blocks[&last]).unwrap();
             let used = (650_000 - last * BLOCK) as usize;
             assert!(block[used.min(block.len())..].iter().all(|b| *b == 0));
+        }
+    }
+
+    /// A file that was written while the storage said otherwise about padding
+    /// is read as it is, and its next version has the length that the storage
+    /// asks for now.
+    #[test]
+    fn file_of_the_other_length_is_read_and_gets_the_right_one_when_changed() {
+        // In one block; with padding that is a block of its own, after full
+        // blocks and after a part of one.
+        for size in [100, 65 * BLOCK_SIZE, 64 * BLOCK_SIZE + 1] {
+            for padding in [false, true] {
+                for change in ["nothing but the time", "a byte", "longer", "shorter"] {
+                    let case = format!("{size} bytes, padding now {padding}, {change}");
+                    let mut model = vec![1; size];
+                    let (mut disk, _) = disk_with(&model, !padding);
+                    disk.access.set_padding(padding);
+                    let mut file = disk.open();
+                    assert!(disk.read_all(&file) == model, "{case}");
+                    match change {
+                        "a byte" => model[0] = 2,
+                        "longer" => model.push(2),
+                        "shorter" => model.truncate(size - 1),
+                        _ => {}
+                    }
+                    file.resize(model.len() as u64).unwrap();
+                    match change {
+                        "a byte" => file.write(0, &[2], disk.fetch()).unwrap(),
+                        "longer" => file.write(size as u64, &[2], disk.fetch()).unwrap(),
+                        _ => {}
+                    }
+                    disk.commit(&mut file);
+
+                    let len = model.len() as u64;
+                    let plain_len = if padding { padded_len(len) } else { Some(len) };
+                    let entry = disk.entry.as_ref().unwrap();
+                    assert_eq!(Some(entry.header.plain_len), plain_len, "{case}");
+                    let blocks = entry.header.plain_len.div_ceil(BLOCK);
+                    assert_eq!(entry.leaves.len() as u64, blocks, "{case}");
+                    assert_eq!(disk.blocks.len() as u64, blocks, "{case}");
+                    // Every block has its leaf and the length that the header
+                    // gives it, and after the content come only zeros.
+                    let reopened = disk.open();
+                    assert!(disk.read_all(&reopened) == model, "{case}");
+                    let id = entry.header.file_id;
+                    let stored = disk.blocks.iter().flat_map(|(i, sealed)| {
+                        open_block(&reopened.key, &id, *i, sealed).unwrap()
+                    });
+                    let mut content = model.clone();
+                    content.resize(entry.header.plain_len as usize, 0);
+                    assert!(stored.eq(content), "{case}");
+                }
+            }
         }
     }
 

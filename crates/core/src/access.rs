@@ -173,6 +173,11 @@ pub(crate) mod testing {
             self.former.insert(member.id(), key);
         }
 
+        /// As when another first change arrives.
+        pub fn set_padding(&mut self, padding: bool) {
+            self.padding = padding;
+        }
+
         /// Another root to write under. The name key stays.
         pub fn new_root(&mut self) {
             self.push(Secret::random());
