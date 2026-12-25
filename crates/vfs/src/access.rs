@@ -1,6 +1,7 @@
 //! Making and opening a storage, and keeping up with who has access to it.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     io::{self, ErrorKind},
     time::{SystemTime, UNIX_EPOCH},
@@ -19,6 +20,7 @@ use clatra_storage::{Changes, Copies, Outcome, Store, disk::Disk, layout::Access
 use crate::{
     Dir, Error,
     book::{self, Book, Trace, Traces, Wait},
+    headers::see_finished,
     people::{self, Desk, Founding, News, Offer, Offers, People},
     state::State,
 };
@@ -138,6 +140,8 @@ struct Finished {
     named: usize,
     /// The root of each entry of these groups that has its name.
     grouped: Vec<Id>,
+    /// What their headers have shown about who has access.
+    news: Vec<News>,
 }
 
 /// A finished entry that opens.
@@ -534,15 +538,26 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             ..
         } = self;
         let store = changes.store();
+        let news = &mut finished.news;
+        let people = RefCell::new(people);
         // Remembers what was finished, so that the entry before it cannot come
         // back unnoticed. If anything is wrong with the entry, reading it will
         // tell.
-        let look = |state: &mut State<L>, dir_id: &[u8; 16], disk_name: &str, is_flushed| {
+        let mut look = |state: &mut State<L>, dir_id: &[u8; 16], disk_name: &str, is_flushed| {
             let bytes = match store.read_entry(dir_id, disk_name) {
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
                 bytes => bytes?,
             };
-            let Ok((entry, name, meta)) = open_entry(people, dir_id, disk_name, &bytes) else {
+            let mut people = people.borrow_mut();
+            let mut desk = Desk {
+                store,
+                state,
+                now_ms: now_ms(),
+                tell: &mut |one| news.push(one),
+            };
+            see_finished(&mut people, &mut desk, dir_id, disk_name, &bytes);
+            let opened = open_entry(&**people, dir_id, disk_name, &bytes);
+            let Ok((entry, name, meta)) = opened else {
                 return Ok(None);
             };
             // What is remembered and gone would look like a deleted entry.
@@ -555,7 +570,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         // It can be the change of somebody else who used this device before.
         let counts = |header: &[u8]| {
             let entry = EntryFile::decode(header);
-            entry.is_ok_and(|entry| people.counts(&entry.header.signer, &entry.header.hash()))
+            entry.is_ok_and(|entry| {
+                let h = &entry.header;
+                people.borrow().counts(&h.signer, &h.hash())
+            })
         };
         // Each is saved before its journal is gone.
         changes.recover(counts, |file_id, outcome| {
@@ -579,6 +597,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     fn tell(&mut self, finished: Finished) {
+        let news = notices(finished.news, Some(self.people.book()));
+        self.notices.extend(news);
         for (file_id, outcome, found) in finished.changes {
             let mut open_to = Vec::new();
             let mut path = None;
@@ -1082,6 +1102,83 @@ mod tests {
         assert_eq!(c.kept().unwrap().len(), 1);
         assert_eq!(load(&mut a, &root, "a"), b"old");
         assert_eq!(load(&mut c, &root, "a"), b"old");
+    }
+
+    /// Bob has made a new root and written under it, at the moment when the Owner has
+    /// ended his office. What was interrupted is then all that keeps his change.
+    #[test]
+    fn finished_entry_that_alone_keeps_its_root_is_remembered() {
+        for is_group in [false, true] {
+            let (world, mut bob) = (World::with_push(), Person::new());
+            bob.local = world.disk.beside();
+            let mut a = world.create();
+            let owner = owners_key();
+            let by_owner = By::Owner(owner.secret());
+            let root = a.root();
+            let mut b = bob.join(&world, &mut a);
+            a.set_role(by_owner, &[bob.id()], Role::Admin).unwrap();
+            b.refresh().unwrap();
+            save(&mut b, &root, "f", b"first").unwrap();
+            let old = b.get(&root, "f").unwrap();
+            let before: BTreeMap<_, _> = world.disk.files().into_iter().collect();
+            b.revoke(&[]).unwrap();
+            let his = b.root_in_use();
+            if is_group {
+                let group = group_of(&mut b, &["g".into(), "h".into()]);
+                world.disk.fail_after(steps_of_a_group(), Fault::PowerLoss);
+                assert_eq!(b.store_group(group).len(), 2);
+            } else {
+                world.disk.fail_after(0, Fault::ReadOnly);
+                let result = save(&mut b, &root, "f", b"SECOND");
+                assert!(matches!(
+                    result,
+                    Err(Error::Storage(clatra_storage::Error::Pending(_)))
+                ));
+            }
+            drop(b);
+            for disk in [&world.disk, &bob.local] {
+                disk.restart(0);
+                disk.settle();
+            }
+            // Of all that the Owner sees nothing.
+            let mut new = world.disk.files();
+            new.retain(|(path, _)| !before.contains_key(path));
+            for (path, _) in &new {
+                world.disk.remove_file(path).unwrap();
+            }
+            a.set_role(by_owner, &[bob.id()], Role::Editor).unwrap();
+            for (path, bytes) in &new {
+                world.disk.create(path, bytes).unwrap();
+            }
+
+            let mut b = open_on(&world, &bob.local, &Key::Identity(&bob.identity)).unwrap();
+            assert!(b.people.root(&his).is_some(), "{is_group}");
+            let store = b.changes.store();
+            let mut count = 0;
+            for disk_name in &store.entries(root.id()).unwrap().items {
+                let bytes = store.read_entry(root.id(), disk_name).unwrap();
+                let h = EntryFile::decode(&bytes).unwrap().header;
+                if h.root == his {
+                    let known = b.state.memory().known_file(&h.file_id);
+                    assert_eq!(known.map(|known| known.version), Some(h.version));
+                    count += 1;
+                }
+            }
+            assert_eq!(count, if is_group { 2 } else { 1 });
+            if is_group {
+                continue;
+            }
+            // Somebody puts the old header back, before anything was listed.
+            let store = b.changes.store();
+            let bytes = old.entry.encode();
+            store.put_entry(root.id(), old.disk_name(), &bytes).unwrap();
+            let problems = b.list(&root).unwrap().problems;
+            assert!(matches!(problems[..], [_]), "{problems:?}");
+            assert!(
+                matches!(problems[0].why, crate::Why::Alarm(_)),
+                "{problems:?}"
+            );
+        }
     }
 
     /// This device puts its copies back into `config/`. That does not mean that the

@@ -10,7 +10,7 @@ use clatra_storage::{Listing, MAX_ENTRY_LEN, Store, disk::Disk, layout};
 use crate::{
     Error, Storage,
     notes::Place,
-    people::{AllHeaders, People},
+    people::{AllHeaders, Desk, People},
 };
 
 /// A header begins with this: an array of four.
@@ -79,6 +79,26 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             let closed = closed.filter(|(_, root)| self.people.root(root).is_none());
             names = closed.map(|(name, _)| name).collect();
         }
+    }
+}
+
+/// [`Storage::see`] for an entry that was stored a moment ago, with its content.
+pub(crate) fn see_finished<D: Disk, L: Disk>(
+    people: &mut People<L>,
+    desk: &mut Desk<'_, D>,
+    dir_id: &[u8; 16],
+    disk_name: &str,
+    bytes: &[u8],
+) {
+    let Ok(entry) = EntryFile::decode(bytes) else {
+        return;
+    };
+    if people.root(&entry.header.root).is_none() && is_signed(people, &entry) {
+        let at = Place {
+            dir_id: *dir_id,
+            name: file_name(&layout::entry_path(dir_id, disk_name)).into(),
+        };
+        people.saw(desk, [(at, Some(file_ref(&entry)))]);
     }
 }
 
@@ -236,13 +256,23 @@ mod tests {
             let (world, local) = (World::new(), TestDisk::new());
             let mut a = world.create();
             let mut other = world.second(&local);
+            let local = TestDisk::new();
+            let mut third = world.second(&local);
             let root = a.root();
             put_other_root(&a, &world, signs);
             other.list(&root).unwrap();
             let is_waiting = matches!(other.prepare_to_write(), Err(Error::Waits(waiting))
                 if matches!(waiting.why, Wait::Missing(_)));
             assert_eq!(is_waiting, signs);
-            // The same where every header is read.
+            // The same if it is what this device finds under the name of an entry that
+            // it has just finished.
+            let path = layout::entry_path(root.id(), "other");
+            let bytes = world.disk.read(&path, u64::MAX).unwrap();
+            third.with_people(|people, desk| {
+                see_finished(people, desk, root.id(), "other", &bytes);
+            });
+            assert_eq!(third.prepare_to_write().is_err(), signs);
+            // And where every header is read.
             let made = a.change(By::Me, &Plan::default(), &Default::default());
             let is_waiting = matches!(made, Err(NotMade::Waits(Wait::Missing(_))));
             assert_eq!(is_waiting, signs, "{made:?}");
