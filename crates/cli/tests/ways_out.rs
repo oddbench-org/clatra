@@ -1783,6 +1783,39 @@ fn question_about_more_people_than_it_can_name_says_so() {
     );
 }
 
+/// The same if so many knew what is missing, and everybody has got a key.
+#[test]
+fn question_about_what_more_people_knew_than_it_can_name_says_so() {
+    let place = Place::new();
+    let new: Vec<Identity> = (0..21).map(|_| Identity::generate()).collect();
+    let owner = place.owner();
+    let by = By::Owner(&owner.recovery_key);
+    let admins = new.iter().map(|who| entry(who, Role::Admin)).collect();
+    change(&mut owner.open(), by, admins);
+    let id = storage_in(&place.path("alice"));
+    let alice = owner.open().own_identity().unwrap();
+    let names: Vec<_> = known(&place).into_iter().chain([[7; 32]]).collect();
+    let everybody: Vec<&Identity> = new.iter().chain([&alice]).collect();
+    let knows = |who: &Identity| {
+        let (bytes, _) = any_change(who, &id, vec![], &names, &everybody);
+        leave(&place, &bytes);
+    };
+    let all_of_them = "`clatra decide list --json` names all of them.";
+    let (last, others) = new.split_last().unwrap();
+    others.iter().for_each(knows);
+    let told = ok(place.run("alice", &["decide", "list"]));
+    assert!(
+        !told.contains(all_of_them) && !told.contains(" more"),
+        "{told}"
+    );
+    knows(last);
+    let told = ok(place.run("alice", &["decide", "list"]));
+    assert!(
+        told.contains(all_of_them) && told.contains(" 1 more."),
+        "{told}"
+    );
+}
+
 /// Whoever goes on without what an Admin knew can write something that a member cannot
 /// read, and is told so as long as it lasts.
 #[test]

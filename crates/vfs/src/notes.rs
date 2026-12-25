@@ -1085,11 +1085,18 @@ mod tests {
 
         // Each of these alone ends too when it arrives once more.
         let mut arrived = Notes::default();
+        arrived.signs_in(&[2; 20]);
         arrived.signs_in(&[1; 20]);
         arrived.arrive(&id(2), 1);
-        let ways: [fn(&mut Notes); 4] = [
+        let ways: [fn(&mut Notes); 5] = [
             |notes| notes.is_missing(What::Change(id(2)), 1),
             |notes| notes.go_on_without(What::Change(id(2))),
+            // Also what somebody else has decided.
+            |notes| {
+                notes.signs_in(&[2; 20]);
+                notes.go_on_without(What::Change(id(2)));
+                notes.signs_in(&[1; 20]);
+            },
             |notes| notes.file_names_missing(&at(1), &file(1, 7, 2)),
             |notes| notes.saw_newer(&newer(2)),
         ];
