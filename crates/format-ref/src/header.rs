@@ -98,7 +98,7 @@ impl SigningKey {
     }
 
     /// Both algorithms sign `label || message`; signing is deterministic.
-    pub(crate) fn sign(&self, label: &str, message: &[u8]) -> Vec<u8> {
+    pub fn sign(&self, label: &str, message: &[u8]) -> Vec<u8> {
         let message = [label.as_bytes(), message].concat();
         let ml = ml_dsa::Signer::sign(&self.ml_dsa, &message).encode();
         let ed = self.ed25519.sign(&message).to_bytes();
