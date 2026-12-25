@@ -1360,6 +1360,49 @@ fn interrupted_change_waits_for_the_storage() {
     assert!(told > 0);
 }
 
+/// `status` is asked why nothing can be written. So it says that, and does not end with
+/// it as an error.
+#[test]
+fn status_says_that_an_interrupted_change_waits() {
+    let place = Place::new();
+    place.put("alice", "plan", b"the old plan");
+    let id = storage_in(&place.path("alice"));
+    let mut told = 0;
+    for step in 1..100 {
+        let changes_left = Rc::new(Cell::new(usize::MAX));
+        let on = |dir: &str| Dying::new(&place.path(dir), &changes_left);
+        let mut storage = common::open_on(on("storage"), on("alice"), &id, PASSWORD);
+        let root = storage.root();
+        let item = storage.get(&root, "plan").unwrap();
+        let mut edit = storage.edit_file(&root, &item).unwrap();
+        storage.write(&mut edit, 0, b"the new plan").unwrap();
+        changes_left.set(step);
+        let stored = storage.commit(&mut edit, 1, u64::MAX);
+        drop(storage);
+        if stored.is_ok() {
+            break;
+        }
+        for (args, why) in [
+            (
+                &["status"][..],
+                "writing  The folder `config/` was not here",
+            ),
+            (&["status", "--json"], "\"waits\":\"config-missing\""),
+        ] {
+            fs::remove_dir_all(place.path("storage/config")).unwrap();
+            let out = place.run("alice", args);
+            let is_waiting = text(&out.stderr).contains("they are not lost");
+            let shown = ok(out);
+            assert!(shown.contains(&HEXLOWER.encode(&id)), "{step}: {shown}");
+            assert_eq!(shown.contains(why), is_waiting, "{step}: {shown}");
+            told += u32::from(is_waiting);
+        }
+        // Finishes it, for the next round.
+        ok(place.run("alice", &["ls"]));
+    }
+    assert!(told > 0 && told % 2 == 0, "{told}");
+}
+
 /// `check` changes nothing, so it cannot put the folder back that is gone. It goes on
 /// with the rest, and says so.
 #[test]

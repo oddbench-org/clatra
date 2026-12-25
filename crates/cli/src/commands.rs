@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 use crate::{
     access,
     access_text::{self, role_word},
-    failure::Failure,
+    failure::{Failure, WAS_AWAY},
     names::escape,
     reencrypt,
     secret::Consent,
@@ -30,9 +30,13 @@ pub const CHUNK: usize = 1 << 20;
 /// `full` also counts what is under keys of people who are no members any more. The
 /// whole tree is read for that: nothing else knows it.
 pub fn status(storage: &mut Open, full: bool, json: bool) -> Result<(), Failure> {
+    // Why nothing can be written now: a word for scripts, and a text.
     let waits = match storage.prepare_to_write() {
         Ok(()) => None,
-        Err(Error::Waits(waiting)) => Some(waiting),
+        Err(Error::Waits(waiting)) => {
+            Some((wait_word(&waiting), access_text::waiting_text(&waiting)))
+        }
+        Err(Error::WasAway) => Some(("config-missing", format!("{WAS_AWAY}."))),
         Err(e) => return Err(e.into()),
     };
     let old = full.then(|| storage.old_entries()).transpose()?;
@@ -60,7 +64,7 @@ pub fn status(storage: &mut Open, full: bool, json: bool) -> Result<(), Failure>
              \"members\":{},\"waits\":{},\"open_to_former_members\":{old}}}",
             text(owner.as_deref()),
             members,
-            text(waits.as_deref().map(wait_word)),
+            text(waits.as_ref().map(|(word, _)| *word)),
         );
         return Ok(());
     }
@@ -68,8 +72,8 @@ pub fn status(storage: &mut Open, full: bool, json: bool) -> Result<(), Failure>
     println!("owner    {}", owner.as_deref().unwrap_or("unknown here"));
     println!("you      {me}  ({role})");
     println!("members  {members}");
-    if let Some(waiting) = waits {
-        println!("writing  {}", access_text::waiting_text(&waiting));
+    if let Some((_, why)) = waits {
+        println!("writing  {why}");
     }
     let Some(old) = old else {
         return Ok(());

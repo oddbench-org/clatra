@@ -117,7 +117,8 @@ fn code_of(waiting: &Waiting) -> u8 {
     }
 }
 
-const WAS_AWAY: &str = "The folder `config/` was not here, so the storage may still be arriving, and \
+/// Of [`Error::WasAway`].
+pub const WAS_AWAY: &str = "The folder `config/` was not here, so the storage may still be arriving, and \
                         a change of this device that was interrupted waits for that. When syncing is \
                         over, run the command again";
 
