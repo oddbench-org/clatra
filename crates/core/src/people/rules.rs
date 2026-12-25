@@ -116,6 +116,12 @@ pub struct Unheard {
     /// The changes with their last word about this person: more than one if none
     /// of them knows the others. Then `wanted` is the lowest role in them.
     pub changes: Vec<Id>,
+    /// The changes of the Owner that ended the office in which these were made.
+    /// Of several only those that answer no other one of them, directly or by way
+    /// of other changes of the Owner: so another lowering says nothing new.
+    /// The former Admin cannot make more of them, as they can of `changes`: who
+    /// remembers what a person has seen does it by these.
+    pub ended_by: Vec<Id>,
     /// If they had taken something away: what the lists in these changes have in
     /// common. See [`View::files_that_stay_by`] for what counts of that.
     let_stay: Option<HashList>,
@@ -193,7 +199,7 @@ impl View {
                 stay: files_in_all_lists(&in_force),
             };
             if role < Role::Admin {
-                unheard.extend(links.unheard(&here, counts, *who, role, said));
+                unheard.extend(links.unheard(&here, &offices, *who, role, said));
             }
             people.insert(*who, person);
         }
@@ -631,6 +637,8 @@ struct Links {
 /// What follows from the Owner's word alone.
 struct Offices {
     counts: Vec<bool>,
+    /// For each change that was not made in office, see [`Unheard::ended_by`].
+    ended_by: BTreeMap<usize, Vec<usize>>,
     /// The changes that end the office of an Admin.
     lowerings: Bits,
     admins: BTreeSet<Id>,
@@ -717,6 +725,7 @@ impl Links {
         }
         let mut offices = Offices {
             counts: is_by_owner.clone(),
+            ended_by: BTreeMap::new(),
             lowerings: Bits::below(here.len()),
             admins: BTreeSet::new(),
             former: BTreeSet::new(),
@@ -743,8 +752,12 @@ impl Links {
                 offices.admins.insert(*who);
                 offices.former.remove(who);
             }
-            for change in self.made_in_office(made.remove(who).unwrap_or_default(), by_owner) {
-                offices.counts[change] = true;
+            let made = made.remove(who).unwrap_or_default();
+            for (change, ended_by) in self.ends_of_office(made, by_owner) {
+                offices.counts[change] = ended_by.is_empty();
+                if !ended_by.is_empty() {
+                    offices.ended_by.insert(change, ended_by);
+                }
             }
         }
         offices
@@ -755,11 +768,12 @@ impl Links {
     fn unheard(
         &self,
         here: &[Facts],
-        counts: &[bool],
+        offices: &Offices,
         who: Id,
         now: Role,
         said: &[Said],
     ) -> Vec<Unheard> {
+        let counts = &offices.counts;
         let (counting, others): (Vec<Said>, Vec<Said>) =
             said.iter().partition(|said| counts[said.change]);
         let mut by_admin: BTreeMap<Id, Vec<Said>> = BTreeMap::new();
@@ -781,25 +795,35 @@ impl Links {
                 continue;
             }
             let let_stay = files_in_all_lists(&last).filter(|_| wanted < now);
+            let ended_by = last
+                .iter()
+                .filter_map(|said| offices.ended_by.get(&said.change));
+            let ended_by: BTreeSet<usize> = ended_by.flatten().copied().collect();
             unheard.push(Unheard {
                 admin,
                 who,
                 wanted,
                 now,
                 changes: last.iter().map(|said| here[said.change].hash).collect(),
+                ended_by: ended_by.iter().map(|change| here[*change].hash).collect(),
                 let_stay,
             });
         }
         unheard
     }
 
-    /// Those of the changes `made` by one person that count (rule 3).
-    /// `by_owner` is what the Owner has said about them.
-    fn made_in_office(&self, made: Vec<usize>, mut by_owner: Vec<Said>) -> Vec<usize> {
+    /// For each of the changes `made` by one person what ended the office before
+    /// it (rule 3): nothing if it counts. `by_owner` is what the Owner has said
+    /// about them.
+    fn ends_of_office(
+        &self,
+        made: Vec<usize>,
+        mut by_owner: Vec<Said>,
+    ) -> Vec<(usize, Vec<usize>)> {
         // Most people never made one, and the Owner can have said much about
         // each of them.
         if made.is_empty() {
-            return made;
+            return Vec::new();
         }
         by_owner.sort_by_key(|said| self.place[said.change]);
         // Which of `by_owner` each of them answers, directly or by way of
@@ -818,21 +842,27 @@ impl Links {
             }
             answers.push(answered);
         }
-        let is_in_office = |change: &usize| {
+        let ended_by = |change: usize| {
             let mut answered = Bits::below(by_owner.len());
             for (said, answers) in by_owner.iter().zip(&answers) {
-                if !said.is_below_admin() && self.names[*change].contains(said.change) {
+                if !said.is_below_admin() && self.names[change].contains(said.change) {
                     answered.add(answers);
                 }
             }
-            let mut said = by_owner.iter().enumerate();
-            said.all(|(at, said)| {
-                !said.is_below_admin()
-                    || answered.contains(at)
-                    || self.names[said.change].contains(*change)
-            })
+            let mut ends = Bits::below(by_owner.len());
+            let mut ended_by = Vec::new();
+            for (at, said) in by_owner.iter().enumerate() {
+                let is_end = said.is_below_admin()
+                    && !answered.contains(at)
+                    && !self.names[said.change].contains(change);
+                if is_end && !answers[at].has_any_of(&ends) {
+                    ends.insert(at);
+                    ended_by.push(said.change);
+                }
+            }
+            (change, ended_by)
         };
-        made.into_iter().filter(is_in_office).collect()
+        made.into_iter().map(ended_by).collect()
     }
 
     fn holders(&self, here: &[Facts], counts: &[bool], members: &[Id]) -> Holders {

@@ -22,6 +22,7 @@ pub struct Asked {
     pub wanted: Role,
     pub now: Role,
     pub changes: Vec<Id>,
+    pub ended_by: Vec<Id>,
     /// Of the change that confirms a removal.
     pub files: Option<HashList>,
 }
@@ -34,6 +35,7 @@ impl Asked {
             wanted: one.wanted,
             now: one.now,
             changes: one.changes.clone(),
+            ended_by: one.ended_by.clone(),
             files: view.files_that_stay_by(one, files),
         });
         unheard.collect()
@@ -149,16 +151,29 @@ impl<'a> Plain<'a> {
     }
 
     fn is_counting(&self, one: &Given) -> bool {
+        is_owner(&one.signer) || self.lowerings_before(one).is_empty()
+    }
+
+    /// The lowerings of its signer that it does not survive.
+    fn lowerings_before(&self, one: &Given) -> Vec<&'a Given> {
         let signer = &one.signer;
-        is_owner(signer)
-            || self.lowerings(signer).iter().all(|lowering| {
-                lowering.knows(one)
-                    || self.by_owner().iter().any(|raising| {
-                        raising.role_of(signer) == Some(Admin)
-                            && one.knows(raising)
-                            && self.answers(raising, lowering, signer)
-                    })
-            })
+        let mut lowerings = self.lowerings(signer);
+        lowerings.retain(|lowering| {
+            !lowering.knows(one)
+                && !self.by_owner().iter().any(|raising| {
+                    raising.role_of(signer) == Some(Admin)
+                        && one.knows(raising)
+                        && self.answers(raising, lowering, signer)
+                })
+        });
+        lowerings
+    }
+
+    /// Of these the ones that answer no other.
+    fn ended_by(&self, one: &Given) -> Vec<Id> {
+        let (who, all) = (&one.signer, self.lowerings_before(one));
+        let is_first = |one: &&&Given| !all.iter().any(|other| self.answers(one, other, who));
+        all.iter().filter(is_first).map(|one| one.hash).collect()
     }
 
     fn role(&self, who: &Id) -> Role {
@@ -347,12 +362,15 @@ impl<'a> Plain<'a> {
                 });
                 let mut changes: Vec<Id> = last.iter().map(|one| one.hash).collect();
                 changes.sort();
+                let ended_by = last.iter().flat_map(|one| self.ended_by(one));
+                let ended_by: BTreeSet<Id> = ended_by.collect();
                 unheard.push(Asked {
                     admin,
                     who: *who,
                     wanted,
                     now,
                     changes,
+                    ended_by: ended_by.into_iter().collect(),
                     files,
                 });
             }

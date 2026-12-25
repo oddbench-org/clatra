@@ -26,6 +26,11 @@ impl Bits {
         self.0.iter().map(|word| word.count_ones() as usize).sum()
     }
 
+    pub fn has_any_of(&self, others: &Bits) -> bool {
+        let mut both = self.0.iter().zip(&others.0);
+        both.any(|(word, other)| word & other != 0)
+    }
+
     pub fn add(&mut self, others: &Bits) {
         for (word, other) in self.0.iter_mut().zip(&others.0) {
             *word |= other;

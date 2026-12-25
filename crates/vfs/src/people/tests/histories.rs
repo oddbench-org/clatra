@@ -27,7 +27,7 @@ struct One<'a> {
     headers: BTreeSet<usize>,
     goes_on_without: BTreeSet<Id>,
     /// A former Admin, and whom they had removed or made less.
-    seen: BTreeSet<(Id, Id)>,
+    seen: BTreeSet<(Id, Id, Id)>,
 }
 
 struct History<'a> {
@@ -161,7 +161,10 @@ impl<'a> History<'a> {
     fn is_unseen(&self, d: usize, view: &View) -> bool {
         let seen = &self.all[d].seen;
         let mut removals = view.unheard().iter().filter(|one| one.wanted < one.now);
-        removals.any(|one| !seen.contains(&(one.admin, one.who)))
+        removals.any(|one| {
+            let mut ended_by = one.ended_by.iter();
+            ended_by.any(|by| !seen.contains(&(one.admin, one.who, *by)))
+        })
     }
 
     /// Opens the storage if it is not open, and reads what is new. `false` if this
@@ -479,8 +482,11 @@ impl<'a> History<'a> {
             }
             Err(Wait::Unseen(unseen)) => {
                 session.see_removals();
-                let unseen = unseen.iter().map(|one| (one.admin, one.who));
-                one.seen.extend(unseen);
+                for removal in &unseen {
+                    let ended_by = removal.ended_by.iter();
+                    let seen = ended_by.map(|by| (removal.admin, removal.who, *by));
+                    one.seen.extend(seen);
+                }
             }
             _ => {}
         }

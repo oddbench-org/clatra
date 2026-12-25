@@ -952,7 +952,8 @@ impl<L: Disk> People<L> {
     fn has_seen_removals(&self, notes: &Notes) -> Result<(), Wait> {
         let unheard = self.book.view().into_iter().flat_map(View::unheard);
         let removals = unheard.filter(|one| one.wanted < one.now);
-        let unseen = removals.filter(|one| !notes.has_seen_unheard(&one.admin, &one.who));
+        let unseen =
+            removals.filter(|one| !notes.has_seen_unheard(&one.admin, &one.who, &one.ended_by));
         let unseen: Vec<Unheard> = unseen.cloned().collect();
         match unseen.is_empty() {
             true => Ok(()),
@@ -982,7 +983,8 @@ impl<L: Disk> People<L> {
         shown: &[Unheard],
     ) -> Result<(), Error> {
         for unheard in shown {
-            desk.state.notes().saw_unheard(&unheard.admin, &unheard.who);
+            let notes = desk.state.notes();
+            notes.saw_unheard(&unheard.admin, &unheard.who, &unheard.ended_by);
         }
         Ok(desk.state.save()?)
     }
