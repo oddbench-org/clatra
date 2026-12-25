@@ -10,7 +10,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use clatra_core::people::{FileRef, Id, NewerChange};
+use clatra_core::{
+    fingerprint::FINGERPRINT_LEN,
+    people::{FileRef, Id, NewerChange},
+};
 use clatra_storage::layout::{AccessFile, AccessKind};
 
 /// A change that names more missing ones than this stands for all of them. It
@@ -67,6 +70,8 @@ pub(crate) struct Notes {
     /// The removals without effect that the person has seen: the former Admin,
     /// whom they had removed, and the change that had ended their office.
     unheard_seen: BTreeSet<[Id; 3]>,
+    /// By the fingerprint.
+    member: Option<[u8; FINGERPRINT_LEN]>,
     unsaved: Vec<u8>,
 }
 
@@ -129,6 +134,9 @@ impl Notes {
         }
         for seen in &self.unheard_seen {
             write(Event::SawUnheard(*seen));
+        }
+        if let Some(member) = self.member {
+            write(Event::SignedIn(member));
         }
         out
     }
@@ -207,6 +215,9 @@ impl Notes {
             Event::SawUnheard(seen) => {
                 self.unheard_seen.insert(seen);
             }
+            Event::SignedIn(member) => {
+                self.member = Some(member);
+            }
         }
     }
 
@@ -283,6 +294,18 @@ impl Notes {
     pub fn has_seen_unheard(&self, admin: &Id, who: &Id, ended_by: &[Id]) -> bool {
         let mut ended_by = ended_by.iter();
         ended_by.all(|by| self.unheard_seen.contains(&[*admin, *who, *by]))
+    }
+
+    /// This device belongs to this member now, until another one signs in.
+    pub fn signs_in(&mut self, member: &[u8; FINGERPRINT_LEN]) {
+        if self.member.as_ref() != Some(member) {
+            self.record(Event::SignedIn(*member));
+        }
+    }
+
+    /// Who has signed in here as the last one.
+    pub fn member(&self) -> Option<&[u8; FINGERPRINT_LEN]> {
+        self.member.as_ref()
     }
 
     // What is missing.
@@ -419,6 +442,7 @@ enum Event {
     MakesNoMore(AccessFile),
     /// The former Admin, whom they had removed, and what had ended the office.
     SawUnheard([Id; 3]),
+    SignedIn([u8; FINGERPRINT_LEN]),
 }
 
 impl Event {
@@ -463,6 +487,7 @@ impl Event {
             Event::Making(file) => put(&[&[12, kind(file)], &file.hash]),
             Event::MakesNoMore(file) => put(&[&[13, kind(file)], &file.hash]),
             Event::SawUnheard([admin, who, by]) => put(&[&[14], admin, who, by]),
+            Event::SignedIn(member) => put(&[&[15], member]),
         }
     }
 
@@ -495,6 +520,7 @@ impl Event {
             12 => Event::Making(fields.file()?),
             13 => Event::MakesNoMore(fields.file()?),
             14 => Event::SawUnheard([fields.take()?, fields.take()?, fields.take()?]),
+            15 => Event::SignedIn(fields.take()?),
             _ => return None,
         })
     }
@@ -619,6 +645,8 @@ mod tests {
             |notes| [2, 3].map(copy).iter().for_each(|one| notes.makes(one)),
             |notes| notes.makes_no_more(&copy(2)),
             |notes| notes.saw_unheard(&id(7), &id(8), &[id(1), id(2)]),
+            |notes| notes.signs_in(&[1; 20]),
+            |notes| notes.signs_in(&[2; 20]),
         ]
     }
 
@@ -663,6 +691,7 @@ mod tests {
             notes.makes(&copy(3));
             notes.makes_no_more(&copy(2));
             notes.saw_unheard(&id(7), &id(8), &[id(1), id(2)]);
+            notes.signs_in(&[1; 20]);
         };
         look(&mut notes, 1);
         notes.mark_saved();

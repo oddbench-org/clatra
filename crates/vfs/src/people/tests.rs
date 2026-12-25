@@ -137,6 +137,15 @@ impl Device {
     }
 
     fn open_to_look(&self, storage_id: &[u8; 16], key: &Key<'_>) -> Result<Session<'_>, Error> {
+        self.open_as(storage_id, key, None)
+    }
+
+    fn open_as(
+        &self,
+        storage_id: &[u8; 16],
+        key: &Key<'_>,
+        member: Option<&[u8; FINGERPRINT_LEN]>,
+    ) -> Result<Session<'_>, Error> {
         let mut state = match open_state(&self.local, storage_id)? {
             Some(state) => state,
             None => State::create_with(&self.local, storage_id, Notes::default())?,
@@ -149,7 +158,7 @@ impl Device {
             now_ms: 1,
             tell: &mut |one| news.push(one),
         };
-        let people = People::open(&mut desk, &self.local, storage_id, key, None)?;
+        let people = People::open(&mut desk, &self.local, storage_id, key, member)?;
         Ok(Session {
             store,
             state,
@@ -810,7 +819,7 @@ fn every_change_gives_its_root_to_the_members_alone() {
 /// Whoever was added signs in with the ways that came with the change.
 #[test]
 fn everybody_signs_in_with_their_own_ways() {
-    let device = BASE.device();
+    let device = Device::new_with(&BASE.device().folder);
     let other = device
         .open(&BASE.storage_id, &Key::Keyfile(&[EDITOR; 32]))
         .unwrap();
@@ -882,9 +891,8 @@ fn ways_of_nobody_who_is_added_are_not_stored() {
     // Whoever has gone and comes back brings new ones.
     session.change(By::Me, &set(other, Role::Nobody));
     session.change(By::Me, &adds(OTHER, Role::Viewer, id));
-    drop(session);
-    let key_file = [OTHER; 32];
-    device.open(id, &Key::Keyfile(&key_file)).unwrap();
+    let theirs = Device::new_with(&device.folder);
+    theirs.open(id, &Key::Keyfile(&[OTHER; 32])).unwrap();
 }
 
 /// Brings what is new in one folder into the other.
@@ -1386,7 +1394,9 @@ fn new_ways_replace_those_of_their_kind_alone() {
 
     // Somebody else.
     drop(session);
-    let mut session = device.open(id, &Key::Keyfile(&[EDITOR; 32])).unwrap();
+    let editor = PublicKeys::of(who(EDITOR)).fingerprint();
+    let key = Key::Keyfile(&[EDITOR; 32]);
+    let mut session = device.open_as(id, &key, Some(&editor)).unwrap();
     let theirs = Secret::from_bytes([8; 32]);
     let one = recovery_key(8);
     assert_eq!(set(&mut session, NewWays::Recovery(&one)).unwrap(), 1);
@@ -1626,8 +1636,8 @@ fn half_replaced_recovery_key_is_finished_or_the_identity_replaced() {
         ..adds(OTHER, Role::Admin, id)
     };
     session.change(By::Owner(&new), &plan);
-    drop(session);
-    let session = device.open(id, &Key::Keyfile(&[OTHER; 32])).unwrap();
+    let theirs = Device::new_with(&device.folder);
+    let session = theirs.open(id, &Key::Keyfile(&[OTHER; 32])).unwrap();
     session.root().unwrap();
     assert!(opened_by(&session, 1).is_empty());
 }

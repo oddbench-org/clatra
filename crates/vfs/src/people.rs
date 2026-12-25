@@ -488,7 +488,8 @@ pub(crate) fn offers<D: Disk>(
     let share = storages.len() as u32;
     for storage_id in storages {
         let found = Book::look_only(store, &storage_id).and_then(|book| {
-            let found = sign_in(&book, key, member, share)?;
+            let whose = member.map_or(Whose::Everybody, Whose::Only);
+            let found = sign_in(&book, key, whose, share)?;
             let owner = book.view().and_then(owner_in);
             let owner = owner.and_then(|owner| book.keys_of(&owner));
             Ok((owner.ok_or(Error::NotComplete)?.fingerprint(), found))
@@ -540,6 +541,43 @@ impl Found {
     }
 }
 
+/// Whose ways are tried, by the fingerprint.
+#[derive(Clone, Copy)]
+enum Whose<'a> {
+    Everybody,
+    Only(&'a [u8; FINGERPRINT_LEN]),
+    AllBut(&'a [u8; FINGERPRINT_LEN]),
+}
+
+/// Who signs in on a device that remembers `known`. If the key opens them, nobody
+/// is asked, whatever is missing and whoever else has the same key.
+///
+/// If not, it opens somebody who was not here before. That is always a question:
+/// the one who was here can have been removed by whoever put this key on their
+/// own identity.
+fn sign_in_again(
+    book: &Book,
+    key: &Key<'_>,
+    known: &[u8; FINGERPRINT_LEN],
+) -> Result<Found, Error> {
+    let why = match sign_in(book, key, Whose::Only(known), 1) {
+        Err(why) => why,
+        found => return found,
+    };
+    match sign_in(book, key, Whose::AllBut(known), 1) {
+        // That it does not open them says the least.
+        Ok(found) => Ok(Found {
+            others: match why {
+                Error::WrongKey => found.others.or(Some(why)),
+                _ => Some(why),
+            },
+            members: found.members,
+        }),
+        Err(e) if matches!(why, Error::WrongKey) => Err(e),
+        Err(_) => Err(why),
+    }
+}
+
 /// Whose key it is. A recovery key belongs to one person, who signs in as the
 /// first of those whom it opens. With another key all are given: whoever knows one
 /// that is shared can put it on their own identity. They can also hold back the
@@ -548,12 +586,7 @@ impl Found {
 /// `Revoked` if they are nobody any more, `NotComplete` if nothing opens and
 /// something is known to be on its way, see [`Book::is_in_part`]. Of what the key
 /// allows its passwords to cost, this one of `share` storages has its part.
-fn sign_in(
-    book: &Book,
-    key: &Key<'_>,
-    member: Option<&[u8; FINGERPRINT_LEN]>,
-    share: u32,
-) -> Result<Found, Error> {
+fn sign_in(book: &Book, key: &Key<'_>, whose: Whose<'_>, share: u32) -> Result<Found, Error> {
     let view = book.view().ok_or(Error::NotComplete)?;
     let nothing_opens = || match book.is_in_part() {
         true => Error::NotComplete,
@@ -579,7 +612,11 @@ fn sign_in(
         Key::Recovery(key) => WayKey::Recovery(key),
         Key::Keyfile(file) => WayKey::KeyFile(file),
     };
-    let is_meant = |keys: &PublicKeys| member.is_none_or(|member| keys.fingerprint() == *member);
+    let is_meant = |keys: &PublicKeys| match whose {
+        Whose::Everybody => true,
+        Whose::Only(member) => keys.fingerprint() == *member,
+        Whose::AllBut(member) => keys.fingerprint() != *member,
+    };
     let known = book.changes().values().flat_map(|change| &change.keys);
     let mut meant = known.filter(|keys| is_meant(keys)).peekable();
     if meant.peek().is_some() && meant.all(|keys| view.role(keys.id()) == Role::Nobody) {
@@ -653,7 +690,7 @@ fn sign_in(
     if is_of_one {
         opened.truncate(1);
     }
-    let is_clear = member.is_some() || is_of_one || !book.is_in_part();
+    let is_clear = matches!(whose, Whose::Only(_)) || is_of_one || !book.is_in_part();
     let members = opened.into_iter().map(|(_, me)| {
         let role = view.role(&me.id());
         (me, role)
@@ -769,8 +806,9 @@ fn finish_copy<D, L: Disk>(
 impl<L: Disk> People<L> {
     /// Opens the storage on a device that has a state for it. With `member` only
     /// the ways of this person are tried, which is quicker, and there is nothing
-    /// to ask: without, `WhichMember` can come out, also with only one if ways of
-    /// others can be missing. So a device remembers who has opened it.
+    /// to ask. Without, `WhichMember` can come out, also with only one if ways of
+    /// others can be missing. This device remembers who has signed in and does not
+    /// ask the next time; but not the Owner, who does so for a few things only.
     ///
     /// Nothing is written into the folder: whoever does not only want to look
     /// calls [`People::settle`] next.
@@ -786,7 +824,16 @@ impl<L: Disk> People<L> {
         let (book, looked) = opened?;
         // Also if the key opens nobody: next time it is not new any more.
         tell(desk, looked);
-        let me = sign_in(&book, key, member, 1)?.only_one()?;
+        let known = desk.state.notes().member().copied();
+        let found = match (member, key, &known) {
+            (Some(member), ..) => sign_in(&book, key, Whose::Only(member), 1),
+            (None, Key::Password { .. } | Key::Keyfile(_), Some(known)) => {
+                sign_in_again(&book, key, known)
+            }
+            // These belong to one person.
+            _ => sign_in(&book, key, Whose::Everybody, 1),
+        };
+        let me = found?.only_one()?;
         let roots = book.open_roots(desk.store, &copies, &[&me]);
         let mut people = People {
             storage_id: *storage_id,
@@ -799,6 +846,17 @@ impl<L: Disk> People<L> {
             told_locked: BTreeSet::new(),
         };
         people.take(desk, false);
+        if !is_owner(&people.me(), storage_id) {
+            let notes = desk.state.notes();
+            // Otherwise it was told already that they cannot be saved.
+            let was_saved = notes.changes().is_none();
+            notes.signs_in(&PublicKeys::of(&people.me).fingerprint());
+            if let Err(e) = desk.state.save()
+                && was_saved
+            {
+                (desk.tell)(News::Book(book::News::NotSaved(e)));
+            }
+        }
         Ok(people)
     }
 

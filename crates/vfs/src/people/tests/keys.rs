@@ -209,6 +209,94 @@ fn who_is_opened_alone_is_a_question_while_others_can_be_missing() {
     }
 }
 
+/// Otherwise the question would come back each time, and a wrong answer once in a
+/// hundred is enough.
+#[test]
+fn device_that_knows_its_member_does_not_ask_until_the_key_opens_them_no_more() {
+    let id = &BASE.storage_id;
+    let device = BASE.device();
+    let shared = [with_password("shared", COST)];
+    for n in [ADMIN, EDITOR, VIEWER] {
+        gives_ways(&device, n, &shared);
+    }
+    gives_ways(&device, VIEWER, &[with_password("other", COST)]);
+    let junk = change_file(&[9; 32]).path();
+    device.folder.create(&junk, b"half of something").unwrap();
+    let key = |text| tries(text, COST.m_kib, 9);
+    let opens = |key: &Key, member: Option<u8>| {
+        let member = member.map(fingerprint);
+        let session = device.open_as(id, key, member.as_ref())?;
+        Ok::<_, Error>(session.people.me())
+    };
+    let asked = |key: &Key| {
+        let Err(Error::WhichMember { members, others }) = opens(key, None) else {
+            panic!("nobody was asked");
+        };
+        let members: Vec<_> = members.into_iter().map(|(member, _)| member).collect();
+        (members, *others.expect("the reason is told"))
+    };
+    let (members, why) = asked(&key("shared"));
+    assert_eq!(members, [ADMIN, EDITOR, VIEWER].map(fingerprint));
+    assert!(matches!(why, Error::NotComplete));
+
+    assert_eq!(
+        opens(&key("shared"), Some(EDITOR)).unwrap(),
+        who(EDITOR).id()
+    );
+    for _ in 0..2 {
+        assert_eq!(opens(&key("shared"), None).unwrap(), who(EDITOR).id());
+    }
+    // The key of the Owner is for a few things only and changes nothing.
+    assert_eq!(
+        opens(&Key::Identity(&BASE.owner), None).unwrap(),
+        BASE.owner.id()
+    );
+    assert_eq!(opens(&key("shared"), None).unwrap(), who(EDITOR).id());
+
+    // It opens somebody else, and nobody here.
+    let (members, why) = asked(&key("other"));
+    assert_eq!(members, [fingerprint(VIEWER)]);
+    assert!(matches!(why, Error::NotComplete));
+    device.folder.remove_file(&junk).unwrap();
+    let (members, why) = asked(&key("other"));
+    assert_eq!(members, [fingerprint(VIEWER)]);
+    assert!(matches!(why, Error::WrongKey));
+    assert!(matches!(opens(&key("wrong"), None), Err(Error::WrongKey)));
+    // Nothing of that has changed who is remembered.
+    assert_eq!(opens(&key("shared"), None).unwrap(), who(EDITOR).id());
+
+    // Whoever was removed is told so, and not made somebody else.
+    let removes = |n| {
+        let elsewhere = Device::new_with(&device.folder);
+        let daily = Key::Identity(&BASE.daily);
+        let mut session = elsewhere.open(id, &daily).unwrap();
+        session.change(By::Me, &set(who(n), Role::Nobody));
+        drop(session);
+        send(&elsewhere.folder, &device.folder);
+    };
+    removes(EDITOR);
+    let (members, why) = asked(&key("shared"));
+    assert_eq!(members, [ADMIN, VIEWER].map(fingerprint));
+    assert!(matches!(why, Error::Revoked));
+    assert!(matches!(opens(&key("wrong"), None), Err(Error::Revoked)));
+
+    // Whoever signs in as the last one is remembered, with any key.
+    assert_eq!(
+        opens(&key("shared"), Some(VIEWER)).unwrap(),
+        who(VIEWER).id()
+    );
+    assert_eq!(opens(&key("shared"), None).unwrap(), who(VIEWER).id());
+    assert_eq!(
+        opens(&Key::Identity(who(ADMIN)), None).unwrap(),
+        who(ADMIN).id()
+    );
+    assert_eq!(opens(&key("shared"), None).unwrap(), who(ADMIN).id());
+    // Their ways are not tried twice: each takes about a second.
+    let (members, why) = asked(&tries("other", COST.m_kib, 2));
+    assert_eq!(members, [fingerprint(VIEWER)]);
+    assert!(matches!(why, Error::WrongKey), "{why:?}");
+}
+
 /// Two devices can have made the same new password at the same time, or for
 /// different costs. The cheap one is tried first, and says nothing about who
 /// comes first.

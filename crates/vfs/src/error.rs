@@ -55,7 +55,9 @@ pub enum Error {
         members: Vec<([u8; FINGERPRINT_LEN], Role)>,
         /// Why it can open others too: their ways were not tried, or something is
         /// not here yet (`NotComplete`). Anybody can leave something that looks
-        /// like that, so it can be so for ever.
+        /// like that, so it can be so for ever. Or why it does not open the member
+        /// whom this device knows: they are none any more (`Revoked`), or it is not
+        /// theirs (`WrongKey`).
         others: Option<Box<Error>>,
     },
     /// Nothing fits, but a password slot that needs this much memory was not
