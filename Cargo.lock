@@ -377,6 +377,7 @@ dependencies = [
  "clatra-storage",
  "data-encoding",
  "sha2 0.11.0",
+ "zeroize",
 ]
 
 [[package]]

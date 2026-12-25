@@ -23,6 +23,7 @@ use clatra_storage::{
 };
 use data_encoding::BASE64URL_NOPAD;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 use crate::{
     Dir, Error, Item, Notice, Problem, Storage, Why,
@@ -1794,7 +1795,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         for index in 0..content.size().div_ceil(BLOCK_SIZE as u64) {
             match self.read(&content, index * BLOCK_SIZE as u64, BLOCK_SIZE) {
                 // It is the content of somebody's file.
-                Ok(mut plain) => plain.fill(0),
+                Ok(mut plain) => plain.zeroize(),
                 Err(Error::BlockMismatch | Error::BlocksMissing) => bad.push(index),
                 Err(e) => return Err(e),
             }
