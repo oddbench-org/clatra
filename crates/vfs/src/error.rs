@@ -1,7 +1,10 @@
 use std::{collections::BTreeSet, fmt, io};
 
 use clatra_core::{
-    fingerprint::FINGERPRINT_LEN, memory::Alarm, people::Refusal, types::FormatError,
+    fingerprint::FINGERPRINT_LEN,
+    memory::Alarm,
+    people::{Refusal, Role},
+    types::FormatError,
 };
 use clatra_storage::layout::AccessFile;
 
@@ -44,11 +47,17 @@ pub enum Error {
     /// Nothing opens the Owner here. The recovery key was refused when the storage
     /// was made, or the file with it has not arrived or cannot be read.
     OwnerHasNoWays,
-    /// The password or key file opens these members, by their fingerprints, or
-    /// there are ways of others that were not tried. A person has to say which one
-    /// is meant: somebody who knows a shared password can have put it on their own
-    /// identity.
-    WhichMember(Vec<[u8; FINGERPRINT_LEN]>),
+    /// The password or key file opens these members, and perhaps others. A person
+    /// has to say which one is meant: somebody who knows a shared password can
+    /// have put it on their own identity.
+    WhichMember {
+        /// By their fingerprints. Whoever can do most comes first.
+        members: Vec<([u8; FINGERPRINT_LEN], Role)>,
+        /// Why it can open others too: their ways were not tried, or something is
+        /// not here yet (`NotComplete`). Anybody can leave something that looks
+        /// like that, so it can be so for ever.
+        others: Option<Box<Error>>,
+    },
     /// Nothing fits, but a password slot that needs this much memory was not
     /// tried. On a new device it can also be somebody else's attempt to make
     /// the limit higher.
@@ -167,7 +176,7 @@ impl fmt::Display for Error {
                 "nothing here opens the Owner: either there never was a recovery key, or it has \
                  not arrived yet"
             }
-            Error::WhichMember(_) => {
+            Error::WhichMember { .. } => {
                 "this can be the password or key of more than one member, so say who you are"
             }
             Error::TooManySlots => "too many password slots",

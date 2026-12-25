@@ -45,27 +45,34 @@ fn offered(device: &Device, key: &Key<'_>) -> Vec<Id> {
     offers.open.iter().map(|offer| offer.me.id()).collect()
 }
 
+/// Who somebody is on this device from now on.
+fn opens_as(
+    device: &Device,
+    key: &Key<'_>,
+    member: Option<&[u8; FINGERPRINT_LEN]>,
+) -> Result<Id, Error> {
+    let id = &BASE.storage_id;
+    let mut state = State::create(&device.local, id, Notes::default())?;
+    let mut desk = Desk {
+        store: &Store::new(&device.folder),
+        state: &mut state,
+        now_ms: 1,
+        tell: &mut |_| {},
+    };
+    let people = People::open(&mut desk, &device.local, id, key, member)?;
+    Ok(people.me())
+}
+
 /// Spec, "The ways of a member": an Admin can have given their own identity a
 /// password that others know. So nobody signs in as one of several unasked.
 #[test]
 fn shared_key_opens_everybody_who_has_it_and_a_person_chooses() {
-    let id = &BASE.storage_id;
     let device = BASE.device();
     let file = [0x77; 32];
     let ways = [with_password("shared", COST), NewWay::KeyFile(&file)];
     let keys = [tries("shared", COST.m_kib, 9), Key::Keyfile(&file)];
     let ids = |all: &[u8]| all.iter().map(|n| who(*n).id()).collect::<Vec<Id>>();
-    let opens = |key: &Key, member: Option<&_>| {
-        let mut state = State::create(&device.local, id, Notes::default())?;
-        let mut desk = Desk {
-            store: &Store::new(&device.folder),
-            state: &mut state,
-            now_ms: 1,
-            tell: &mut |_| {},
-        };
-        let people = People::open(&mut desk, &device.local, id, key, member)?;
-        Ok::<_, Error>(people.me())
-    };
+    let opens = |key: &Key, member: Option<&_>| opens_as(&device, key, member);
     gives_ways(&device, EDITOR, &ways);
     for key in &keys {
         assert_eq!(offered(&device, key), ids(&[EDITOR]));
@@ -77,12 +84,126 @@ fn shared_key_opens_everybody_who_has_it_and_a_person_chooses() {
         // Whoever can do most is the first to be shown, and nothing more.
         assert_eq!(offered(&device, key), ids(&[ADMIN, EDITOR, VIEWER]));
         let several = opens(key, None).unwrap_err();
-        let Error::WhichMember(members) = several else {
+        let Error::WhichMember {
+            members,
+            others: None,
+        } = several
+        else {
             panic!("{several:?}");
         };
+        let roles = [Role::Admin, Role::Editor, Role::Viewer];
+        assert!(members.iter().map(|(_, role)| *role).eq(roles));
+        let members: Vec<_> = members.into_iter().map(|(member, _)| member).collect();
         assert_eq!(members, [ADMIN, EDITOR, VIEWER].map(fingerprint));
         for (n, member) in [ADMIN, EDITOR, VIEWER].into_iter().zip(&members) {
             assert_eq!(opens(key, Some(member)).unwrap(), who(n).id());
+        }
+    }
+}
+
+/// Spec, "The ways of a member". An Admin can have given their own identity the
+/// password of others, and whoever holds back the file of the one who types it
+/// would make them that Admin for good: the device remembers who they are.
+#[test]
+fn who_is_opened_alone_is_a_question_while_others_can_be_missing() {
+    let id = &BASE.storage_id;
+    let file = [0x77; 32];
+    let shared = [with_password("shared", COST), NewWay::KeyFile(&file)];
+    let whole = BASE.device();
+    for n in [ADMIN, EDITOR] {
+        gives_ways(&whole, n, &shared);
+    }
+    gives_ways(&whole, ADMIN, &[NewWay::Recovery(&recovery_key(7))]);
+    let all = whole.folder.files();
+    // Of the Editor there is nothing but the shared ones, as after an invitation.
+    let of_editor = KeyRing::of([who(EDITOR)]);
+    let read = |(path, bytes): &(String, Vec<u8>)| {
+        let hash = Sha256::digest(bytes).into();
+        let ways = path.ends_with(".clw").then_some(bytes)?;
+        WaysFile::read(ways, &hash, id, &of_editor).ok()
+    };
+    let has_password = |ways: WaysFile| {
+        let mut ways = ways.ways();
+        ways.any(|way| matches!(way.kind(), WayKind::Password(_)))
+    };
+    let all: Files = all
+        .into_iter()
+        .filter(|file| read(file).is_none_or(has_password))
+        .collect();
+    let mut theirs = all.iter().filter(|file| read(file).is_some());
+    let (theirs, None) = (theirs.next().unwrap().0.clone(), theirs.next()) else {
+        panic!("one file is left");
+    };
+    let adds_them = changes_in(&all);
+    let mut adds_them = adds_them.iter().filter(|(_, change)| {
+        let mut people = change.people.iter();
+        change.hash != BASE.first() && people.any(|about| about.who == who(EDITOR).id())
+    });
+    let adds_them = change_file(&adds_them.next().unwrap().1.hash).path();
+
+    let new_device = || Device::of(&all, &Vec::new());
+    let without = |path: &str| {
+        let device = new_device();
+        device.folder.remove_file(path).unwrap();
+        device
+    };
+    let half = || {
+        let device = without(&theirs);
+        let bytes = &all.iter().find(|(path, _)| *path == theirs).unwrap().1;
+        device.folder.create(&theirs, &bytes[..1000]).unwrap();
+        device
+    };
+    let unread = |path: &str| {
+        let device = new_device();
+        device.folder.set_readable(path, false);
+        device
+    };
+    // Anybody can leave this, and it stays for ever.
+    let junk = || {
+        let device = new_device();
+        let path = change_file(&[9; 32]).path();
+        device.folder.create(&path, b"half of something").unwrap();
+        device
+    };
+    type Makes<'a> = &'a dyn Fn() -> Device;
+    let parts: [(Makes, bool); 6] = [
+        (&|| without(&theirs), true),
+        (&half, true),
+        (&|| unread(&theirs), true),
+        (&|| without(&adds_them), true),
+        (&|| unread(&adds_them), true),
+        (&junk, false),
+    ];
+    let keys = [tries("shared", COST.m_kib, 9), Key::Keyfile(&file)];
+    let admin = (fingerprint(ADMIN), Role::Admin);
+    for (n, (make, is_alone)) in parts.into_iter().enumerate() {
+        for key in &keys {
+            let opened = make().open(id, key).err();
+            let Some(Error::WhichMember { members, others }) = opened else {
+                panic!("{n}: {opened:?}");
+            };
+            assert_eq!(members[0], admin, "{n}");
+            assert_eq!(members.len() == 1, is_alone, "{n}");
+            assert!(matches!(others.as_deref(), Some(Error::NotComplete)), "{n}");
+
+            // Said beside those that open, and not to whoever has said who they
+            // are: that opens whatever is missing.
+            let device = make();
+            let store = Store::new(&device.folder);
+            let found = offers(&store, key, None, None).unwrap();
+            assert_eq!(found.open.len(), members.len(), "{n}");
+            assert!(matches!(found.closed[..], [(one, Error::NotComplete)] if one == *id));
+            let found = offers(&store, key, None, Some(&admin.0)).unwrap();
+            assert!(found.open.len() == 1 && found.closed.is_empty(), "{n}");
+            assert_eq!(
+                opens_as(&device, key, Some(&admin.0)).unwrap(),
+                who(ADMIN).id()
+            );
+        }
+        // These are of one person.
+        let recovery = Secret::from_bytes([7; 32]);
+        for key in [Key::Recovery(&recovery), Key::Identity(who(ADMIN))] {
+            assert_eq!(opens_as(&make(), &key, None).unwrap(), who(ADMIN).id());
         }
     }
 }
@@ -141,10 +262,11 @@ fn ways_that_were_not_tried_are_told() {
             other => panic!("{other:?}"),
         }
         let opened = device.open(id, &key).err();
-        let Some(Error::WhichMember(members)) = opened else {
+        let Some(Error::WhichMember { members, others }) = opened else {
             panic!("{opened:?}");
         };
-        assert_eq!(members, [fingerprint(VIEWER)]);
+        assert_eq!(members, [(fingerprint(VIEWER), Role::Viewer)]);
+        assert_eq!(format!("{others:?}"), format!("{:?}", Some(why)));
         // Who says who they are is not asked.
         let found = offers(&store, &key, None, Some(&fingerprint(VIEWER))).unwrap();
         assert!(found.open.len() == 1 && found.closed.is_empty());

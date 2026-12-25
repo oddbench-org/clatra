@@ -318,7 +318,7 @@ pub(crate) struct Offers {
     pub open: Vec<Offer>,
     /// The storages in which it opens nobody, each with the reason. They have to
     /// be shown too: the one that opens can be a stranger's, and theirs not have
-    /// arrived yet. One that is in `open` as well has ways that were not tried.
+    /// arrived yet. One that is in `open` as well can have others whom it opens.
     pub closed: Vec<([u8; 16], Error)>,
     /// Something cannot be read, so there can be others.
     pub can_be_more: bool,
@@ -520,7 +520,7 @@ pub(crate) fn offers<D: Disk>(
                     me: Opened(me),
                     role,
                 }));
-                found.not_tried
+                found.others
             }
         };
         offers.closed.extend(failed.map(|e| (storage_id, e)));
@@ -539,16 +539,19 @@ struct Found {
     /// keys are needed for few things.
     members: Vec<(Identity, Role)>,
     /// Why the key can open others too.
-    not_tried: Option<Error>,
+    others: Option<Error>,
 }
 
 impl Found {
     /// Nobody signs in as somebody else without knowing it.
     fn only_one(mut self) -> Result<Identity, Error> {
-        if self.members.len() > 1 || self.not_tried.is_some() {
+        if self.members.len() > 1 || self.others.is_some() {
             let members = self.members.iter();
-            let fingerprints = members.map(|(me, _)| PublicKeys::of(me).fingerprint());
-            return Err(Error::WhichMember(fingerprints.collect()));
+            let members = members.map(|(me, role)| (PublicKeys::of(me).fingerprint(), *role));
+            return Err(Error::WhichMember {
+                members: members.collect(),
+                others: self.others.map(Box::new),
+            });
         }
         Ok(self.members.swap_remove(0).0)
     }
@@ -556,7 +559,8 @@ impl Found {
 
 /// Whose key it is. A recovery key belongs to one person, who signs in as the
 /// first of those whom it opens. With another key all are given: whoever knows one
-/// that is shared can put it on their own identity.
+/// that is shared can put it on their own identity. They can also hold back the
+/// file of whoever else it opens, so then it matters what is missing.
 ///
 /// `Revoked` if they are nobody any more, `NotComplete` if nothing opens and
 /// something is known to be on its way, see [`Book::is_in_part`]. Of what the key
@@ -579,7 +583,7 @@ fn sign_in(
                 Role::Nobody => Err(Error::Revoked),
                 role => Ok(Found {
                     members: vec![(Identity::from_seed(&me.seed()), role)],
-                    not_tried: None,
+                    others: None,
                 }),
             };
         }
@@ -662,16 +666,18 @@ fn sign_in(
         return Err(not_tried.unwrap_or_else(nothing_opens));
     }
     opened.sort_by_key(|(turn, _)| *turn);
-    if matches!(key, Key::Recovery(_)) {
+    let is_of_one = matches!(key, Key::Recovery(_));
+    if is_of_one {
         opened.truncate(1);
     }
+    let is_clear = member.is_some() || is_of_one || !book.is_in_part();
     let members = opened.into_iter().map(|(_, me)| {
         let role = view.role(&me.id());
         (me, role)
     });
     Ok(Found {
         members: members.collect(),
-        not_tried,
+        others: not_tried.or((!is_clear).then_some(Error::NotComplete)),
     })
 }
 
@@ -780,7 +786,8 @@ fn finish_copy<D, L: Disk>(
 impl<L: Disk> People<L> {
     /// Opens the storage on a device that has a state for it. With `member` only
     /// the ways of this person are tried, which is quicker, and there is nothing
-    /// to ask: without, `WhichMember` can come out.
+    /// to ask: without, `WhichMember` can come out, also with only one if ways of
+    /// others can be missing. So a device remembers who has opened it.
     ///
     /// Nothing is written into the folder: whoever does not only want to look
     /// calls [`People::settle`] next.
