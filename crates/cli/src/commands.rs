@@ -8,6 +8,7 @@ use std::{
 };
 
 use clatra_core::{entry::EntryMeta, fingerprint::fingerprint_groups, people::Role, types::Secret};
+use clatra_storage::layout;
 pub use clatra_vfs::UNFINISHED;
 use clatra_vfs::{Dir, Error, Item, Problem, Wait, Waiting, Why};
 use data_encoding::HEXLOWER;
@@ -200,7 +201,24 @@ pub fn parent(storage: &mut Open, path: &str) -> Result<(Dir, String), Failure> 
 /// As [`parent`], for a name that is made: it is taken as it is given, and
 /// never for an entry that is only printed like it.
 fn parent_of_new(storage: &mut Open, path: &str) -> Result<(Dir, String), Failure> {
-    parent_of(storage, path, false)
+    // Without the first one no other is found.
+    check_here(storage, &storage.root())?;
+    let (dir, name) = parent_of(storage, path, false)?;
+    check_here(storage, &dir)?;
+    Ok((dir, name))
+}
+
+/// Before something is put into a directory. The system would only say that some file
+/// is not there.
+pub fn check_here(storage: &Open, dir: &Dir) -> Result<(), Failure> {
+    match storage.is_here(dir)? {
+        true => Ok(()),
+        false => Err(Failure::waits(format!(
+            "{} has not arrived yet, the folder of this directory in the storage. Nothing can be \
+             put into the directory before. Wait until syncing is over",
+            layout::directory_path(dir.id())
+        ))),
+    }
 }
 
 fn parent_of(storage: &mut Open, path: &str, is_there: bool) -> Result<(Dir, String), Failure> {
@@ -450,7 +468,10 @@ pub fn mv(storage: &mut Open, from: &str, to: &str, consent: Consent) -> Result<
     let (from_dir, name) = parent(storage, from)?;
     let item = storage.get(&from_dir, &name)?;
     let (to_dir, to_name) = match storage.find_dir(to) {
-        Ok(dir) => (dir, name),
+        Ok(dir) => {
+            check_here(storage, &dir)?;
+            (dir, name)
+        }
         Err(Error::NotFound | Error::NotADirectory) => parent_of_new(storage, to)?,
         Err(e) => return Err(e.into()),
     };

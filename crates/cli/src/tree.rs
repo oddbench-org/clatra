@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     commands::{
-        CHUNK, UNFINISHED, copy_out, is_alarm, ms_of, not_reserved, now, open_regular,
+        CHUNK, UNFINISHED, check_here, copy_out, is_alarm, ms_of, not_reserved, now, open_regular,
         problem_text, put_file, system_time,
     },
     failure::ALARM,
@@ -56,7 +56,9 @@ pub struct Export {
 }
 
 pub fn import(storage: &mut Open, args: &Import) -> Result<(), Failure> {
+    check_here(storage, &storage.root())?;
     let dir = storage.find_dir(&args.to)?;
+    check_here(storage, &dir)?;
     let mut import = Importing::new(storage)?;
     let imported = import.dir(&args.from, &dir);
     import.finish(imported)
@@ -100,13 +102,19 @@ impl Importing<'_> {
         if let Some(why) = self.stopped {
             return Err(why.after_a_part("the import"));
         }
-        match (self.failed.len(), self.sealed_before) {
+        let (n, sealed) = (self.failed.len(), self.sealed_before);
+        match (n, sealed) {
             (0, _) => Ok(()),
-            (n, 0) => Err(Failure::new(format!("{n} entries were not imported"))),
-            (n, _) => Err(Failure::new(format!(
+            (_, 0) => Err(Failure::new(format!("{n} entries were not imported"))),
+            _ if n == sealed => Err(Failure::new(format!(
                 "{n} entries were not imported: who has access has changed meanwhile, and they \
                  were encrypted for those who had it before. Run the same command again, and what \
                  is missing is stored"
+            ))),
+            _ => Err(Failure::new(format!(
+                "{n} entries were not imported. {sealed} of them were encrypted for those who had \
+                 access before it changed meanwhile: run the same command again, and these are \
+                 stored. What stopped the others is said above"
             ))),
         }
     }
@@ -182,7 +190,9 @@ impl Importing<'_> {
             Err(Error::NotFound) => self.storage.create_dir(dir, name, mtime)?,
             item => item?,
         };
-        Ok(self.storage.enter(dir, &item)?)
+        let inner = self.storage.enter(dir, &item)?;
+        check_here(self.storage, &inner)?;
+        Ok(inner)
     }
 
     /// `false` if the file has to be stored by itself: it is large, or not
@@ -563,7 +573,7 @@ mod tests {
         if can_group {
             let why = refused.unwrap_err().to_string();
             assert!(why.starts_with("4 entries were not imported"), "{why}");
-            assert!(why.contains("Run the same command again"), "{why}");
+            assert!(why.contains("what is missing is stored"), "{why}");
             // The large one went by itself, after those before it.
             assert_eq!(names(&mut storage, ""), ["a", "b"]);
         }
@@ -608,11 +618,63 @@ mod tests {
         );
     }
 
-    /// Bob may only read any more once a part of his import is stored. It stops there,
-    /// with one reason and not with one for each file.
+    /// What the same command can bring to an end, and what will stop it again.
+    #[test]
+    fn import_promises_only_what_the_next_one_can_store() {
+        let place = Place::new();
+        let owner = place.owner();
+        let carol = owner.add(&place.path("carol"), "carol's", Role::Editor);
+        let tree = place.path("tree");
+        fs::create_dir(&tree).unwrap();
+        for name in ["a", "b", ".clatra-part-c"] {
+            fs::write(tree.join(name), name).unwrap();
+        }
+        let id = storage_in(&place.path("state"));
+        let state = place.path("state");
+        let mut storage = open(&place.path("storage"), &state, &id, "correct horse");
+        let root = storage.root();
+        let mut import = Importing::new(&mut storage).unwrap();
+        if !import.can_group {
+            return;
+        }
+        import.dir(&tree, &root).unwrap();
+        let elsewhere = Owner {
+            state: place.path("elsewhere"),
+            ..place.owner()
+        };
+        elsewhere.first_opening();
+        elsewhere.remove(&carol);
+        let why = import.finish(Ok(())).unwrap_err().to_string();
+        assert!(
+            why.starts_with("3 entries were not imported. 2 of them"),
+            "{why}"
+        );
+        assert!(why.contains("again, and these are stored"), "{why}");
+        assert!(!why.contains("what is missing is stored"), "{why}");
+        let args = ["import", "--storage", ".", tree.to_str().unwrap()];
+        let args = Line::try_parse_from(args).unwrap().import;
+        let why = super::import(&mut storage, &args).unwrap_err().to_string();
+        assert_eq!(why, "1 entries were not imported");
+        let items = storage.list(&root).unwrap().items.into_iter();
+        assert_eq!(items.map(|item| item.name).collect::<Vec<_>>(), ["a", "b"]);
+    }
+
+    /// Bob may write no more once a part of his import is stored. It stops there, with
+    /// one reason and not with one for each file. Only what can end by itself is worth
+    /// another try.
     #[test]
     fn import_stops_when_nothing_more_can_be_written() {
-        for is_large in [false, true] {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Now {
+            Viewer,
+            Nobody,
+            Missing,
+        }
+        let cases = [Now::Viewer, Now::Nobody, Now::Missing];
+        for (now, is_large) in cases
+            .into_iter()
+            .flat_map(|now| [(now, false), (now, true)])
+        {
             let place = Place::new();
             let owner = place.owner();
             let state = place.path("bob");
@@ -636,12 +698,32 @@ mod tests {
             let mut import = Importing::new(&mut storage).unwrap();
             import.dir(&first, &root).unwrap();
             import.store_group();
-            owner.set_role(&bob, Role::Viewer);
+            let config = place.path("storage/config");
+            match now {
+                Now::Viewer => owner.set_role(&bob, Role::Viewer),
+                Now::Nobody => owner.remove(&bob),
+                // Only the second one arrives.
+                Now::Missing => {
+                    let before = files_in(&config);
+                    owner.add(&place.path("carol"), "carol's", Role::Editor);
+                    let mut late = files_in(&config);
+                    late.retain(|file, _| !before.contains_key(file));
+                    owner.add(&place.path("dan"), "dan's", Role::Editor);
+                    late.keys().for_each(|file| fs::remove_file(file).unwrap());
+                }
+            }
             import.dir(&rest, &root).unwrap();
             assert!(import.failed.is_empty(), "{:?}", import.failed);
             let stopped = import.finish(Ok(())).unwrap_err().to_string();
             assert!(stopped.starts_with("the import stopped"), "{stopped}");
-            assert!(stopped.contains("You may read this storage"), "{stopped}");
+            let why = match now {
+                Now::Viewer => "You may read this storage",
+                Now::Nobody => "You are no longer a member",
+                Now::Missing => "has not arrived",
+            };
+            assert!(stopped.contains(why), "{stopped}");
+            let is_worth_it = stopped.contains("Run the same command again later");
+            assert_eq!(is_worth_it, now == Now::Missing, "{stopped}");
         }
     }
 

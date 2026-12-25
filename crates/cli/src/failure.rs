@@ -26,8 +26,15 @@ pub const WAITS: u8 = 6;
 pub struct Failure {
     message: String,
     code: u8,
-    /// Set if this device may not write at all for now, or not any more: why.
-    no_more_writing: Option<String>,
+    /// Set if this device may not write at all for now, or not any more.
+    no_more_writing: Option<NoMore>,
+}
+
+#[derive(Debug)]
+struct NoMore {
+    why: String,
+    /// Whether that can be over without somebody giving this person another role.
+    can_end: bool,
 }
 
 impl Failure {
@@ -36,6 +43,14 @@ impl Failure {
             message: message.into(),
             code: GENERAL,
             no_more_writing: None,
+        }
+    }
+
+    /// Something has to arrive first.
+    pub fn waits(message: impl Into<String>) -> Failure {
+        Failure {
+            code: WAITS,
+            ..Failure::new(message)
         }
     }
 
@@ -64,11 +79,13 @@ impl Failure {
     /// The same for a command that had written something before. `what` says what
     /// has stopped.
     pub fn after_a_part(mut self, what: &str) -> Failure {
-        if let Some(why) = &self.no_more_writing {
-            self.message = format!(
-                "{what} stopped, and what was written before stays. Run the same command again \
-                 later: it goes on with the rest. {why}"
-            );
+        if let Some(NoMore { why, can_end }) = &self.no_more_writing {
+            let again = match can_end {
+                true => " Run the same command again later: it goes on with the rest.",
+                false => "",
+            };
+            self.message =
+                format!("{what} stopped, and what was written before stays.{again} {why}");
         }
         self
     }
@@ -140,6 +157,7 @@ impl From<Error> for Failure {
             Error::Alarm(_) => ALARM,
             Error::NotFound => NOT_FOUND,
             Error::Waits(waiting) => code_of(waiting),
+            Error::DirectoryMissing => WAITS,
             _ => GENERAL,
         };
         let message = match &error {
@@ -186,11 +204,21 @@ impl From<Error> for Failure {
                 opened_text(members, others.as_deref())
             ),
             Error::Waits(waiting) => format!("{} Nothing was written.", waiting_text(waiting)),
+            Error::DirectoryMissing => "the folder of this directory has not arrived yet, so \
+                                        nobody knows what is in it. Nothing was written. Wait \
+                                        until syncing is over"
+                .into(),
             _ => error.to_string(),
         };
         let no_more_writing = match &error {
-            Error::Waits(waiting) => Some(waiting_text(waiting)),
-            Error::Revoked => Some(error.to_string()),
+            Error::Waits(waiting) => Some(NoMore {
+                why: waiting_text(waiting),
+                can_end: !matches!(waiting.why, Wait::NotAWriter(_)),
+            }),
+            Error::Revoked => Some(NoMore {
+                why: error.to_string(),
+                can_end: false,
+            }),
             _ => None,
         };
         Failure {

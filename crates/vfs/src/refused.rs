@@ -261,6 +261,8 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
         unchanged("id");
         a.root();
         unchanged("root");
+        assert!(a.is_here(&root).unwrap());
+        unchanged("is_here");
         let listing = a.list(&root).unwrap();
         unchanged("list");
         a.get(&root, "f").unwrap();

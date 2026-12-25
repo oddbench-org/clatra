@@ -199,6 +199,15 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
     }
 
+    /// Whether the folder of a directory is here. It can arrive after what leads to
+    /// it, and before that nothing can be stored in it.
+    pub fn is_here(&self, dir: &Dir) -> Result<bool, Error> {
+        match self.changes.store().entries(dir.id()) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            found => Ok(found.map(|_| true)?),
+        }
+    }
+
     /// Reads a directory and remembers what was seen.
     pub fn list(&mut self, dir: &Dir) -> Result<Listing, Error> {
         let mut listing = Listing::default();

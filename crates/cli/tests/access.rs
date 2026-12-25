@@ -222,6 +222,75 @@ fn password_that_did_not_reach_the_folder_is_an_error() {
     assert_eq!(refused(place.run_as("third", "password", &["ls"])).0, 3);
 }
 
+/// A sync client can bring who has access before the files. Nothing is put into a
+/// directory whose folder is still on its way, and the program says what is missing.
+#[test]
+fn nothing_is_put_into_a_directory_that_has_not_arrived() {
+    let place = Place::new();
+    place.create();
+    ok(place.run(&["mkdir", "dir"]));
+    place.put("state", "password", "x", "1");
+    let tree = place.path("tree");
+    fs::create_dir_all(tree.join("dir")).unwrap();
+    fs::write(tree.join("dir/new"), "2").unwrap();
+    let content = place.path("content");
+    let (content, tree) = (content.to_str().unwrap(), tree.to_str().unwrap());
+    let stored = |dir: &Path| files_in(dir).len();
+    let id = data_encoding::HEXLOWER.encode(&common::storage_in(&place.path("state")));
+    let (first, late) = (format!("d/{}/{}", &id[..2], &id[2..]), place.path("late"));
+    let root = place.path("storage").join(&first);
+    let folders = place.path("storage/d");
+    // The other folder is that of `dir`.
+    let is_other = |path: &PathBuf| *path != root;
+    let below = |dir: &Path| fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+    let inner = below(&folders).flat_map(|dir| below(&dir).collect::<Vec<_>>());
+    let inner = inner.filter(is_other).collect::<Vec<_>>();
+    assert_eq!(inner.len(), 1);
+
+    let is_said = |args: &[&str], folder: &str| {
+        let before = stored(&place.path("storage"));
+        let (code, why) = refused(place.run(args));
+        assert!(!why.contains("os error"), "{args:?}: {why}");
+        assert!(
+            why.contains("not arrived yet") && why.contains(folder),
+            "{args:?}: {why}"
+        );
+        assert_eq!(stored(&place.path("storage")), before, "{args:?}");
+        code
+    };
+    let name = |path: &Path| {
+        let path = path.strip_prefix(place.path("storage")).unwrap();
+        path.to_str().unwrap().replace('\\', "/")
+    };
+    fs::rename(&inner[0], &late).unwrap();
+    let missing = name(&inner[0]);
+    for args in [
+        &["put", "dir/new", content][..],
+        &["mkdir", "dir/new"],
+        &["mv", "x", "dir"],
+        &["mv", "x", "dir/new"],
+        &["import", tree, "dir"],
+    ] {
+        assert_eq!(is_said(args, &missing), 6, "{args:?}");
+    }
+    // The rest is imported.
+    assert_eq!(is_said(&["import", tree], &missing), 1);
+    // Nobody knows what is in it.
+    assert_eq!(is_said(&["rm", "dir"], ""), 6);
+    fs::rename(&late, &inner[0]).unwrap();
+    fs::rename(&folders, &late).unwrap();
+    for args in [
+        &["put", "new", content][..],
+        &["put", "dir/new", content],
+        &["mkdir", "new"],
+        &["import", tree],
+    ] {
+        assert_eq!(is_said(args, &first), 6, "{args:?}");
+    }
+    fs::rename(&late, &folders).unwrap();
+    ok(place.run(&["put", "dir/new", content]));
+}
+
 /// A flaw, held here so that what the program and the README say of an old
 /// password stays true: this program does not use it any more, but it opens the
 /// storage in a folder in which the new one is missing.

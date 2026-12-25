@@ -1070,7 +1070,9 @@ mod tests {
 
         let e = mkdir(&mut s, &root, "e");
         let item = s.get(&root, "e").unwrap();
+        assert!(s.is_here(&e).unwrap());
         s.changes.store().remove_directory(e.id()).unwrap();
+        assert!(!s.is_here(&e).unwrap());
         let result = s.remove(&root, &item);
         assert!(matches!(result, Err(Error::DirectoryMissing)));
     }
