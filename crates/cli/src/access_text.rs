@@ -60,6 +60,13 @@ pub fn first(most: usize, all: impl IntoIterator<Item = String>, between: &str) 
     shown.join(between)
 }
 
+/// The same with whole sentences, before another one.
+fn few_sentences(all: impl IntoIterator<Item = String>) -> String {
+    let all: Vec<String> = all.into_iter().collect();
+    let end = if all.len() > MOST_SHOWN { "." } else { "" };
+    few(all, " ") + end
+}
+
 /// Why nothing is written now, and who can do what about it.
 pub fn waiting_text(waiting: &Waiting) -> String {
     let named = |ids: &mut dyn Iterator<Item = Id>| {
@@ -87,7 +94,7 @@ pub fn waiting_text(waiting: &Waiting) -> String {
                 .flat_map(|one| &one.traces)
                 .map(|trace| trace_text(waiting, trace))
                 .collect();
-            told = format!("{told} {}", few(traces, " "));
+            told = format!("{told} {}", few_sentences(traces));
             let since = missing.iter().filter(is_away);
             let since = since.filter_map(|one| one.since_ms).min();
             if let Some(since) = since.and_then(|ms| u64::try_from(ms).ok()) {
@@ -107,7 +114,7 @@ pub fn waiting_text(waiting: &Waiting) -> String {
         Wait::Unseen(unseen) => format!(
             "{} A command that writes tells this once and goes on, if it is run at a terminal \
              without --password-file and --password-fd.",
-            few(unseen.iter().map(|one| unheard_text(waiting, one)), " ")
+            few_sentences(unseen.iter().map(|one| unheard_text(waiting, one)))
         ),
         Wait::NotStored => {
             "A change to who has access is not in the folder yet: this device may not write \
@@ -374,5 +381,17 @@ fn files(count: usize) -> String {
     match count {
         1 => "1 file".into(),
         n => format!("{n} files"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sentence_that_counts_the_others_has_an_end() {
+        let told = |count| few_sentences((0..count).map(|n| format!("This is {n}.")));
+        assert_eq!(told(3), "This is 0. This is 1. This is 2.");
+        assert_eq!(told(5), "This is 0. This is 1. This is 2. 2 more.");
     }
 }

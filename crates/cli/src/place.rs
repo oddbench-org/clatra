@@ -147,7 +147,13 @@ pub fn bound(state: &Path, storage: &Path) -> Result<(Option<[u8; 16]>, PathBuf)
         Ok(text) => {
             let bytes = HEXLOWER.decode(text.trim().as_bytes()).ok();
             let id = bytes.and_then(|b| <[u8; 16]>::try_from(b).ok());
-            Some(id.ok_or_else(|| Failure::new(format!("{} is damaged", path.display())))?)
+            Some(id.ok_or_else(|| {
+                Failure::new(format!(
+                    "{} is damaged. It says which storage was in this folder the last time. \
+                     Delete it and run the command again: then the folder is new to this device",
+                    path.display()
+                ))
+            })?)
         }
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
@@ -216,6 +222,10 @@ mod tests {
         ] {
             if let Some(before) = before {
                 fs::write(&file, before).unwrap();
+            }
+            if before == Some("damaged") {
+                let why = bound(&state, &storage).unwrap_err().to_string();
+                assert!(why.contains("Delete it"), "{why}");
             }
             bind(&state, &storage, &[7; 16]).unwrap();
             assert_eq!(read(), Some(Some([7; 16])), "{before:?}");

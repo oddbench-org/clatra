@@ -47,8 +47,8 @@ pub struct Create {
     #[arg(long, value_name = "N", default_value_t = 3)]
     argon_passes: u32,
     /// Print the recovery key on the standard output, for a script or to send
-    /// it into a file. If the output goes to the terminal, the key is shown
-    /// there and typed back, as without this option.
+    /// it into a file. If the output and the questions go to the terminal, the
+    /// key is shown there and typed back, as without this option.
     #[arg(long, conflicts_with_all = ["save_recovery_key", "no_recovery_key"])]
     recovery_key: bool,
     /// Write the recovery key to this file, which must not exist yet. It is
@@ -108,7 +108,8 @@ pub fn create_with(
         (None, true) => HandOver::Print,
         (None, false) => {
             return Err(Failure::new(
-                "without a terminal, choose --recovery-key, --save-recovery-key FILE or \
+                "the password does not come from the terminal, so nobody is asked about the \
+                 recovery key: choose --recovery-key, --save-recovery-key FILE or \
                  --no-recovery-key",
             ));
         }
