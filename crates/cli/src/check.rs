@@ -7,7 +7,7 @@ use clatra_vfs::{Finding, Fix, Kind, Report, Wait};
 use data_encoding::HEXLOWER;
 
 use crate::{
-    failure::{Failure, NOT_FOUND, USAGE},
+    failure::{ALARM, Failure, NOT_FOUND, USAGE},
     names::{escape, is_deceptive},
     secret::Consent,
     session::Open,
@@ -78,11 +78,15 @@ pub fn repair(storage: &mut Open, folders: bool, agreed: &[String]) -> Result<()
         }
         report = storage.check(false)?;
     }
+    let mut made = Ok(());
     if folders {
         let mut is_made = false;
         for finding in report.findings.iter().filter(|f| f.fix() == Fix::Folder) {
+            made = storage.make_folder(finding);
             // What keeps one from being made keeps all.
-            storage.make_folder(finding)?;
+            if made.is_err() {
+                break;
+            }
             println!("made      {}", line(finding));
             is_made = true;
         }
@@ -94,7 +98,15 @@ pub fn repair(storage: &mut Open, folders: bool, agreed: &[String]) -> Result<()
     for finding in &report.findings {
         println!("left      {}", line(finding));
     }
-    verdict(storage, &report.findings, report.is_complete)
+    let verdict = verdict(storage, &report.findings, report.is_complete);
+    match (made, verdict) {
+        (Err(e), Err(alarm)) if alarm.code() == ALARM => {
+            eprintln!("! {}", Failure::from(e));
+            Err(alarm)
+        }
+        (Err(e), _) => Err(e.into()),
+        (Ok(()), verdict) => verdict,
+    }
 }
 
 /// Has this device tell something as ignored from now on, by the ids that

@@ -1948,6 +1948,34 @@ fn directory_without_a_folder_can_be_used_after_a_person_agrees() {
     }
     let json = text(&place.run("alice", &["check", "--json"]).stdout);
     assert!(json.contains("\"repair\":\"folders\""), "{json}");
+    // Whoever may not make it is told all that is left, as without the option.
+    let bob = place.add("bob");
+    place.owner().set_role(&bob, Role::Viewer);
+    ok(place.run("bob", &["ls"]));
+    let left = place.run("bob", &["repair", "--folders"]);
+    assert_eq!(left.stdout, place.run("bob", &["repair"]).stdout);
+    assert!(text(&left.stdout).starts_with("left      not-here"));
+    let (code, why) = refused(left);
+    assert!(code == 1 && why.contains("not change it"), "{why}");
+    // Nor does that hide an alarm.
+    let becomes = |from: &str, to: &str| {
+        let _ = fs::remove_dir_all(place.path(to));
+        copy_dir(&place.path(from), &place.path(to));
+    };
+    place.put("alice", "b", b"old");
+    becomes("storage", "old");
+    place.put("alice", "b", b"new");
+    assert_eq!(place.cat("bob", "b"), b"new");
+    becomes("storage", "new");
+    becomes("old", "storage");
+    let left = place.run("bob", &["repair", "--folders"]);
+    let told = text(&left.stdout);
+    assert!(told.contains("left      not-here"), "{told}");
+    assert!(told.contains("left      alarm"), "{told}");
+    let (code, why) = refused(left);
+    assert!(code == 4 && why.contains("not change it"), "{why}");
+    becomes("new", "storage");
+    assert!(!docs.exists());
     let made = ok(place.run("alice", &["repair", "--folders"]));
     assert!(made.starts_with("made      not-here"), "{made}");
     assert_eq!(made.lines().count(), 1, "{made}");
