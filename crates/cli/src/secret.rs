@@ -293,7 +293,12 @@ pub fn ask(question: &str) -> Result<Option<Zeroizing<String>>, Failure> {
     };
     write!(output, "{question} ")?;
     output.flush()?;
-    Ok(typed_line(&mut input)?)
+    let typed = typed_line(&mut input)?;
+    if typed.is_none() {
+        // Ctrl-D moves to no new line.
+        writeln!(output)?;
+    }
+    Ok(typed)
 }
 
 /// A line from a terminal without the spaces around it, or `None` if the input ends
