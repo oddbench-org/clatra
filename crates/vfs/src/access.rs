@@ -53,6 +53,9 @@ pub enum Key<'a> {
 pub enum Notice {
     /// See [`State::was_cut`].
     StateWasCut,
+    /// Whom the key has opened. This device did not remember who signs in here: a
+    /// shared password can open somebody who has put it on their own identity.
+    SignedIn { who: Fingerprint, role: Role },
     /// Another device has changed who has access. Show it: a stranger with a
     /// stolen password can do that too.
     Members {
@@ -125,12 +128,18 @@ pub struct Storage<D, L> {
 /// What was finished of the changes that had been interrupted.
 #[derive(Default)]
 struct Finished {
-    /// Those in the journal, with the name and the root of the entry if it opens.
-    changes: Vec<([u8; 16], Outcome, Option<(String, Id)>)>,
+    /// Those in the journal, by the id of the file.
+    changes: Vec<([u8; 16], Outcome, Option<Opens>)>,
     /// So many entries of groups have got their names now.
     named: usize,
     /// The root of each entry of these groups that has its name.
     grouped: Vec<Id>,
+}
+
+/// A finished entry that opens.
+struct Opens {
+    name: String,
+    root: Id,
 }
 
 /// How a storage is opened of which this device has a state.
@@ -313,6 +322,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         if state.was_cut() {
             told.push(Notice::StateWasCut);
         }
+        let is_remembered = state.notes.member().is_some();
         let mut news = Vec::new();
         let mut desk = Desk {
             store: &store,
@@ -341,6 +351,12 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             is_unfinished: true,
             state,
         };
+        if !start.is_first && !is_remembered {
+            let me = storage.own_id();
+            let role = storage.role_of(&me);
+            let who = storage.fingerprint_of(&me);
+            told.extend(who.map(|who| Notice::SignedIn { who, role }));
+        }
         // Earlier ones first: what is set aside now is in both lists.
         let kept = storage.changes.kept()?;
         told.extend(kept.into_iter().map(Notice::Kept));
@@ -513,7 +529,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             if is_flushed {
                 let _ = state.observe(&entry, &meta);
             }
-            Ok::<_, Error>(Some((name, entry.header.root)))
+            let root = entry.header.root;
+            Ok::<_, Error>(Some(Opens { name, root }))
         };
         // Each is saved before its journal is gone.
         changes.recover(|file_id, outcome| {
@@ -529,7 +546,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             finished.named += entries.iter().filter(|entry| entry.is_new).count();
             for entry in entries {
                 let found = look(state, &entry.dir_id, &entry.name, entry.is_flushed)?;
-                finished.grouped.extend(found.map(|(_, root)| root));
+                finished.grouped.extend(found.map(|entry| entry.root));
             }
             state.save()?;
             Ok(())
@@ -540,7 +557,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         for (file_id, outcome, found) in finished.changes {
             let mut open_to = Vec::new();
             let mut path = None;
-            if let (Outcome::Applied { dir_id, .. }, Some((name, root))) = (&outcome, found) {
+            if let (Outcome::Applied { dir_id, .. }, Some(Opens { name, root })) = (&outcome, found)
+            {
                 path = self.path_to(dir_id).map(|dir| format!("{dir}{name}"));
                 open_to = self.former_holders(&root);
             }
@@ -1112,6 +1130,53 @@ mod tests {
     #[test]
     fn what_was_finished_is_told_and_known_if_a_read_of_the_folder_fails() {
         told_and_known_whatever_fails(None, false);
+    }
+
+    /// Without it a cut state would be taken for a whole one, also if nothing opens.
+    #[test]
+    fn state_that_was_cut_is_told_whether_the_storage_opens_or_not() {
+        let world = World::new();
+        let mut s = world.create();
+        s.create_dir(&s.root(), "d", 1).unwrap();
+        drop(s);
+        let log = State::<&TestDisk>::log(&world.id());
+        let bytes = world.local.read(&log, u64::MAX).unwrap();
+        world.local.remove_file(&log).unwrap();
+        world.local.create(&log, &bytes[..bytes.len() - 1]).unwrap();
+        let (me, stranger) = (world.identity(), Identity::generate());
+        for (who, opens) in [(&stranger, false), (&me, true)] {
+            let mut told = Vec::new();
+            let key = Key::Identity(who);
+            let (disk, local) = (&world.disk, &world.local);
+            let s = Storage::open_to_look(disk, local, &world.id(), &key, None, &mut told);
+            assert_eq!(s.is_ok(), opens);
+            told.extend(s.into_iter().flat_map(|mut s| s.take_notices()));
+            assert!(matches!(told[..], [Notice::StateWasCut]), "{told:?}");
+        }
+    }
+
+    #[test]
+    fn whoever_signs_in_is_shown_if_the_device_does_not_remember_them() {
+        let world = World::new();
+        let made = world.create().take_notices();
+        assert!(made.is_empty(), "{made:?}");
+        let local = TestDisk::new();
+        drop(State::create(&local, &world.id(), Default::default()).unwrap());
+        let key = world.identity();
+        let open = || {
+            let opened = open_on(&world, &local, &Key::Identity(&key));
+            opened.unwrap().take_notices()
+        };
+        let me = (world.fingerprint(), Role::Admin);
+        let signed_in = || {
+            let told = open().into_iter().filter_map(|notice| match notice {
+                Notice::SignedIn { who, role } => Some((who, role)),
+                _ => None,
+            });
+            told.collect::<Vec<_>>()
+        };
+        assert_eq!(signed_in(), [me]);
+        assert_eq!(signed_in(), []);
     }
 
     /// Who is named in the message.

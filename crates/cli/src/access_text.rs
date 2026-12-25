@@ -184,6 +184,7 @@ pub fn notice_text(storage: Option<&Open>, notice: Notice, is_new: bool) -> Opti
         Notice::StateWasCut => "warning: the local data about this storage was cut short; an old \
                                 file put back may go unnoticed this time"
             .into(),
+        Notice::SignedIn { who, role } => signed_in_text(&who, role),
         Notice::Members { by, people } => members_text(&by, &people),
         Notice::Access(news) => return news_text(storage, news, is_new),
         Notice::Recovered {
@@ -241,6 +242,11 @@ fn outcome_text(outcome: &Outcome, path: Option<&str>) -> String {
 }
 
 /// Another device has changed who has access.
+/// For whoever signs in at a device that does not remember them.
+pub fn signed_in_text(who: &Fingerprint, role: Role) -> String {
+    format!("You are {} ({}).", fingerprint_groups(who), role_word(role))
+}
+
 fn members_text(by: &Fingerprint, people: &[(Fingerprint, Role)]) -> String {
     let one = |(who, role): &(Fingerprint, Role)| {
         let who = fingerprint_groups(who);
