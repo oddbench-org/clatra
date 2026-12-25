@@ -226,7 +226,7 @@ impl Notes {
             Event::GoesOnWithout(what) => {
                 self.mine_mut().without.insert(what);
                 if let What::Change(change) = what
-                    && self.everybody_goes_on_without(&change)
+                    && self.everybody_goes_on_without(&what)
                 {
                     self.naming.remove(&change);
                 }
@@ -309,10 +309,10 @@ impl Notes {
         all.any(|decided| decided.without.contains(&What::Change(*change)))
     }
 
-    fn everybody_goes_on_without(&self, change: &Id) -> bool {
+    /// Whether all have decided it who have ever signed in here.
+    pub fn everybody_goes_on_without(&self, what: &What) -> bool {
         let mut all = self.decided.values();
-        !self.decided.is_empty()
-            && all.all(|decided| decided.without.contains(&What::Change(*change)))
+        !self.decided.is_empty() && all.all(|decided| decided.without.contains(what))
     }
 
     /// From now on it is this member who decides, and whom this device asks for the
@@ -534,7 +534,7 @@ impl Notes {
     /// here. If everybody goes on without that who has ever signed in here, nothing has
     /// to be remembered.
     pub fn file_names_missing(&mut self, at: &Place, file: &FileRef) {
-        if self.everybody_goes_on_without(&file.root) {
+        if self.everybody_goes_on_without(&What::Change(file.root)) {
             return;
         }
         let by_signer = self.naming.get(&file.root);

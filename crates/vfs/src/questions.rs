@@ -434,6 +434,44 @@ mod tests {
         }
     }
 
+    /// The files of somebody who was removed count again if the removal has no effect
+    /// after all. Until it is certain that it has, what they name is not forgotten,
+    /// whatever somebody else decides or tries.
+    #[test]
+    fn nobody_ends_for_somebody_else_what_a_file_has_named() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let (dan, erin) = (Person::new(), Person::new());
+        let [mut a, _b] = storage_of(&world, &bob, &carol);
+        dan.add(&mut a).unwrap();
+        erin.add(&mut a).unwrap();
+        let owner = owners_key();
+        a.set_role(By::Owner(owner.secret()), &[dan.id()], Role::Admin)
+            .unwrap();
+        let before = known(&a);
+        invents(&mut a, &erin, 1..2);
+        let (the_owner, me) = (owner_of(&a), world.identity());
+        drop(a);
+        // Carol was no Admin any more when she removed her, and only Dan knows that.
+        let all = [&the_owner, &me, &bob.identity, &carol.identity];
+        let lowers = vec![says(&carol, Role::Editor)];
+        let (late, lowering) = any_change(&the_owner, &world.id(), lowers, &before, &all);
+        let removes = vec![says(&erin, Role::Nobody)];
+        leaves_to(&world, &carol, removes, &before, &all);
+        let names = [&before[..], &[lowering.hash]].concat();
+        leaves_to(&world, &dan, vec![], &names, &all);
+
+        let mut b = at_the_device(&world, &bob.identity);
+        let asked = only(&b);
+        assert_eq!(missing(&asked), [What::Change(lowering.hash)]);
+        b.answer(&asked.id, true).unwrap();
+        // To read all headers for a change is something that anybody can bring about.
+        assert!(matches!(b.revoke(&[]), Err(NotMade::Refused(_))));
+        drop(b);
+        world.leave(&late);
+        let asked = only(&world.open());
+        assert_eq!(missing(&asked), [What::Change(invented(1))]);
+    }
+
     /// The same changes are missing, and what was said about them is not true any
     /// more. Then an answer is to something that nobody has seen.
     #[test]

@@ -1485,11 +1485,12 @@ impl Book {
         let is_all = unread.is_empty();
         self.unread = self.is_saved.then_some(unread);
         self.goes_on_without_unread = false;
-        // As long as a change is missing it is not certain whose files count.
+        // As long as a change is missing it is not certain whose files count, and
+        // whoever has decided to go on without it has decided that for nobody else.
         let mut missing = self.missing(shelf.notes).into_iter();
         if let Some(view) = &self.view
             && is_all
-            && missing.all(|missing| missing.is_answered)
+            && missing.all(|missing| shelf.notes.everybody_goes_on_without(&missing.what))
         {
             forget_what_does_not_count(view, shelf.notes);
         }
