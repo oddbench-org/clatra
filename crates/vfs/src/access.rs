@@ -72,6 +72,8 @@ pub enum Notice {
     Recovered {
         file_id: [u8; 16],
         outcome: Outcome,
+        /// Who had made it, if it was finished and somebody else uses the device now.
+        by: Option<Fingerprint>,
         /// The path of the entry by names, if it was finished and the way to it can
         /// be read.
         path: Option<String>,
@@ -155,6 +157,7 @@ struct Finished {
 struct Opens {
     name: String,
     root: Id,
+    signer: Id,
 }
 
 /// How a storage is opened of which this device has a state.
@@ -558,8 +561,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     /// Whether it is certain what becomes of the changes that were interrupted. For
-    /// somebody who may not write any more it is too: nothing by them counts, so it
-    /// is set aside.
+    /// somebody who may not write it is too. What they have made themselves is set
+    /// aside, since nothing by them counts. But that depends on who has signed a change
+    /// and not on who uses the device now: what somebody else had begun here who may
+    /// write is finished.
     fn may_finish(&self) -> bool {
         let is_over = match self.may_write() {
             Ok(_) => return true,
@@ -637,8 +642,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             if is_flushed {
                 let _ = state.observe(&entry, &meta);
             }
-            let root = entry.header.root;
-            Ok::<_, Error>(Some(Opens { name, root }))
+            let (root, signer) = (entry.header.root, entry.header.signer);
+            Ok::<_, Error>(Some(Opens { name, root, signer }))
         };
         // It can be the change of somebody else who used this device before.
         let counts = |header: &[u8]| {
@@ -674,15 +679,20 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.notices.extend(news);
         for (file_id, outcome, found) in finished.changes {
             let mut open_to = Vec::new();
-            let mut path = None;
-            if let (Outcome::Applied { dir_id, .. }, Some(Opens { name, root })) = (&outcome, found)
-            {
-                path = self.path_to(dir_id).map(|dir| format!("{dir}{name}"));
-                open_to = self.former_holders(&root);
+            let (mut path, mut by) = (None, None);
+            if let (Outcome::Applied { dir_id, .. }, Some(entry)) = (&outcome, found) {
+                path = self
+                    .path_to(dir_id)
+                    .map(|dir| format!("{dir}{}", entry.name));
+                open_to = self.former_holders(&entry.root);
+                if entry.signer != self.people.me() {
+                    by = name_in(self.people.book(), &entry.signer);
+                }
             }
             self.notices.push(Notice::Recovered {
                 file_id,
                 outcome,
+                by,
                 path,
                 open_to,
             });
@@ -1468,6 +1478,43 @@ mod tests {
             matches!(&result, Err(Error::Waits(waiting)) if waiting.why == may_only_read),
             "{result:?}"
         );
+    }
+
+    /// Only whoever has made it matters, not who uses the device now.
+    #[test]
+    fn what_an_editor_had_begun_is_finished_also_if_a_viewer_opens_the_storage() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        save(&mut a, &root, "a", b"old").unwrap();
+        drop(carol.join_as(Role::Viewer, &world, &mut a));
+        drop(bob.join(&world, &mut a));
+        for who in [&carol, &bob] {
+            let open = |who: &Person| {
+                let key = Key::Identity(&who.identity);
+                open_on(&world, &bob.local, &key).unwrap()
+            };
+            let mut b = open(&bob);
+            world.disk.fail_after(0, Fault::ReadOnly);
+            save(&mut b, &root, "a", b"new").unwrap_err();
+            world.disk.resume();
+            drop(b);
+            let mut s = open(who);
+            let told = s.take_notices();
+            let mut finished = told.iter().filter_map(|one| match one {
+                Notice::Recovered { outcome, by, .. } => {
+                    assert!(matches!(outcome, Outcome::Applied { .. }), "{told:?}");
+                    Some(*by)
+                }
+                _ => None,
+            });
+            let somebody_else = (who.id() == carol.id()).then(|| bob.fingerprint());
+            assert_eq!(finished.next(), Some(somebody_else), "{told:?}");
+            assert!(finished.next().is_none());
+            assert_eq!(s.prepare_to_write().is_ok(), who.id() == bob.id());
+            assert_eq!(load(&mut a, &root, "a"), b"new");
+            save(&mut a, &root, "a", b"old").unwrap();
+        }
     }
 
     /// What somebody has signed who may not write any more counts nowhere, so it

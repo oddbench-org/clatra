@@ -1237,6 +1237,52 @@ fn change_finished_after_a_removal_says_who_can_read_it() {
     assert!(told > 0);
 }
 
+/// Bob's program ends while it changes a file. Then Carol uses his device, who may only
+/// read.
+#[test]
+fn change_that_is_finished_for_somebody_else_says_whose_it_was() {
+    let place = Place::new();
+    let [bob, carol] = ["bob", "carol"].map(|who| place.add(who));
+    place.owner().set_role(&carol, Role::Viewer);
+    let member = clatra_core::fingerprint::fingerprint_link(&place.print("carol", &[]));
+    place.put("bob", "plan", b"the old plan");
+    let id = storage_in(&place.path("bob"));
+    let all = ["storage", "bob"];
+    for dir in all {
+        copy_dir(&place.path(dir), &place.path("before").join(dir));
+    }
+    let mut is_told = false;
+    for step in 1.. {
+        for dir in all {
+            fs::remove_dir_all(place.path(dir)).unwrap();
+            copy_dir(&place.path("before").join(dir), &place.path(dir));
+        }
+        let changes_left = Rc::new(Cell::new(usize::MAX));
+        let on = |dir: &str| Dying::new(&place.path(dir), &changes_left);
+        let password = "the own one of bob";
+        let mut storage = common::open_on(on("storage"), on("bob"), &id, password);
+        let root = storage.root();
+        let item = storage.get(&root, "plan").unwrap();
+        let mut edit = storage.edit_file(&root, &item).unwrap();
+        storage.write(&mut edit, 0, b"the new plan").unwrap();
+        changes_left.set(step);
+        let stored = storage.commit(&mut edit, 1, u64::MAX);
+        drop(storage);
+        if stored.is_ok() {
+            break;
+        }
+        let out = place.run_in("storage", "bob", "carol", &["ls", "--member", &member]);
+        let why = text(&out.stderr);
+        let by_bob = format!("an interrupted change by {}: finished (plan)", groups(&bob));
+        assert!(
+            !why.contains("finished (") || why.contains(&by_bob),
+            "{why}"
+        );
+        is_told |= why.contains(&by_bob);
+    }
+    assert!(is_told);
+}
+
 /// Bob's program ends while it changes a file, and he is removed. Then Carol uses his
 /// device. His version would replace the good one and count for nobody.
 #[test]

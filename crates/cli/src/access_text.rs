@@ -333,12 +333,14 @@ pub fn notice_text(storage: Option<&Open>, notice: Notice, is_new: bool) -> Opti
         Notice::Access(news) => return news_text(storage, news, is_new),
         Notice::Recovered {
             outcome,
+            by,
             path,
             open_to,
             ..
         } => {
             let told = outcome_text(&outcome, path.as_deref());
-            let told = format!("an interrupted change: {told}");
+            let by = by.map(|by| format!(" by {}", fingerprint_groups(&by)));
+            let told = format!("an interrupted change{}: {told}", by.unwrap_or_default());
             if open_to.is_empty() {
                 return Some(told);
             }
