@@ -548,7 +548,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     fn name_again(&self, list: &str) -> Result<(Vec<Named>, io::Result<()>), Error> {
         // An error if the whole storage is gone, for example because the
         // drive is not connected.
-        self.store.configs()?;
+        self.store.access_files()?;
         let local = &self.journal.disk;
         let bytes = local.read(list, MAX_LIST_LEN)?;
         // One that was not written to its end was not used either.

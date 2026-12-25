@@ -364,7 +364,7 @@ impl<D: Disk, L: Disk> Changes<D, L> {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 // An error if the whole storage is gone, for example because
                 // the drive is not connected.
-                self.store.configs()?;
+                self.store.access_files()?;
                 Ok(None)
             }
             Err(e) => Err(e),

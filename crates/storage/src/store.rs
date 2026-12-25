@@ -10,12 +10,9 @@ use crate::{
     layout::{self, AccessFile, AccessKind, BLOCKS, CONFIGS, ConfigName, DIRECTORIES, REQUESTS},
 };
 
-/// Configurations are read before anything is verified, so a limit keeps a
-/// planted file from filling the memory.
-pub const MAX_CONFIG_LEN: u64 = 16 << 20;
 /// A request is read before anything in it is checked, and anybody who can
 /// write to the folder can leave one. This much takes one that carries the
-/// ways to sign in; the form that is in use now is shorter.
+/// ways to sign in.
 pub const MAX_REQUEST_LEN: u64 = 32 << 10;
 /// A change of who belongs to the storage, see [`AccessKind::Change`].
 pub const MAX_CHANGE_LEN: u64 = 64 << 20;
@@ -84,18 +81,15 @@ impl<D: Disk> Store<D> {
         &self.disk
     }
 
-    // Configurations.
+    // Files of a storage made by an earlier test version.
 
+    /// Those in `config/`. `NotFound` if there is no `config/`.
     pub fn configs(&self) -> io::Result<Listing<ConfigName>> {
         self.listing(CONFIGS, NodeKind::File, ConfigName::parse)
     }
 
-    pub fn read_config(&self, name: &ConfigName) -> io::Result<Vec<u8>> {
-        self.disk.read(&name.path(), MAX_CONFIG_LEN)
-    }
-
-    /// Stores a configuration. Versions are never changed, but a damaged or
-    /// half-synced file under the same name is replaced.
+    /// Only for tests: the program writes no such file.
+    #[cfg(any(test, feature = "testing"))]
     pub fn put_config(&self, name: &ConfigName, bytes: &[u8]) -> io::Result<()> {
         self.make_dirs(CONFIGS)?;
         self.replace(CONFIGS, &name.path(), bytes)
@@ -719,9 +713,9 @@ pub(crate) mod tests {
 
     #[test]
     fn stored_things_survive_a_power_loss() {
-        let config = ConfigName::new(3, &[3; 32]);
+        let change = access(AccessKind::Change, b"change");
         let act = |s: &Store<TestDisk>| {
-            s.put_config(&config, b"config")?;
+            s.put_access_file(&change, b"change")?;
             s.create_directory(&DIR)?;
             s.put_entry(&DIR, &name(), b"header")?;
             s.create_blocks(&FILE)?;
@@ -738,11 +732,11 @@ pub(crate) mod tests {
                     act(s).unwrap();
                     s.disk.restart(1);
                 }
-                assert_eq!(s.read_config(&config).unwrap(), b"config");
+                assert_eq!(s.read_access_file(&change, 0).unwrap(), b"change");
                 assert_eq!(s.read_entry(&DIR, &name()).unwrap(), b"header");
                 assert_eq!(s.read_block(&FILE, 0, 10).unwrap(), b"0123456789");
                 assert_eq!(s.read_block(&FILE, 1, 3).unwrap(), b"abc");
-                assert_eq!(s.configs().unwrap().items, [config]);
+                assert_eq!(s.access_files().unwrap().items, [change]);
                 assert_eq!(s.directories().unwrap().items, [DIR]);
                 assert_eq!(s.block_files().unwrap().items, [FILE.file_id]);
             },

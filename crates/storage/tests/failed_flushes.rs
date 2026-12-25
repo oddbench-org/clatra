@@ -7,8 +7,9 @@ use std::fs;
 use clatra_storage::{
     Store,
     disk::{Disk, RealDisk},
-    layout::ConfigName,
+    layout::{AccessFile, AccessKind},
 };
+use sha2::{Digest, Sha256};
 
 /// `/dev/null` cannot be flushed. The count goes for all disks: they can lie
 /// on one drive.
@@ -31,7 +32,12 @@ fn failed_flushes_are_counted() {
     devices.push_dir("null").unwrap_err();
     assert_eq!(disk.failed_flushes(), 2);
     // What failed before is over.
-    let config = ConfigName::new(0, &[0; 32]);
-    Store::new(&disk).put_config(&config, b"config").unwrap();
+    let change = AccessFile {
+        kind: AccessKind::Change,
+        hash: Sha256::digest(b"change").into(),
+    };
+    Store::new(&disk)
+        .put_access_file(&change, b"change")
+        .unwrap();
     fs::remove_dir_all(&dir).unwrap();
 }
