@@ -216,8 +216,9 @@ pub(crate) enum News {
     },
     /// This device has made this file with ways to sign in, could not put it into
     /// the folder, and has made another one since that replaces it. So what it had
-    /// opens nobody any more, and it is not put there. This can be told once more
-    /// like [`News::Finished`].
+    /// opens nobody any more, and it is not put there. It can be there all the same:
+    /// if only its flush has failed, or if it was put back since. This can be told
+    /// once more like [`News::Finished`].
     Replaced(AccessFile),
     /// This device has made a new root for all, because one was due. It is without
     /// effect if this person was no Admin any more, as the next look says.

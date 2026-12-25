@@ -81,9 +81,12 @@ pub struct RecoveryKey(Secret<32>);
 impl RecoveryKey {
     /// One that a person has entered and that opens somebody by these files
     /// already, for example to go on after an interruption. Any other can only be
-    /// a [`NewRecoveryKey`], or nobody might have written it down.
+    /// a [`NewRecoveryKey`], or nobody might have written it down. Also one that
+    /// was replaced: that can have been done because others know it.
     pub fn in_use(entered: Secret<32>, files: &[WaysFile]) -> Option<RecoveryKey> {
-        let mut ways = files.iter().flat_map(WaysFile::ways);
+        let members: BTreeSet<&Id> = files.iter().map(|file| &file.member).collect();
+        let in_use = members.into_iter().flat_map(|who| ways_in_use(files, who));
+        let mut ways = in_use.flat_map(WaysFile::ways);
         let is_in_use = ways.any(|way| way.open(&WayKey::Recovery(&entered), 0).is_ok());
         is_in_use.then_some(RecoveryKey(entered))
     }
@@ -855,6 +858,12 @@ mod tests {
         other[31] ^= 1;
         assert!(enter(other, &files).is_none());
         assert!(enter(shown, &[]).is_none());
+
+        let next = [NewWay::Recovery(&RecoveryKey(Secret::random()))];
+        let is_replaced = |way: &WayOf| way.kind() == WayKind::Recovery;
+        let next = replace_ways(&me, &STORAGE, &files, is_replaced, &next).unwrap();
+        let both = [made, next].map(|file| read(&file.bytes, &STORAGE, &me).unwrap());
+        assert!(enter(shown, &both).is_none());
     }
 
     #[test]
