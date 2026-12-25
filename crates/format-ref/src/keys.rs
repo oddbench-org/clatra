@@ -71,9 +71,17 @@ pub(crate) fn unwrap_secret<const N: usize>(
 mod tests {
     use super::*;
     use crate::{
-        identity::LABEL_ROOT,
-        ways::{LABEL_KEYFILE, LABEL_PASSWORD, LABEL_RECOVERY},
+        change_set::LABEL_SIGN_CONFIG,
+        entry::LABEL_FILE_META,
+        fingerprint::{LABEL_FINGERPRINT, LABEL_WORDS},
+        header::{LABEL_FILE_KEY, LABEL_SIGN_FILE},
+        identity::{LABEL_MEMBER, LABEL_ROOT},
+        invitation_request::LABEL_SIGN_REQUEST,
+        ways::{
+            LABEL_KEYFILE, LABEL_PASSWORD, LABEL_RECOVERY, LABEL_RECOVERY_CHECK, LABEL_SIGN_WAYS,
+        },
     };
+    use std::{collections::BTreeSet, fs, path::Path};
 
     const VAULT: [u8; 16] = [7; 16];
 
@@ -108,23 +116,63 @@ mod tests {
         }
     }
 
-    /// Otherwise two labels with their contexts could give the same `info`.
+    /// Every label, also those of signatures and hashes.
+    const LABELS: [&str; 18] = [
+        LABEL_FILE_WRAP,
+        LABEL_OLDER_ROOTS,
+        LABEL_ENTRY_NAME,
+        LABEL_ROOT_CHECK,
+        LABEL_FILE_KEY,
+        LABEL_FILE_META,
+        LABEL_ROOT,
+        LABEL_PASSWORD,
+        LABEL_RECOVERY,
+        LABEL_KEYFILE,
+        LABEL_RECOVERY_CHECK,
+        LABEL_FINGERPRINT,
+        LABEL_WORDS,
+        LABEL_MEMBER,
+        LABEL_SIGN_FILE,
+        LABEL_SIGN_CONFIG,
+        LABEL_SIGN_WAYS,
+        LABEL_SIGN_REQUEST,
+    ];
+
+    /// Otherwise two labels with what follows them could give the same bytes.
     #[test]
     fn no_label_begins_another() {
-        let labels = [
-            LABEL_FILE_WRAP,
-            LABEL_OLDER_ROOTS,
-            LABEL_ENTRY_NAME,
-            LABEL_ROOT_CHECK,
-            LABEL_ROOT,
-            LABEL_PASSWORD,
-            LABEL_RECOVERY,
-            LABEL_KEYFILE,
-        ];
-        for (i, a) in labels.iter().enumerate() {
-            for (j, b) in labels.iter().enumerate() {
+        for (i, a) in LABELS.iter().enumerate() {
+            for (j, b) in LABELS.iter().enumerate() {
                 assert!(i == j || !a.starts_with(b), "{a} {b}");
             }
         }
+    }
+
+    /// The labels that stand anywhere in the files of this directory.
+    fn labels_in(dir: &Path, found: &mut BTreeSet<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                labels_in(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let text = fs::read_to_string(&path).unwrap();
+                // In two parts, so that this line is not found.
+                let begin = concat!("\"clatra", "/v1/");
+                found.extend(text.split(begin).skip(1).map(|rest| {
+                    let end = rest.find('"').unwrap();
+                    [&begin[1..], &rest[..end]].concat()
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn no_label_is_left_out() {
+        let mut found = BTreeSet::new();
+        labels_in(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert_eq!(found, LABELS.map(String::from).into());
     }
 }

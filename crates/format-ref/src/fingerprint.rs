@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::{header::VerifyingKey, identity::KemPublicKey, types::FormatError};
 
 pub(crate) const LABEL_FINGERPRINT: &str = "clatra/v1/fingerprint";
-pub(crate) const LABEL_WORDS: &str = "clatra/v1/fingerprint-words";
+pub(crate) const LABEL_WORDS: &str = "clatra/v1/print-words";
 
 pub const FINGERPRINT_LEN: usize = 20;
 

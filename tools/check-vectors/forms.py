@@ -501,7 +501,7 @@ def in_fours(text):
 def fingerprint(signing_key, kem_key, words):
     """The three forms: text, link, words"""
     data = fingerprint_bytes(signing_key, kem_key)
-    bits = int.from_bytes(data, "big") << 5 | sha256(b"clatra/v1/fingerprint-words" + data)[0] >> 3
+    bits = int.from_bytes(data, "big") << 5 | sha256(b"clatra/v1/print-words" + data)[0] >> 3
     text = base32(data)
     return in_fours(text), "clatra:fp1:" + text, " ".join(words[bits >> 11 * i & 2047] for i in reversed(range(15)))
 
