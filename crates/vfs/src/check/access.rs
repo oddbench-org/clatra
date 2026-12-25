@@ -27,6 +27,11 @@ const MOST_NAMED: usize = 3;
 const WAITS: &str =
     "this device does not write until it arrives, or you decide to go on without it";
 const GOES_ON: &str = "you have decided to go on without it";
+/// The same about one of a later version: to have only the change or only the program is
+/// not enough.
+const WAITS_FOR_BOTH: &str = "this device does not write until it is here again and a newer \
+                              version of the program is installed, or you decide to go on \
+                              without it";
 /// The same about all that one change names.
 const WAITS_FOR_ALL: &str =
     "this device does not write until they arrive, or you decide to go on without them";
@@ -263,6 +268,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         for trace in &missing.traces {
             match trace {
                 Trace::Newer { newer, .. } => {
+                    let decided = match missing.is_answered {
+                        true => GOES_ON,
+                        false => WAITS_FOR_BOTH,
+                    };
                     let detail = format!(
                         "a change to who has access by {}, in a form of a later version, was \
                          here and is gone; {decided}",
@@ -540,7 +549,10 @@ mod tests {
             &by_first,
             kind,
             false,
-            &["is gone", "does not write"],
+            &[
+                "is gone",
+                "does not write until it is here again and a newer",
+            ],
         );
         assert_eq!(report.findings.len(), 2);
     }

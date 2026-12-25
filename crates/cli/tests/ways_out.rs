@@ -1061,11 +1061,13 @@ fn two_let_in_at_once_get_a_new_key_too() {
     assert!(told.contains(made) && !told.contains("removed"), "{told}");
 }
 
-/// Puts a change of a later version by this person into the folder.
-fn announce(place: &Place, by: &Identity) {
+/// Puts a change of a later version by this person into the folder. Returns the file.
+fn announce(place: &Place, by: &Identity) -> PathBuf {
     let bytes = next_version_change(by, &storage_in(&place.path("alice")), b"new");
     let name = HEXLOWER.encode(&Sha256::digest(&bytes));
-    fs::write(place.path(&format!("storage/config/{name}.clc")), bytes).unwrap();
+    let file = place.path(&format!("storage/config/{name}.clc"));
+    fs::write(&file, bytes).unwrap();
+    file
 }
 
 /// Commands that write, and `status` in both forms, for somebody who may not write now.
@@ -1142,7 +1144,7 @@ fn change_of_an_admin_with_a_newer_version_says_to_update() {
     let (code, why) = refused(place.run("bob", &["mkdir", "d"]));
     assert!(code == 6 && why.contains(is_away), "{why}");
     assert!(!why.contains("Update Clatra"), "{why}");
-    announce(&place, &dan);
+    let of_later = announce(&place, &dan);
     let (code, why) = refused(place.run("bob", &["mkdir", "d"]));
     assert!(
         code == 6 && why.contains(is_away) && why.contains("syncing brings it"),
@@ -1165,6 +1167,18 @@ fn change_of_an_admin_with_a_newer_version_says_to_update() {
             !told.contains("not arrived") && !told.contains("syncing"),
             "{told}"
         );
+    }
+
+    // Once it is gone, to update is not enough: somebody can keep a genuine one back.
+    fs::remove_file(of_later).unwrap();
+    for who in ["alice", "bob", "dan"] {
+        let (code, told) = refused(place.run(who, &["mkdir", "d"]));
+        assert!(code == 6 && told.contains(is_away), "{told}");
+        assert!(
+            told.contains("Once it is here again, update Clatra."),
+            "{told}"
+        );
+        assert!(!told.contains("Update Clatra."), "{told}");
     }
 }
 

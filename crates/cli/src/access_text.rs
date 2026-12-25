@@ -138,6 +138,12 @@ pub fn missing_text(waiting: &Waiting, missing: &[Missing]) -> String {
     if away > 0 {
         told += " Usually syncing brings it within minutes.";
     }
+    // To update alone is no end to it: even a program that could read it has not got it.
+    let is_newer = |trace: &Trace| matches!(trace, Trace::Newer { .. });
+    let mut traces = missing.iter().flat_map(|one| &one.traces);
+    if away == missing.len() && traces.any(is_newer) {
+        told += " Once it is here again, update Clatra.";
+    }
     told
 }
 
