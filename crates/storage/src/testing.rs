@@ -209,9 +209,9 @@ impl TestDisk {
         self.state().read_fault = Some(count);
     }
 
-    /// Whether the content of this file can be read. Its name and its length
-    /// are there in any case, as for a file that a sync client has not
-    /// downloaded.
+    /// Whether the content of this file can be read, or the names in this
+    /// directory. The name and the length of a file are there in any case, as
+    /// for one that a sync client has not downloaded.
     pub fn set_readable(&self, path: &str, is_readable: bool) {
         let unreadable = &mut self.state().unreadable;
         match is_readable {
@@ -666,6 +666,9 @@ impl Disk for TestDisk {
 
     fn list(&self, dir: &str) -> io::Result<Vec<(String, NodeKind)>> {
         let state = self.reading()?;
+        if state.unreadable.contains(dir) {
+            return Err(io::Error::other("not given"));
+        }
         let names = state.names(state.find(dir)?)?;
         let kind = |index: &usize| match state.nodes[*index] {
             Node::File { .. } => NodeKind::File,
