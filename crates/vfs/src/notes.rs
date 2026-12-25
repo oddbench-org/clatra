@@ -65,6 +65,9 @@ struct Decided {
     /// The removals without effect that they have seen: the former Admin, whom they
     /// had removed, and the change that had ended their office.
     unheard_seen: BTreeSet<[Id; 3]>,
+    /// The same of those that named a change which was not here. They know that these
+    /// can still count.
+    open_seen: BTreeSet<[Id; 3]>,
     /// The former Admins of whose removals without effect they want to hear no more,
     /// each with a change that had ended their office.
     hidden: BTreeSet<[Id; 2]>,
@@ -144,6 +147,9 @@ impl Notes {
             }
             for seen in &decided.unheard_seen {
                 write(Event::SawUnheard(*seen));
+            }
+            for seen in &decided.open_seen {
+                write(Event::SawOpen(*seen));
             }
             for hidden in &decided.hidden {
                 write(Event::Hides(*hidden));
@@ -255,6 +261,9 @@ impl Notes {
             Event::SawUnheard(seen) => {
                 self.mine_mut().unheard_seen.insert(seen);
             }
+            Event::SawOpen(seen) => {
+                self.mine_mut().open_seen.insert(seen);
+            }
             Event::SignedIn(member) => {
                 self.person = Some(member);
                 self.member = Some(member);
@@ -279,6 +288,7 @@ impl Notes {
         static NOTHING: Decided = Decided {
             without: BTreeSet::new(),
             unheard_seen: BTreeSet::new(),
+            open_seen: BTreeSet::new(),
             hidden: BTreeSet::new(),
         };
         self.decided.get(&self.person).unwrap_or(&NOTHING)
@@ -397,10 +407,38 @@ impl Notes {
     /// Also if the former Admin has signed more of it since. What they did in
     /// another office has not been seen.
     pub fn has_seen_unheard(&self, admin: &Id, who: &Id, ended_by: &[Id]) -> bool {
+        self.has_seen(|mine| &mine.unheard_seen, admin, who, ended_by)
+    }
+
+    /// The person has seen besides that such a removal named a change which was not
+    /// here. That can have made them an Admin again, and then it counts once that
+    /// arrives.
+    pub fn saw_open(&mut self, admin: &Id, who: &Id, ended_by: &[Id]) {
+        for by in ended_by {
+            let seen = [*admin, *who, *by];
+            if !self.mine().open_seen.contains(&seen) {
+                self.record(Event::SawOpen(seen));
+            }
+        }
+    }
+
+    /// As [`Notes::has_seen_unheard`]. So whatever the former Admin signs, it is told
+    /// twice at the most.
+    pub fn has_seen_open(&self, admin: &Id, who: &Id, ended_by: &[Id]) -> bool {
+        self.has_seen(|mine| &mine.open_seen, admin, who, ended_by)
+    }
+
+    fn has_seen(
+        &self,
+        seen: fn(&Decided) -> &BTreeSet<[Id; 3]>,
+        admin: &Id,
+        who: &Id,
+        ended_by: &[Id],
+    ) -> bool {
         let mine = self.mine();
         let mut ended_by = ended_by.iter();
         ended_by.all(|by| {
-            mine.unheard_seen.contains(&[*admin, *who, *by]) || mine.hidden.contains(&[*admin, *by])
+            seen(mine).contains(&[*admin, *who, *by]) || mine.hidden.contains(&[*admin, *by])
         })
     }
 
@@ -573,6 +611,8 @@ enum Event {
     /// The former Admin, and what had ended the office.
     Hides([Id; 2]),
     HidesNoMore(Id),
+    /// As [`Event::SawUnheard`].
+    SawOpen([Id; 3]),
     /// What is decided and seen after this is so by the Owner, as before the first
     /// [`Event::SignedIn`].
     OwnerSignedIn,
@@ -623,6 +663,7 @@ impl Event {
             Event::SignedIn(member) => put(&[&[15], member]),
             Event::Hides([admin, by]) => put(&[&[16], admin, by]),
             Event::HidesNoMore(admin) => put(&[&[17], admin]),
+            Event::SawOpen([admin, who, by]) => put(&[&[18], admin, who, by]),
             Event::OwnerSignedIn => put(&[&[19]]),
         }
     }
@@ -659,6 +700,7 @@ impl Event {
             15 => Event::SignedIn(fields.take()?),
             16 => Event::Hides([fields.take()?, fields.take()?]),
             17 => Event::HidesNoMore(fields.take()?),
+            18 => Event::SawOpen([fields.take()?, fields.take()?, fields.take()?]),
             19 => Event::OwnerSignedIn,
             _ => return None,
         })
@@ -799,6 +841,7 @@ mod tests {
             |notes| notes.hide(&id(7), &[id(1), id(2)]),
             |notes| notes.hide(&id(8), &[id(1)]),
             |notes| notes.hide_no_more(&id(7)),
+            |notes| notes.saw_open(&id(7), &id(8), &[id(1), id(2)]),
             |notes| notes.owner_signs_in(),
             |notes| notes.file_names_missing(&at(9), &file(9, 7, 6)),
             |notes| notes.hide(&id(8), &[id(1)]),
@@ -864,6 +907,7 @@ mod tests {
             notes.makes_no_more(&copy(2));
             notes.signs_in(&[1; 20]);
             notes.saw_unheard(&id(7), &id(8), &[id(1), id(2)]);
+            notes.saw_open(&id(7), &id(8), &[id(1), id(2)]);
             notes.hide(&id(9), &[id(1), id(2)]);
             notes.hide_no_more(&id(8));
         };
@@ -910,7 +954,7 @@ mod tests {
             |notes| notes.signs_in(&[2; 20]),
         ];
         let owner: fn(&mut Notes) = |notes| notes.owner_signs_in();
-        // What this person has said: that they go on, have seen one, and hide another.
+        // What this person has said: that they go on, have seen both, and hide one.
         let says = |notes: &Notes| {
             let has_seen = notes.has_seen_unheard(&id(7), &id(8), &[id(1)]);
             let said = [
@@ -919,10 +963,12 @@ mod tests {
                 notes.without().count() == 2,
                 notes.without_all_named_by().count() == 1,
                 has_seen,
+                notes.has_seen_open(&id(7), &id(8), &[id(1)]),
                 notes.has_seen_unheard(&id(9), &id(8), &[id(1)]),
+                notes.has_seen_open(&id(9), &id(8), &[id(1)]),
                 notes.hidden().count() == 1,
             ];
-            assert_eq!(said, [has_seen; 7]);
+            assert_eq!(said, [has_seen; 9]);
             has_seen
         };
         let everybody = [alice, bob, owner];
@@ -934,6 +980,7 @@ mod tests {
             notes.go_on_without(missing);
             notes.go_on_without(all);
             notes.saw_unheard(&id(7), &id(8), &[id(1)]);
+            notes.saw_open(&id(7), &id(8), &[id(1)]);
             notes.hide(&id(9), &[id(1)]);
             let saved = Notes::restore([&*notes.encode()]).unwrap();
             assert!(says(&notes) && says(&saved));

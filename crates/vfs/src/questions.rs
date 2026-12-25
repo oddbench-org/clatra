@@ -688,6 +688,43 @@ mod tests {
         assert_eq!((a.open_questions(), refused(&mut a)), (vec![], None));
     }
 
+    /// Whoever has seen one that did not count has not seen that the next one can. But a
+    /// former Admin cannot make them look again and again.
+    #[test]
+    fn removal_that_can_still_count_is_told_also_if_another_one_was_seen() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let [mut a, _b] = storage_of(&world, &bob, &carol);
+        let before = known(&a);
+        let owner = owners_key();
+        let by = By::Owner(owner.secret());
+        a.set_role(by, &[carol.id()], Role::Editor).unwrap();
+        let sees = |a: &mut Test<'_>| {
+            a.refresh().unwrap();
+            let waiting = a.unseen_removals()?;
+            let Wait::Unseen(unseen) = &waiting.why else {
+                panic!("{waiting:?}");
+            };
+            assert_eq!(
+                unseen.iter().map(|one| one.who).collect::<Vec<_>>(),
+                [bob.id()]
+            );
+            assert!(a.prepare_to_write().is_err());
+            a.saw_removals(unseen).unwrap();
+            assert!(a.prepare_to_write().is_ok());
+            Some(unseen[0].names_missing)
+        };
+        let removes = |known: &[Id]| leaves(&world, &carol, vec![says(&bob, Role::Nobody)], known);
+        removes(&before);
+        assert_eq!(sees(&mut a), Some(false));
+        // The Owner can have made her an Admin again, which has not arrived.
+        for n in 1..3 {
+            removes(&[&known(&a)[..], &[invented(n)]].concat());
+            assert_eq!(sees(&mut a), (n == 1).then_some(true));
+        }
+        drop(a);
+        assert_eq!(sees(&mut world.open()), None);
+    }
+
     /// Whoever was removed can have a reason why others should not hear of it.
     #[test]
     fn nobody_sees_or_hides_anything_for_somebody_else_who_uses_the_device() {

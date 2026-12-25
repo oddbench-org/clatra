@@ -1071,12 +1071,16 @@ impl<L: Disk> People<L> {
         Writer::new(&self.me, root.expect("one is open"))
     }
 
-    /// Whether the person has seen every removal that has no effect.
+    /// Whether the person has seen every removal that has no effect, and of those that
+    /// can still have one also that.
     pub fn has_seen_removals(&self, notes: &Notes) -> Result<(), Wait> {
         let unheard = self.book.view().into_iter().flat_map(View::unheard);
         let removals = unheard.filter(|one| one.wanted < one.now);
-        let unseen =
-            removals.filter(|one| !notes.has_seen_unheard(&one.admin, &one.who, &one.ended_by));
+        let has_seen = |one: &&Unheard| {
+            notes.has_seen_unheard(&one.admin, &one.who, &one.ended_by)
+                && (!one.names_missing || notes.has_seen_open(&one.admin, &one.who, &one.ended_by))
+        };
+        let unseen = removals.filter(|one| !has_seen(one));
         let unseen: Vec<Unheard> = unseen.cloned().collect();
         match unseen.is_empty() {
             true => Ok(()),
@@ -1108,6 +1112,9 @@ impl<L: Disk> People<L> {
         for unheard in shown {
             let notes = desk.state.notes();
             notes.saw_unheard(&unheard.admin, &unheard.who, &unheard.ended_by);
+            if unheard.names_missing {
+                notes.saw_open(&unheard.admin, &unheard.who, &unheard.ended_by);
+            }
         }
         Ok(desk.state.save()?)
     }
