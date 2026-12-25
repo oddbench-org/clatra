@@ -954,6 +954,83 @@ mod tests {
         assert_eq!(load(&mut a, &root, "a"), b"old");
     }
 
+    /// How many steps a group of two files takes up to the point where it gives the
+    /// names. That depends a little on the folders that its blocks happen to need.
+    fn steps_of_a_group() -> usize {
+        let (world, mut last) = (World::with_push(), 0);
+        let mut s = world.create();
+        for step in 0..100 {
+            let group = group_of(&mut s, &[format!("f{step}"), format!("g{step}")]);
+            world.disk.fail_after(step, Fault::PowerLoss);
+            let is_stored = s.store_group(group).is_empty();
+            world.disk.resume();
+            if is_stored {
+                break;
+            }
+            last = step;
+        }
+        last - 3
+    }
+
+    fn group_of(s: &mut Test<'_>, names: &[String]) -> crate::Group<()> {
+        let (root, mut group) = (s.root(), crate::Group::default());
+        for name in names {
+            assert!(s.add_file(&mut group, &root, name, b"f", 1, ()).unwrap());
+        }
+        group
+    }
+
+    /// The names of a group are given, and flushing them fails. If a power loss takes
+    /// them away then, they do not look like deleted entries.
+    #[test]
+    fn name_that_can_still_be_lost_is_not_remembered() {
+        let steps_of_a_group = steps_of_a_group();
+        let mut lost = 0;
+        for (step, seed) in (0..).flat_map(|step| (0..4).map(move |seed| (step, seed))) {
+            let world = World::with_push();
+            let mut s = world.create();
+            let group = group_of(&mut s, &["f".into(), "g".into()]);
+            world.disk.fail_after(steps_of_a_group, Fault::PowerLoss);
+            assert_eq!(s.store_group(group).len(), 2);
+            drop(s);
+            world.disk.restart(seed);
+            world.disk.settle();
+            world.disk.fail_after(step, Fault::Once);
+            let is_failed = match world.try_open() {
+                Ok(mut s) => {
+                    let mut told = s.take_notices().into_iter();
+                    told.any(|notice| matches!(notice, Notice::NotRecovered(_)))
+                }
+                Err(_) => true,
+            };
+            let is_over = world.disk.resume();
+            world.disk.restart(seed);
+            let key = world.identity();
+            let s = Storage::open_to_look(
+                &world.disk,
+                &world.local,
+                &world.id(),
+                &Key::Identity(&key),
+                None,
+                &mut Vec::new(),
+            );
+            let mut s = s.unwrap();
+            let root = s.root();
+            let count = s.list(&root).unwrap().items.len();
+            lost += usize::from(is_failed && count < 2);
+            let findings = s.check(false).unwrap().findings;
+            let is_missing = |finding: &crate::Finding| finding.kind == crate::Kind::Missing;
+            assert!(
+                !findings.iter().any(is_missing),
+                "step {step}, seed {seed}: {findings:?}"
+            );
+            if is_over {
+                break;
+            }
+        }
+        assert!(lost > 0, "no name was taken away");
+    }
+
     /// Three changes in the journal and a group in its list. Finishing them
     /// fails at some step; then the program starts again. Whatever was finished
     /// is told, and is known: the version before it cannot come back.
@@ -961,28 +1038,7 @@ mod tests {
     /// `None` is a read that fails.
     fn told_and_known_whatever_fails(fault: Option<Fault>, is_local: bool) {
         const NAMES: [&str; 3] = ["a", "b", "c"];
-        // Up to the names of a group. How many steps it takes depends a little on
-        // the folders that its blocks happen to need.
-        let steps_of_a_group = {
-            let (world, mut last) = (World::with_push(), 0);
-            let mut s = world.create();
-            for step in 0..100 {
-                let root = s.root();
-                let mut group = crate::Group::default();
-                for name in ["f", "g"] {
-                    let name = format!("{name}{step}");
-                    assert!(s.add_file(&mut group, &root, &name, b"f", 1, ()).unwrap());
-                }
-                world.disk.fail_after(step, Fault::PowerLoss);
-                let is_stored = s.store_group(group).is_empty();
-                world.disk.resume();
-                if is_stored {
-                    break;
-                }
-                last = step;
-            }
-            last - 3
-        };
+        let steps_of_a_group = steps_of_a_group();
         let mut steps = 0;
         for step in 0.. {
             let at = format!("{fault:?}, local {is_local}, step {step}");
@@ -995,10 +1051,7 @@ mod tests {
             for name in NAMES {
                 save(&mut s, &root, name, b"old").unwrap();
             }
-            let mut group = crate::Group::default();
-            for name in ["f", "g"] {
-                assert!(s.add_file(&mut group, &root, name, b"f", 1, ()).unwrap());
-            }
+            let group = group_of(&mut s, &["f".into(), "g".into()]);
             world.disk.fail_after(steps_of_a_group, Fault::PowerLoss);
             assert_eq!(s.store_group(group).len(), 2);
             world.disk.restart(step as u64);
@@ -1081,7 +1134,14 @@ mod tests {
             } else {
                 items.len()
             };
-            let is_told = grouped >= now - named_before && older >= all;
+            // One that was told can be told again if a power loss took it away, or if it
+            // was unclear whether it was given.
+            let is_once = fault.is_none() || is_local && fault == Some(Fault::Once);
+            let is_right = match is_once {
+                true => grouped == now - named_before,
+                false => grouped >= now - named_before,
+            };
+            let is_told = is_right && older >= all;
             assert!(
                 is_told,
                 "{at}: {named_before} then {now} of a group, {told:?}"

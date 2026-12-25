@@ -117,7 +117,7 @@ fn key_text(key: &[u8; 32]) -> String {
 #[test]
 fn interrupted_creation_has_made_a_storage_or_leaves_room_for_one() {
     let (mut before, mut is_whole) = (None, false);
-    let (mut without, mut finished, mut asked) = (0, 0, 0);
+    let (mut without, mut finished, mut asked, mut shown) = (0, 0, 0, 0);
     for step in 1.. {
         let place = Place::new();
         fs::create_dir_all(place.path("state")).unwrap();
@@ -168,6 +168,8 @@ fn interrupted_creation_has_made_a_storage_or_leaves_room_for_one() {
             "{step}: a storage that was made is gone"
         );
         is_whole = is_there;
+        // As long as the device does not remember who has signed in.
+        shown += usize::from(told.contains("You are "));
         if is_there {
             let after_all = "made after all. Your recovery key and password are in force";
             match told.contains(after_all) {
@@ -206,8 +208,11 @@ fn interrupted_creation_has_made_a_storage_or_leaves_room_for_one() {
         assert!(!text(&out.stderr).contains("after all"), "{step}");
         ok(out);
     }
-    let counts = [without, finished, asked];
-    assert!(without > 3 && finished > 0 && asked > 0, "{counts:?}");
+    let counts = [without, finished, asked, shown];
+    assert!(
+        without > 3 && counts.iter().all(|count| *count > 0),
+        "{counts:?}"
+    );
 }
 
 /// Nobody reads it, so it can reach nobody.
