@@ -262,8 +262,8 @@ impl<L: Disk> State<L> {
         self.memory.removed(file_id);
     }
 
-    /// From now until [`State::end_trial`] nothing is saved, and what is
-    /// remembered meanwhile is forgotten then. For looking at entries the way
+    /// From now until [`State::end_trial`] only the notes are saved, and what is
+    /// remembered of entries meanwhile is forgotten then. For looking at entries the way
     /// a listing does, with one entry judged by those seen before it, when
     /// only looking was asked for.
     pub(crate) fn begin_trial(&mut self) {
@@ -283,16 +283,26 @@ impl<L: Disk> State<L> {
     }
 
     fn write(&mut self) -> io::Result<()> {
-        if self.before_trial.is_some() {
-            return Ok(());
-        }
+        let before_trial = self.before_trial.as_ref();
+        let is_trial = before_trial.is_some();
         let hashes = |set: &BTreeSet<[u8; 32]>| set.iter().copied().collect::<Vec<_>>();
         let device = self.device.clone().filter(|_| self.is_device_changed);
-        let change = Parts {
-            device,
-            notes: self.notes.changes().unwrap_or_default(),
-            published: &hashes(&self.new_published),
-            memory: &self.memory.changes().unwrap_or_default(),
+        let notes = self.notes.changes().unwrap_or_default();
+        // Whoever relies on the notes is told if they are not saved, so they
+        // cannot wait for the end of the trial.
+        let change = match is_trial {
+            true => Parts {
+                device: None,
+                notes,
+                published: &[],
+                memory: &[],
+            },
+            false => Parts {
+                device,
+                notes,
+                published: &hashes(&self.new_published),
+                memory: &self.memory.changes().unwrap_or_default(),
+            },
         };
         if change.is_empty() {
             return Ok(());
@@ -302,13 +312,16 @@ impl<L: Disk> State<L> {
                 device: self.device.clone(),
                 notes: &self.notes.encode(),
                 published: &hashes(&self.published),
-                memory: &self.memory.encode(),
+                memory: &before_trial.unwrap_or(&self.memory).encode(),
             };
             whole.encode(&self.storage_id)
         };
         self.log.add(&change.encode(&self.storage_id), whole)?;
-        self.memory.mark_saved();
         self.notes.mark_saved();
+        if is_trial {
+            return Ok(());
+        }
+        self.memory.mark_saved();
         self.is_device_changed = false;
         self.new_published.clear();
         Ok(())
@@ -876,5 +889,19 @@ mod tests {
             let state = State::open(&disk, &ID).unwrap();
             assert_eq!((state.device().seq, version(&state, 1)), (1, 4));
         }
+    }
+
+    #[test]
+    fn notes_are_saved_during_a_trial_and_the_memory_is_not() {
+        let disk = TestDisk::new();
+        let mut state = State::create_with(&disk, &ID, Notes::default()).unwrap();
+        state.begin_trial();
+        state.memory.reserve(&entry(1, 4));
+        state.notes.go_on_without(What::Change([7; 32]));
+        Keeper::save(&mut state).unwrap();
+        drop(state);
+        let state = State::open(&disk, &ID).unwrap();
+        assert!(state.notes.goes_on_without(&What::Change([7; 32])));
+        assert_eq!(version(&state, 1), 0);
     }
 }
