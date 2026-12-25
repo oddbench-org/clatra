@@ -588,8 +588,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     /// The names from the root to this directory, each with a `/` after it. `None`
     /// if this device does not know the way, or an entry on it does not open.
-    fn path_to(&self, dir_id: &[u8; 16]) -> Option<String> {
-        let ids = self.ancestors(&Dir { ids: vec![*dir_id] });
+    pub(crate) fn path_to(&self, dir_id: &[u8; 16]) -> Option<String> {
+        let ids = self.ancestors(&Dir::of(vec![*dir_id]));
         if ids.last() != Some(self.id()) {
             return None;
         }

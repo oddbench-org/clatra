@@ -144,7 +144,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         bytes: &[u8],
     ) -> Option<(String, EntryMeta)> {
         let dir_id = entry.header.parent_dir_id;
-        let dir = Dir { ids: vec![dir_id] };
+        let dir = Dir::of(vec![dir_id]);
         if let Ok((_, name, meta)) = open_entry(&self.people, &dir_id, stem, bytes) {
             return Some((name, meta));
         }

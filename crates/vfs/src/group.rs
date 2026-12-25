@@ -153,10 +153,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         }
         added?;
         self.state.reserve_soon(&signed);
+        let mut inner = dir.clone();
+        inner.ids.push(dir_id);
+        let h = &signed.header;
+        inner.signed.push((h.signer, h.hash()));
         group.members.push((entry, signed, meta));
-        let mut ids = dir.ids.clone();
-        ids.push(dir_id);
-        Ok(Some(Dir { ids }))
+        Ok(Some(inner))
     }
 
     /// Stores the entries of a group. Returns those that are not stored; all
@@ -229,7 +231,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let is_known = id == self.id()
             || group.stored.has_directory(id)
             || self.state.memory().parent_of(id).is_some();
-        is_known.then_some(()).ok_or(Error::DirectoryMissing)
+        is_known.then_some(()).ok_or(Error::DirectoryMissing)?;
+        self.check_way(dir)
     }
 }
 

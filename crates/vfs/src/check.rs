@@ -1760,7 +1760,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let mut parents = BTreeMap::new();
         let mut entries = BTreeMap::new();
         for id in &apart {
-            let dir = Dir { ids: vec![*id] };
+            let dir = Dir::of(vec![*id]);
             let found = match store.entries(id) {
                 Err(e) => {
                     let folder = layout::directory_path(id);
@@ -2766,7 +2766,7 @@ mod tests {
         let world = World::new();
         let mut s = world.create();
         s.changes.store().create_directory(&[7; 16]).unwrap();
-        let me = Dir { ids: vec![[7; 16]] };
+        let me = Dir::of(vec![[7; 16]]);
         put_dir_at(&s, &me, "me", [7; 16], 1);
         let report = s.check(false).unwrap();
         assert!(kinds(&report).contains(&Kind::Cycle));
@@ -2780,7 +2780,7 @@ mod tests {
         for id in &ids {
             s.changes.store().create_directory(id).unwrap();
         }
-        let dir = |i: usize| Dir { ids: vec![ids[i]] };
+        let dir = |i: usize| Dir::of(vec![ids[i]]);
         // 0 in 1 in 2 in 0; 3 in 0; 4 in 3.
         put_dir_at(&s, &dir(1), "a", ids[0], 1);
         put_dir_at(&s, &dir(2), "b", ids[1], 1);

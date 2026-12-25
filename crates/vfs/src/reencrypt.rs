@@ -94,7 +94,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         check_parent(dir, item)?;
         self.finish_changes()?;
         let file_id = item.entry.header.file_id;
-        self.check_current(&file_id, &item.hash)?;
+        self.check_current(&item.entry.header, &item.hash)?;
         let target = self.target_at(&file_id, dir, item.enc_name(), 0)?;
         let entry = reseal(&target, &item.entry, &item.meta)?;
         self.state.reserve(&entry)?;

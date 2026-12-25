@@ -172,7 +172,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        Key, NobodyElseKnowsIt, Notice, Why,
+        Group, Key, NobodyElseKnowsIt, Notice, Why,
         testing::{Person, Test, World, open_on, owners_key, put_file},
     };
 
@@ -220,6 +220,63 @@ mod tests {
         assert_eq!(read(&mut b, &root, "f").unwrap(), b"text");
         // Who was removed earlier is still known.
         assert_eq!(is_known(&mut b, &root), [false]);
+    }
+
+    /// Whoever removed Bob had not seen the directory that he had made, and somebody
+    /// is at work in it when that arrives.
+    #[test]
+    fn nothing_is_stored_where_nobody_finds_it() {
+        for way in [
+            "file", "edit", "group", "dir", "link", "move in", "move out", "remove",
+        ] {
+            let (world, local, bob) = (World::new(), TestDisk::new(), Person::new());
+            let mut a = world.create();
+            let root = a.root();
+            let mut b = bob.join(&world, &mut a);
+            let before = world.access_files();
+            world.second(&local).revoke(&[bob.id()]).unwrap();
+            let removal = world.hold_back(&before);
+            b.create_dir(&root, "by bob", 1).unwrap();
+            let dir = a.find_dir("by bob").unwrap();
+            write(&mut a, &dir, "in it", b"text");
+            write(&mut a, &root, "outside", b"text");
+            let (inner, outer) = (
+                a.get(&dir, "in it").unwrap(),
+                a.get(&root, "outside").unwrap(),
+            );
+            let mut new = a.create_file(&dir, "new").unwrap();
+            world.bring(&removal);
+            let add = |a: &mut Test<'_>| {
+                a.refresh()?;
+                a.add_file(&mut Group::default(), &dir, "new", b"text", 1, ())
+            };
+            let result = match way {
+                "file" => a.commit(&mut new, 1, u64::MAX).map(drop),
+                "edit" => {
+                    let mut edit = a.edit_file(&dir, &inner).unwrap();
+                    a.commit(&mut edit, 1, u64::MAX).map(drop)
+                }
+                "group" => add(&mut a).map(drop),
+                "dir" => a.create_dir(&dir, "new", 1).map(drop),
+                "link" => a.create_link(&dir, "new", "target", 1).map(drop),
+                "move in" => a.rename(&root, &outer, &dir, "new", 1).map(drop),
+                "move out" => a.rename(&dir, &inner, &root, "new", 1).map(drop),
+                _ => a.remove(&dir, &inner),
+            };
+            assert!(
+                matches!(result, Err(Error::FormerMember)),
+                "{way}: {result:?}"
+            );
+            assert_eq!(read(&mut a, &root, "outside").unwrap(), b"text", "{way}");
+
+            // Once somebody has taken the directory over, everything is as before.
+            let problem = a.list(&root).unwrap().problems.remove(0);
+            a.sign_again(&root, &problem).unwrap();
+            write(&mut a, &dir, "new", b"text");
+            let dir = a.find_dir("by bob").unwrap();
+            assert_eq!(read(&mut a, &dir, "in it").unwrap(), b"text", "{way}");
+            assert_eq!(read(&mut a, &dir, "new").unwrap(), b"text", "{way}");
+        }
     }
 
     #[test]

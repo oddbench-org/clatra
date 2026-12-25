@@ -11,8 +11,10 @@ use clatra_core::{
     change::{create_directory, create_symlink, relocate},
     entry::{EntryFile, EntryKind, EntryMeta, check_directory},
     file::{File, Target, WriteMode},
+    header::FileHeader,
     memory::Alarm,
     names::encrypt_name,
+    people::Id,
 };
 use clatra_storage::{BlockFile, Outcome, Place, Signed, Via, disk::Disk};
 use sha2::{Digest, Sha256};
@@ -34,6 +36,8 @@ pub struct Edit {
     /// Hash and version of the header file to be replaced.
     pub(crate) current: Option<[u8; 32]>,
     pub(crate) version: u64,
+    /// The header in it, unless the file is a new one.
+    pub(crate) header: Option<FileHeader>,
 }
 
 impl Edit {
@@ -79,6 +83,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             disk_name: spot.disk_name,
             current: spot.hash,
             version: spot.version,
+            header: None,
         })
     }
 
@@ -92,6 +97,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             disk_name: item.disk_name.clone(),
             current: Some(item.hash),
             version: item.version(),
+            header: Some(item.entry.header.clone()),
         })
     }
 
@@ -128,6 +134,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         max_bytes: u64,
     ) -> Result<Item, Error> {
         self.finish_changes()?;
+        self.check_way(&edit.dir)?;
         let file_id = edit.content.blocks.file_id;
         if edit.content.file.version() == 0 {
             // A trace that was there may be an alarm now, or a human has put
@@ -135,8 +142,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             if self.spot(&edit.dir, &edit.name)?.item.is_some() {
                 return Err(clatra_storage::Error::Changed.into());
             }
-        } else if let Some(hash) = &edit.current {
-            self.check_current(&file_id, hash)?;
+        } else if let (Some(hash), Some(header)) = (&edit.current, &edit.header) {
+            self.check_current(header, hash)?;
         }
         let target = Target {
             access: &self.people,
@@ -209,6 +216,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let size = file.size();
         edit.current = Some(hash);
         edit.version = entry.header.version;
+        edit.header = Some(entry.header.clone());
         let meta = EntryMeta::File { size, mtime_ms };
         self.remember(&entry, &meta)?;
         if let Some(e) = unflushed {
@@ -273,6 +281,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     ) -> Result<Item, Error> {
         check_parent(from, item)?;
         self.finish_changes()?;
+        self.check_way(from)?;
+        self.check_way(to)?;
         let mut spot = self.spot(to, name)?;
         if from.id() == to.id() && item.disk_name == spot.disk_name {
             return Ok(item.clone());
@@ -288,7 +298,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             self.state.save()?;
             return Ok(moved);
         }
-        self.check_current(&file_id, &item.hash)?;
+        self.check_current(&item.entry.header, &item.hash)?;
         if let EntryMeta::Directory { dir_id, .. } = &item.meta {
             check_directory(dir_id, &self.ancestors(to))?;
         }
@@ -332,7 +342,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     pub fn remove(&mut self, dir: &Dir, item: &Item) -> Result<(), Error> {
         check_parent(dir, item)?;
         self.finish_changes()?;
-        self.check_current(&item.entry.header.file_id, &item.hash)?;
+        self.check_way(dir)?;
+        self.check_current(&item.entry.header, &item.hash)?;
         let folder = match &item.meta {
             EntryMeta::Directory { dir_id, .. } => Some(*dir_id),
             _ => None,
@@ -411,11 +422,29 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// The storage compares only the header on the disk with the one that was
     /// read. That does not help if an old one was put back, or if the file is
     /// now somewhere else and shares its blocks with this trace.
-    pub(crate) fn check_current(&self, file_id: &[u8; 16], hash: &[u8; 32]) -> Result<(), Error> {
-        if !self.state.memory().is_current(file_id, hash) {
+    ///
+    /// Call it after the look at who has access: that can have brought the removal
+    /// of whoever signed the entry. Nobody was asked then whether to take it over.
+    pub(crate) fn check_current(&self, h: &FileHeader, hash: &[u8; 32]) -> Result<(), Error> {
+        if !self.state.memory().is_current(&h.file_id, hash) {
             return Err(clatra_storage::Error::Changed.into());
         }
+        if !self.people.counts(&h.signer, &h.hash()) {
+            return Err(Error::FormerMember);
+        }
         Ok(())
+    }
+
+    /// Whether the entries that lead to this directory still count. The look before a
+    /// write can bring the removal of whoever has signed one of them, by somebody who
+    /// had not seen it. Then nobody would find what is put into the directory.
+    pub(crate) fn check_way(&self, dir: &Dir) -> Result<(), Error> {
+        let counts = |(signer, hash): &(Id, [u8; 32])| self.people.counts(signer, hash);
+        // Somebody can have signed it anew since it was entered.
+        if dir.signed.iter().all(counts) || self.path_to(dir.id()).is_some() {
+            return Ok(());
+        }
+        Err(Error::FormerMember)
     }
 
     /// The directory and those around it as last seen; the path in `dir` can
@@ -433,6 +462,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
     fn free_spot(&mut self, dir: &Dir, name: &str) -> Result<Spot, Error> {
         self.finish_changes()?;
+        self.check_way(dir)?;
         let spot = self.spot(dir, name)?;
         match spot.item {
             Some(_) => Err(Error::Exists),
@@ -628,6 +658,52 @@ mod tests {
 
     const MAX: u64 = u64::MAX;
     const BLOCK: usize = BLOCK_SIZE;
+
+    /// The look at the beginning of a write brings the removal of whoever signed the
+    /// entry, by somebody who had not seen this version.
+    #[test]
+    fn what_has_just_stopped_to_count_is_not_taken_over() {
+        for way in 0..6 {
+            let (world, local) = (World::new(), TestDisk::new());
+            let (bob, dave) = (Person::new(), Person::new());
+            let mut a = world.create();
+            let root = a.root();
+            let mut b = bob.join(&world, &mut a);
+            drop(dave.join(&world, &mut a));
+            let before = world.access_files();
+            world.second(&local).revoke(&[bob.id()]).unwrap();
+            let removal = world.hold_back(&before);
+            // Bob has not heard of it, and nor has this device.
+            save(&mut b, &root, "file", b"by bob").unwrap();
+            b.create_dir(&root, "dir", 1).unwrap();
+            b.create_link(&root, "link", "file", 1).unwrap();
+            // So that there is something to encrypt again.
+            a.revoke(&[dave.id()]).unwrap();
+            let name = ["file", "file", "file", "file", "dir", "link"][way];
+            let item = a.get(&root, name).unwrap();
+            let mut edit = a
+                .get(&root, "file")
+                .and_then(|item| a.edit_file(&root, &item));
+            let edit = edit.as_mut().unwrap();
+            a.write(edit, 0, b"BY").unwrap();
+            world.bring(&removal);
+            let files = world.disk.files();
+            let result = match way {
+                0 => a.commit(edit, 1, MAX).map(|_| ()),
+                1 => a.remove(&root, &item),
+                2 => a.rename(&root, &item, &root, "new", 1).map(|_| ()),
+                _ => a.reencrypt(&root, &item, MAX).map(|_| ()),
+            };
+            assert!(
+                matches!(result, Err(Error::FormerMember)),
+                "{way}: {result:?}"
+            );
+            // But for the new root, now that two were removed at the same time.
+            let is_entry = |(path, _): &(String, Vec<u8>)| !path.starts_with("config/");
+            let entries = |files: Vec<_>| files.into_iter().filter(is_entry).collect::<Vec<_>>();
+            assert!(entries(world.disk.files()) == entries(files), "{way}");
+        }
+    }
     /// More operations than any action here takes.
     const LIMIT: usize = 200;
 

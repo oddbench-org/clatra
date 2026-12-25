@@ -11,6 +11,7 @@ use clatra_core::{
     file::File,
     memory::{Acceptance, Alarm, Cause},
     names::{encrypt_existing_name, shorten},
+    people::Id,
     types::FormatError,
 };
 use clatra_storage::{BlockFile, Store, disk::Disk};
@@ -19,13 +20,29 @@ use sha2::{Digest, Sha256};
 use crate::{Error, Notice, Storage, state::Ignorable, write::sealed_len};
 
 /// A directory and the way to it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Dir {
     /// Ids from the root to this directory.
     pub(crate) ids: Vec<[u8; 16]>,
+    /// Who has signed the entries on the way, each with the hash of its header.
+    pub(crate) signed: Vec<(Id, [u8; 32])>,
 }
 
+impl PartialEq for Dir {
+    fn eq(&self, other: &Dir) -> bool {
+        self.ids == other.ids
+    }
+}
+
+impl Eq for Dir {}
+
 impl Dir {
+    /// Of which only this is known.
+    pub(crate) fn of(ids: Vec<[u8; 16]>) -> Dir {
+        let signed = Vec::new();
+        Dir { ids, signed }
+    }
+
     /// Of the directory itself. The same one is never found at two paths.
     pub fn id(&self) -> &[u8; 16] {
         self.ids.last().expect("at least the root")
@@ -194,9 +211,7 @@ pub(crate) type Found = (EntryFile, String, EntryMeta, [u8; 32]);
 
 impl<D: Disk, L: Disk> Storage<D, L> {
     pub fn root(&self) -> Dir {
-        Dir {
-            ids: vec![*self.id()],
-        }
+        Dir::of(vec![*self.id()])
     }
 
     /// Whether the folder of a directory is here. It can arrive after what leads to
@@ -364,9 +379,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             return Err(Error::NotFound);
         }
         check_directory(dir_id, &dir.ids)?;
-        let mut ids = dir.ids.clone();
-        ids.push(*dir_id);
-        Ok(Dir { ids })
+        let mut inner = dir.clone();
+        inner.ids.push(*dir_id);
+        let h = &item.entry.header;
+        inner.signed.push((h.signer, h.hash()));
+        Ok(inner)
     }
 
     /// Follows directories from the root; `/` separates them.
@@ -847,9 +864,7 @@ mod tests {
 
         // The header came before the folder.
         s.changes.store().remove_directory(&[9; 16]).unwrap();
-        let early = Dir {
-            ids: vec![*root.id(), [9; 16]],
-        };
+        let early = Dir::of(vec![*root.id(), [9; 16]]);
         let listing = s.list(&early).unwrap();
         assert!(matches!(listing.problems[0].why, Why::NotHere));
     }
