@@ -197,7 +197,9 @@ mod tests {
 
     use clatra_core::{
         identity::Identity,
-        people::{FileRef, NewEntry, PublicKeys, Role, any_change, next_version_change},
+        people::{
+            FileRef, NewEntry, NewerChange, PublicKeys, Role, any_change, next_version_change,
+        },
     };
     use clatra_storage::disk::Disk;
 
@@ -360,6 +362,36 @@ mod tests {
         assert_eq!(id, Some(second.id));
         assert_ne!(second.id, first.id);
         assert_eq!(missing(&second), [What::Change([10; 32])]);
+        // Nor is it the same whether somebody knew it or has made one of a later version:
+        // where one list of people ends and the next one begins is in the id.
+        let one = [10; 32];
+        let id_of = |knew: &[&Person], made: &[&Person]| {
+            let knew = knew.iter().map(|by| Trace::Files { by: by.id() });
+            let made = made.iter().map(|by| Trace::Newer {
+                newer: NewerChange {
+                    hash: one,
+                    version: 2,
+                    signer: by.id(),
+                },
+                is_there: false,
+            });
+            let missing = Missing {
+                what: What::Change(one),
+                since_ms: None,
+                is_answered: false,
+                traces: knew.chain(made).collect(),
+            };
+            ids(b.people.book(), [&missing]).last().unwrap()
+        };
+        let mut both = [&bob, &carol];
+        both.sort_by_key(|who| who.id());
+        let [first, last] = both;
+        let all = [
+            id_of(&both, &[]),
+            id_of(&[first], &[last]),
+            id_of(&[], &both),
+        ];
+        assert_eq!(BTreeSet::from(all).len(), 3);
         // All that a change names is something else than the change itself.
         let Wait::Missing(mut all) = second.about.why else {
             unreachable!("it was one just now")
