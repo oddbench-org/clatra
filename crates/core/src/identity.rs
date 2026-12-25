@@ -8,11 +8,9 @@ use crate::{
     aead::seal,
     header::{SigningKey, VerifyingKey},
     keys::{hkdf_sha512, unwrap_secret},
+    labels::{LABEL_MEMBER, LABEL_ROOT},
     types::{FormatError, Secret, fill_random},
 };
-
-const LABEL_ROOT: &str = "clatra/v1/slot-root";
-const LABEL_MEMBER: &str = "clatra/v1/member";
 
 pub(crate) const KEM_PUBLIC_LEN: usize = x_wing::ENCAPSULATION_KEY_SIZE;
 pub(crate) const KEM_CT_LEN: usize = x_wing::CIPHERTEXT_SIZE;

@@ -7,13 +7,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     aead,
+    labels::{LABEL_NAME_KEY, LABEL_OLDER_ROOTS, LABEL_ROOT_CHECK},
     types::{FormatError, Secret},
 };
-
-const LABEL_NAME_KEY: &str = "clatra/v1/entry-name";
-const LABEL_ROOT_CHECK: &str = "clatra/v1/root-check";
-/// Also what the older roots are bound to, see [`crate::people`].
-pub(crate) const LABEL_OLDER_ROOTS: &str = "clatra/v1/older-roots";
 
 /// Encrypts the names of entries.
 pub fn name_key_of(root: &Secret<32>, storage_id: &[u8; 16]) -> Secret<64> {

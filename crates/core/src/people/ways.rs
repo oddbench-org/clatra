@@ -20,14 +20,10 @@ use crate::{
     header::SIGNATURE_LEN,
     identity::{Argon2Cost, Argon2Params, Identity},
     keys::{hkdf_sha512, unwrap_secret},
+    labels::{LABEL_KEY_FILE, LABEL_PASSWORD, LABEL_RECOVERY, LABEL_SIGN_WAYS},
     names::is_known,
     types::{FormatError, Secret},
 };
-
-const LABEL_SIGN_WAYS: &str = "clatra/v1/sign-ways";
-const LABEL_PASSWORD: &str = "clatra/v1/slot-password";
-const LABEL_RECOVERY: &str = "clatra/v1/slot-recovery";
-const LABEL_KEY_FILE: &str = "clatra/v1/slot-keyfile";
 
 const VERSION: u16 = 1;
 const PASSWORD: u16 = 1;

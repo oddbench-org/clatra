@@ -10,10 +10,9 @@ use crate::{
     header::{FileHeader, VerifyingKey, verify_header},
     identity::Identity,
     keys::hkdf_sha512,
+    labels::LABEL_FILE_WRAP,
     types::{FormatError, Secret},
 };
-
-const LABEL_FILE_WRAP: &str = "clatra/v1/file-wrap";
 
 /// The answers for the person who has opened a storage.
 pub trait Access {

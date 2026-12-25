@@ -20,6 +20,7 @@ pub mod fingerprint;
 pub mod header;
 pub mod identity;
 pub mod keys;
+mod labels;
 pub mod memory;
 pub mod names;
 pub mod people;

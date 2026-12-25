@@ -13,11 +13,10 @@ use crate::{
     header::{
         FileHeader, SIGNATURE_LEN, check_length, merkle_root, unwrap_file_key, verify_header,
     },
+    labels::LABEL_FILE_META,
     names::{decrypt_name, shorten},
     types::{FormatError, Secret},
 };
-
-const LABEL_FILE_META: &str = "clatra/v1/file-meta";
 
 /// Longest symbolic link target in bytes.
 pub const MAX_TARGET_LEN: usize = 4095;

@@ -15,11 +15,9 @@ use crate::{
     cbor::{Reader, Writer},
     entry::EntryKind,
     keys::unwrap_secret,
+    labels::{LABEL_FILE_KEY, LABEL_SIGN_FILE},
     types::{FormatError, SUITE, Secret, check_suite},
 };
-
-const LABEL_SIGN_FILE: &str = "clatra/v1/sign-file";
-const LABEL_FILE_KEY: &str = "clatra/v1/file-key";
 
 const HEADER_FIELDS: usize = 12;
 
