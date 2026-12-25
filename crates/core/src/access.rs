@@ -1,4 +1,4 @@
-//! What entries and files ask of the configuration.
+//! What entries and files ask of who has access.
 //!
 //! They see roots, signers and whose entries count, and not how a storage
 //! writes down who has access.
@@ -15,7 +15,7 @@ use crate::{
 
 const LABEL_FILE_WRAP: &str = "clatra/v1/file-wrap";
 
-/// The answers of one configuration, for the person who has opened it.
+/// The answers for the person who has opened a storage.
 pub trait Access {
     fn storage_id(&self) -> &[u8; 16];
 
@@ -83,14 +83,6 @@ impl<'a> Writer<'a> {
     pub fn root(&self) -> &'a RootKeys {
         self.root
     }
-}
-
-/// Of the earlier form: the number of an epoch in the form of the name of a
-/// change, 32 bytes, big-endian. So a later one is also the greater one.
-pub fn change_of_epoch(epoch: u32) -> [u8; 32] {
-    let mut change = [0; 32];
-    change[28..].copy_from_slice(&epoch.to_be_bytes());
-    change
 }
 
 /// Checks that somebody whose entries count has signed the file header.

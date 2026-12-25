@@ -32,7 +32,7 @@ Clatra implements no cryptographic primitives of its own: it uses the [RustCrypt
 
 | Path | Contents |
 | --- | --- |
-| `crates/core` | The storage format: keys, configuration, entries, blocks, history. No I/O. |
+| `crates/core` | The storage format: keys, who has access, entries, blocks. No I/O. |
 | `crates/format-ref` | A second copy of the format code, used to catch slips in the first. It shares its design and libraries, so it is not an independent check. |
 | `crates/storage` | The layout of a storage on disk and crash-safe writing. No keys. |
 | `crates/vfs` | Files and directories of an open storage: reading, writing, access management. |

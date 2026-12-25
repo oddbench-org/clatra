@@ -6,7 +6,6 @@ use zeroize::Zeroizing;
 
 use crate::{
     aead::seal,
-    fingerprint::{fingerprint_bytes, fingerprint_groups},
     header::{SigningKey, VerifyingKey},
     keys::{hkdf_sha512, unwrap_secret},
     types::{FormatError, Secret, fill_random},
@@ -156,12 +155,6 @@ pub(crate) fn id_of_encoded(verifying_key: &[u8], kem_public: &[u8]) -> [u8; 32]
         .into()
 }
 
-/// Eight groups of four base32 characters (160 bits) for comparison by people.
-/// The other forms are in [`crate::fingerprint`].
-pub fn fingerprint(kem: &KemPublicKey, vk: &VerifyingKey) -> String {
-    fingerprint_groups(&fingerprint_bytes(kem, vk))
-}
-
 /// A root encrypted to the X-Wing key of one person.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedRoot {
@@ -204,11 +197,15 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::fingerprint::{fingerprint_bytes, fingerprint_groups};
 
     #[test]
     fn fingerprint_is_stable() {
         let id = Identity::from_seed(&Secret::from_bytes([1; 96]));
-        let print = |i: &Identity| fingerprint(&i.kem.public_key(), &i.signing.verifying_key());
+        let print = |i: &Identity| {
+            let bytes = fingerprint_bytes(&i.kem.public_key(), &i.signing.verifying_key());
+            fingerprint_groups(&bytes)
+        };
         let groups: Vec<String> = print(&id).split(' ').map(String::from).collect();
         assert_eq!(groups.len(), 8);
         assert!(groups.iter().all(|g| g.len() == 4));

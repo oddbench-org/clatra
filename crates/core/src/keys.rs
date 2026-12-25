@@ -14,8 +14,6 @@ const LABEL_NAME_KEY: &str = "clatra/v1/entry-name";
 const LABEL_ROOT_CHECK: &str = "clatra/v1/root-check";
 /// Also what the older roots are bound to, see [`crate::people`].
 pub(crate) const LABEL_OLDER_ROOTS: &str = "clatra/v1/older-roots";
-const LABEL_CONFIG_MAC: &str = "clatra/v1/config-mac";
-const LABEL_EPOCH_CHAIN: &str = "clatra/v1/epoch-chain";
 
 /// Encrypts the names of entries.
 pub fn name_key_of(root: &Secret<32>, storage_id: &[u8; 16]) -> Secret<64> {
@@ -36,22 +34,6 @@ pub(crate) fn fits(root: &Secret<32>, storage_id: &[u8; 16], check: &[u8; 32]) -
 /// Encrypts the older roots that a change passes on.
 pub(crate) fn older_roots_key(root: &Secret<32>, storage_id: &[u8; 16]) -> Secret<32> {
     hkdf_sha512(storage_id, root.expose(), LABEL_OLDER_ROOTS, &[])
-}
-
-/// What only the earlier form derives from a root.
-pub struct EpochKeys {
-    /// Authenticates the configuration.
-    pub config_mac: Secret<32>,
-    /// Wraps the previous epoch root and the name key.
-    pub epoch_chain: Secret<32>,
-}
-
-pub fn derive_epoch_keys(root: &Secret<32>, vault_id: &[u8; 16], epoch: u32) -> EpochKeys {
-    let derive = |label: &str| hkdf_sha512(vault_id, root.expose(), label, &epoch.to_be_bytes());
-    EpochKeys {
-        config_mac: derive(LABEL_CONFIG_MAC),
-        epoch_chain: derive(LABEL_EPOCH_CHAIN),
-    }
 }
 
 /// HKDF-SHA-512 with `info = label || context`, for a key of 32 or 64 bytes.
@@ -92,21 +74,18 @@ mod tests {
     }
 
     /// The first 32 bytes of everything that is derived from a root.
-    fn all(root: &Secret<32>, storage_id: &[u8; 16], epoch: u32) -> [[u8; 32]; 5] {
-        let old = derive_epoch_keys(root, storage_id, epoch);
+    fn all(root: &Secret<32>, storage_id: &[u8; 16]) -> [[u8; 32]; 3] {
         let names = name_key_of(root, storage_id);
         [
             *RootKeys::of(root, storage_id, [0; 32]).file_wrap.expose(),
             names.expose()[..32].try_into().unwrap(),
             check_of(root, storage_id),
-            *old.config_mac.expose(),
-            *old.epoch_chain.expose(),
         ]
     }
 
     #[test]
     fn keys_of_a_root_are_distinct() {
-        let keys = all(&root(), &STORAGE, 0);
+        let keys = all(&root(), &STORAGE);
         for (i, key) in keys.iter().enumerate() {
             assert!(!keys[..i].contains(key), "{i}");
         }
@@ -116,9 +95,9 @@ mod tests {
 
     #[test]
     fn root_and_storage_change_every_key() {
-        let keys = all(&root(), &STORAGE, 0);
-        let other_root = all(&Secret::from_bytes([2; 32]), &STORAGE, 0);
-        let other_storage = all(&root(), &[8; 16], 0);
+        let keys = all(&root(), &STORAGE);
+        let other_root = all(&Secret::from_bytes([2; 32]), &STORAGE);
+        let other_storage = all(&root(), &[8; 16]);
         for i in 0..keys.len() {
             assert_ne!(keys[i], other_root[i], "{i}");
             assert_ne!(keys[i], other_storage[i], "{i}");
@@ -154,13 +133,5 @@ mod tests {
             hex(&check_of(&root(), &STORAGE)),
             "6a4c97c120362281c4ee4b0a18ddb4b2266dea4064a27bb0001a88dcedb216fc"
         );
-    }
-
-    #[test]
-    fn epoch_changes_the_keys_of_the_configuration_only() {
-        let (a, b) = (all(&root(), &STORAGE, 0), all(&root(), &STORAGE, 1));
-        assert_eq!(a[..3], b[..3]);
-        assert_ne!(a[3], b[3]);
-        assert_ne!(a[4], b[4]);
     }
 }

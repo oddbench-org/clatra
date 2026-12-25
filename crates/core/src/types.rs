@@ -4,7 +4,7 @@ use std::fmt;
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// The only algorithm suite. Headers and configurations name it; any other
+/// The only algorithm suite. Headers name it; any other
 /// number is refused before a key is used. Number 1 is never to be given to
 /// anything else.
 pub(crate) const SUITE: u16 = 2;
@@ -87,8 +87,9 @@ pub enum FormatError {
     Truncated,
     BadSignature,
     NotAMember,
-    EpochRollback,
-    Fork,
+    /// What was given to write with says nothing of the root that the file
+    /// has: it is older than the file.
+    OlderConfig,
     /// Not a canonical encoding of the expected structure.
     Malformed,
     /// What the data says of itself. No signature was looked at, so it proves
@@ -96,15 +97,11 @@ pub enum FormatError {
     UnknownVersion(u16),
     /// KDF parameters would exhaust the memory or time of the device.
     ExcessiveKdfParams,
-    /// The configuration changes something a successor must preserve.
-    InvalidSuccessor,
-    /// Intermediate configurations are needed to verify this one.
-    MissingHistory,
     /// A file cannot be this long.
     TooLarge,
     /// The commit would not write in the way the caller prepared for.
     WriteModeChanged,
-    /// No configuration here gives the keys of whoever signed the entry.
+    /// No change here gives the keys of whoever signed the entry.
     UnknownSigner,
     /// This device does not have the root the entry was written under.
     UnknownRoot,
@@ -127,18 +124,6 @@ pub enum FormatError {
     NotOfThisChange,
 }
 
-impl FormatError {
-    /// These three in the words of the earlier form, which its test vectors
-    /// expect. The program does not use it any more.
-    pub fn in_present_words(self) -> FormatError {
-        match self {
-            FormatError::UnknownSigner | FormatError::DoesNotCount => FormatError::NotAMember,
-            FormatError::UnknownRoot => FormatError::EpochRollback,
-            other => other,
-        }
-    }
-}
-
 impl fmt::Display for FormatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -149,15 +134,12 @@ impl fmt::Display for FormatError {
             FormatError::Truncated => f.write_str("data is truncated"),
             FormatError::BadSignature => f.write_str("invalid signature"),
             FormatError::NotAMember => f.write_str("signer is not a current member"),
-            FormatError::EpochRollback => f.write_str("configuration is older than the last seen"),
-            FormatError::Fork => f.write_str("configuration history has forked"),
+            FormatError::OlderConfig => f.write_str("configuration is older than the last seen"),
             FormatError::Malformed => f.write_str("malformed data"),
             FormatError::UnknownVersion(v) => write!(f, "unknown format version {v}"),
             FormatError::ExcessiveKdfParams => {
                 f.write_str("password KDF parameters above the maximum")
             }
-            FormatError::InvalidSuccessor => f.write_str("invalid configuration change"),
-            FormatError::MissingHistory => f.write_str("intermediate configurations are missing"),
             FormatError::TooLarge => f.write_str("file is too large"),
             FormatError::WriteModeChanged => f.write_str("the way of writing has changed"),
             FormatError::UnknownSigner => f.write_str("signer is not known here"),

@@ -286,7 +286,7 @@ fn header_with_one_wrong_field_is_refused() {
     refused(earlier, "form of an earlier version");
 }
 
-/// A file of the next form with everything that is needed to read it.
+/// A file of who has access with everything that is needed to read it.
 struct OfAccess {
     kind: &'static str,
     storage_id: [u8; 16],

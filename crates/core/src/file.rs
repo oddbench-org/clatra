@@ -344,7 +344,7 @@ impl File {
         // Whoever gives no answer about the root this file has by now is older
         // than the file.
         if access.root(&self.root).is_none() {
-            return Err(FormatError::EpochRollback.into());
+            return Err(FormatError::OlderConfig.into());
         }
         check_root(*access, writer)?;
         let root = writer.root();
@@ -881,7 +881,7 @@ mod tests {
         };
         let result = file.commit(&target, WriteMode::Append, disk.fetch(), |_, _| Ok(()));
         let result = result.map(Prepared::confirm);
-        assert_eq!(result, Err(FormatError::EpochRollback));
+        assert_eq!(result, Err(FormatError::OlderConfig));
     }
 
     #[test]

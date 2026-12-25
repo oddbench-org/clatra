@@ -25,9 +25,9 @@ use crate::{
 };
 
 const LABEL_SIGN_WAYS: &str = "clatra/v1/sign-ways";
-pub(crate) const LABEL_PASSWORD: &str = "clatra/v1/slot-password";
-pub(crate) const LABEL_RECOVERY: &str = "clatra/v1/slot-recovery";
-pub(crate) const LABEL_KEY_FILE: &str = "clatra/v1/slot-keyfile";
+const LABEL_PASSWORD: &str = "clatra/v1/slot-password";
+const LABEL_RECOVERY: &str = "clatra/v1/slot-recovery";
+const LABEL_KEY_FILE: &str = "clatra/v1/slot-keyfile";
 
 const VERSION: u16 = 1;
 const PASSWORD: u16 = 1;
@@ -576,29 +576,25 @@ impl Unread {
     }
 }
 
-pub(crate) fn seal_identity(kek: &Secret<32>, label: &str, identity: &Identity) -> Vec<u8> {
+fn seal_identity(kek: &Secret<32>, label: &str, identity: &Identity) -> Vec<u8> {
     seal(kek, label.as_bytes(), identity.seed().expose())
 }
 
-pub(crate) fn open_identity(
-    kek: &Secret<32>,
-    label: &str,
-    wrapped: &[u8],
-) -> Result<Identity, FormatError> {
+fn open_identity(kek: &Secret<32>, label: &str, wrapped: &[u8]) -> Result<Identity, FormatError> {
     let seed = unwrap_secret(kek, label.as_bytes(), wrapped)?;
     Ok(Identity::from_seed(&seed))
 }
 
-pub(crate) fn recovery_kek(key: &Secret<32>) -> Secret<32> {
+fn recovery_kek(key: &Secret<32>) -> Secret<32> {
     hkdf_sha512(&[], key.expose(), LABEL_RECOVERY, &[])
 }
 
-pub(crate) fn key_file_kek(key_file: &[u8]) -> Secret<32> {
+fn key_file_kek(key_file: &[u8]) -> Secret<32> {
     hkdf_sha512(&[], &hash_of_key_file(key_file)[..], LABEL_KEY_FILE, &[])
 }
 
 /// From the output of Argon2id, then the hash of the key file if there is one.
-pub(crate) fn password_kek(
+fn password_kek(
     password: &str,
     key_file: Option<&[u8]>,
     params: &Argon2Params,
