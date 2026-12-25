@@ -223,6 +223,57 @@ fn interrupted_creation_has_made_a_storage_or_leaves_room_for_one() {
     );
 }
 
+/// Nobody would have the key then, and it makes the owner for good.
+#[cfg(unix)]
+#[test]
+fn recovery_key_is_not_sent_to_nowhere() {
+    let args = ["create", "--argon-memory", "64", "--recovery-key"];
+    let place = Place::new();
+    let mut to_null = place.command("password", &args);
+    to_null.stdout(Stdio::null());
+    let mut without_output = Command::new("sh");
+    without_output.args(["-c", "\"$@\" >&-", "sh"]);
+    let command = place.command("password", &args);
+    without_output
+        .arg(command.get_program())
+        .args(command.get_args());
+    without_output
+        .env_remove("CLATRA_STATE_DIR")
+        .stdin(Stdio::null());
+    for mut command in [to_null, without_output] {
+        let (code, why) = refused(command.output().unwrap());
+        assert_eq!(code, 1, "{why}");
+        assert!(why.contains("leads nowhere), so nothing was made"), "{why}");
+        assert!(place.is_empty());
+    }
+}
+
+/// `clatra create -s . --recovery-key > key.txt`: the shell makes the file first.
+#[cfg(unix)]
+#[test]
+fn recovery_key_is_not_sent_into_the_storage() {
+    let args = ["create", "--argon-memory", "64", "--recovery-key"];
+    let place = Place::new();
+    let file = place.path("storage/key.txt");
+    let mut command = place.command("password", &args);
+    command.stdout(fs::File::create(&file).unwrap());
+    let (code, why) = refused(command.output().unwrap());
+    assert_eq!(code, 1, "{why}");
+    assert!(why.contains("everybody would find the key"), "{why}");
+    assert_eq!(fs::read(&file).unwrap(), b"");
+    assert_eq!(files_in(&place.path("storage")).len(), 1);
+
+    // Beside the folder it is what was asked for.
+    let file = place.path("key.txt");
+    let mut command = place.command("password", &args);
+    command.stdout(fs::File::create(&file).unwrap());
+    ok(command.output().unwrap());
+    let key = fs::read_to_string(&file).unwrap();
+    place.secret("key", &key);
+    let mut status = place.command("key", &["status", "--recovery"]);
+    ok(common::output(&mut status, b""));
+}
+
 /// Nobody reads it, so it can reach nobody.
 #[test]
 fn recovery_key_is_printed_before_the_first_file() {

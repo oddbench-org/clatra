@@ -119,8 +119,15 @@ pub fn create_with(
         p: 1,
     };
     check_cost(cost)?;
-    if let HandOver::Save(file) = how {
-        can_be_saved(file, &args.storage)?;
+    match how {
+        HandOver::Save(file) => can_be_saved(file, &args.storage)?,
+        HandOver::Print if human.prints_into(&args.storage) => {
+            return Err(Failure::new(
+                "the standard output goes into a file inside the storage folder, where everybody \
+                 would find the key. Nothing was made",
+            ));
+        }
+        _ => {}
     }
     let consent = Consent {
         yes: args.yes,
@@ -408,6 +415,10 @@ mod tests {
 
         fn shows_output(&self) -> bool {
             self.printed.is_none()
+        }
+
+        fn prints_into(&self, _: &Path) -> bool {
+            false
         }
 
         fn print(&mut self, line: &str) -> io::Result<()> {

@@ -975,6 +975,10 @@ mod tests {
             unreachable!("nothing is printed")
         }
 
+        fn prints_into(&self, _: &Path) -> bool {
+            unreachable!("nothing is printed")
+        }
+
         fn print(&mut self, _: &str) -> std::io::Result<()> {
             unreachable!("nothing is printed")
         }

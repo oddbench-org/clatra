@@ -334,6 +334,9 @@ pub trait Terminal {
     /// another program.
     fn shows_output(&self) -> bool;
 
+    /// Whether what the program prints goes into a file that lies in this folder.
+    fn prints_into(&self, folder: &Path) -> bool;
+
     /// Prints a line with a secret on the standard output.
     fn print(&mut self, line: &str) -> io::Result<()>;
 }
@@ -365,14 +368,90 @@ impl Terminal for Real {
         io::stdout().is_terminal()
     }
 
+    fn prints_into(&self, folder: &Path) -> bool {
+        output::is_in(folder)
+    }
+
     fn print(&mut self, line: &str) -> io::Result<()> {
+        if output::leads_nowhere() {
+            return Err(io::Error::other("the standard output leads nowhere"));
+        }
         // In one piece with its end: then nothing of it stays in the buffer.
         let mut whole = Zeroizing::new(String::with_capacity(line.len() + 1));
         whole.push_str(line);
         whole.push('\n');
         let mut out = io::stdout().lock();
         out.write_all(whole.as_bytes())?;
-        out.flush()
+        out.flush()?;
+        output::sync()
+    }
+}
+
+/// Where the standard output goes, if that is no terminal.
+#[cfg(unix)]
+mod output {
+    use std::{
+        fs::{self, DirEntry, File, Metadata},
+        io,
+        os::{
+            fd::AsFd,
+            unix::fs::{FileTypeExt, MetadataExt},
+        },
+        path::Path,
+    };
+
+    fn file() -> io::Result<File> {
+        Ok(io::stdout().as_fd().try_clone_to_owned()?.into())
+    }
+
+    /// What goes into a file is on the disk after this.
+    pub fn sync() -> io::Result<()> {
+        let out = file()?;
+        match out.metadata()?.is_file() {
+            true => out.sync_all(),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether that is the device that keeps nothing. It is also what a program gets
+    /// that is started without an output.
+    pub fn leads_nowhere() -> bool {
+        let is_null = |out: &Metadata| {
+            let null = fs::metadata("/dev/null");
+            out.file_type().is_char_device() && null.is_ok_and(|null| null.rdev() == out.rdev())
+        };
+        file()
+            .and_then(|out| out.metadata())
+            .is_ok_and(|out| is_null(&out))
+    }
+
+    /// Whether that is a file in this folder. The shell makes it there before the
+    /// program runs. Folders in the folder are not looked into.
+    pub fn is_in(folder: &Path) -> bool {
+        let Ok(out) = file().and_then(|out| out.metadata()) else {
+            return false;
+        };
+        let is_it = |entry: io::Result<DirEntry>| {
+            let found = entry.and_then(|entry| entry.metadata());
+            found.is_ok_and(|found| (found.dev(), found.ino()) == (out.dev(), out.ino()))
+        };
+        fs::read_dir(folder).is_ok_and(|mut entries| entries.any(is_it))
+    }
+}
+
+/// Nothing of it is known: writing to `NUL`, or without an output, succeeds there.
+#[cfg(not(unix))]
+mod output {
+    pub fn sync() -> std::io::Result<()> {
+        Ok(())
+    }
+
+    pub fn leads_nowhere() -> bool {
+        false
+    }
+
+    pub fn is_in(_: &std::path::Path) -> bool {
+        false
     }
 }
 
