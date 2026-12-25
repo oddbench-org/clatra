@@ -19,7 +19,7 @@ use clatra_core::{
     identity::Identity,
     people::{
         Change, ChangeFile, Draft, Facts, FileRef, Headers, Id, Known, Made, NewEntry, Newer,
-        PublicKeys, Refusal, Role, Roots, View, Wish, first_change, open_roots,
+        PublicKeys, Reason, Refusal, Role, Roots, View, Wish, first_change, open_roots,
     },
     types::Secret,
 };
@@ -265,7 +265,10 @@ impl World {
     fn make(&mut self, at: usize, by: usize, wish: Wish) -> Option<Id> {
         let wanted = wish.people.iter().map(|one| (*one.keys.id(), one.role));
         let wanted: Vec<(Id, Role)> = wanted.collect();
-        let made = self.draft(at, by, wish, |draft| draft.sign())?;
+        let made = self.draft(at, by, wish, |draft| {
+            let told = draft.effects().clone();
+            draft.sign(&told)
+        })?;
         let is_so = |(who, role): &(Id, Role)| made.view.role(who) == *role;
         assert!(wanted.iter().all(is_so));
         let change = self.publish(at, made);
@@ -369,9 +372,11 @@ impl World {
                     ..Wish::default()
                 };
                 let coming_back = |draft: Draft| {
-                    let others = draft.others().filter(|(_, before, _)| *before == Nobody);
-                    let others = others.map(|(who, ..)| who);
-                    let number = |id: Id| PERSONS.iter().position(|one| one.id == id).unwrap();
+                    let others = draft.effects().people.iter().filter(|(_, effect)| {
+                        effect.reason != Reason::Wished && effect.before == Nobody
+                    });
+                    let others = others.map(|(who, _)| who);
+                    let number = |id: &Id| PERSONS.iter().position(|one| one.id == *id).unwrap();
                     Ok(others.map(number).collect::<Vec<usize>>())
                 };
                 let others = self.draft(DAILY, OWNER, wish(&[]), coming_back);

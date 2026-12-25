@@ -5,8 +5,8 @@ use std::{
 
 use clatra_core::{
     people::{
-        Draft, HashList, Made as MadeChange, NewEntry, NewWay, PublicKeys, Refusal, Wish,
-        any_change, next_version_change, replace_ways,
+        Draft, HashList, Made as MadeChange, NewEntry, NewWay, PublicKeys, RecoveryKey, Refusal,
+        Wish, any_change, next_version_change, replace_ways,
     },
     types::Secret,
 };
@@ -129,8 +129,9 @@ fn ways_of(n: u8, before: &[&Made]) -> Made {
     let read = |made: &&Made| WaysFile::read(&made.bytes, &made.hash(), &storage(), &ring);
     let before: Vec<_> = before.iter().map(read).collect::<Result<_, _>>().unwrap();
     let key_file = [n; 32];
+    let recovery_key = RecoveryKey::fixed([n; 32]);
     let new = match n {
-        OWNER => NewWay::Recovery(&Secret::from_bytes([n; 32])),
+        OWNER => NewWay::Recovery(&recovery_key),
         _ => NewWay::KeyFile(&key_file),
     };
     let file = replace_ways(who(n), &storage(), &before, |_| true, &[new]).unwrap();
@@ -377,7 +378,9 @@ impl Device {
                 goes_on_without_all_named_by: answers.goes_on_without_all_named_by,
                 ..wish
             };
-            Draft::new(&known, who(by), wish)?.sign()
+            let draft = Draft::new(&known, who(by), wish)?;
+            let told = draft.effects().clone();
+            draft.sign(&told)
         })
     }
 }

@@ -334,6 +334,16 @@ impl View {
         all.filter(|(_, role)| *role > Role::Nobody)
     }
 
+    /// Everybody about whom a change that is here says something, also if it does
+    /// not count.
+    pub(super) fn everybody(&self) -> impl Iterator<Item = &Id> {
+        self.people.keys()
+    }
+
+    pub(super) fn speaks_of(&self, who: &Id) -> bool {
+        self.people.contains_key(who)
+    }
+
     /// Who has mark 1. It is one, unless the Owner has made changes on two
     /// devices at the same time. Then it can be nobody or several.
     pub fn marked(&self) -> impl Iterator<Item = Id> {

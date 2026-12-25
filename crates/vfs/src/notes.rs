@@ -1,7 +1,7 @@
 //! What a device remembers about who has access, besides its copies of the
 //! files: what is missing and since when, what its person has decided to go on
-//! without, which changes of a later version were seen, and when each change
-//! arrived.
+//! without, which changes of a later version were seen, when each change
+//! arrived, and which files of its own it has begun to make.
 //!
 //! It is a list of events. What is new goes into the next record of the state,
 //! and all that still matters into the first one. The caller saves it before
@@ -61,6 +61,12 @@ pub(crate) struct Notes {
     /// By the missing change and the one who signed the files.
     naming: BTreeMap<Id, BTreeMap<Id, Naming>>,
     newer: BTreeMap<Id, NewerChange>,
+    /// Files of this device that may not be in the folder yet, in the order in
+    /// which it has begun to make them.
+    making: Vec<AccessFile>,
+    /// The removals without effect that the person has seen: the former Admin,
+    /// and whom they had removed.
+    unheard_seen: BTreeSet<(Id, Id)>,
     unsaved: Vec<u8>,
 }
 
@@ -117,6 +123,12 @@ impl Notes {
         }
         for newer in self.newer.values() {
             write(Event::Newer(newer.clone()));
+        }
+        for file in &self.making {
+            write(Event::Making(*file));
+        }
+        for (admin, who) in &self.unheard_seen {
+            write(Event::SawUnheard(*admin, *who));
         }
         out
     }
@@ -186,6 +198,15 @@ impl Notes {
             Event::Newer(newer) => {
                 self.newer.insert(newer.hash, newer);
             }
+            Event::Making(file) => {
+                self.making.push(file);
+            }
+            Event::MakesNoMore(file) => {
+                self.making.retain(|one| *one != file);
+            }
+            Event::SawUnheard(admin, who) => {
+                self.unheard_seen.insert((admin, who));
+            }
         }
     }
 
@@ -223,6 +244,39 @@ impl Notes {
 
     pub fn has_copy(&self, file: &AccessFile) -> bool {
         self.copied.contains(file)
+    }
+
+    /// This device begins to make this file. To be saved before the copy is
+    /// made: after a power loss it says what the person was doing, and
+    /// [`Notes::has_copy`] cannot tell a file of one's own from others.
+    pub fn makes(&mut self, file: &AccessFile) {
+        if !self.making.contains(file) {
+            self.record(Event::Making(*file));
+        }
+    }
+
+    /// It is in the folder and was flushed, or there is none.
+    pub fn makes_no_more(&mut self, file: &AccessFile) {
+        if self.making.contains(file) {
+            self.record(Event::MakesNoMore(*file));
+        }
+    }
+
+    /// Those that were begun first come first.
+    pub fn making(&self) -> impl Iterator<Item = &AccessFile> {
+        self.making.iter()
+    }
+
+    /// The person has seen that this former Admin had removed `who` without
+    /// effect.
+    pub fn saw_unheard(&mut self, admin: &Id, who: &Id) {
+        if !self.has_seen_unheard(admin, who) {
+            self.record(Event::SawUnheard(*admin, *who));
+        }
+    }
+
+    pub fn has_seen_unheard(&self, admin: &Id, who: &Id) -> bool {
+        self.unheard_seen.contains(&(*admin, *who))
     }
 
     // What is missing.
@@ -355,6 +409,9 @@ enum Event {
     MoreName(Id, Id),
     NamesNoMore(Id, Id),
     Newer(NewerChange),
+    Making(AccessFile),
+    MakesNoMore(AccessFile),
+    SawUnheard(Id, Id),
 }
 
 impl Event {
@@ -396,6 +453,9 @@ impl Event {
                 put(&[&[11], &newer.hash, &newer.version.to_be_bytes()]);
                 put(&[&newer.signer]);
             }
+            Event::Making(file) => put(&[&[12, kind(file)], &file.hash]),
+            Event::MakesNoMore(file) => put(&[&[13, kind(file)], &file.hash]),
+            Event::SawUnheard(admin, who) => put(&[&[14], admin, who]),
         }
     }
 
@@ -425,6 +485,9 @@ impl Event {
                 version: u16::from_be_bytes(fields.take()?),
                 signer: fields.take()?,
             }),
+            12 => Event::Making(fields.file()?),
+            13 => Event::MakesNoMore(fields.file()?),
+            14 => Event::SawUnheard(fields.take()?, fields.take()?),
             _ => return None,
         })
     }
@@ -546,6 +609,9 @@ mod tests {
             },
             |notes| notes.copy_is_gone(&copy(1)),
             |notes| notes.names_no_more(&id(5), &id(8)),
+            |notes| [2, 3].map(copy).iter().for_each(|one| notes.makes(one)),
+            |notes| notes.makes_no_more(&copy(2)),
+            |notes| notes.saw_unheard(&id(7), &id(8)),
         ]
     }
 
@@ -587,6 +653,9 @@ mod tests {
             notes.ask_again(&id(2));
             notes.saw_newer(&newer(4));
             notes.set_missing(&missing, now_ms);
+            notes.makes(&copy(3));
+            notes.makes_no_more(&copy(2));
+            notes.saw_unheard(&id(7), &id(8));
         };
         look(&mut notes, 1);
         notes.mark_saved();
@@ -594,6 +663,10 @@ mod tests {
         assert_eq!(notes.changes(), None);
         assert_eq!(notes.missing_since(&What::Change(id(2))), Some(1));
         assert_eq!(notes.arrived().collect::<Vec<_>>(), [(&id(1), 1)]);
+        assert_eq!(notes.making().collect::<Vec<_>>(), [&copy(3)]);
+        let seen = [(7, 8), (7, 9), (8, 8)];
+        let seen = seen.map(|(admin, who)| notes.has_seen_unheard(&id(admin), &id(who)));
+        assert_eq!(seen, [true, false, false]);
 
         notes.go_on_without(What::Change(id(2)));
         notes.mark_saved();
@@ -702,7 +775,7 @@ mod tests {
     #[test]
     fn damaged_notes_are_refused() {
         let mut notes = Notes::default();
-        steps()[..14].iter().for_each(|step| step(&mut notes));
+        steps().iter().for_each(|step| step(&mut notes));
         let whole = notes.encode();
         // Cut between two events it is right in itself; the log sees to that.
         let ends: Vec<usize> = {
@@ -722,7 +795,15 @@ mod tests {
         let mut name = vec![8];
         name.extend([&[0; 16][..], &[0, 0, 0, 1, 0xff]].concat());
         let kind = |number| [&[number, 2], &[0; 32][..]].concat();
-        for wrong in [vec![0], vec![12], vec![255], name, kind(2), kind(5)] {
+        for wrong in [
+            vec![0],
+            vec![15],
+            vec![255],
+            name,
+            kind(2),
+            kind(5),
+            kind(12),
+        ] {
             let result = Notes::restore([&*whole, &wrong]);
             assert_eq!(result.unwrap_err(), Damaged, "{wrong:?}");
         }
@@ -776,5 +857,21 @@ mod tests {
             }
         }
         assert!(crashes > steps.len());
+    }
+
+    /// The Owner's file with ways is made last, also after a restart.
+    #[test]
+    fn files_are_finished_in_the_order_in_which_they_were_begun() {
+        let mut notes = Notes::default();
+        for n in [5, 1, 3, 1] {
+            notes.makes(&copy(n));
+        }
+        notes.makes_no_more(&copy(1));
+        notes.makes(&copy(1));
+        for saved in [notes.changes().unwrap(), &notes.encode()] {
+            let restored = Notes::restore([saved]).unwrap();
+            let order: Vec<&AccessFile> = restored.making().collect();
+            assert_eq!(order, [5, 3, 1].map(copy).iter().collect::<Vec<_>>());
+        }
     }
 }

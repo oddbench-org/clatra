@@ -40,15 +40,20 @@ pub use form::{
     About, Change, ChangeFile, Checked, MAX_CHANGE_LEN, NewEntry, NewerChange, OlderRoot, Start,
 };
 #[cfg(any(test, feature = "testing"))]
-pub use form::{any_change, next_version_change};
-pub use make::{Draft, Headers, Known, MAX_MEMBERS, Made, Newer, Refusal, Wish, first_change};
+pub use form::{any_change, change_closed_to, next_version_change};
+pub use make::{
+    Draft, Effect, Effects, Headers, Known, MAX_MEMBERS, Made, Newer, Reason, Refusal, Wish,
+    first_change,
+};
 pub use request::{MAX_REQUEST_LEN, MAX_REQUEST_NAME_LEN, Request};
 pub use ring::KeyRing;
 pub use roots::{Locked, Roots, open_roots};
 pub use rules::{Facts, FileRef, Knowledge, Unheard, View};
+#[cfg(any(test, feature = "testing"))]
+pub use ways::any_ways;
 pub use ways::{
-    MAX_WAYS, MAX_WAYS_LEN, MIN_KEY_FILE_LEN, NewFile, NewWay, WayKey, WayKind, WayOf, WaysFile,
-    replace_ways, ways_in_use,
+    MAX_WAYS, MAX_WAYS_LEN, MIN_KEY_FILE_LEN, NewFile, NewRecoveryKey, NewWay, RecoveryKey, WayKey,
+    WayKind, WayOf, WaysFile, replace_ways, ways_in_use,
 };
 
 /// Of a member, see [`crate::identity::member_id`], or the SHA-256 of a file.

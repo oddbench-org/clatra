@@ -1,6 +1,9 @@
-use std::{fmt, io};
+use std::{collections::BTreeSet, fmt, io};
 
-use clatra_core::{memory::Alarm, types::FormatError};
+use clatra_core::{
+    fingerprint::FINGERPRINT_LEN, memory::Alarm, people::Refusal, types::FormatError,
+};
+use clatra_storage::layout::AccessFile;
 
 use crate::state;
 
@@ -19,8 +22,33 @@ pub enum Error {
     OtherVersion(FormatError),
     /// There is a storage here already.
     StorageExists,
+    /// There are ways to sign in to a storage, and nothing else of it: making it
+    /// was interrupted, or the rest is still arriving. These files say so.
+    OnlyWays(BTreeSet<AccessFile>),
+    /// This device has begun to make this storage, and it is there or can be there
+    /// once the disk works again. Whoever opens it with one of the keys finishes
+    /// it, so nobody may throw away the recovery key. If nothing opens, it was not
+    /// made.
+    Unfinished([u8; 16]),
+    /// Nothing opens, and a part of a storage is not here yet, or what is left of
+    /// an interrupted creation looks like that. The password can be wrong all the
+    /// same.
+    NotComplete,
+    /// The first storage cannot be made like this.
+    Refused(Refusal),
+    /// The names of files cannot be read: the root of the first change does not
+    /// open. Whoever has added this person can have caused that.
+    NamesClosed,
     /// The password, key or identity opens nothing.
     WrongKey,
+    /// Nothing opens the Owner here. The recovery key was refused when the storage
+    /// was made, or the file with it has not arrived or cannot be read.
+    OwnerHasNoWays,
+    /// The password or key file opens these members, by their fingerprints, or
+    /// there are ways of others that were not tried. A person has to say which one
+    /// is meant: somebody who knows a shared password can have put it on their own
+    /// identity.
+    WhichMember(Vec<[u8; FINGERPRINT_LEN]>),
     /// Nothing fits, but a password slot that needs this much memory was not
     /// tried. On a new device it can also be somebody else's attempt to make
     /// the limit higher.
@@ -31,6 +59,9 @@ pub enum Error {
     /// added them to keep a new device busy; a higher limit helps if they are
     /// real.
     TooManySlots,
+    /// There are changes of too many storages in this folder to try them all.
+    /// Anybody can leave some, so somebody has to say which one is meant.
+    TooManyStorages,
     /// The configuration this device has accepted is damaged.
     ConfigDamaged,
     /// The configuration this device has accepted is not here: not synced yet,
@@ -115,9 +146,32 @@ impl fmt::Display for Error {
                 return write!(f, "the change needs {needed} bytes of free space");
             }
             Error::NoStorage => "there is no storage here",
+            Error::Refused(e) => return e.fmt(f),
             Error::StorageExists => "there is a storage here already",
+            Error::OnlyWays(_) => {
+                "There are ways to sign in to a storage here, but not the storage itself. Either \
+                 making it was interrupted, or it is still arriving."
+            }
+            Error::Unfinished(_) => {
+                "This device has begun to make a storage here, and perhaps it is there. Keep the \
+                 recovery key and open it: then it is finished, or it turns out that it was not \
+                 made."
+            }
+            Error::NotComplete => {
+                "nothing opens: the password or key is wrong, or a part of the storage has not \
+                 arrived yet"
+            }
+            Error::NamesClosed => "the names of the files cannot be read with your keys",
             Error::WrongKey => "wrong password or key",
+            Error::OwnerHasNoWays => {
+                "nothing here opens the Owner: either there never was a recovery key, or it has \
+                 not arrived yet"
+            }
+            Error::WhichMember(_) => {
+                "this can be the password or key of more than one member, so say who you are"
+            }
             Error::TooManySlots => "too many password slots",
+            Error::TooManyStorages => "there are too many storages here, so say which one is meant",
             Error::ConfigDamaged => "the configuration is damaged",
             Error::ConfigMissing => "the configuration is not here yet",
             Error::Revoked => "your access to the storage was revoked",
@@ -171,5 +225,11 @@ impl From<clatra_storage::Error> for Error {
 impl From<FormatError> for Error {
     fn from(e: FormatError) -> Error {
         Error::Format(e)
+    }
+}
+
+impl From<Refusal> for Error {
+    fn from(e: Refusal) -> Error {
+        Error::Refused(e)
     }
 }

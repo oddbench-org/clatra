@@ -713,12 +713,46 @@ pub fn any_change(
     known: &[Id],
     to: &[&Identity],
 ) -> (Vec<u8>, Change) {
+    let to = to.iter().map(|one| PublicKeys::of(one)).collect();
+    any_change_to(by, storage_id, people, known, &[], to)
+}
+
+/// As [`any_change`], but what `closed_to` gets does not open, which nobody else
+/// can see. The others get a wrong root for each change in `older`.
+#[cfg(any(test, feature = "testing"))]
+pub fn change_closed_to(
+    closed_to: &Identity,
+    by: &Identity,
+    storage_id: &[u8; 16],
+    people: Vec<NewEntry>,
+    known: &[Id],
+    older: &[Id],
+    to: &[&Identity],
+) -> (Vec<u8>, Change) {
+    let mut to: Vec<PublicKeys> = to.iter().map(|one| PublicKeys::of(one)).collect();
+    to.push(PublicKeys {
+        id: closed_to.id(),
+        ..PublicKeys::of(by)
+    });
+    any_change_to(by, storage_id, people, known, older, to)
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn any_change_to(
+    by: &Identity,
+    storage_id: &[u8; 16],
+    people: Vec<NewEntry>,
+    known: &[Id],
+    older: &[Id],
+    to: Vec<PublicKeys>,
+) -> (Vec<u8>, Change) {
+    let wrong = Secret::from_bytes([0xbb; 32]);
     let new = NewChange {
         storage_id: *storage_id,
         people,
         known: known.iter().copied().collect(),
-        older: BTreeMap::new(),
-        to: to.iter().map(|one| Arc::new(PublicKeys::of(one))).collect(),
+        older: older.iter().map(|change| (*change, &wrong)).collect(),
+        to: to.into_iter().map(Arc::new).collect(),
         padding: known.is_empty().then_some(true),
     };
     let (file, change, _) = new.sign(by).expect("a change that can be read");

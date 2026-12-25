@@ -146,7 +146,9 @@ impl Storage {
         let read = |change: &Id| self.bytes.get(change).cloned();
         let files = Headers::All(&self.files);
         let known = Known::new(&self.changes, files, Newer::default(), &[by], read).unwrap();
-        Draft::new(&known, by, wish).and_then(Draft::sign).unwrap()
+        let draft = Draft::new(&known, by, wish).unwrap();
+        let told = draft.effects().clone();
+        draft.sign(&told).unwrap()
     }
 }
 

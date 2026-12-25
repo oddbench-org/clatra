@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 
 use argon2::{Algorithm, Argon2, Params, Version};
+use hkdf::hmac::digest::CtOutput;
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
@@ -66,18 +67,76 @@ pub enum NewWay<'a> {
         key_file: Option<&'a [u8]>,
         cost: Argon2Cost,
     },
-    Recovery(&'a Secret<32>),
+    Recovery(&'a RecoveryKey),
     /// Alone it is not stretched, so it must contain at least 256 random bits.
     /// Whether they are random, nobody can check, only that there are
     /// [`MIN_KEY_FILE_LEN`] bytes. Any other file belongs to a password.
     KeyFile(&'a [u8]),
 }
 
+/// A recovery key that a person has. A way is made with no other one: the key
+/// is shown once, and nothing but the Owner's opens the keys of the Owner.
+pub struct RecoveryKey(Secret<32>);
+
+impl RecoveryKey {
+    /// One that a person has entered and that opens somebody by these files
+    /// already, for example to go on after an interruption. Any other can only be
+    /// a [`NewRecoveryKey`], or nobody might have written it down. Also one that
+    /// was replaced: that can have been done because others know it.
+    pub fn in_use(entered: Secret<32>, files: &[WaysFile]) -> Option<RecoveryKey> {
+        let members: BTreeSet<&Id> = files.iter().map(|file| &file.member).collect();
+        let in_use = members.into_iter().flat_map(|who| ways_in_use(files, who));
+        let mut ways = in_use.flat_map(WaysFile::ways);
+        let is_in_use = ways.any(|way| way.open(&WayKey::Recovery(&entered), 0).is_ok());
+        is_in_use.then_some(RecoveryKey(entered))
+    }
+
+    /// One that is always the same, for tests of other crates.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fixed(key: [u8; 32]) -> RecoveryKey {
+        RecoveryKey(Secret::from_bytes(key))
+    }
+
+    pub fn secret(&self) -> &Secret<32> {
+        &self.0
+    }
+}
+
+/// A recovery key that was just made, and that has to be handed over before it
+/// can be used.
+pub struct NewRecoveryKey(Secret<32>);
+
+impl NewRecoveryKey {
+    pub fn random() -> NewRecoveryKey {
+        NewRecoveryKey(Secret::random())
+    }
+
+    pub fn show(&self) -> &Secret<32> {
+        &self.0
+    }
+
+    /// The person has typed what they wrote down. If it is something else, the
+    /// key comes back, to be shown once more.
+    pub fn typed_back(self, typed: &Secret<32>) -> Result<RecoveryKey, NewRecoveryKey> {
+        let hash = |key: &Secret<32>| CtOutput::<Sha256>::new(Sha256::digest(key.expose()));
+        match hash(&self.0) == hash(typed) {
+            true => Ok(RecoveryKey(self.0)),
+            false => Err(self),
+        }
+    }
+
+    /// Only for a script, which nobody can ask to type it: it was given out,
+    /// and that has succeeded.
+    pub fn given_out(self) -> RecoveryKey {
+        RecoveryKey(self.0)
+    }
+}
+
 impl<'a> NewWay<'a> {
     fn key(&self) -> WayKey<'a> {
         match *self {
             NewWay::Password { text, key_file, .. } => WayKey::Password { text, key_file },
-            NewWay::Recovery(key) => WayKey::Recovery(key),
+            NewWay::Recovery(key) => WayKey::Recovery(&key.0),
             NewWay::KeyFile(file) => WayKey::KeyFile(file),
         }
     }
@@ -164,7 +223,7 @@ impl Way {
                 PASSWORD
             }
             NewWay::Recovery(key) => {
-                let wrapped = seal_identity(&recovery_kek(key), LABEL_RECOVERY, identity);
+                let wrapped = seal_identity(&recovery_kek(&key.0), LABEL_RECOVERY, identity);
                 w.array(1).bytes(&wrapped);
                 RECOVERY
             }
@@ -198,6 +257,9 @@ pub struct WaysFile {
 }
 
 impl WaysFile {
+    /// Enough for [`WaysFile::storage_in`].
+    pub const START_LEN: usize = 32;
+
     /// Reads a file found under the name `<name>.clw` in the folder of the
     /// storage. `ring` has the keys that changes give.
     ///
@@ -247,6 +309,15 @@ impl WaysFile {
         let keys = ring.get(&file.member).ok_or(FormatError::UnknownSigner)?;
         verify_array(keys, LABEL_SIGN_WAYS, signed, signature)?;
         Ok(file)
+    }
+
+    /// The storage that a file says it is for, from its first
+    /// [`WaysFile::START_LEN`] bytes. Nothing of it is proven. `None` if it is
+    /// no file with ways, or of a later version.
+    pub fn storage_in(start: &[u8]) -> Option<[u8; 16]> {
+        let mut r = Reader::new(start);
+        read_version(&mut r, VERSION, 6).ok()?;
+        r.fixed().ok().copied()
     }
 
     /// In the order of the file.
@@ -404,6 +475,21 @@ pub fn replace_ways(
 
     let replaces = replaced_by_next(member, storage_id, files, &ways);
     sign(member, storage_id, &replaces, &ways).read_back(member, storage_id, new)
+}
+
+/// A file with just this way that names just these, wise or not, for tests of other
+/// crates.
+#[cfg(any(test, feature = "testing"))]
+pub fn any_ways(
+    member: &Identity,
+    storage_id: &[u8; 16],
+    replaces: &[Id],
+    way: &NewWay<'_>,
+) -> NewFile {
+    let way = Way::seal(member, way).expect("a way that can be made");
+    let replaces = replaces.iter().copied().collect();
+    let Unread(file) = sign(member, storage_id, &replaces, &[way]);
+    file
 }
 
 /// The files that the next one with these ways names: all of `member` that are
@@ -603,7 +689,7 @@ mod tests {
 
     /// The next file of `member`, with a new recovery key.
     fn next(member: &Identity, files: &[WaysFile]) -> WaysFile {
-        let key = Secret::random();
+        let key = RecoveryKey(Secret::random());
         let new = [NewWay::Recovery(&key)];
         let made = replace_ways(member, &STORAGE, files, |_| true, &new).unwrap();
         read(&made.bytes, &STORAGE, member).unwrap()
@@ -681,7 +767,7 @@ mod tests {
                 Way::seal(me, &new).unwrap()
             }
             RECOVERY => {
-                let key = Secret::from_bytes(array(&way["recovery_key"]));
+                let key = RecoveryKey(Secret::from_bytes(array(&way["recovery_key"])));
                 Way::seal(me, &NewWay::Recovery(&key)).unwrap()
             }
             KEY_FILE => Way::seal(me, &NewWay::KeyFile(key_file.unwrap())).unwrap(),
@@ -695,7 +781,7 @@ mod tests {
     #[test]
     fn new_password_keeps_what_this_program_does_not_understand() {
         let me = identity(1);
-        let recovery = Secret::random();
+        let recovery = RecoveryKey(Secret::random());
         let unknown = Way {
             kind: 9,
             fields: vec![0xff; MAX_FIELDS_LEN],
@@ -734,10 +820,67 @@ mod tests {
         assert_eq!(opens(&password("new")), [false, false, false, true]);
         assert_eq!(opens(&password("old")), [false; 4]);
         assert_eq!(
-            opens(&WayKey::Recovery(&recovery)),
+            opens(&WayKey::Recovery(&recovery.0)),
             [false, true, false, false]
         );
         assert_eq!(opens(&WayKey::KeyFile(b"new")), [false; 4]);
+    }
+
+    /// Otherwise a person finds out that they have written down something else
+    /// when it is too late.
+    #[test]
+    fn new_recovery_key_is_used_only_as_it_was_shown() {
+        let mut key = NewRecoveryKey::random();
+        let shown = *key.show().expose();
+        for at in 0..32 {
+            let mut other = shown;
+            other[at] ^= 1;
+            let refused = key.typed_back(&Secret::from_bytes(other));
+            key = refused.err().expect("it is another one");
+            assert_eq!(*key.show().expose(), shown);
+        }
+        let typed = key.typed_back(&Secret::from_bytes(shown));
+        assert_eq!(*typed.ok().unwrap().secret().expose(), shown);
+    }
+
+    /// Any other has to be handed over first, also if somebody has made it up.
+    #[test]
+    fn recovery_key_that_is_entered_has_to_open_somebody() {
+        let me = identity(1);
+        let key = RecoveryKey(Secret::random());
+        let new = [new_password("pw"), NewWay::Recovery(&key)];
+        let made = replace_ways(&me, &STORAGE, &[], |_| false, &new).unwrap();
+        let files = [read(&made.bytes, &STORAGE, &me).unwrap()];
+        let shown = *key.secret().expose();
+        let enter = |bytes, files| RecoveryKey::in_use(Secret::from_bytes(bytes), files);
+        assert_eq!(*enter(shown, &files).unwrap().secret().expose(), shown);
+        let mut other = shown;
+        other[31] ^= 1;
+        assert!(enter(other, &files).is_none());
+        assert!(enter(shown, &[]).is_none());
+
+        let next = [NewWay::Recovery(&RecoveryKey(Secret::random()))];
+        let is_replaced = |way: &WayOf| way.kind() == WayKind::Recovery;
+        let next = replace_ways(&me, &STORAGE, &files, is_replaced, &next).unwrap();
+        let both = [made, next].map(|file| read(&file.bytes, &STORAGE, &me).unwrap());
+        assert!(enter(shown, &both).is_none());
+    }
+
+    #[test]
+    fn beginning_of_a_file_says_for_which_storage_it_is() {
+        let me = identity(1);
+        let key = NewRecoveryKey::random().given_out();
+        let new = [NewWay::Recovery(&key)];
+        let mut bytes = replace_ways(&me, &STORAGE, &[], |_| false, &new)
+            .unwrap()
+            .bytes;
+        let start = |bytes: &[u8]| WaysFile::storage_in(&bytes[..WaysFile::START_LEN]);
+        assert_eq!(start(&bytes), Some(STORAGE));
+        assert_eq!(WaysFile::storage_in(&bytes[..18]), None);
+        assert_eq!(WaysFile::storage_in(&[]), None);
+        // The version. Then nobody knows what the rest says.
+        bytes[1] = 2;
+        assert_eq!(start(&bytes), None);
     }
 
     /// With the same one the same password would give the same key.
@@ -754,7 +897,7 @@ mod tests {
 
     #[test]
     fn owner_is_kept_under_a_recovery_key_only() {
-        let (owner, key) = (identity(1), Secret::random());
+        let (owner, key) = (identity(1), RecoveryKey(Secret::random()));
         let storage_id = storage_of(&owner);
         let make = |files: &[WaysFile], new: &[NewWay]| {
             replace_ways(&owner, &storage_id, files, |_| false, new)
@@ -856,10 +999,12 @@ mod tests {
 
     #[test]
     fn way_that_holds_somebody_else_does_not_open() {
-        let (me, other, key) = (identity(1), identity(2), Secret::random());
+        let (me, other, key) = (identity(1), identity(2), RecoveryKey(Secret::random()));
         let way = |of| Way::seal(of, &NewWay::Recovery(&key)).unwrap();
         let file = file_with(&me, &STORAGE, &[way(&other), way(&me)]);
-        let opened = file.ways().map(|way| way.open(&WayKey::Recovery(&key), 0));
+        let opened = file
+            .ways()
+            .map(|way| way.open(&WayKey::Recovery(&key.0), 0));
         let ids: Vec<_> = opened.map(|result| result.map(|me| me.id())).collect();
         assert_eq!(ids, [Err(FormatError::AuthFailed), Ok(me.id())]);
     }
@@ -940,7 +1085,7 @@ mod tests {
     /// to be able to change the password all the same.
     #[test]
     fn new_file_names_as_many_as_fit() {
-        let (me, key) = (identity(1), Secret::random());
+        let (me, key) = (identity(1), RecoveryKey(Secret::random()));
         let hashes = |kind: u8| -> Vec<Id> {
             let numbers = (0..2000u16).map(u16::to_be_bytes);
             let hashes = numbers.map(|[a, b]| Sha256::digest([kind, a, b]).into());
@@ -1011,7 +1156,7 @@ mod tests {
     #[test]
     fn file_is_not_given_out_if_a_new_way_does_not_open() {
         let (me, other) = (identity(1), identity(2));
-        let (key, wrong) = (Secret::random(), Secret::random());
+        let [key, wrong] = [(); 2].map(|()| RecoveryKey(Secret::random()));
         let new = [NewWay::Recovery(&key), NewWay::KeyFile(FILE)];
         let good = new.map(|new| Way::seal(&me, &new).unwrap());
         let make = |ways: &[&Way]| {
@@ -1055,7 +1200,7 @@ mod tests {
         assert_eq!(file.replaces.len(), 2);
 
         // Of more than fit somebody has to choose, and one has to stay.
-        let key = Secret::random();
+        let key = RecoveryKey(Secret::random());
         let new = [NewWay::Recovery(&key); MAX_WAYS];
         assert!(keep(&files, &new[..7]).is_ok());
         assert_eq!(keep(&files, &new[..8]), Err(FormatError::TooManyWays));
