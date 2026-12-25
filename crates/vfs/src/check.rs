@@ -251,9 +251,12 @@ impl Kind {
         kinds.contains(&self)
     }
 
-    /// Whether it says that something was not seen.
+    /// Whether it says that something was not seen: in the folder, or in the file
+    /// itself that it would be.
     fn is_by_absence(self) -> bool {
         let kinds = [
+            Kind::Foreign,
+            Kind::ConflictCopy,
             Kind::Detached,
             Kind::Unreached,
             Kind::LeftoverFolder,
@@ -2871,7 +2874,8 @@ mod tests {
         let root = s.root();
         let bob = Person::new();
         let mut b = bob.join(&world, &mut s);
-        let [one, two] = ["one", "two"].map(|name| save(&mut s, &root, name, &[7; 70_000]));
+        let names = ["one", "two", "three"];
+        let [one, two, three] = names.map(|name| save(&mut s, &root, name, &[7; 70_000]));
         save(&mut b, &root, "of bob", b"x");
         mkdir(&mut s, &root, "dir");
         s.list(&root).unwrap();
@@ -2879,8 +2883,10 @@ mod tests {
         drop(b);
         let path = |item: &Item| layout::entry_path(root.id(), item.disk_name());
         world.disk.remove_file(&path(&one)).unwrap();
-        let copy = format!("{} (conflicted copy).clh", path(&two));
-        world.disk.rename(&path(&two), &copy).unwrap();
+        let copy = |item: &Item| format!("{} (conflicted copy).clh", path(item));
+        world.disk.rename(&path(&two), &copy(&two)).unwrap();
+        let bytes = world.disk.read(&path(&three), u64::MAX).unwrap();
+        world.disk.create(&copy(&three), &bytes).unwrap();
         let store = s.changes.store();
         let (file_id, sealed_len) = ([7; 16], sealed_len());
         let orphan = BlockFile {
@@ -2910,7 +2916,17 @@ mod tests {
             if let Ok(report) = report {
                 assert!(!report.is_complete, "read {count}");
                 let found = &report.findings;
-                let is_sure = |f: &Finding| f.kind.is_by_absence() && f.is_certain;
+                let is_known = |f: &Finding| {
+                    let mut all = all.findings.iter();
+                    // Of a copy it says whether there is one under the right name.
+                    let is_same =
+                        |g: &Finding| f.kind != Kind::ConflictCopy || f.detail == g.detail;
+                    all.any(|g| (g.kind, &g.disk_path) == (f.kind, &f.disk_path) && is_same(g))
+                };
+                let is_sure = |f: &Finding| match f.kind {
+                    Kind::Unreadable => false,
+                    kind => f.is_certain && (kind.is_by_absence() || !is_known(f)),
+                };
                 assert!(!found.iter().any(is_sure), "read {count}: {report:?}");
                 // It is not said to be gone.
                 let is_told = found.iter().any(|f| f.disk_path == content);
