@@ -9,6 +9,7 @@ use clatra_storage::{disk::Disk, layout};
 
 use crate::{
     By, Dir, Error, Item, Kind, Wait, Why,
+    check::MOST_LETTERS,
     testing::{Person, Test, World, owner_of, owners_key},
 };
 
@@ -56,7 +57,17 @@ fn entry_under_a_key_that_was_not_given_says_who_can_give_it() {
     );
     world.leave(&bytes);
     c.refresh().unwrap();
-    let item = save(&mut c, &root, "f");
+    // What it is called on the disk is random. One with too many letters is not looked
+    // for in another case, and `a` as the first one is no other name than `A`.
+    let elsewhere = |disk_name: &str| format!("A{}", &disk_name[1..]);
+    let is_fit = |name: &String| {
+        let (_, disk_name) = c.disk_name(&root, name).unwrap();
+        let elsewhere = elsewhere(&disk_name);
+        let letters = elsewhere.bytes().filter(u8::is_ascii_alphabetic);
+        letters.count() <= MOST_LETTERS as usize && !elsewhere.eq_ignore_ascii_case(&disk_name)
+    };
+    let name = (0..100).map(|n| n.to_string()).find(is_fit).unwrap();
+    let item = save(&mut c, &root, &name);
     assert_eq!(item.entry.header.root, closed.hash);
 
     b.refresh().unwrap();
@@ -68,7 +79,7 @@ fn entry_under_a_key_that_was_not_given_says_who_can_give_it() {
         matches!(why, Why::NoKey { by } if *by == by_carol),
         "{why:?}"
     );
-    let got = b.get(&root, "f").unwrap_err();
+    let got = b.get(&root, &name).unwrap_err();
     assert!(
         matches!(&got, Error::NoKey { by } if *by == by_carol),
         "{got:?}"
@@ -92,9 +103,7 @@ fn entry_under_a_key_that_was_not_given_says_who_can_give_it() {
     world.disk.create(&path, &item.entry.encode()).unwrap();
 
     // One that says itself that it does not belong here gets no better with a key.
-    let name = item.disk_name();
-    let first = if name.starts_with('A') { 'B' } else { 'A' };
-    let elsewhere = layout::entry_path(root.id(), &format!("{first}{}", &name[1..]));
+    let elsewhere = layout::entry_path(root.id(), &elsewhere(item.disk_name()));
     world.disk.create(&elsewhere, &item.entry.encode()).unwrap();
     let report = b.check(false).unwrap();
     let mut found = report.findings.iter();

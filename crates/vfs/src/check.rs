@@ -45,7 +45,7 @@ pub const UNFINISHED: &str = ".clatra-part-";
 /// it was found under in another case, if these are at most two to this
 /// power. Each letter doubles them, and each takes a hash: all of them take
 /// a few hundredths of a second, and a storage can hold many such entries.
-const MOST_LETTERS: u32 = 20;
+pub(crate) const MOST_LETTERS: u32 = 20;
 
 /// How many ways to write names one check tries at most, over all entries.
 /// Anybody who can write to the folder can put copies of signed headers
