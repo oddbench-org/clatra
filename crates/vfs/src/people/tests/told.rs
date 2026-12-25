@@ -283,7 +283,7 @@ impl Keeper for Meddling<'_, '_> {
     }
 
     fn save(&mut self) -> io::Result<()> {
-        self.state.save()
+        Keeper::save(self.state)
     }
 }
 

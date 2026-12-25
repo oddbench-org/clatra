@@ -5,7 +5,7 @@ use clatra_core::people::{
     change_closed_to, next_version_change,
 };
 use clatra_storage::{
-    BlockFile, Log,
+    BlockFile,
     testing::{Fault, TestDisk},
 };
 use data_encoding::HEXLOWER;
@@ -76,54 +76,13 @@ fn adds(n: u8, role: Role, storage_id: &[u8; 16]) -> Plan {
     }
 }
 
-/// The state as the program keeps it.
-struct State<'a> {
-    log: Log<&'a TestDisk>,
-    notes: Notes,
-}
+type State<'a> = crate::state::State<&'a TestDisk>;
 
-impl<'a> State<'a> {
-    fn create(
-        local: &'a TestDisk,
-        storage_id: &[u8; 16],
-        mut notes: Notes,
-    ) -> Result<State<'a>, Error> {
-        let dir = HEXLOWER.encode(storage_id);
-        match local.create_private_dir(&dir) {
-            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
-            _ => local.sync_dir("")?,
-        }
-        let log = Log::create(local, &dir, "state.log", &notes.encode())?;
-        notes.mark_saved();
-        Ok(State { log, notes })
-    }
-
-    /// `None` if there is none.
-    fn open(local: &'a TestDisk, storage_id: &[u8; 16]) -> Result<Option<State<'a>>, Error> {
-        let dir = HEXLOWER.encode(storage_id);
-        let (log, records) = match Log::open(local, &dir, "state.log") {
-            Err(clatra_storage::Error::Io(e)) if e.kind() == ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(clatra_storage::Error::Io(e)) => return Err(e.into()),
-            opened => opened.unwrap(),
-        };
-        let notes = Notes::restore(records.iter()).unwrap();
-        Ok(Some(State { log, notes }))
-    }
-}
-
-impl Keeper for State<'_> {
-    fn notes(&mut self) -> &mut Notes {
-        &mut self.notes
-    }
-
-    fn save(&mut self) -> io::Result<()> {
-        if let Some(new) = self.notes.changes() {
-            self.log.add(new, || self.notes.encode())?;
-            self.notes.mark_saved();
-        }
-        Ok(())
+/// `None` if there is none.
+fn open_state<'a>(local: &'a TestDisk, storage_id: &[u8; 16]) -> Result<Option<State<'a>>, Error> {
+    match State::open(local, storage_id) {
+        Err(crate::state::Error::Missing) => Ok(None),
+        state => Ok(Some(state?)),
     }
 }
 
@@ -178,9 +137,9 @@ impl Device {
     }
 
     fn open_to_look(&self, storage_id: &[u8; 16], key: &Key<'_>) -> Result<Session<'_>, Error> {
-        let mut state = match State::open(&self.local, storage_id)? {
+        let mut state = match open_state(&self.local, storage_id)? {
             Some(state) => state,
-            None => State::create(&self.local, storage_id, Notes::default())?,
+            None => State::create_with(&self.local, storage_id, Notes::default())?,
         };
         let store = Store::new(&self.folder);
         let mut news = Vec::new();
@@ -444,7 +403,7 @@ fn found_in_spite_of<'a>(
     };
     let store = Store::new(&device.folder);
     create(&store, &device.local, &founding, |storage_id, notes| {
-        State::create(&device.local, storage_id, notes)
+        Ok(State::create_with(&device.local, storage_id, notes)?)
     })
 }
 
@@ -543,7 +502,7 @@ fn new_storage_opens_with_every_way_of_its_owner() {
         };
         let store = Store::new(&device.folder);
         let founded = create(&store, &device.local, &founding, |storage_id, notes| {
-            State::create(&device.local, storage_id, notes)
+            Ok(State::create_with(&device.local, storage_id, notes)?)
         });
         let Founded {
             storage_id,
@@ -639,7 +598,7 @@ fn state_that_was_saved_and_has_failed_makes_no_storage() {
     let mut saved = None;
     let made = create(&store, &device.local, &founding, |storage_id, notes| {
         saved = Some(*storage_id);
-        State::create(&device.local, storage_id, notes)?;
+        State::create_with(&device.local, storage_id, notes)?;
         Err::<State, _>(Error::Io(io::Error::other("no")))
     });
     assert!(matches!(made.err(), Some(Error::Io(_))));
@@ -655,7 +614,7 @@ fn state_that_was_saved_and_has_failed_makes_no_storage() {
     };
     founding.in_spite_of = &left;
     let made = create(&store, &device.local, &founding, |storage_id, notes| {
-        State::create(&device.local, storage_id, notes)
+        Ok(State::create_with(&device.local, storage_id, notes)?)
     });
     let id = made.unwrap().storage_id;
     assert!(matches!(
@@ -843,6 +802,7 @@ fn every_change_gives_its_root_to_the_members_alone() {
         theirs.people.name_key().expose(),
         session.people.name_key().expose()
     );
+    drop(theirs);
     let gone = others.open(&BASE.storage_id, &Key::Identity(who(VIEWER)));
     assert!(matches!(gone.err(), Some(Error::Revoked)));
 }
@@ -1252,7 +1212,8 @@ fn who_gets_no_older_roots_is_told_so() {
     ];
     session.put_change(&any_change(who(ADMIN), id, vec![editor], &known, &to));
     let key = Key::Identity(who(OTHER));
-    let opened = device.open_to_look(id, &key).err();
+    let theirs = Device::new_with(&device.folder);
+    let opened = theirs.open_to_look(id, &key).err();
     assert!(matches!(opened, Some(Error::NamesClosed)), "{opened:?}");
     session.refresh().unwrap();
     session.change(By::Me, &Plan::default());
@@ -1319,6 +1280,7 @@ fn owner_makes_the_new_root_where_nobody_is_an_admin() {
     let id = founded.storage_id;
     let key = founded.me.key();
     let owners = owners_key();
+    drop(founded.state);
     let mut session = device.open(&id, &key).unwrap();
     let mut owner = {
         let owner = session.people.identity(By::Owner(&owners)).unwrap();
@@ -1423,6 +1385,7 @@ fn new_ways_replace_those_of_their_kind_alone() {
     }
 
     // Somebody else.
+    drop(session);
     let mut session = device.open(id, &Key::Keyfile(&[EDITOR; 32])).unwrap();
     let theirs = Secret::from_bytes([8; 32]);
     let one = recovery_key(8);
@@ -1791,9 +1754,7 @@ fn what_has_arrived_is_told_although_the_key_opens_nobody() {
     let made = session.change(By::Me, &set(who(EDITOR), Role::Viewer));
     send(&elsewhere.folder, &device.folder);
 
-    let mut state = State::open(&device.local, &BASE.storage_id)
-        .unwrap()
-        .unwrap();
+    let mut state = State::open(&device.local, &BASE.storage_id).unwrap();
     let mut news = Vec::new();
     let mut desk = Desk {
         store: &Store::new(&device.folder),

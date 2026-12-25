@@ -21,7 +21,10 @@ use clatra_core::{
 };
 use clatra_storage::{Changes, Outcome, Store, disk::Disk, layout::ConfigName};
 
-use crate::{Dir, Error, state::State};
+use crate::{
+    Dir, Error,
+    state::{self, State},
+};
 
 /// A sensible limit for [`Key::Password`].
 pub const USUAL_ATTEMPTS: u32 = 64;
@@ -223,6 +226,9 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
     ) -> Result<Storage<D, L>, Error> {
         let store = Store::new(disk);
         let mut state = State::open(local.clone(), id)?;
+        if !state.has_device() {
+            return Err(state::Error::Damaged.into());
+        }
         let is_current = |c: &Config| c.hash() == state.device().config_hash;
         let mut available = configs(&store)?;
         // The key is for this storage, whatever else is in the folder.
@@ -798,6 +804,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        notes::Notes,
         state,
         testing::{Test, World, put_file},
     };
@@ -903,6 +910,12 @@ mod tests {
         )
         .map(drop);
         assert!(matches!(unknown, Err(Error::State(state::Error::Missing))));
+        // Until the switch: a state of the new form does not belong to it.
+        let local = TestDisk::new();
+        drop(State::create_with(&local, &world.id(), Notes::default()).unwrap());
+        let key = Key::Identity(&key);
+        let other = Storage::open(&world.disk, &local, &world.id(), &key).map(drop);
+        assert!(matches!(other, Err(Error::State(state::Error::Damaged))));
     }
 
     /// Suite 1 is what storages got by default before.

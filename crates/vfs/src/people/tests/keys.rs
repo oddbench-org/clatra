@@ -45,21 +45,22 @@ fn offered(device: &Device, key: &Key<'_>) -> Vec<Id> {
     offers.open.iter().map(|offer| offer.me.id()).collect()
 }
 
-/// Who somebody is on this device from now on.
+/// Who somebody is from now on if a new device gets this folder.
 fn opens_as(
     device: &Device,
     key: &Key<'_>,
     member: Option<&[u8; FINGERPRINT_LEN]>,
 ) -> Result<Id, Error> {
     let id = &BASE.storage_id;
-    let mut state = State::create(&device.local, id, Notes::default())?;
+    let local = TestDisk::new();
+    let mut state = State::create_with(&local, id, Notes::default())?;
     let mut desk = Desk {
         store: &Store::new(&device.folder),
         state: &mut state,
         now_ms: 1,
         tell: &mut |_| {},
     };
-    let people = People::open(&mut desk, &device.local, id, key, member)?;
+    let people = People::open(&mut desk, &local, id, key, member)?;
     Ok(people.me())
 }
 
@@ -568,6 +569,7 @@ fn right_key_is_not_called_wrong_or_revoked_while_something_is_on_its_way() {
     let mut session = whole.open(id, &Key::Identity(who(ADMIN))).unwrap();
     let added = session.change(By::Me, &set(who(OTHER), Role::Viewer));
     session.change(By::Me, &Plan::default());
+    drop(session);
     assert!(why(&whole, &other, None).is_none());
     let all = whole.folder.files();
     let part = |is_there: &dyn Fn(&str, &[u8]) -> bool| {
@@ -613,6 +615,7 @@ fn right_key_is_not_called_wrong_or_revoked_while_something_is_on_its_way() {
     }
     let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
     session.change(By::Me, &set(who(EDITOR), Role::Nobody));
+    drop(session);
     let is_revoked = |why| matches!(why, Some(Error::Revoked));
     let editor = fingerprint(EDITOR);
     assert!(is_revoked(why(&device, &key_file, Some(&editor))));
