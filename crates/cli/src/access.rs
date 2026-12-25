@@ -120,7 +120,8 @@ pub fn check_cost(cost: Argon2Cost) -> Result<(), Failure> {
 }
 
 /// Somebody who can open the storage. The owner has two identities, or more after
-/// changes on two devices at once, and is one person.
+/// changes on two devices at once, and is one person. But if nothing opens the keys of
+/// the Owner, nobody has them, and that identity is there by itself.
 pub struct Person {
     /// By which others know them comes first. It is never the only one of the
     /// owner's person.
@@ -138,6 +139,12 @@ impl Person {
 
     fn is_me(&self) -> bool {
         self.identities.iter().any(|one| one.is_me)
+    }
+
+    /// Whether these are the keys of the Owner and nobody can have them, as far as this
+    /// device knows.
+    pub fn is_lost(&self) -> bool {
+        self.role() == Role::Owner && !self.identities.iter().any(can_open)
     }
 
     fn opens_with(&self) -> Vec<&'static str> {
@@ -161,11 +168,23 @@ impl Person {
     }
 }
 
+/// Whether there is a way to the keys of a member that can be tried, at least by another
+/// version of the program.
+pub fn can_open(member: &Member) -> bool {
+    let mut ways = member.ways.iter();
+    ways.any(|way| !matches!(way, WayKind::NotForTheOwner))
+}
+
 /// Everybody who can open the storage, the owner first.
 pub fn people(storage: &Open) -> Vec<Person> {
+    persons(storage.members())
+}
+
+fn persons(members: Vec<Member>) -> Vec<Person> {
     let mut people: Vec<Person> = Vec::new();
-    for member in storage.members() {
-        let owner = people.iter_mut().find(|one| one.role() == Role::Owner);
+    for member in members {
+        let mut owner = people.iter_mut();
+        let owner = owner.find(|one| one.role() == Role::Owner && !one.is_lost());
         match owner {
             Some(owner) if member.is_owners => owner.identities.push(member),
             _ => people.push(Person {
@@ -224,9 +243,12 @@ pub fn list(storage: &Open, json: bool, words: bool) -> Result<(), Failure> {
             println!("  link        {}", fingerprint_link(print));
         }
         let ways = person.opens_with();
-        match ways.is_empty() {
-            true => println!("  opens with  nothing that is here"),
-            false => println!("  opens with  {}", ways.join(", ")),
+        match (ways.as_slice(), person.is_lost()) {
+            ([], true) => println!(
+                "  opens with  nothing: there never was a recovery key, or it has not arrived yet"
+            ),
+            ([], false) => println!("  opens with  nothing that is here"),
+            _ => println!("  opens with  {}", ways.join(", ")),
         }
     }
     Ok(())
@@ -382,13 +404,11 @@ pub fn password(storage: &mut Open, args: &Password) -> Result<(), Failure> {
             ),
         }));
     }
-    eprintln!("The password is changed. A recovery key works as before.");
-    if stored.trouble.is_some() {
-        eprintln!(
-            "warning: so far only this device knows it, because it could not be put into the \
-             folder ({error}). The next command here tries again"
-        );
-    }
+    let where_ = match stored.trouble {
+        None => "The password is changed.",
+        Some(_) => "The password is changed on this device.",
+    };
+    eprintln!("{where_} A recovery key works as before.");
     if !stored.unread_ways.is_empty() {
         let path = stored.unread_ways.first().map(AccessFile::path);
         eprintln!(
@@ -406,33 +426,65 @@ pub fn password(storage: &mut Open, args: &Password) -> Result<(), Failure> {
     );
     eprintln!(
         "The old password is not shut out for good. From now on this program does not use it, \
-         but what it opens stays in the folder. So whoever knows it and has the folder, or an \
-         older copy of it, can still open the storage by taking the newer file away: they read \
-         everything, also what is written from now on, and can change files as you if they can \
-         write to the folder. If somebody else may know it, a new password is no help. Export \
-         your files, import them into a new storage, and stop using this one."
+         but what it opens stays in the folder. So whoever knows it and has the folder can still \
+         open the storage by taking the newer file away: they read everything, also what is \
+         written from now on, and can change files as you if they can write to the folder. If \
+         somebody else may know it, a new password is no help. Export your files, import them \
+         into a new storage, and stop using this one."
     );
-    Ok(())
+    match stored.trouble {
+        None => Ok(()),
+        Some(_) => Err(Failure::new(format!(
+            "the new password is not in the folder yet, because it could not be put there \
+             ({error}). Until then your other devices still want the old one, and this device \
+             wants the new one. The next command here stores it"
+        ))),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn owner(ways: &[WayKind]) -> Member {
+        Member {
+            id: Default::default(),
+            fingerprint: Default::default(),
+            role: Role::Owner,
+            is_owners: false,
+            is_me: false,
+            ways: ways.to_vec(),
+        }
+    }
+
     #[test]
     fn password_that_the_owner_may_not_have_is_told() {
-        let owner = Person {
-            identities: vec![Member {
-                id: Default::default(),
-                fingerprint: Default::default(),
-                role: Role::Owner,
-                is_owners: false,
-                is_me: false,
-                ways: vec![WayKind::Recovery, WayKind::NotForTheOwner],
-            }],
-        };
-        let ways = owner.opens_with();
+        let people = persons(vec![owner(&[WayKind::Recovery, WayKind::NotForTheOwner])]);
+        let ways = people[0].opens_with();
         assert_eq!((ways[0], ways.len()), ("recovery key", 2));
         assert!(ways[1].contains("is not tried"));
+    }
+
+    /// Anybody who had the keys of the owner once can have left the other one.
+    #[test]
+    fn whoever_uses_the_storage_is_the_owner_only_with_a_key_for_that() {
+        let every_day = |is_owners| Member {
+            role: Role::Editor,
+            is_owners,
+            is_me: true,
+            ..owner(&[WayKind::Recovery])
+        };
+        for (ways, is_lost) in [
+            (&[][..], true),
+            (&[WayKind::NotForTheOwner], true),
+            (&[WayKind::Recovery], false),
+            (&[WayKind::Unknown], false),
+        ] {
+            let people = persons(vec![owner(ways), every_day(true), every_day(false)]);
+            assert_eq!(people.len(), if is_lost { 3 } else { 2 }, "{ways:?}");
+            assert_eq!(people[0].is_me(), !is_lost, "{ways:?}");
+            assert_eq!(people[0].is_lost(), is_lost, "{ways:?}");
+            assert!(people[1..].iter().all(|one| one.is_me() && !one.is_lost()));
+        }
     }
 }

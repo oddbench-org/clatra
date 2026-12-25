@@ -10,7 +10,7 @@ use clatra_core::{
 use clatra_storage::{Outcome, layout::AccessKind};
 use clatra_vfs::{BookNews, Fingerprint, Missing, News, NotMade, Notice, Trace, Wait, Waiting};
 
-use crate::{alarm::time, failure::Failure, names::escape, session::Open};
+use crate::{access::can_open, alarm::time, failure::Failure, names::escape, session::Open};
 
 /// Of what there can be many, so much is listed. Of the rest only the number is
 /// said: anybody who can write to the folder can leave thousands of files.
@@ -329,7 +329,7 @@ fn news_text(storage: Option<&Open>, news: News, is_new: bool) -> Option<String>
 
 fn has_recovery_key(storage: &Open) -> bool {
     let mut members = storage.members().into_iter();
-    members.any(|one| one.role == Role::Owner && !one.ways.is_empty())
+    members.any(|one| one.role == Role::Owner && can_open(&one))
 }
 
 fn book_text(news: BookNews) -> String {

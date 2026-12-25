@@ -61,9 +61,9 @@ The password is asked every time, at the terminal, or read with `--password-file
 | `ignore ID…` | Has this device leave alone what you have looked at and do not want, such as the version behind an alarm; `--undo` takes that back |
 | `alarm show PATH`, `alarm cat PATH`, `alarm accept PATH --id ID` | Look at a file that contradicts what this device has seen, read it, and accept it, without deleting anything |
 | `state reset` | Puts aside what this device knows about a storage, when that is damaged or lost. An older state of the storage is not noticed afterwards, so it asks first |
-| `members list` | Lists who can open the storage, with their roles and by fingerprint: as groups, as a link, and as words with `--words`. The owner has a second one, for the keys that sign files every day. `--json` is for scripts |
+| `members list` | Lists who can open the storage, with their roles and by fingerprint: as groups, as a link, and as words with `--words`. The owner has a second one, for the keys that sign files every day. Without a recovery key the owner stands there alone, opened by nothing, and you with the role that you have. `--json` is for scripts |
 | `members fingerprint` | Shows your own fingerprint, or with `--of-owner` that of the owner, to send to somebody who opens the storage for the first time; `--qr` also as a QR code |
-| `password` | Changes your password and keeps your recovery key. The old password is not shut out for good, see below |
+| `password` | Changes your password and keeps your recovery key. It ends with an error as long as the folder does not take the new one; other devices want the old one until then, and the next command stores it. The old password is not shut out for good, see below |
 | `remember`, `forget` | Keeps your keys in the key store of the device, so that the storage opens there without the password, or removes them. Guarded by the login session only |
 | `reencrypt [PATH]` | Encrypts again what is still under keys that a former member knows. It can be interrupted and repeated |
 | `licenses` | Shows the notices of third-party parts |
@@ -118,7 +118,7 @@ A device that only ever runs `check` does not learn which files there are: only 
 - Names that begin with `.clatra-part-` are kept for uploads in parts and refused for files and directories.
 - A name longer than 1024 bytes is refused. So is a new name with a character that this version of the program does not know yet, such as an emoji newer than it. A file that a newer version has given a name with such a character can be read, changed and renamed, but moved to another folder only under another name.
 
-- A changed password does not shut out the old one for good. This program does not use the old one any more, but what it opens stays in the folder. So whoever knows it and has the folder, or an older copy of it, can still open the storage by taking the newer file away. They read everything, also what is written from then on, and can change files as you if they can write to the folder. If somebody may know it, export your files, import them into a new storage, and stop using this one.
+- A changed password does not shut out the old one for good. This program does not use the old one any more, but what it opens stays in the folder. So whoever knows it and has the folder can still open the storage by taking the newer file away. They read everything, also what is written from then on, and can change files as you if they can write to the folder. If somebody may know it, export your files, import them into a new storage, and stop using this one.
 - On Unix a password file must not be readable or writable by other users (`chmod 600`). On Windows this is not checked.
 
 ## Building

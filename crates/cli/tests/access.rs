@@ -182,6 +182,46 @@ fn password_is_changed_and_the_recovery_key_still_works() {
     assert_eq!(ok(place.run_as("state", "third", &["cat", "x"])), "kept");
 }
 
+/// The folder takes nothing while the password is changed. Only this device has the new
+/// one then, and nobody may take it for done.
+#[cfg(unix)]
+#[test]
+fn password_that_did_not_reach_the_folder_is_an_error() {
+    let place = Place::new();
+    place.create();
+    place.secret("new", "battery staple");
+    let config = place.path("storage/config");
+    let before = files_in(&config);
+    set_mode(&config, 0o555);
+    // Whoever may do anything finds nothing to test here.
+    if fs::write(config.join("probe"), "").is_ok() {
+        return;
+    }
+    let new = place.path("new");
+    let (code, why) =
+        refused(place.run(&["password", "--new-password-file", new.to_str().unwrap()]));
+    set_mode(&config, 0o755);
+    assert_eq!(code, 1, "{why}");
+    let last = why.lines().last().unwrap();
+    for said in [
+        "the new password is not in the folder yet",
+        "your other devices still want the old one",
+        "The next command here stores it",
+    ] {
+        assert!(last.contains(said), "{why}");
+    }
+    assert!(!why.contains("The password is changed."), "{why}");
+    assert!(files_in(&config) == before);
+    // It is as the program says.
+    ok(place.run_as("another", "password", &["ls"]));
+    assert_eq!(refused(place.run(&["ls"])).0, 3);
+    let out = place.run_as("state", "new", &["ls"]);
+    assert!(text(&out.stderr).contains("The new password is in force."));
+    ok(out);
+    ok(place.run_as("third", "new", &["ls"]));
+    assert_eq!(refused(place.run_as("third", "password", &["ls"])).0, 3);
+}
+
 /// A flaw, held here so that what the program and the README say of an old
 /// password stays true: this program does not use it any more, but it opens the
 /// storage in a folder in which the new one is missing.

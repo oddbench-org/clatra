@@ -39,6 +39,7 @@ pub fn status(storage: &mut Open, full: bool, json: bool) -> Result<(), Failure>
     let people = access::people(storage);
     let owner = people.iter().find(|person| person.role() == Role::Owner);
     let owner = owner.map(|owner| fingerprint_groups(&owner.fingerprint()));
+    let members = people.iter().filter(|person| !person.is_lost()).count();
     let me = storage.own_id();
     let role = role_word(storage.role_of(&me));
     let me = access_text::name(storage, &me);
@@ -57,7 +58,7 @@ pub fn status(storage: &mut Open, full: bool, json: bool) -> Result<(), Failure>
             "{{\"storage\":\"{id}\",\"owner\":{},\"you\":\"{me}\",\"role\":\"{role}\",\
              \"members\":{},\"waits\":{},\"open_to_former_members\":{old}}}",
             text(owner.as_deref()),
-            people.len(),
+            members,
             text(waits.as_deref().map(wait_word)),
         );
         return Ok(());
@@ -65,7 +66,7 @@ pub fn status(storage: &mut Open, full: bool, json: bool) -> Result<(), Failure>
     println!("storage  {id}");
     println!("owner    {}", owner.as_deref().unwrap_or("unknown here"));
     println!("you      {me}  ({role})");
-    println!("members  {}", people.len());
+    println!("members  {members}");
     if let Some(waiting) = waits {
         println!("writing  {}", access_text::waiting_text(&waiting));
     }

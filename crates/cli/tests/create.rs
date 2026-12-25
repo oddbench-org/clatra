@@ -346,6 +346,27 @@ fn storage_without_a_recovery_key_has_no_way_to_its_owner() {
     let place = Place::new();
     assert_eq!(ok(place.create(&["--no-recovery-key"])), "");
     ok(place.run(&["mkdir", "dir"]));
+    // Nobody has the keys of the owner, so nobody is shown as the owner.
+    let mut list = Command::new(env!("CARGO_BIN_EXE_clatra"));
+    list.args(["members", "list", "--storage"]);
+    list.arg(place.path("storage")).arg("--password-file");
+    list.arg(place.path("password")).arg("--state-dir");
+    let listed = ok(common::output(list.arg(place.path("state")), b""));
+    let lines: Vec<&str> = listed.lines().collect();
+    assert!(lines[0].ends_with("  owner"), "{listed}");
+    assert!(
+        lines[2].contains("nothing: there never was a recovery key"),
+        "{listed}"
+    );
+    assert!(lines[3].ends_with("  editor  (you)"), "{listed}");
+    assert_eq!(
+        (lines[5], lines.len()),
+        ("  opens with  password", 6),
+        "{listed}"
+    );
+    let status = ok(place.run(&["status"]));
+    assert!(status.contains("members  1\n"), "{status}");
+    assert!(ok(place.run(&["status", "--json"])).contains("\"members\":1,"));
     place.secret("key", &key_text(&[7; 32]));
     let recovery = ["ls", "--recovery"];
     let (code, why) = refused(place.command("key", &recovery).output().unwrap());
