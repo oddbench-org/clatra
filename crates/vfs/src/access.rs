@@ -576,7 +576,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
                 open_to,
             });
         }
-        let is_open = |root: &&Id| !self.former_holders(root).is_empty();
+        let is_open = |root: &&Id| self.is_open_to_former(root);
         let open = finished.grouped.iter().filter(is_open).count();
         let told = [
             (finished.named, Notice::Finished(finished.named)),

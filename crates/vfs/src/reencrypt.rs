@@ -117,26 +117,39 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         ))
     }
 
-    fn is_open_to_former(&self, root: &Id) -> bool {
-        !self.former_holders(root).is_empty()
+    /// Whether somebody has this root who is nobody, or nobody any more. An Admin
+    /// can also have given it to somebody whom no change names.
+    pub(crate) fn is_open_to_former(&self, root: &Id) -> bool {
+        !self.outsiders_with(root).is_empty()
     }
 
-    /// Who has this root and is nobody any more.
+    /// Who has this root and is nobody any more. Of whom no change names there is
+    /// nothing to show, see [`Storage::is_open_to_former`].
     pub(crate) fn former_holders(&self, root: &Id) -> Vec<Fingerprint> {
-        let book = self.people.book();
-        let Some(view) = book.view() else {
+        let outsiders = self.outsiders_with(root).into_iter();
+        let names = outsiders.filter_map(|who| name_in(self.people.book(), &who));
+        names.collect()
+    }
+
+    fn outsiders_with(&self, root: &Id) -> Vec<Id> {
+        let Some(view) = self.people.book().view() else {
             return Vec::new();
         };
         let holders = view.holders(root).into_iter();
-        let former = holders.filter(|who| view.role(who) == Role::Nobody);
-        former.filter_map(|who| name_in(book, &who)).collect()
+        let outsiders = holders.filter(|who| view.role(who) == Role::Nobody);
+        outsiders.collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use clatra_core::{identity::Identity, people::change_closed_to};
+
     use super::*;
-    use crate::testing::{Person, Test, World};
+    use crate::{
+        book::change_file,
+        testing::{Person, Test, World},
+    };
 
     fn write(s: &mut Test<'_>, dir: &Dir, name: &str, content: &[u8]) {
         let mut edit = match s.get(dir, name) {
@@ -151,6 +164,34 @@ mod tests {
         let item = s.get(dir, name).unwrap();
         let content = s.open_file(&item).unwrap();
         s.read(&content, 0, 100).unwrap()
+    }
+
+    /// The program of an Admin can give a root to somebody whom no change names.
+    #[test]
+    fn entries_that_a_stranger_can_read_are_encrypted_again() {
+        let world = World::new();
+        let mut a = world.create();
+        let root = a.root();
+        write(&mut a, &root, "file", b"content");
+        let first = [a.root_in_use()];
+        a.revoke(&[]).unwrap();
+        let known = [a.root_in_use()];
+        let (stranger, me) = (Identity::generate(), world.identity());
+        // What is in the wrappings only those who get them can see.
+        let (bytes, change) =
+            change_closed_to(&stranger, &me, a.id(), vec![], &known, &first, &[&me]);
+        let store = clatra_storage::Store::new(&world.disk);
+        store
+            .put_access_file(&change_file(&change.hash), &bytes)
+            .unwrap();
+        a.refresh().unwrap();
+
+        let old = a.old_entries().unwrap();
+        assert_eq!(old.past.len(), 1);
+        let (dir, item) = &old.past[0];
+        a.reencrypt(dir, item, u64::MAX).unwrap();
+        assert!(a.old_entries().unwrap().past.is_empty());
+        assert_eq!(read(&mut a, &root, "file"), b"content");
     }
 
     #[test]
