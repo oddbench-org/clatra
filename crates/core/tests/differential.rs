@@ -1,280 +1,221 @@
-//! The core and the reference implementation must understand each other.
+//! The core and the reference implementation must understand each other. Here
+//! for entries, blocks, names and fingerprints; what says who has access is
+//! compared by the vectors.
 
 use clatra_core as core;
 use clatra_format_ref as reference;
 
-/// Writes a storage with one entry using one crate and returns plain bytes.
+/// A file in the root directory of a storage, in plain bytes.
+#[derive(Debug, PartialEq)]
+struct Written {
+    entry: Vec<u8>,
+    block: Vec<u8>,
+}
+
+const STORAGE: [u8; 16] = [1; 16];
+const ROOT: [u8; 32] = [2; 32];
+const CHANGE: [u8; 32] = [3; 32];
+const NAME_KEY: [u8; 64] = [4; 64];
+const FILE_KEY: [u8; 32] = [5; 32];
+const FILE_ID: [u8; 16] = [6; 16];
+/// Of the one who signs.
+const SEED: [u8; 64] = [7; 64];
+
+/// Long enough to be shortened on disk.
+fn name() -> String {
+    "имя ".repeat(20)
+}
+
+/// Writes a file with one crate.
 ///
-/// The crates differ in how they take the name of a root, the `$change`, and in
-/// what wraps the key of a file and signs its header.
-macro_rules! write_storage {
-    ($lib:ident, $wrap:expr, $sign:expr, $change:expr $(, $padding:expr)?) => {{
+/// The crates differ in what wraps the key of a file and signs its header.
+macro_rules! write_file {
+    ($lib:ident, $wrap:expr, $sign:expr) => {{
+        use sha2::Digest;
         use $lib::{
             Secret,
-            config::{Member, create_vault, rotate},
             entry::{EntryFile, EntryKind, EntryMeta, seal_meta},
             header::{FileHeader, leaf_hash, merkle_root},
             names::{encrypt_name, shorten},
-            slots::{Identity, SlotPayload, seal_recovery_slot},
         };
-        let recovery = Secret::random();
-        let me = SlotPayload {
-            root: Secret::random(),
-            identity: Identity::generate(),
-        };
-        let first = Member {
-            verifying_key: me.identity.signing.verifying_key(),
-            kem_public: me.identity.kem.public_key(),
-            slots: vec![seal_recovery_slot(&recovery, &me)],
-        };
-        let created = create_vault($($padding,)? first, &me);
-        let (rotated, root) = rotate(&created, &me, &[]).unwrap();
-
-        let dir = rotated.vault_id;
-        let enc =
-            encrypt_name(&rotated.name_key(&root).unwrap(), &dir, &"имя ".repeat(20)).unwrap();
-        let (file_id, file_key) = ([3; 16], Secret::random());
-        let block = $lib::blocks::seal_block(&file_key, &file_id, 0, b"content");
+        let name_key = Secret::from_bytes(NAME_KEY);
+        let enc = encrypt_name(&name_key, &STORAGE, &name()).unwrap();
+        let file_key = Secret::from_bytes(FILE_KEY);
+        let block = $lib::blocks::seal_block(&file_key, &FILE_ID, 0, b"content");
         let leaves = vec![leaf_hash(&block)];
+        let meta = EntryMeta::File {
+            size: 7,
+            mtime_ms: -1,
+        };
         let header = FileHeader {
             kind: EntryKind::File,
-            root: $change,
-            file_id,
-            parent_dir_id: dir,
-            enc_name_hash: {
-                use sha2::Digest;
-                sha2::Sha256::digest(&enc).into()
-            },
+            root: CHANGE,
+            file_id: FILE_ID,
+            parent_dir_id: STORAGE,
+            enc_name_hash: sha2::Sha256::digest(&enc).into(),
             version: 1,
             plain_len: 7,
-            meta_enc: seal_meta(
-                &file_key,
-                &file_id,
-                &EntryMeta::File {
-                    size: 7,
-                    mtime_ms: -1,
-                },
-            )
-            .unwrap(),
-            wrapped_file_key: $wrap(&me.identity, &root, &dir, &file_id, &file_key),
+            meta_enc: seal_meta(&file_key, &FILE_ID, &meta).unwrap(),
+            wrapped_file_key: $wrap(&file_key),
             merkle_root: merkle_root(&leaves),
-            signer: me.identity.id(),
+            signer: [8; 32],
         };
-        let disk_name = shorten(&enc).unwrap();
+        assert!(shorten(&enc).is_some());
         let entry = EntryFile {
-            signature: $sign(&me.identity, &root, &dir, &header),
+            signature: $sign(&header),
             header,
             long_name: Some(enc),
             leaves,
         };
-        Storage {
-            recovery: *recovery.expose(),
-            created: created.encode(),
-            rotated: rotated.encode(),
-            disk_name,
+        Written {
             entry: entry.encode(),
             block,
         }
     }};
 }
 
-/// Reads it with the other crate, starting from the recovery key only.
-macro_rules! read_storage {
-    ($lib:ident, $open:expr, $root_keys:expr, $storage:expr) => {{
-        use $lib::{
-            Secret,
-            config::{Config, Trust, verify_successor},
-            entry::EntryMeta,
-            header::unwrap_file_key,
-            slots::open_recovery_slot,
-        };
-        let s: Storage = $storage;
-        let created = Config::decode(&s.created).unwrap();
-        let cfg = Config::decode(&s.rotated).unwrap();
-        assert_eq!(verify_successor(&created, &cfg), Ok(()));
-        let recovery = Secret::from_bytes(s.recovery);
-        let me = open_recovery_slot(&recovery, &cfg.members[0].slots[0]).unwrap();
-        assert_eq!(cfg.open(&me), Ok(Trust::SignedBySelf));
-
-        let (entry, name, meta) =
-            $open(&cfg, &me.root, &cfg.vault_id, &s.disk_name, &s.entry).unwrap();
-        assert_eq!(name, "имя ".repeat(20));
-        assert_eq!(
-            meta,
-            EntryMeta::File {
-                size: 7,
-                mtime_ms: -1
-            }
-        );
-        let h = &entry.header;
-        let keys = $root_keys(&me.root, &cfg.vault_id);
-        let key = unwrap_file_key(&keys, &h.file_id, &h.wrapped_file_key).unwrap();
-        let block = $lib::blocks::open_block(&key, &h.file_id, 0, &s.block);
-        assert_eq!(block.unwrap(), b"content");
-    }};
+fn core_keys() -> core::access::RootKeys {
+    core::access::RootKeys::of(&core::Secret::from_bytes(ROOT), &STORAGE, CHANGE)
 }
 
-struct Storage {
-    recovery: [u8; 32],
-    created: Vec<u8>,
-    rotated: Vec<u8>,
-    disk_name: String,
-    entry: Vec<u8>,
-    block: Vec<u8>,
+fn reference_keys() -> reference::keys::RootKeys {
+    reference::keys::RootKeys::of(&reference::Secret::from_bytes(ROOT), &STORAGE)
 }
 
-/// Of the second epoch.
-fn core_root_keys(root: &core::Secret<32>, storage_id: &[u8; 16]) -> core::access::RootKeys {
-    core::access::RootKeys::of(root, storage_id, core::access::change_of_epoch(1))
+/// The identity whose signing key is made of [`SEED`].
+fn core_signer() -> core::identity::Identity {
+    let mut seed = [0; 96];
+    seed[..64].copy_from_slice(&SEED);
+    core::identity::Identity::from_seed(&core::Secret::from_bytes(seed))
 }
 
-fn reference_root_keys(
-    root: &reference::Secret<32>,
-    vault_id: &[u8; 16],
-) -> reference::keys::RootKeys {
-    reference::keys::RootKeys::of(root, vault_id)
+fn write_with_core() -> Written {
+    let (me, keys) = (core_signer(), core_keys());
+    let writer = core::access::Writer::new(&me, &keys);
+    write_file!(
+        core,
+        |file_key| core::header::wrap_file_key(&writer, &FILE_ID, file_key),
+        |header| core::header::sign_header(header, &STORAGE, &writer)
+    )
 }
 
-fn core_wrap(
-    me: &core::slots::Identity,
-    root: &core::Secret<32>,
-    storage_id: &[u8; 16],
-    file_id: &[u8; 16],
-    file_key: &core::Secret<32>,
-) -> Vec<u8> {
-    let keys = core_root_keys(root, storage_id);
-    let writer = core::access::Writer::new(me, &keys);
-    core::header::wrap_file_key(&writer, file_id, file_key)
-}
-
-fn core_sign(
-    me: &core::slots::Identity,
-    root: &core::Secret<32>,
-    storage_id: &[u8; 16],
-    header: &core::header::FileHeader,
-) -> Vec<u8> {
-    let keys = core_root_keys(root, storage_id);
-    let writer = core::access::Writer::new(me, &keys);
-    core::header::sign_header(header, storage_id, &writer)
-}
-
-fn reference_wrap(
-    _: &reference::slots::Identity,
-    root: &reference::Secret<32>,
-    vault_id: &[u8; 16],
-    file_id: &[u8; 16],
-    file_key: &reference::Secret<32>,
-) -> Vec<u8> {
-    let keys = reference_root_keys(root, vault_id);
-    reference::header::wrap_file_key(&keys, file_id, file_key)
-}
-
-fn reference_sign(
-    me: &reference::slots::Identity,
-    _: &reference::Secret<32>,
-    vault_id: &[u8; 16],
-    header: &reference::header::FileHeader,
-) -> Vec<u8> {
-    reference::header::sign_header(header, vault_id, &me.signing)
+fn write_with_reference() -> Written {
+    let secret = reference::Secret::from_bytes(SEED);
+    let me = reference::header::SigningKey::from_seed(&secret);
+    write_file!(
+        reference,
+        |file_key| reference::header::wrap_file_key(&reference_keys(), &FILE_ID, file_key),
+        |header| reference::header::sign_header(header, &STORAGE, &me)
+    )
 }
 
 #[test]
 fn reference_reads_core() {
-    read_storage!(
-        reference,
-        reference::entry::open_entry,
-        reference_root_keys,
-        write_storage!(
-            core,
-            core_wrap,
-            core_sign,
-            core::access::change_of_epoch(1),
-            false
-        )
-    );
+    use reference::{
+        Secret,
+        entry::{EntryFile, EntryMeta, open_meta},
+        header::{SigningKey, unwrap_file_key, verify_header},
+        names::{decrypt_name, shorten},
+    };
+    let written = write_with_core();
+    let entry = EntryFile::decode(&written.entry).unwrap();
+    let h = &entry.header;
+    let key = SigningKey::from_seed(&Secret::from_bytes(SEED)).verifying_key();
+    assert_eq!(verify_header(h, &STORAGE, &entry.signature, &key), Ok(()));
+    let enc = entry.long_name.as_deref().unwrap();
+    let on_disk = shorten(enc).unwrap();
+    assert_eq!(entry.check_place(&STORAGE, &on_disk), Ok(enc));
+    let name_key = Secret::from_bytes(NAME_KEY);
+    assert_eq!(decrypt_name(&name_key, &STORAGE, enc).unwrap(), name());
+    let file_key = unwrap_file_key(&reference_keys(), &h.file_id, &h.wrapped_file_key).unwrap();
+    let meta = open_meta(&file_key, &h.file_id, h.kind, &h.meta_enc);
+    let size = 7;
+    assert_eq!(meta, Ok(EntryMeta::File { size, mtime_ms: -1 }));
+    let block = reference::blocks::open_block(&file_key, &h.file_id, 0, &written.block);
+    assert_eq!(block.unwrap(), b"content");
+}
+
+/// What the core asks for to open an entry that [`core_signer`] has signed.
+struct OneSigner {
+    name_key: core::Secret<64>,
+    key: core::header::VerifyingKey,
+    root: core::access::RootKeys,
+}
+
+impl core::access::Access for OneSigner {
+    fn storage_id(&self) -> &[u8; 16] {
+        &STORAGE
+    }
+
+    fn padding(&self) -> bool {
+        false
+    }
+
+    fn name_key(&self) -> &core::Secret<64> {
+        &self.name_key
+    }
+
+    fn keys_of(&self, _: &[u8; 32]) -> Option<&core::header::VerifyingKey> {
+        Some(&self.key)
+    }
+
+    fn counts(&self, _: &[u8; 32], _: &[u8; 32]) -> bool {
+        true
+    }
+
+    fn root(&self, change: &[u8; 32]) -> Option<&core::access::RootKeys> {
+        (*change == CHANGE).then_some(&self.root)
+    }
 }
 
 #[test]
 fn core_reads_reference() {
-    // It asks an interface for what the reference is given.
-    let open = |cfg: &_, root: &_, dir_id: &_, name: &str, bytes: &[u8]| {
-        let access = core::config::EpochAccess::new(cfg, root)?;
-        core::entry::open_entry(&access, dir_id, name, bytes)
+    let written = write_with_reference();
+    let access = OneSigner {
+        name_key: core::Secret::from_bytes(NAME_KEY),
+        key: core_signer().signing.verifying_key(),
+        root: core_keys(),
     };
-    read_storage!(
-        core,
-        open,
-        core_root_keys,
-        write_storage!(
-            reference,
-            reference_wrap,
-            reference_sign,
-            reference::config::root_of_epoch(1)
-        )
-    );
+    let entry = core::entry::EntryFile::decode(&written.entry).unwrap();
+    let on_disk = core::names::shorten(entry.long_name.as_deref().unwrap()).unwrap();
+    let (entry, found, meta) =
+        core::entry::open_entry(&access, &STORAGE, &on_disk, &written.entry).unwrap();
+    assert_eq!(found, name());
+    let size = 7;
+    assert_eq!(meta, core::entry::EntryMeta::File { size, mtime_ms: -1 });
+    let h = &entry.header;
+    let file_key =
+        core::header::unwrap_file_key(&access.root, &h.file_id, &h.wrapped_file_key).unwrap();
+    let block = core::blocks::open_block(&file_key, &h.file_id, 0, &written.block);
+    assert_eq!(block.unwrap(), b"content");
 }
 
-/// A request written by one crate, and the fingerprint in each of its forms.
-macro_rules! write_request {
-    ($lib:ident, $name:expr) => {{
-        use $lib::{
-            Secret,
-            fingerprint::{fingerprint_groups, fingerprint_link, fingerprint_words},
-            request::Request,
-            slots::Identity,
-        };
-        let seed: [u8; 96] =
-            std::array::from_fn(|i| i as u8 ^ $name.map_or(0, |n: &str| n.len() as u8));
-        let identity = Identity::from_seed(&Secret::from_bytes(seed));
-        let request = Request::new([5; 16], &identity, 77, $name).unwrap();
-        let print = request.fingerprint();
-        let forms = [
-            fingerprint_groups(&print),
-            fingerprint_link(&print),
-            fingerprint_words(&print),
-        ];
-        (request.encode(), request.stem(), print, forms)
-    }};
-}
-
-macro_rules! read_request {
-    ($lib:ident, $written:expr) => {{
-        use $lib::{fingerprint::parse_fingerprint, request::open_request};
-        let (bytes, stem, print, forms) = $written;
-        let request = open_request(&bytes, &[5; 16], &stem).unwrap();
-        assert_eq!(request.encode(), bytes);
-        assert_eq!(request.fingerprint(), print);
-        for form in forms {
-            assert_eq!(parse_fingerprint(&form), Ok(print), "{form}");
-        }
-        assert!(open_request(&bytes, &[6; 16], &stem).is_err());
-    }};
-}
-
+/// Every bit of a fingerprint, in each of its forms.
 #[test]
-fn requests_and_fingerprints_agree() {
-    for name in [None, Some("Anna"), Some("имя без проверки")] {
-        let (by_core, by_reference) = (write_request!(core, name), write_request!(reference, name));
-        assert_eq!(by_core, by_reference);
-        read_request!(reference, by_core);
-        read_request!(core, by_reference);
-    }
-    // Every bit of a fingerprint, in words.
+fn fingerprints_agree() {
+    use core::fingerprint as ours;
+    use reference::fingerprint as theirs;
+
     for i in 0..=255u8 {
         let print: [u8; 20] =
             std::array::from_fn(|at| i.wrapping_mul(at as u8 + 1) ^ (at as u8) << 3);
-        let words = core::fingerprint::fingerprint_words(&print);
-        assert_eq!(words, reference::fingerprint::fingerprint_words(&print));
-        assert_eq!(reference::fingerprint::parse_fingerprint(&words), Ok(print));
-        assert_eq!(core::fingerprint::parse_fingerprint(&words), Ok(print));
+        let groups = ours::fingerprint_groups(&print);
+        assert_eq!(groups, theirs::fingerprint_groups(&print));
+        let link = ours::fingerprint_link(&print);
+        assert_eq!(link, theirs::fingerprint_link(&print));
+        let words = ours::fingerprint_words(&print);
+        assert_eq!(words, theirs::fingerprint_words(&print));
+        for form in [&groups, &link, &words] {
+            assert_eq!(theirs::parse_fingerprint(form), Ok(print), "{form}");
+            assert_eq!(ours::parse_fingerprint(form), Ok(print), "{form}");
+        }
         // A wrong word is the same to both.
         let wrong = words.replacen(' ', " zoo ", 1);
         let wrong = wrong.rsplit_once(' ').unwrap().0;
-        let read = core::fingerprint::parse_fingerprint(wrong);
+        let read = ours::parse_fingerprint(wrong);
         assert_eq!(
             read,
-            reference::fingerprint::parse_fingerprint(wrong)
-                .map_err(|_| core::FormatError::Malformed)
+            theirs::parse_fingerprint(wrong).map_err(|_| core::FormatError::Malformed)
         );
     }
 }

@@ -2,15 +2,10 @@
 //! refused, however many items it claims or has. Nor must what somebody leaves
 //! who was once an Admin.
 //!
-//! Not tested, because it does not hold: a configuration full of valid members
-//! costs about ten times its length, since their keys are kept unpacked.
-//!
 //! One test only: the allocator counts for the whole process.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
-    fs,
-    path::Path,
     sync::Arc,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
@@ -18,7 +13,6 @@ use std::{
 use ciborium::Value;
 use clatra_core::{
     FormatError,
-    config::{Config, DeviceState},
     entry::EntryFile,
     header::FileHeader,
     identity::Identity,
@@ -28,7 +22,6 @@ use clatra_core::{
         WaysFile, first_change,
     },
 };
-use data_encoding::HEXLOWER;
 use sha2::{Digest, Sha256};
 
 struct Counting;
@@ -100,26 +93,6 @@ fn small_items(item: u8, count: usize) -> Vec<u8> {
     bytes
 }
 
-/// A genuine configuration with another list of slots or of earlier roots.
-fn config_with(slots: Option<Vec<Value>>, roots: Option<Vec<Value>>) -> Vec<u8> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/v1/config.json");
-    let vectors: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    let config = vectors[0]["expected"]["config"].as_str().unwrap();
-    let config = HEXLOWER.decode(config.as_bytes()).unwrap();
-    let mut config: Value = ciborium::from_reader(&config[..]).unwrap();
-    let fields = config.as_array_mut().unwrap();
-    if let Some(slots) = slots {
-        let member = &mut fields[8].as_array_mut().unwrap()[0];
-        member.as_array_mut().unwrap()[2] = Value::Array(slots);
-    }
-    if let Some(roots) = roots {
-        fields[9] = Value::Array(roots);
-    }
-    let mut bytes = Vec::new();
-    ciborium::into_writer(&config, &mut bytes).unwrap();
-    bytes
-}
-
 #[test]
 fn refusing_costs_little_memory() {
     // Each begins with the number of its version or suite.
@@ -128,9 +101,7 @@ fn refusing_costs_little_memory() {
     let mut costs = vec![
         ("header", cost(|| FileHeader::decode(&header))),
         ("entry", cost(|| EntryFile::decode(&items))),
-        ("configuration", cost(|| Config::decode(&items))),
         ("memory", cost(|| EntryMemory::decode(&items))),
-        ("state", cost(|| DeviceState::decode(&items))),
     ];
     drop(items);
 
@@ -141,16 +112,9 @@ fn refusing_costs_little_memory() {
     costs.push(("header in an entry", cost(|| EntryFile::decode(&entry))));
     drop(entry);
 
-    // Lists of short items where long ones are expected.
-    let nothing = || Value::Bytes(Vec::new());
-    let slot = Value::Array(vec![4.into(), nothing(), nothing()]);
-    let config = config_with(Some(vec![slot; MIB / 4]), None);
-    costs.push(("short slots", cost(|| Config::decode(&config))));
-    let config = config_with(None, Some(vec![nothing(); MIB]));
-    costs.push(("short roots", cost(|| Config::decode(&config))));
-
     // Changes: the same in each list of the body.
     let ring = KeyRing::default();
+    let nothing = || Value::Bytes(Vec::new());
     let list = |item: Value| Value::Array(vec![item; MIB / 4]);
     let short = |fields| Value::Array(vec![nothing(); fields]);
     let root = |wraps| {
