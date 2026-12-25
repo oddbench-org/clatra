@@ -1,39 +1,43 @@
 [
   {
     "expected": {
-      "config_mac": "dd253e8a796fee6b7c3e16a48fa246b670577ec5b2944d1382884103cb6a1a14",
-      "epoch_chain": "f9006e955ecf15c09963cb944a8ec6001fc2380a6c7b8709fb5f4c89b31d48dd"
+      "check": "cbab012b05b60e6b24db518adf2e04dc365ee0d2ee9db923ee6043e485d1d0ca",
+      "file_wrap": "5c53970ded418039493ccccca9e3bba145ad54f2fb13b700dce44bc4622c1805",
+      "info": {
+        "check": "636c617472612f76312f726f6f742d636865636b",
+        "file_wrap": "636c617472612f76312f66696c652d77726170",
+        "name_key": "636c617472612f76312f656e7472792d6e616d65",
+        "older_roots": "636c617472612f76312f6f6c6465722d726f6f7473"
+      },
+      "name_key": "6849274e710a2554dd42966436e3da2a607a76568e92d4614d7429e2583ebce9b659ad0300095fe6dd87da11c14378c03ec5bdc0164a04ffb1a649b938ae0166",
+      "older_roots": "4e7808259b9a884bf9062a1ecfc2a7f81e3f8cc2d13e33534bdc6255ac136990",
+      "prk": "ac8024c4d6d88fa175f9ef4b6d93d6f235149ecfa21bf83ca22d9a784e60e30f00e47ea8c7f41d42350b5d0470d1d8ab9f187e57a806e1577e9c20c33c480d98"
     },
     "inputs": {
-      "epoch": 0,
       "root": "46312edbfeeae6ead3a6d550482ffeb3350d0b456eb66fd9aeced39020a3564b",
       "vault_id": "4e32de600783b486e8de52fcda7590fa"
     },
-    "name": "epoch-keys-0"
+    "name": "root-keys-1"
   },
   {
     "expected": {
-      "config_mac": "10227452e417eef6d6c059cfa338fc97e3c09027c666709766713cbab5df75ed",
-      "epoch_chain": "dbcb6f68e6b24d8e1293ea50b9f646fcb2bdce48e91777aaac96c4700459d7cc"
+      "check": "ebfaf558aa9deb5311e81dc633e39f1c2af9dda2679c7fa5cf69ecad4f39b6c5",
+      "file_wrap": "72850fefef3419b529964649cb32731bb3cb74dc62d286802383660faec03935",
+      "info": {
+        "check": "636c617472612f76312f726f6f742d636865636b",
+        "file_wrap": "636c617472612f76312f66696c652d77726170",
+        "name_key": "636c617472612f76312f656e7472792d6e616d65",
+        "older_roots": "636c617472612f76312f6f6c6465722d726f6f7473"
+      },
+      "name_key": "376f2930d4049bd4098eb0aed7a697b78343bfdf1a7e16aeb24153706676ef0e7c9e6fc19eabaa873049b9a175159b5c8dd8a4d3efef44d838d6bb2c03498e86",
+      "older_roots": "5db75145d9bd162b4f3c787e12e53c52d0001fded8b14c5d163c2263a6c3cf9c",
+      "prk": "635809625dfeb38b7be983aeadc13f419842e06e72e7f00255bfe715c2b1be06870db887aa7d37c596a858359354450b231f7833ac43e938e83c3d784191f3d5"
     },
     "inputs": {
-      "epoch": 1,
-      "root": "46312edbfeeae6ead3a6d550482ffeb3350d0b456eb66fd9aeced39020a3564b",
+      "root": "0c75bcfd265f978ff6e67e55d650d1c61c1b2995f5af0cde79cccbede71b6d78",
       "vault_id": "4e32de600783b486e8de52fcda7590fa"
     },
-    "name": "epoch-keys-1"
-  },
-  {
-    "expected": {
-      "config_mac": "281ca404d42aaa07ee0c1762578301f611c213b20299997ec7a80070c7eede96",
-      "epoch_chain": "fc6763420d7ff45fe27932f28577c9352918a93c268a851f21779f4a1b3ff7b2"
-    },
-    "inputs": {
-      "epoch": 4294967295,
-      "root": "46312edbfeeae6ead3a6d550482ffeb3350d0b456eb66fd9aeced39020a3564b",
-      "vault_id": "4e32de600783b486e8de52fcda7590fa"
-    },
-    "name": "epoch-keys-4294967295"
+    "name": "root-keys-2"
   },
   {
     "expected": {

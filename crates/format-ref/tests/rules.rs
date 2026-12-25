@@ -1,4 +1,4 @@
-//! The sets of changes in `vectors/next`: what holds in the named ones, written
+//! The sets of changes in `vectors/v1`: what holds in the named ones, written
 //! down by hand from the text, and whether the vectors would notice a rule that
 //! is missing.
 
@@ -8,8 +8,8 @@ use clatra_format_ref::{
     change_set::{OlderRoot, PublicKeys, is_owner, read_change},
     entry::EntryFile,
     header::verify_header,
+    identity::Identity,
     rules::{About, Arrived, FileSaid, Id, Probe, Question, Said, Unheard, View, Wanted, make},
-    slots::Identity,
     types::Secret,
 };
 use data_encoding::HEXLOWER;
@@ -28,7 +28,7 @@ const X: u64 = 10;
 const N: u64 = 11;
 
 fn vectors(file: &str) -> Vec<Value> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/next");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/v1");
     serde_json::from_slice(&fs::read(dir.join(file)).unwrap()).unwrap()
 }
 

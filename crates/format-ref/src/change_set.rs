@@ -14,8 +14,8 @@ use crate::{
     aead::{open, seal_with, sealed_len},
     cbor::{self, Fields},
     header::{SIGNATURE_LEN, VerifyingKey},
+    identity::{Identity, KemPublicKey, SealedRoot, member_id, open_root, seal_root},
     keys::RootKeys,
-    slots::{Identity, KemPublicKey, SealedRoot, member_id, open_root, seal_root},
     types::{Entropy, FormatError, Secret, fill_random},
     xwing::KEM_CT_LEN,
 };

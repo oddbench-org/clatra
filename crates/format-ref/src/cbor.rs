@@ -53,10 +53,6 @@ impl Fields {
         T::try_from(value).map_err(|_| FormatError::Malformed)
     }
 
-    pub(crate) fn bool(&mut self) -> Result<bool, FormatError> {
-        self.next()?.into_bool().map_err(|_| FormatError::Malformed)
-    }
-
     pub(crate) fn bytes(&mut self) -> Result<Vec<u8>, FormatError> {
         self.next()?
             .into_bytes()
@@ -79,16 +75,6 @@ impl Fields {
         match self.next()? {
             Value::Null => Ok(None),
             Value::Text(text) => Ok(Some(text)),
-            _ => Err(FormatError::Malformed),
-        }
-    }
-
-    pub(crate) fn optional_array<const N: usize>(
-        &mut self,
-    ) -> Result<Option<[u8; N]>, FormatError> {
-        match self.next()? {
-            Value::Null => Ok(None),
-            Value::Bytes(b) => b.try_into().map(Some).map_err(|_| FormatError::Malformed),
             _ => Err(FormatError::Malformed),
         }
     }

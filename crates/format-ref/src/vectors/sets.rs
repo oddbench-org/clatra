@@ -23,7 +23,7 @@ use crate::{
 
 /// The file that is made here. The inputs of its cases `random-…` come from
 /// nowhere else: they are taken over, and only what holds in them is new.
-const SETS: &str = include_str!("../../../../vectors/next/sets.json");
+const SETS: &str = include_str!("../../../../vectors/v1/sets.json");
 
 const O: u64 = 1;
 /// The Owner's identity for every day.

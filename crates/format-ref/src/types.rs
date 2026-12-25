@@ -4,7 +4,7 @@ use std::fmt;
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// The only algorithm suite. Headers and configurations name it; any other
+/// The only algorithm suite. Every file header names it; any other
 /// number is refused before a key is used. Number 1 is never to be given to
 /// anything else.
 pub(crate) const SUITE: u16 = 2;
@@ -58,21 +58,18 @@ pub enum FormatError {
     Truncated,
     BadSignature,
     NotAMember,
-    EpochRollback,
-    Fork,
     /// Not a canonical encoding of the expected structure.
     Malformed,
     UnknownVersion(u16),
     /// KDF parameters would exhaust the memory or time of the device.
     ExcessiveKdfParams,
-    /// The configuration changes something a successor must preserve.
-    InvalidSuccessor,
-    /// Intermediate configurations are needed to verify this one.
-    MissingHistory,
     /// A file cannot be this long.
     TooLarge,
     /// Nothing here gives the public keys of whoever signed it.
     UnknownSigner,
+    /// The change that brought the root is not here, or this device cannot open
+    /// the root.
+    UnknownRoot,
 }
 
 impl fmt::Display for FormatError {
@@ -85,17 +82,14 @@ impl fmt::Display for FormatError {
             FormatError::Truncated => f.write_str("data is truncated"),
             FormatError::BadSignature => f.write_str("invalid signature"),
             FormatError::NotAMember => f.write_str("signer is not a current member"),
-            FormatError::EpochRollback => f.write_str("configuration is older than the last seen"),
-            FormatError::Fork => f.write_str("configuration history has forked"),
             FormatError::Malformed => f.write_str("malformed data"),
             FormatError::UnknownVersion(v) => write!(f, "unknown format version {v}"),
             FormatError::ExcessiveKdfParams => {
                 f.write_str("password KDF parameters above the maximum")
             }
-            FormatError::InvalidSuccessor => f.write_str("invalid configuration change"),
-            FormatError::MissingHistory => f.write_str("intermediate configurations are missing"),
             FormatError::TooLarge => f.write_str("file is too large"),
             FormatError::UnknownSigner => f.write_str("signer is not known here"),
+            FormatError::UnknownRoot => f.write_str("root is not known here"),
         }
     }
 }

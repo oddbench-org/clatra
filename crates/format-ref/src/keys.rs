@@ -13,19 +13,15 @@ pub(crate) const LABEL_FILE_WRAP: &str = "clatra/v1/file-wrap";
 pub(crate) const LABEL_OLDER_ROOTS: &str = "clatra/v1/older-roots";
 pub(crate) const LABEL_ENTRY_NAME: &str = "clatra/v1/entry-name";
 pub(crate) const LABEL_ROOT_CHECK: &str = "clatra/v1/root-check";
-// Of the earlier form.
-const LABEL_CONFIG_MAC: &str = "clatra/v1/config-mac";
-const LABEL_EPOCH_CHAIN: &str = "clatra/v1/epoch-chain";
 
-/// Everything that is derived from one root. The context is empty: neither an
-/// epoch nor a change goes into it.
+/// Everything that is derived from one root. The context is empty: the change
+/// that brought the root does not go into it.
 pub struct RootKeys {
     /// Wraps the keys of files.
     pub file_wrap: Secret<32>,
     /// Wraps the older roots that a change passes on.
     pub older_roots: Secret<32>,
-    /// Encrypts names. The configuration of the earlier form has a name key of
-    /// its own, see [`crate::config::Config::name_key`].
+    /// Encrypts names. For now only that of the root of the first change does.
     pub name_key: Secret<64>,
     /// Public. Shows that a root is the right one.
     pub check: [u8; 32],
@@ -40,22 +36,6 @@ impl RootKeys {
             name_key: hkdf_sha512(vault_id, root, LABEL_ENTRY_NAME, &[]),
             check: *hkdf_sha512(vault_id, root, LABEL_ROOT_CHECK, &[]).expose(),
         }
-    }
-}
-
-/// What the configuration with epochs, the earlier form, needs besides.
-pub struct EpochKeys {
-    /// Authenticates the configuration.
-    pub config_mac: Secret<32>,
-    /// Wraps the previous epoch root and the name key.
-    pub epoch_chain: Secret<32>,
-}
-
-pub fn derive_epoch_keys(root: &Secret<32>, vault_id: &[u8; 16], epoch: u32) -> EpochKeys {
-    let derive = |label: &str| hkdf_sha512(vault_id, root.expose(), label, &epoch.to_be_bytes());
-    EpochKeys {
-        config_mac: derive(LABEL_CONFIG_MAC),
-        epoch_chain: derive(LABEL_EPOCH_CHAIN),
     }
 }
 
@@ -90,7 +70,10 @@ pub(crate) fn unwrap_secret<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slots::{LABEL_KEYFILE, LABEL_PASSWORD, LABEL_RECOVERY, LABEL_ROOT};
+    use crate::{
+        identity::LABEL_ROOT,
+        ways::{LABEL_KEYFILE, LABEL_PASSWORD, LABEL_RECOVERY},
+    };
 
     const VAULT: [u8; 16] = [7; 16];
 
@@ -133,8 +116,6 @@ mod tests {
             LABEL_OLDER_ROOTS,
             LABEL_ENTRY_NAME,
             LABEL_ROOT_CHECK,
-            LABEL_CONFIG_MAC,
-            LABEL_EPOCH_CHAIN,
             LABEL_ROOT,
             LABEL_PASSWORD,
             LABEL_RECOVERY,
@@ -144,19 +125,6 @@ mod tests {
             for (j, b) in labels.iter().enumerate() {
                 assert!(i == j || !a.starts_with(b), "{a} {b}");
             }
-        }
-    }
-
-    #[test]
-    fn epoch_and_storage_change_keys_of_epochs() {
-        let a = derive_epoch_keys(&root(), &VAULT, 0);
-        assert_ne!(a.config_mac.expose(), a.epoch_chain.expose());
-        for b in [
-            derive_epoch_keys(&root(), &VAULT, 1),
-            derive_epoch_keys(&root(), &[8; 16], 0),
-        ] {
-            assert_ne!(a.config_mac.expose(), b.config_mac.expose());
-            assert_ne!(a.epoch_chain.expose(), b.epoch_chain.expose());
         }
     }
 }

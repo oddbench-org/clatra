@@ -958,7 +958,7 @@ fn changes_that_do_not_open(story: &Story) -> Vec<Value> {
     }
     // A whole wrapping for the admin, but with another root in it.
     let mut other_root = good.clone();
-    let wrapped = crate::slots::seal_root(
+    let wrapped = crate::identity::seal_root(
         &p.admin.keys.kem,
         &Secret::from_bytes(fixed("no root")),
         &mut |b| b.copy_from_slice(&vec![7; b.len()]),

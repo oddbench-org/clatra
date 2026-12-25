@@ -3,19 +3,18 @@ use std::{collections::BTreeMap, fs, path::Path, process::Command};
 use clatra_format_ref::{
     FormatError, Secret,
     blocks::open_block,
-    change_set::{Body, ChangeFile, OlderRoot, PublicKeys, read_change},
-    config::{Config, Trust, verify_successor},
+    change_set::{Body, Change, ChangeFile, OlderRoot, PublicKeys, read_change},
+    device::Device,
     entry::{EntryFile, open_entry, open_meta},
     fingerprint::{
         fingerprint_bytes, fingerprint_groups, fingerprint_link, fingerprint_words,
         parse_fingerprint,
     },
     header::{VERIFYING_KEY_LEN, VerifyingKey, unwrap_file_key, verify_ed25519, verify_header},
+    identity::{Identity, KemPublicKey},
     invitation_request::{InvitationRequest, read_invitation_request},
-    keys::{RootKeys, derive_epoch_keys},
+    keys::RootKeys,
     names::{decrypt_name, encrypt_name, shorten},
-    request::{Request, open_request},
-    slots::{Identity, KemPublicKey, SlotPayload},
     ways::{
         Way, WayFields, WaysFile, files_in_use, open_key_file_way, open_password_way,
         open_recovery_way, parse_recovery_key, read_ways, recovery_key_text,
@@ -27,16 +26,14 @@ use hkdf::Hkdf;
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
 
-const FILES: [&str; 8] = [
-    "blocks", "config", "header", "invalid", "keys", "names", "request", "slots",
-];
-
-/// What the storage does not use yet, see `vectors/next`.
-const NEXT: [&str; 9] = [
+const FILES: [&str; 12] = [
+    "blocks",
     "config",
     "ed25519",
+    "header",
     "invalid",
     "keys",
+    "names",
     "request",
     "sets",
     "signed-sets",
@@ -44,9 +41,8 @@ const NEXT: [&str; 9] = [
     "xwing",
 ];
 
-fn stored(set: &str) -> BTreeMap<String, Vec<u8>> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors");
-    read_dir(&dir.join(set))
+fn stored() -> BTreeMap<String, Vec<u8>> {
+    read_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/v1"))
 }
 
 fn read_dir(dir: &Path) -> BTreeMap<String, Vec<u8>> {
@@ -61,15 +57,7 @@ fn read_dir(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 fn vectors(module: &str) -> Vec<Value> {
-    of_set("v1", module)
-}
-
-fn next(module: &str) -> Vec<Value> {
-    of_set("next", module)
-}
-
-fn of_set(set: &str, module: &str) -> Vec<Value> {
-    serde_json::from_slice(&stored(set)[&format!("{module}.json")]).unwrap()
+    serde_json::from_slice(&stored()[&format!("{module}.json")]).unwrap()
 }
 
 fn hex(v: &Value) -> Vec<u8> {
@@ -93,28 +81,21 @@ fn vectors_are_current() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vectors");
     let _ = fs::remove_dir_all(&dir);
     let status = Command::new(env!("CARGO_BIN_EXE_emit-vectors"))
-        .args([dir.join("v1"), dir.join("next")])
+        .arg(&dir)
         .status()
         .unwrap();
     assert!(status.success());
-    for set in ["v1", "next"] {
-        let (fresh, stored) = (read_dir(&dir.join(set)), stored(set));
-        assert!(fresh.keys().eq(stored.keys()), "{set}");
-        for (name, bytes) in &fresh {
-            assert!(bytes == &stored[name], "{set}/{name} is out of date");
-        }
+    let (fresh, stored) = (read_dir(&dir), stored());
+    assert!(fresh.keys().eq(stored.keys()));
+    for (name, bytes) in &fresh {
+        assert!(bytes == &stored[name], "{name} is out of date");
     }
 }
 
 #[test]
 fn vectors_cover_all_modules() {
-    let names: Vec<String> = stored("v1").into_keys().collect();
+    let names: Vec<String> = stored().into_keys().collect();
     assert_eq!(names, FILES.map(|f| format!("{f}.json")));
-    let names: Vec<String> = stored("next").into_keys().collect();
-    assert_eq!(names, NEXT.map(|f| format!("{f}.json")));
-    for v in NEXT.into_iter().flat_map(next) {
-        assert!(v["name"].is_string() && v["inputs"].is_object() && v["expected"].is_object());
-    }
     for module in FILES {
         let vectors = vectors(module);
         assert!(vectors.len() >= 2, "{module}");
@@ -126,7 +107,7 @@ fn vectors_cover_all_modules() {
             .filter_map(|v| v["inputs"]["suite"].as_u64())
             .collect();
         assert!(suites.iter().all(|id| *id == 2), "{module}");
-        if ["blocks", "config", "header", "keys", "slots"].contains(&module) {
+        if ["blocks", "header", "keys"].contains(&module) {
             assert!(!suites.is_empty(), "{module}");
         }
     }
@@ -141,16 +122,6 @@ fn vectors_open_with_public_api() {
         let index = i["index"].as_u64().unwrap();
         let opened = open_block(&key, &array(&i["file_id"]), index, &hex(&e["sealed"]));
         assert_eq!(opened, Ok(hex(&i["plaintext"])), "{}", v["name"]);
-    }
-    for v in vectors("config") {
-        let (i, e) = (&v["inputs"], &v["expected"]);
-        let cfg = Config::decode(&hex(&e["config"])).unwrap();
-        assert_eq!(cfg.hash(), array::<32>(&e["hash"]));
-        let me = SlotPayload {
-            root: Secret::from_bytes(array(&e["root"])),
-            identity: Identity::from_seed(&Secret::from_bytes(array(&i["signer_identity"]))),
-        };
-        assert_eq!(cfg.open(&me), Ok(Trust::SignedBySelf), "{}", v["name"]);
     }
 }
 
@@ -210,36 +181,22 @@ fn headers_are_read() {
     assert_eq!(entries, 3);
 }
 
-/// What the configuration of the earlier form derives.
-#[test]
-fn keys_of_epochs() {
-    let mut epochs = 0;
-    for v in vectors("keys") {
-        let (i, e) = (&v["inputs"], &v["expected"]);
-        let Some(epoch) = i.get("epoch") else {
-            continue;
-        };
-        epochs += 1;
-        let epoch = epoch.as_u64().unwrap().try_into().unwrap();
-        let k = derive_epoch_keys(&secret(&i["root"]), &array(&i["vault_id"]), epoch);
-        assert_eq!(k.config_mac.expose(), &array(&e["config_mac"]));
-        assert_eq!(k.epoch_chain.expose(), &array(&e["epoch_chain"]));
-    }
-    assert_eq!(epochs, 3);
-}
-
 #[test]
 fn keys_of_roots() {
-    let vectors = next("keys");
-    assert_eq!(vectors.len(), 2);
-    for v in vectors {
+    let mut roots = 0;
+    for v in vectors("keys") {
         let (i, e) = (&v["inputs"], &v["expected"]);
+        if i.get("root").is_none() {
+            continue;
+        }
+        roots += 1;
         let keys = RootKeys::of(&secret(&i["root"]), &array(&i["vault_id"]));
         assert_eq!(keys.file_wrap.expose(), &array(&e["file_wrap"]));
         assert_eq!(keys.older_roots.expose(), &array(&e["older_roots"]));
         assert_eq!(keys.name_key.expose(), &array(&e["name_key"]));
         assert_eq!(keys.check, array(&e["check"]));
     }
+    assert_eq!(roots, 2);
 }
 
 /// Shared secret, `H(public key)` and `H(kem_ct)` of the three cases in the
@@ -263,12 +220,12 @@ const DRAFT: [[&str; 3]; 3] = [
 ];
 
 /// Checks each case with the construction as the text has it, and with the
-/// library that opens the slots.
+/// library that opens the wrappings.
 #[test]
 fn xwing_cases() {
     use x_wing::{Decapsulate, Decapsulator, KeyExport};
     let digest = |v: &Value| HEXLOWER.encode(&Sha256::digest(hex(v)));
-    let vectors = next("xwing");
+    let vectors = vectors("xwing");
     for (v, [shared, public_key, kem_ct]) in vectors.iter().zip(DRAFT) {
         let e = &v["expected"];
         assert!(v["name"].as_str().unwrap().starts_with("draft-"));
@@ -330,7 +287,7 @@ fn ed25519_cases() {
         key.extend(ed25519);
         key
     };
-    let vectors = next("ed25519");
+    let vectors = vectors("ed25519");
     assert_eq!(vectors.len(), 10);
     for v in vectors {
         let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
@@ -355,41 +312,17 @@ fn ed25519_cases() {
 }
 
 #[test]
-fn requests_and_fingerprints() {
-    for v in vectors("request") {
-        let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
-        let vault_id = array(&i["vault_id"]);
-        let file_name = e["file_name"].as_str().unwrap();
-        let stem = file_name.strip_suffix(".clq").unwrap();
-        let request = open_request(&hex(&e["request"]), &vault_id, stem).unwrap();
-        assert_eq!(request.encode(), hex(&e["request"]), "{name}");
-        assert_eq!(request.member_id(), array(&e["member_id"]), "{name}");
-        assert_eq!(request.created_ms, i["created_ms"].as_u64().unwrap());
-        let asked = i
-            .get("name_utf8")
-            .map(|n| String::from_utf8(hex(n)).unwrap());
-        assert_eq!(request.name, asked, "{name}");
-        let fingerprint = request.fingerprint();
-        assert_eq!(e["words"], fingerprint_words(&fingerprint));
-        assert_eq!(e["link"], fingerprint_link(&fingerprint));
-
-        // The one who asks writes the same bytes.
-        let identity = Identity::from_seed(&Secret::from_bytes(array(&i["identity"])));
-        let asked = asked.as_deref();
-        let made = Request::new(vault_id, &identity, request.created_ms, asked).unwrap();
-        assert_eq!(made, request, "{name}");
-        assert_eq!(identity.id(), request.member_id());
-    }
-    let print = vectors("slots")
+fn fingerprint_in_its_three_forms() {
+    let found = vectors("ways")
         .into_iter()
         .find(|v| v["name"] == "fingerprint");
-    let (i, e) = (
-        &print.as_ref().unwrap()["inputs"],
-        &print.as_ref().unwrap()["expected"],
-    );
-    let identity = Identity::from_seed(&Secret::from_bytes(array(&i["identity"])));
-    let (kem, vk) = (identity.kem.public_key(), identity.signing.verifying_key());
+    let v = found.expect("the case is there");
+    let (e, me) = (&v["expected"], identity(&v["inputs"]["identity"]));
+    let (kem, vk) = (me.kem.public_key(), me.signing.verifying_key());
+    assert_eq!(kem.encode(), hex(&e["kem_public"]));
+    assert_eq!(vk.encode(), hex(&e["verifying_key"]));
     let print = fingerprint_bytes(&kem, &vk);
+    assert_eq!(e["fingerprint"], fingerprint_groups(&print));
     assert_eq!(e["words"], fingerprint_words(&print));
     assert_eq!(e["link"], fingerprint_link(&print));
     for form in ["fingerprint", "words", "link"] {
@@ -399,69 +332,46 @@ fn requests_and_fingerprints() {
     }
 }
 
-#[test]
-fn invalid_vectors_are_rejected() {
-    for v in vectors("invalid") {
-        let i = &v["inputs"];
-        let decode = |field: &str| Config::decode(&hex(&i[field]));
-        let result = match i["operation"].as_str().unwrap() {
-            "decode_config" => decode("config").map(drop),
-            "decode_entry" => EntryFile::decode(&hex(&i["file"])).map(drop),
-            "open_entry" => open_entry(
-                &decode("config").unwrap(),
-                &secret(&i["root"]),
-                &array(&i["dir_id"]),
-                i["disk_name"].as_str().unwrap(),
-                &hex(&i["file"]),
-            )
-            .map(drop),
-            "encrypt_name" => encrypt_name(
-                &secret(&i["name_key"]),
-                &array(&i["parent_dir_id"]),
-                &text(&i["name_utf8"]),
-            )
-            .map(drop),
-            "decode_request" => open_request(
-                &hex(&i["request"]),
-                &array(&i["vault_id"]),
-                i["file_name"]
-                    .as_str()
-                    .unwrap()
-                    .strip_suffix(".clq")
-                    .unwrap(),
-            )
-            .map(drop),
-            "verify_successor" => {
-                verify_successor(&decode("previous").unwrap(), &decode("next").unwrap())
-            }
-            other => panic!("unknown operation {other}"),
-        };
-        let error = format!("{:?}", result.expect_err("must be rejected"));
-        assert_eq!(v["expected"]["error"], error, "{}", v["name"]);
+/// The device of `identity`, with the changes in the order in which they stand.
+fn device(i: &Value) -> Device {
+    let vault_id = array(&i["vault_id"]);
+    let mut changes: Vec<Change> = Vec::new();
+    for given in i["changes"].as_array().unwrap() {
+        let people = changes.iter().flat_map(|change| &change.body.people);
+        let keys: Vec<_> = people.map(|entry| entry.keys.clone()).collect();
+        let file_name = stem(&given["file_name"], ".clc");
+        changes.push(read_change(&hex(&given["change"]), file_name, &vault_id, &keys).unwrap());
+    }
+    Device {
+        vault_id,
+        changes,
+        me: identity(&i["identity"]),
     }
 }
 
-/// The new form of the header is refused for its form and nothing else.
+/// The form of the header is refused for its form and nothing else, and an
+/// entry for the reason that its name says.
 #[test]
-fn headers_of_another_form_are_refused() {
-    let named = |name: &str| {
-        let found = vectors("invalid").into_iter().find(|v| v["name"] == name);
-        found.unwrap_or_else(|| panic!("{name} is missing"))
-    };
-    for name in [
-        "header-from-before",
-        "root-of-31-bytes",
-        "root-of-33-bytes",
-        "header-missing-field",
-        "header-extra-field",
+fn entries_are_refused_for_the_right_reason() {
+    let errors: BTreeMap<String, String> = (vectors("invalid").iter())
+        .map(|v| (&v["name"], &v["expected"]["error"]))
+        .filter_map(|(name, error)| Some((name.as_str()?.into(), error.as_str()?.into())))
+        .collect();
+    for (name, error) in [
+        ("decode-entry-root-of-31-bytes", "Malformed"),
+        ("decode-entry-root-of-33-bytes", "Malformed"),
+        ("decode-entry-header-missing-field", "Malformed"),
+        ("decode-entry-header-extra-field", "Malformed"),
+        ("open-entry-other-storage", "BadSignature"),
+        ("open-entry-unknown-signer", "UnknownSigner"),
+        ("open-entry-by-a-viewer", "NotAMember"),
+        ("open-entry-by-a-former-member", "NotAMember"),
+        ("open-entry-root-not-here", "UnknownRoot"),
+        ("open-entry-root-not-for-this-device", "UnknownRoot"),
+        ("open-entry-key-under-another-root", "AuthFailed"),
+        ("open-entry-other-directory", "AuthFailed"),
     ] {
-        let v = named(&format!("decode-entry-{name}"));
-        assert_eq!(v["inputs"]["operation"], "decode_entry");
-        assert_eq!(v["expected"]["error"], "Malformed", "{name}");
-    }
-    for name in ["future-epoch", "root-of-no-epoch"] {
-        let v = named(&format!("open-entry-{name}"));
-        assert_eq!(v["expected"]["error"], "EpochRollback", "{name}");
+        assert_eq!(errors[name], error, "{name}");
     }
 }
 
@@ -511,7 +421,7 @@ fn known_keys(v: &Value) -> Vec<PublicKeys> {
 
 #[test]
 fn changes_are_read() {
-    for v in next("config") {
+    for v in vectors("config") {
         let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
         let (file, vault_id) = (hex(&e["change"]), array::<16>(&i["vault_id"]));
         let file_name = stem(&e["file_name"], ".clc");
@@ -583,7 +493,7 @@ fn changes_are_read() {
 }
 
 /// Every value between the random bytes and the wrappings, and the way back.
-fn roots_open(v: &Value, change: &clatra_format_ref::change_set::Change, older: &[[u8; 32]]) {
+fn roots_open(v: &Value, change: &Change, older: &[[u8; 32]]) {
     let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
     let vault_id = hex(&i["vault_id"]);
     let in_file = &change.body.root;
@@ -669,9 +579,9 @@ fn roots_open(v: &Value, change: &clatra_format_ref::change_set::Change, older: 
 #[test]
 fn ways_to_sign_in_are_read() {
     let (mut made, mut only_read) = (0, 0);
-    for v in next("ways") {
+    for v in vectors("ways") {
         let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
-        if i.get("files").is_some() {
+        if i.get("files").is_some() || name == "fingerprint" {
             continue;
         }
         let (bytes, vault_id) = (hex(&e["ways_file"]), array(&i["vault_id"]));
@@ -804,7 +714,7 @@ fn opens_way<'a>(
 
 #[test]
 fn ways_in_use() {
-    let sets: Vec<_> = next("ways")
+    let sets: Vec<_> = vectors("ways")
         .into_iter()
         .filter(|v| v["inputs"].get("files").is_some())
         .collect();
@@ -836,7 +746,7 @@ fn ways_in_use() {
 
 #[test]
 fn invitation_requests_are_read() {
-    for v in next("request") {
+    for v in vectors("request") {
         let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
         let (bytes, vault_id) = (hex(&e["request"]), array(&i["vault_id"]));
         let file_name = stem(&e["file_name"], ".clq");
@@ -871,17 +781,17 @@ fn invitation_requests_are_read() {
 }
 
 #[test]
-fn what_is_invalid_in_the_next_form_is_refused() {
-    for v in next("invalid") {
+fn invalid_vectors_are_refused() {
+    for v in vectors("invalid") {
         let (i, name) = (&v["inputs"], &v["name"]);
-        let vault_id = array(&i["vault_id"]);
+        let vault_id = || array(&i["vault_id"]);
         let here = known_keys(&i["signer_identity"]);
         let read = || {
             let file = match i["zeros"].as_u64() {
                 Some(len) => vec![0; len as usize],
                 None => hex(&i["change"]),
             };
-            read_change(&file, stem(&i["file_name"], ".clc"), &vault_id, &here)
+            read_change(&file, stem(&i["file_name"], ".clc"), &vault_id(), &here)
         };
         let result = match i["operation"].as_str().unwrap() {
             "decode_change" => read().map(drop),
@@ -892,11 +802,22 @@ fn what_is_invalid_in_the_next_form_is_refused() {
             }
             "decode_ways" => {
                 let file_name = stem(&i["file_name"], ".clw");
-                read_ways(&hex(&i["ways_file"]), file_name, &vault_id, &here).map(drop)
+                read_ways(&hex(&i["ways_file"]), file_name, &vault_id(), &here).map(drop)
             }
             "decode_request" => {
                 let file_name = stem(&i["file_name"], ".clq");
-                read_invitation_request(&hex(&i["request"]), file_name, &vault_id).map(drop)
+                read_invitation_request(&hex(&i["request"]), file_name, &vault_id()).map(drop)
+            }
+            "decode_entry" => EntryFile::decode(&hex(&i["file"])).map(drop),
+            "open_entry" => {
+                let disk_name = i["disk_name"].as_str().unwrap();
+                let file = hex(&i["file"]);
+                open_entry(&device(i), &array(&i["dir_id"]), disk_name, &file).map(drop)
+            }
+            "encrypt_name" => {
+                let key = secret(&i["name_key"]);
+                let name = text(&i["name_utf8"]);
+                encrypt_name(&key, &array(&i["parent_dir_id"]), &name).map(drop)
             }
             other => panic!("unknown operation {other}"),
         };
@@ -905,7 +826,7 @@ fn what_is_invalid_in_the_next_form_is_refused() {
     }
 }
 
-fn opens_as_expected(v: &Value, change: &clatra_format_ref::change_set::Change) {
+fn opens_as_expected(v: &Value, change: &Change) {
     let (i, e, name) = (&v["inputs"], &v["expected"], &v["name"]);
     let given = i["older"].as_array().unwrap();
     let hashes: Vec<_> = given.iter().map(|g| array(&g["change"])).collect();
@@ -948,7 +869,7 @@ fn opens_as_expected(v: &Value, change: &clatra_format_ref::change_set::Change) 
 fn every_kind_of_case_is_there() {
     let names = |module: &str| -> Vec<String> {
         let name = |v: Value| v["name"].as_str().unwrap().to_string();
-        next(module).into_iter().map(name).collect()
+        vectors(module).into_iter().map(name).collect()
     };
     let there = |module: &str, prefix: &str, cases: &[&str]| {
         let names = names(module);

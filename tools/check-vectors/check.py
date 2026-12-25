@@ -137,25 +137,11 @@ class Check:
             return f"{type(why).__name__}: {why}"
         return None
 
-    # v1
-
     def blocks(self, name, inputs, expected):
         file_id, key, index, plain, nonce, suite = fields(inputs, "file_id file_key index plaintext randomness suite")
         need(suite == 2 and len(unhex(plain)) <= BLOCK, "suite or length")
         sealed = seal(unhex(key), unhex(file_id) + index.to_bytes(8, "big"), unhex(plain), unhex(nonce))
         same({"sealed": sealed, "leaf_hash": sha256(b"\0" + sealed)}, expected)
-
-    def keys_before(self, name, inputs, expected):
-        if "epoch" in inputs:
-            epoch, root, vault_id = fields(inputs, "epoch root vault_id")
-            keys = {
-                k: forms.epoch_key(k.replace("_", "-"), unhex(vault_id), unhex(root), epoch)
-                for k in ("config_mac", "epoch_chain")
-            }
-            return same(keys, expected)
-        aad, kek, key, nonce, suite = fields(inputs, "aad kek key randomness suite")
-        need(suite == 2, "suite")
-        same({"wrapped": seal(unhex(kek), unhex(aad), unhex(key), unhex(nonce))}, expected)
 
     def names(self, name, inputs, expected):
         name_key, text, parent, root, vault_id, only_read = fields(
@@ -258,29 +244,6 @@ class Check:
     def fingerprints(self, person):
         return forms.fingerprint(person.signing_key, person.kem.public, self.words)
 
-    def slots(self, name, inputs, expected):
-        if "root" not in inputs:
-            person = identity(unhex(*fields(inputs, "identity")))
-            text, link, words = self.fingerprints(person)
-            keys = {"kem_public": person.kem.public, "verifying_key": person.signing_key}
-            return same({**keys, "fingerprint": text, "link": link, "words": words}, expected)
-        seeds, randomness, root, suite, cost, password, key_file, recovery_key = fields(
-            inputs, "identity randomness root suite", "argon2 password_utf8 keyfile recovery_key"
-        )
-        need(suite == 2, "suite")
-        kind = 1 if password is not None else 2 if recovery_key is not None else 3 if key_file is not None else 4
-        person, randomness = identity(unhex(seeds)), unhex(randomness)
-        nonce, for_root = split(randomness, 0 if kind == 4 else 24, 88)
-        wrapped = forms.wrap_root(person.kem.public, unhex(root), for_root)
-        slot = [kind, wrapped["kem_ct"], wrapped["wrapped_root"]]
-        if kind != 4:
-            key, cost = self.way_key(kind, password, cost, recovery_key, key_file)
-            slot += [seal(key["kek"], forms.SLOT_LABELS[kind].encode(), person.seeds, nonce), *cost]
-        faults = forms.Faults()
-        forms.slot_faults(slot, faults)
-        need(not faults, f"does not read: {faults}")
-        same({"slot": encode(slot)}, expected)
-
     def way_key(self, kind, password, cost, recovery_key, key_file):
         """The values in between, and the fields for the cost of a password"""
         need(
@@ -293,111 +256,15 @@ class Check:
         cost = [m_kib, t, p, unhex(salt)] if kind == 1 else []
         return forms.way_key(kind, cost=(unhex(salt), m_kib, t, p), **values), cost
 
-    def config_before(self, name, inputs, expected):
-        randomness, root, signer, suite, previous = fields(inputs, "randomness root signer_identity suite", "previous")
-        signer, root, given = identity(unhex(signer)), unhex(root), forms.Config(unhex(expected["config"]))
-        need(not given.faults, f"does not read: {given.faults}")
-        if previous is None:
-            for_root, vault_id, name_key, name_nonce = split(unhex(randomness), 88, 16, 64, 24)
-            epoch, seq, hash_before, roots = 0, 0, None, []
-            threshold, padding = given.threshold, given.padding
-            self.not_calculated.append(
-                f"v1/config: {name}: the threshold for names and the padding, in no input, so taken from the result"
-            )
-        else:
-            before = forms.Config(unhex(previous))
-            need(before.signature_good(signer.signing_key) and before.mac_good(root), "previous is not right")
-            new_root, for_root, root_nonce, name_nonce = split(unhex(randomness), 32, 88, 24, 24)
-            vault_id, name_key, epoch, seq, hash_before = (
-                before.vault_id,
-                before.open_name_key(root),
-                before.epoch + 1,
-                before.seq + 1,
-                before.hash(),
-            )
-            chain, aad = (
-                forms.epoch_key("epoch-chain", vault_id, new_root, epoch),
-                b"clatra/v1/prev-root" + vault_id + before.epoch.to_bytes(4, "big"),
-            )
-            roots, root = [*before.roots, seal(chain, aad, root, root_nonce)], new_root
-            threshold, padding = before.threshold, before.padding
-        wrapped = forms.wrap_root(signer.kem.public, root, for_root)
-        member = [signer.signing_key, signer.kem.public, [[4, wrapped["kem_ct"], wrapped["wrapped_root"]]]]
-        chain = forms.epoch_key("epoch-chain", vault_id, root, epoch)
-        sealed_key = seal(chain, b"clatra/v1/name-key" + vault_id, name_key, name_nonce)
-        unsigned = [
-            1,
-            vault_id,
-            suite,
-            epoch,
-            seq,
-            hash_before,
-            threshold,
-            padding,
-            [member],
-            roots,
-            sealed_key,
-            signer.id,
-        ]
-        need(given.message() == encode(unsigned), "the fields are others")
-        need(
-            given.signature_good(signer.signing_key) and given.mac_good(root),
-            "the signature or the authentication code is not right",
-        )
-        same({"config": encode([*unsigned, given.signature, given.mac]), "hash": given.hash(), "root": root}, expected)
-
-    def request_before(self, name, inputs, expected):
-        created, seeds, vault_id, shown = fields(inputs, "created_ms identity vault_id", "name_utf8")
-        person, vault_id = identity(unhex(seeds)), unhex(vault_id)
-        shown = None if shown is None else unhex(shown).decode()
-        unsigned = [1, vault_id, person.signing_key, person.kem.public, created, shown]
-        _, file = signed_file(person, "clatra/v1/sign-request", unsigned, expected["request"])
-        self.same_request(person, vault_id, file, False, {}, expected)
-
-    def same_request(self, person, vault_id, file, with_ways, more, expected):
+    def same_request(self, person, vault_id, file, more, expected):
         file_name = person.id.hex()[:32] + ".clq"
-        read = forms.Request(file, file_name, vault_id, with_ways)
+        read = forms.Request(file, file_name, vault_id)
         need(not read.faults, f"does not read: {read.faults}")
         _, link, words = self.fingerprints(person)
         same(
             {"request": file, "file_name": file_name, "member_id": person.id, "link": link, "words": words, **more},
             expected,
         )
-
-    def invalid_before(self, name, inputs, expected):
-        operation = inputs.get("operation")
-        if operation == "decode_config":
-            _, data = fields(inputs, "operation config")
-            read = forms.Config(unhex(data))
-        elif operation == "decode_entry":
-            _, data = fields(inputs, "operation file")
-            read = forms.Entry(unhex(data))
-        elif operation == "decode_request":
-            _, data, file_name, vault_id = fields(inputs, "operation request file_name vault_id")
-            read = forms.Request(unhex(data), file_name, unhex(vault_id), with_ways=False)
-            # These are not signed anew after the change, so the first fault counts.
-            return self.one_fault(read, expected, more_than_one=True)
-        elif operation == "encrypt_name":
-            _, text, key, parent = fields(inputs, "operation name_utf8 name_key parent_dir_id")
-            need(len(unhex(key)) == 64 and len(unhex(parent)) == 16, "length of a key")
-            need(not forms.name_allowed(normalized(unhex(text).decode()), making=True), "the name is allowed")
-            return same({"error": "InvalidName"}, expected)
-        elif operation == "open_entry":
-            _, config, root, dir_id, disk_name, file = fields(inputs, "operation config root dir_id disk_name file")
-            return same(
-                {
-                    "error": entry_refused(
-                        forms.Config(unhex(config)), unhex(root), unhex(dir_id), disk_name, forms.Entry(unhex(file))
-                    )
-                },
-                expected,
-            )
-        elif operation == "verify_successor":
-            _, before, after = fields(inputs, "operation previous next")
-            return same({"error": successor_refused(forms.Config(unhex(before)), forms.Config(unhex(after)))}, expected)
-        else:
-            raise Wrong(f"this check does not know the operation {operation}")
-        self.one_fault(read, expected)
 
     def one_fault(self, read, expected, more_than_one=False):
         """The file is refused for one reason, and for this one. Otherwise the vector does not show what it says."""
@@ -406,9 +273,11 @@ class Check:
         need(more_than_one or len(words) == 1, f"more than one fault: {read.faults}")
         same({"error": words[0]}, expected)
 
-    # next
-
     def keys(self, name, inputs, expected):
+        if "root" not in inputs:
+            aad, kek, key, nonce, suite = fields(inputs, "aad kek key randomness suite")
+            need(suite == 2, "suite")
+            return same({"wrapped": seal(unhex(kek), unhex(aad), unhex(key), unhex(nonce))}, expected)
         root, vault_id = fields(inputs, "root vault_id")
         out = {k: root_key(k, unhex(vault_id), unhex(root)) for k in forms.ROOT_KEYS}
         info = {k: b"clatra/v1/" + label.encode() for k, (label, _) in forms.ROOT_KEYS.items()}
@@ -517,6 +386,11 @@ class Check:
     def ways(self, name, inputs, expected):
         if "files" in inputs:
             return self.ways_in_use(inputs, expected)
+        if "vault_id" not in inputs:
+            person = identity(unhex(*fields(inputs, "identity")))
+            text, link, words = self.fingerprints(person)
+            keys = {"kem_public": person.kem.public, "verifying_key": person.signing_key}
+            return same({**keys, "fingerprint": text, "link": link, "words": words}, expected)
         seeds, vault_id, only_read, recovery_key, randomness, replaces, ways = fields(
             inputs, "identity vault_id", "only_read recovery_key randomness replaces ways"
         )
@@ -537,7 +411,7 @@ class Check:
                     need(plain is None, "other inputs than this kind has")
                     inside, cost = self.way_key(kind, password, cost, key, key_file)
                     inside["wrapped_identity"] = seal(
-                        inside["kek"], forms.SLOT_LABELS[kind].encode(), person.seeds, nonces.pop(0)
+                        inside["kek"], forms.WAY_LABELS[kind].encode(), person.seeds, nonces.pop(0)
                     )
                     plain = encode([inside["wrapped_identity"], *cost])
                 made.append([kind, plain])
@@ -562,12 +436,12 @@ class Check:
                     way["opens"] = (
                         may
                         and way["kind"] == 2
-                        and unseal(kek, forms.SLOT_LABELS[2].encode(), forms.way_fields(2, way["fields"])[0])
+                        and unseal(kek, forms.WAY_LABELS[2].encode(), forms.way_fields(2, way["fields"])[0])
                         == person.seeds
                     )
             elif any(tried):
                 self.not_calculated.append(
-                    f"next/ways: {name}: Argon2id at the highest cost, which takes 4 GiB of memory; the file is read"
+                    f"v1/ways: {name}: Argon2id at the highest cost, which takes 4 GiB of memory; the file is read"
                 )
         for way, may in zip(out["ways"], tried):
             way["tried"] = may
@@ -594,11 +468,20 @@ class Check:
         unsigned = [1, vault_id, person.signing_key, person.kem.public, created, shown, ways]
         message, file = signed_file(person, "clatra/v1/sign-request", unsigned, expected["request"])
         self.same_request(
-            person, vault_id, file, True, {"message": message, "fingerprint": self.fingerprints(person)[0]}, expected
+            person, vault_id, file, {"message": message, "fingerprint": self.fingerprints(person)[0]}, expected
         )
 
     def invalid(self, name, inputs, expected):
-        operation, file_name, vault_id = inputs.get("operation"), inputs.get("file_name"), unhex(inputs.get("vault_id"))
+        operation, file_name = inputs.get("operation"), inputs.get("file_name")
+        if operation == "decode_entry":
+            _, data = fields(inputs, "operation file")
+            return self.one_fault(forms.Entry(unhex(data)), expected)
+        if operation == "encrypt_name":
+            _, text, key, parent = fields(inputs, "operation name_utf8 name_key parent_dir_id")
+            need(len(unhex(key)) == 64 and len(unhex(parent)) == 16, "length of a key")
+            need(not forms.name_allowed(normalized(unhex(text).decode()), making=True), "the name is allowed")
+            return same({"error": "InvalidName"}, expected)
+        vault_id = unhex(inputs.get("vault_id"))
         keys = {}
         if "signer_identity" in inputs:
             signer = identity(unhex(inputs["signer_identity"]))
@@ -623,6 +506,14 @@ class Check:
         elif operation == "decode_request":
             fields(inputs, "operation file_name vault_id request")
             self.one_fault(forms.Request(unhex(inputs["request"]), file_name, vault_id), expected)
+        elif operation == "open_entry":
+            _, _, given, seeds, dir_id, disk_name, data = fields(
+                inputs, "operation vault_id changes identity dir_id disk_name file"
+            )
+            given = [(unhex(c), n) for c, n in (fields(g, "change file_name") for g in given)]
+            device, entry = Device(vault_id, given, identity(unhex(seeds))), forms.Entry(unhex(data))
+            need(not entry.faults, f"does not read: {entry.faults}")
+            same({"error": entry_refused(device, unhex(dir_id), disk_name, entry)}, expected)
         elif operation == "open_change":
             _, _, _, data, seeds, older, _ = fields(
                 inputs, "operation file_name vault_id change identity older signer_identity"
@@ -725,22 +616,7 @@ class Check:
                 older is not None and all(roots[h] == root for h, root in older.items()),
                 "older roots are not those of the changes",
             )
-            people = {
-                i: rules.Entry(role, None if files is None else frozenset(files), mark)
-                for i, (_, _, role, files, mark) in change.entries.items()
-            }
-            changes.append(
-                rules.Change(
-                    change.hash,
-                    change.signer,
-                    people,
-                    frozenset(change.known),
-                    frozenset(change.older),
-                    frozenset(change.wraps),
-                    frozenset(),
-                    True,
-                )
-            )
+            changes.append(for_rules(change))
         files = []
         for entry in map(forms.Entry, map(unhex, given_files)):
             need(
@@ -773,32 +649,77 @@ def well_formed(owner, signer, entries, known, older, to):
     return (owner not in entries or marks == 1) and not set(known) & set(older) and bool(to)
 
 
-def entry_refused(config, root, directory, disk_name, entry):
-    """Why an entry that is well-formed does not belong at its place in `v1`; the order is that of the specification"""
-    need(not config.faults and not entry.faults, f"does not read: {config.faults or entry.faults}")
-    need(
-        config.signature_good(config.members[config.signer][0]) and config.mac_good(root),
-        "the configuration is not right",
-    )
-    if entry.signer not in config.members:
-        return "NotAMember"
-    if not entry.signed_by(config.members[entry.signer][0], config.vault_id):
+def for_rules(change):
+    """What a change says to the rules. What does not open in it only shows when somebody tries."""
+    people = {
+        i: rules.Entry(role, None if files is None else frozenset(files), mark)
+        for i, (_, _, role, files, mark) in change.entries.items()
+    }
+    known, older, to = map(frozenset, (change.known, change.older, change.wraps))
+    return rules.Change(change.hash, change.signer, people, known, older, to, frozenset(), True)
+
+
+class Device:
+    """The changes that one person's device has, and the roots that it gets from them"""
+
+    def __init__(self, vault_id, given, person):
+        self.vault_id, self.person, self.changes, keys = vault_id, person, [], {}
+        for data, name in given:
+            keys |= {i: e[0] for i, e in forms.Change(data, name, vault_id, {}).entries.items()}
+        for data, name in given:
+            change = forms.Change(data, name, vault_id, keys)
+            need(not change.faults and change.outcome is None, f"a change does not read: {change.faults}")
+            self.changes.append(change)
+
+    def state(self, entry):
+        """What holds with this header file"""
+        file = rules.File(sha256(entry.header), entry.signer, entry.root)
+        owner = next(i for c in self.changes for i in c.entries if i[:16] == self.vault_id)
+        return rules.State(owner, [for_rules(c) for c in self.changes], [file])
+
+    def roots(self, state):
+        """By change, out of the wrappings and the older roots in kept changes, if they fit `check`"""
+        checks = {c.hash: c.check for c in self.changes if c.hash in state.here}
+        kept, roots = [c for c in self.changes if c.hash in state.kept], {}
+        for change in kept:
+            root = change.open_root(self.person, self.vault_id)
+            if root:
+                roots[change.hash] = root
+        while True:
+            more = {}
+            for change in kept:
+                if change.hash in roots:
+                    more |= change.open_older(roots[change.hash], self.vault_id) or {}
+            more = {h: r for h, r in more.items() if h in checks and root_key("check", self.vault_id, r) == checks[h]}
+            if more.keys() <= roots.keys():
+                return roots
+            roots |= more
+
+
+def entry_refused(device, directory, disk_name, entry):
+    """Why an entry that is well-formed does not belong at its place; the order is that of the specification"""
+    state = device.state(entry)
+    here = [c for c in device.changes if c.hash in state.here]
+    keys = {i: e[0] for c in here for i, e in c.entries.items()}
+    if entry.signer not in keys:
+        return "UnknownSigner"
+    if not entry.signed_by(keys[entry.signer], device.vault_id):
         return "BadSignature"
-    epoch = int.from_bytes(entry.root, "big")
-    if epoch > config.epoch:
-        return "EpochRollback"
+    if not state.files:
+        return "NotAMember"
     long_name = entry.long_name and entry.long_name.decode()
     encrypted = long_name or disk_name
     if entry.parent != directory or sha256(encrypted.encode()) != entry.name_hash:
         return "AuthFailed"
     if forms.name_on_disk(encrypted) != disk_name or bool(long_name) != (disk_name != encrypted):
         return "AuthFailed"
-    name_key = config.open_name_key(root)
-    for e in range(config.epoch, epoch, -1):
-        chain = forms.epoch_key("epoch-chain", config.vault_id, root, e)
-        root = unseal(chain, b"clatra/v1/prev-root" + config.vault_id + (e - 1).to_bytes(4, "big"), config.roots[e - 1])
-    file_key = entry.open_key(root_key("file_wrap", config.vault_id, root))
-    name = forms.decrypt_name(name_key, directory, encrypted)
+    roots = device.roots(state)
+    # For now names have the key of the first change, whatever `root` says.
+    first = min(c.hash for c in here if any(i[:16] == device.vault_id for i in c.entries))
+    if entry.root not in roots or first not in roots:
+        return "UnknownRoot"
+    file_key = entry.open_key(root_key("file_wrap", device.vault_id, roots[entry.root]))
+    name = forms.decrypt_name(root_key("name_key", device.vault_id, roots[first]), directory, encrypted)
     if not file_key or name is None:
         return "AuthFailed"
     if normalized(name.decode()) != name.decode() or not forms.name_allowed(name.decode(), making=False):
@@ -808,7 +729,7 @@ def entry_refused(config, root, directory, disk_name, entry):
         return "AuthFailed"
     if entry.kind == 3 and b"\0" in meta[8:]:
         return "InvalidName"
-    if entry.kind == 2 and meta[:16] == config.vault_id:
+    if entry.kind == 2 and meta[:16] == device.vault_id:
         return "Malformed"
     size = int.from_bytes(meta[:8], "big")
     if entry.kind == 1 and entry.plain_len not in (size, forms.padded_length(size)):
@@ -816,38 +737,19 @@ def entry_refused(config, root, directory, disk_name, entry):
     raise Wrong("nothing is wrong with it")
 
 
-def successor_refused(before, after):
-    need(not before.faults and not after.faults, f"does not read: {before.faults or after.faults}")
-    need(before.signature_good(before.members[before.signer][0]), "previous is not right")
-    if after.signer not in before.members or after.signer not in after.members:
-        return "NotAMember"
-    if not after.signature_good(after.members[after.signer][0]):
-        return "BadSignature"
-    if after.previous != before.hash():
-        return "Fork"
-    settings = [(c.vault_id, c.threshold, c.padding) for c in (before, after)]
-    need(settings[0] != settings[1] or after.seq != before.seq + 1, "nothing is wrong with it")
-    return "InvalidSuccessor"
-
-
 FILES = {
     "v1/blocks": Check.blocks,
-    "v1/config": Check.config_before,
+    "v1/config": Check.config,
+    "v1/ed25519": Check.ed25519,
     "v1/header": Check.header,
-    "v1/invalid": Check.invalid_before,
-    "v1/keys": Check.keys_before,
+    "v1/invalid": Check.invalid,
+    "v1/keys": Check.keys,
     "v1/names": Check.names,
-    "v1/request": Check.request_before,
-    "v1/slots": Check.slots,
-    "next/config": Check.config,
-    "next/ed25519": Check.ed25519,
-    "next/invalid": Check.invalid,
-    "next/keys": Check.keys,
-    "next/request": Check.request,
-    "next/sets": Check.sets,
-    "next/signed-sets": Check.signed_sets,
-    "next/ways": Check.ways,
-    "next/xwing": Check.xwing,
+    "v1/request": Check.request,
+    "v1/sets": Check.sets,
+    "v1/signed-sets": Check.signed_sets,
+    "v1/ways": Check.ways,
+    "v1/xwing": Check.xwing,
 }
 
 
@@ -870,7 +772,7 @@ def load(path):
 
 
 def digest(file, case):
-    if file == "next/sets":
+    if file == "v1/sets":
         return None
     return hashlib.sha256(json.dumps(case["inputs"], sort_keys=True).encode()).hexdigest()[:16]
 

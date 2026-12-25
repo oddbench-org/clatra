@@ -18,8 +18,8 @@ use crate::{
     cbor,
     change_set::{PublicKeys, check_name, file_hash, find_keys, is_owner},
     header::{SIGNATURE_LEN, VerifyingKey},
+    identity::Identity,
     keys::{hkdf_sha512, unwrap_secret},
-    slots::{Argon2Params, Identity, LABEL_KEYFILE, LABEL_PASSWORD, LABEL_RECOVERY},
     types::{Entropy, FormatError, Secret, fill_random},
 };
 
@@ -37,7 +37,38 @@ pub const RECOVERY_KEY: u16 = 2;
 pub const KEY_FILE: u16 = 3;
 
 pub(crate) const LABEL_SIGN_WAYS: &str = "clatra/v1/sign-ways";
-const LABEL_RECOVERY_CHECK: &str = "clatra/v1/recovery-check";
+pub(crate) const LABEL_PASSWORD: &str = "clatra/v1/slot-password";
+pub(crate) const LABEL_RECOVERY: &str = "clatra/v1/slot-recovery";
+pub(crate) const LABEL_KEYFILE: &str = "clatra/v1/slot-keyfile";
+pub(crate) const LABEL_RECOVERY_CHECK: &str = "clatra/v1/recovery-check";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Argon2Params {
+    pub m_kib: u32,
+    pub t: u32,
+    pub p: u32,
+    pub salt: [u8; 16],
+}
+
+impl Argon2Params {
+    pub const MIN_M_KIB: u32 = 65_536;
+    pub const MIN_T: u32 = 3;
+    /// Upper bounds keep a forged file, whose password is tried before anybody
+    /// knows the storage, from exhausting the device.
+    pub const MAX_M_KIB: u32 = 4_194_304;
+    pub const MAX_T: u32 = 64;
+    pub const MAX_P: u32 = 16;
+
+    pub fn validate(&self) -> Result<(), FormatError> {
+        if self.m_kib < Self::MIN_M_KIB || self.t < Self::MIN_T || self.p == 0 {
+            return Err(FormatError::WeakKdfParams);
+        }
+        if self.m_kib > Self::MAX_M_KIB || self.t > Self::MAX_T || self.p > Self::MAX_P {
+            return Err(FormatError::ExcessiveKdfParams);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Way {

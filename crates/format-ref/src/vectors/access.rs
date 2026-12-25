@@ -9,16 +9,16 @@ use crate::{
         ADMIN, Body, Change, ChangeFile, Draft, EDITOR, Entry, LABEL_SIGN_CONFIG, NOBODY, OWNER,
         PublicKeys, VIEWER, file_hash, make_change_with, older_roots_aad, read_change,
     },
-    fingerprint::fingerprint_groups,
     header::VerifyingKey,
+    identity::LABEL_ROOT,
     invitation_request::{
         InvitationRequest, LABEL_SIGN_REQUEST, MAX_INVITATION_REQUEST_LEN, read_invitation_request,
     },
     keys::hkdf_sha512,
-    slots::{LABEL_KEYFILE, LABEL_PASSWORD, LABEL_RECOVERY, LABEL_ROOT},
     ways::{
-        LABEL_SIGN_WAYS, MAX_FIELDS_LEN, MAX_WAYS, MAX_WAYS_LEN, Way, WaysFile, argon2id,
-        files_in_use, key_file_hash, read_ways, recovery_key_text, seal_key_file_way_with,
+        Argon2Params, LABEL_KEYFILE, LABEL_PASSWORD, LABEL_RECOVERY, LABEL_SIGN_WAYS,
+        MAX_FIELDS_LEN, MAX_WAYS, MAX_WAYS_LEN, Way, WaysFile, argon2id, files_in_use,
+        key_file_hash, read_ways, recovery_key_text, seal_key_file_way_with,
         seal_password_way_with, seal_recovery_way_with, signed_fields, to_replace,
     },
 };
@@ -934,7 +934,26 @@ pub(super) fn ways() -> Vec<Value> {
     out.extend(refused::ways_not_tried(&p));
     out.push(refused::way_of_another_identity(&p));
     out.extend(ways_in_use(&p, [&first.0, &third.0, &several.0, &last.0]));
+    out.push(fingerprint());
     out
+}
+
+/// The public keys of a member and the three forms of their fingerprint.
+fn fingerprint() -> Value {
+    let seed = fixed::<96>("identity");
+    let keys = PublicKeys::of(&Identity::from_seed(&Secret::from_bytes(seed)));
+    let print = fingerprint_bytes(&keys.kem, &keys.signing);
+    vector(
+        "fingerprint",
+        json!({ "identity": hex(&seed) }),
+        json!({
+            "kem_public": hex(&keys.kem.encode()),
+            "verifying_key": hex(&keys.signing.encode()),
+            "fingerprint": fingerprint_groups(&print),
+            "words": fingerprint_words(&print),
+            "link": fingerprint_link(&print),
+        }),
+    )
 }
 
 /// Which files of the editor are in use, if these are here: two beside each

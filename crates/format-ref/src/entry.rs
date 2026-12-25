@@ -9,14 +9,16 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     aead, cbor,
-    config::{Config, verify_file},
-    header::{FileHeader, SIGNATURE_LEN, check_length, merkle_root, unwrap_file_key},
+    device::Device,
+    header::{
+        FileHeader, SIGNATURE_LEN, check_length, merkle_root, unwrap_file_key, verify_header,
+    },
     keys::RootKeys,
     names::{decrypt_name, shorten},
     types::{Entropy, FormatError, Secret, fill_random},
 };
 
-const LABEL_FILE_META: &str = "clatra/v1/file-meta";
+pub(crate) const LABEL_FILE_META: &str = "clatra/v1/file-meta";
 
 /// Longest symbolic link target in bytes.
 pub const MAX_TARGET_LEN: usize = 4095;
@@ -184,7 +186,7 @@ impl EntryFile {
     }
 
     /// Checks everything that needs no key. The signature still has to be
-    /// verified with [`crate::config::verify_file`].
+    /// verified, see [`open_entry`].
     pub fn decode(bytes: &[u8]) -> Result<EntryFile, FormatError> {
         let mut f = cbor::decode(bytes)?;
         let header = FileHeader::decode(&f.bytes()?)?;
@@ -235,29 +237,40 @@ impl EntryFile {
     }
 }
 
-/// Reads the header file found in the directory `dir_id` under `disk_name`.
-/// Returns it with the decrypted name and metadata.
+/// Reads the header file found in the directory `dir_id` under `disk_name`, on
+/// the device of one member. Returns it with the decrypted name and metadata.
 ///
 /// The caller still has to compare the entry with what the device remembers,
 /// check that a directory is not its own ancestor, and check every block.
 pub fn open_entry(
-    cfg: &Config,
-    root: &Secret<32>,
+    device: &Device,
     dir_id: &[u8; 16],
     disk_name: &str,
     bytes: &[u8],
 ) -> Result<(EntryFile, String, EntryMeta), FormatError> {
+    let vault_id = &device.vault_id;
     let entry = EntryFile::decode(bytes)?;
     let h = &entry.header;
-    verify_file(cfg, h, &entry.signature)?;
+    let view = device.view(h)?;
+    let keys = device.keys_of(&view, &h.signer)?;
+    verify_header(h, vault_id, &entry.signature, &keys.signing)?;
+    if !view.files.contains(&h.hash()) {
+        return Err(FormatError::NotAMember);
+    }
     let enc = entry.check_place(dir_id, disk_name)?;
-    let name = decrypt_name(&cfg.name_key(root)?, dir_id, enc)?;
-    let keys = RootKeys::of(&cfg.root_named(root, &h.root)?, &cfg.vault_id);
+    let roots = device.roots(&view);
+    let root = roots.get(&h.root).ok_or(FormatError::UnknownRoot)?;
+    // For now the names are encrypted under the root of the first change,
+    // whatever root the header names.
+    let first = (device.first_change(&view)).and_then(|first| roots.get(&first));
+    let first = first.ok_or(FormatError::UnknownRoot)?;
+    let name = decrypt_name(&RootKeys::of(first, vault_id).name_key, dir_id, enc)?;
+    let keys = RootKeys::of(root, vault_id);
     let file_key = unwrap_file_key(&keys, &h.file_id, &h.wrapped_file_key)?;
     let meta = open_meta(&file_key, &h.file_id, h.kind, &h.meta_enc)?;
     match &meta {
-        EntryMeta::File { size, .. } => check_size(*size, h.plain_len, cfg.padding)?,
-        EntryMeta::Directory { dir_id, .. } if *dir_id == cfg.vault_id => {
+        EntryMeta::File { size, .. } => check_size(*size, h.plain_len)?,
+        EntryMeta::Directory { dir_id, .. } if dir_id == vault_id => {
             return Err(FormatError::Malformed);
         }
         _ => {}
@@ -276,14 +289,10 @@ pub fn padded_len(len: u64) -> Option<u64> {
     Some(len.checked_add(mask)? & !mask)
 }
 
-/// Compares the true size with the signed length of the content stream.
-pub fn check_size(size: u64, plain_len: u64, padding: bool) -> Result<(), FormatError> {
-    let expected = if padding {
-        padded_len(size)
-    } else {
-        Some(size)
-    };
-    if expected == Some(plain_len) {
+/// The signed length of the content stream is the true size or its Padmé
+/// length, whatever the storage says about padding.
+pub fn check_size(size: u64, plain_len: u64) -> Result<(), FormatError> {
+    if plain_len == size || Some(plain_len) == padded_len(size) {
         Ok(())
     } else {
         Err(FormatError::Malformed)
@@ -295,10 +304,13 @@ mod tests {
     use super::*;
     use crate::{
         blocks::seal_block,
-        config::{Member, create_vault, root_of_epoch, rotate},
+        change_set::{
+            ADMIN, Draft, EDITOR, Entry, NOBODY, OWNER, PublicKeys, VIEWER, file_hash, make_change,
+            read_change,
+        },
         header::{leaf_hash, sign_header, wrap_file_key},
+        identity::Identity,
         names::encrypt_name,
-        slots::{Identity, SlotPayload, seal_recipient_slot},
     };
 
     const DIR: [u8; 16] = [2; 16];
@@ -332,7 +344,7 @@ mod tests {
         EntryFile {
             header: FileHeader {
                 kind: EntryKind::File,
-                root: root_of_epoch(0),
+                root: [7; 32],
                 file_id: [1; 16],
                 parent_dir_id: DIR,
                 enc_name_hash: Sha256::digest(enc).into(),
@@ -485,13 +497,11 @@ mod tests {
 
     #[test]
     fn size_must_match_content_length() {
-        assert_eq!(check_size(100, 100, false), Ok(()));
-        assert_eq!(check_size(100, 104, true), Ok(()));
-        for (size, plain_len, padding) in [(100, 104, false), (100, 100, true), (101, 100, false)] {
-            assert_eq!(
-                check_size(size, plain_len, padding),
-                Err(FormatError::Malformed)
-            );
+        for (size, plain_len) in [(0, 0), (100, 100), (100, 104)] {
+            assert_eq!(check_size(size, plain_len), Ok(()));
+        }
+        for (size, plain_len) in [(101, 100), (100, 101), (100, 0), (u64::MAX, 0)] {
+            assert_eq!(check_size(size, plain_len), Err(FormatError::Malformed));
         }
     }
 
@@ -527,81 +537,179 @@ mod tests {
         }
     }
 
-    /// A storage with one member, and an entry in its root directory.
-    fn stored(meta: &EntryMeta, plain_len: u64) -> (Config, SlotPayload, String, EntryFile) {
-        let identity = Identity::generate();
-        let root = Secret::random();
-        let kem = identity.kem.public_key();
-        let slot = seal_recipient_slot(&kem, &root);
-        let member = Member {
-            verifying_key: identity.signing.verifying_key(),
-            kem_public: kem,
-            slots: vec![slot],
-        };
-        let owner = SlotPayload { root, identity };
-        let cfg = create_vault(member, &owner);
-        let name_key = cfg.name_key(&owner.root).unwrap();
-        let enc = encrypt_name(&name_key, &cfg.vault_id, "name").unwrap();
-        let keys = RootKeys::of(&owner.root, &cfg.vault_id);
-        let mut e = entry(&enc, 0);
-        let h = &mut e.header;
-        h.kind = meta.kind();
-        h.parent_dir_id = cfg.vault_id;
-        h.plain_len = plain_len;
-        e.leaves = vec![[0; 32]; plain_len.div_ceil(65_536) as usize];
-        h.merkle_root = merkle_root(&e.leaves);
-        h.meta_enc = seal_meta(&key(), &h.file_id, meta).unwrap();
-        h.wrapped_file_key = wrap_file_key(&keys, &h.file_id, &key());
-        h.signer = owner.identity.id();
-        e.signature = sign_header(h, &cfg.vault_id, &owner.identity.signing);
-        (cfg, owner, enc, e)
+    /// A storage in the making, seen from the device of the Owner's identity for
+    /// every day.
+    struct Storage {
+        owner: Identity,
+        guest: Identity,
+        device: Device,
+        /// Of each change, in the order in which they were made.
+        roots: Vec<Secret<32>>,
+    }
+
+    impl Storage {
+        fn new() -> Storage {
+            let (owner, daily) = (Identity::generate(), Identity::generate());
+            let mut storage = Storage {
+                device: Device {
+                    vault_id: owner.id()[..16].try_into().unwrap(),
+                    changes: vec![],
+                    me: daily,
+                },
+                owner,
+                guest: Identity::generate(),
+                roots: vec![],
+            };
+            let of = |who: &Identity, role, mark| Entry {
+                keys: PublicKeys::of(who),
+                role,
+                files: None,
+                mark,
+            };
+            let people = vec![
+                of(&storage.owner, OWNER, 0),
+                of(&storage.device.me, ADMIN, 1),
+                of(&storage.guest, EDITOR, 0),
+            ];
+            storage.change(people, Some(false), true);
+            storage
+        }
+
+        /// Hands on all roots. `to_me`: whether this device gets the new one.
+        fn change(&mut self, people: Vec<Entry>, padding: Option<bool>, to_me: bool) {
+            let mut to = vec![&self.owner];
+            to.extend(to_me.then_some(&self.device.me));
+            let changes = &self.device.changes;
+            let older = changes.iter().zip(&self.roots);
+            let draft = Draft {
+                vault_id: self.device.vault_id,
+                people,
+                known: vec![],
+                older: older
+                    .map(|(c, root)| (c.hash, Secret::from_bytes(*root.expose())))
+                    .collect(),
+                to: (to.iter())
+                    .map(|who| (who.id(), who.kem.public_key()))
+                    .collect(),
+                padding,
+            };
+            let (file, root) = make_change(draft, &self.owner).unwrap();
+            let stem = data_encoding::HEXLOWER.encode(&file_hash(&file));
+            let keys = [PublicKeys::of(&self.owner)];
+            let change = read_change(&file, &stem, &self.device.vault_id, &keys).unwrap();
+            self.device.changes.push(change);
+            self.roots.push(root);
+        }
+
+        fn guest_becomes(&mut self, role: u8, files: Vec<[u8; 32]>) {
+            let entry = Entry {
+                keys: PublicKeys::of(&self.guest),
+                role,
+                files: (role <= VIEWER).then_some(files),
+                mark: 0,
+            };
+            self.change(vec![entry], None, true);
+        }
+
+        /// An entry in the root directory by the guest under the root of the
+        /// change with this number. Returns its name on disk too.
+        fn entry(&self, meta: &EntryMeta, plain_len: u64, change: usize) -> (String, EntryFile) {
+            let vault_id = &self.device.vault_id;
+            let first = RootKeys::of(&self.roots[0], vault_id);
+            let enc = encrypt_name(&first.name_key, vault_id, "name").unwrap();
+            let keys = RootKeys::of(&self.roots[change], vault_id);
+            let mut e = entry(&enc, 0);
+            let h = &mut e.header;
+            h.kind = meta.kind();
+            h.root = self.device.changes[change].hash;
+            h.parent_dir_id = *vault_id;
+            h.plain_len = plain_len;
+            e.leaves = vec![[0; 32]; plain_len.div_ceil(65_536) as usize];
+            h.merkle_root = merkle_root(&e.leaves);
+            h.meta_enc = seal_meta(&key(), &h.file_id, meta).unwrap();
+            h.wrapped_file_key = wrap_file_key(&keys, &h.file_id, &key());
+            h.signer = self.guest.id();
+            self.sign(&mut e);
+            (enc, e)
+        }
+
+        fn sign(&self, e: &mut EntryFile) {
+            e.signature = sign_header(&e.header, &self.device.vault_id, &self.guest.signing);
+        }
+
+        fn open(&self, enc: &str, e: &EntryFile) -> Result<EntryMeta, FormatError> {
+            let opened = open_entry(&self.device, &self.device.vault_id, enc, &e.encode());
+            opened.map(|(entry, name, meta)| {
+                assert_eq!((&entry, &*name), (e, "name"));
+                meta
+            })
+        }
     }
 
     #[test]
     fn stored_entry_opens() {
+        let storage = Storage::new();
         for meta in metas() {
             let plain_len = if meta.kind() == EntryKind::File {
                 10
             } else {
                 0
             };
-            let (cfg, me, enc, e) = stored(&meta, plain_len);
-            let opened = open_entry(&cfg, &me.root, &cfg.vault_id, &enc, &e.encode()).unwrap();
-            assert_eq!(opened, (e, "name".into(), meta));
+            let (enc, e) = storage.entry(&meta, plain_len, 0);
+            assert_eq!(storage.open(&enc, &e), Ok(meta));
         }
     }
 
-    /// The entry stays as it is when the epoch changes, so its root is the one
-    /// that the field names and not the one in use.
+    /// The entry stays as it is when a change brings a new root, so its root is
+    /// the one that the field names. The key for names is always that of the
+    /// first one.
     #[test]
-    fn stored_entry_opens_under_an_older_root() {
+    fn stored_entry_opens_under_the_root_that_it_names() {
+        let mut storage = Storage::new();
+        storage.change(vec![], None, true);
         let meta = &metas()[1];
-        let (cfg, me, enc, e) = stored(meta, 0);
-        let (next, root) = rotate(&cfg, &me, &[]).unwrap();
-        let open = |e: &EntryFile| {
-            open_entry(&next, &root, &next.vault_id, &enc, &e.encode()).map(|(_, _, meta)| meta)
-        };
-        assert_eq!(open(&e), Ok(meta.clone()));
-        let named = |root: [u8; 32]| {
-            let mut e = e.clone();
-            e.header.root = root;
-            e.signature = sign_header(&e.header, &next.vault_id, &me.identity.signing);
-            open(&e)
-        };
-        assert_eq!(named(root_of_epoch(1)), Err(FormatError::AuthFailed));
-        assert_eq!(named(root_of_epoch(2)), Err(FormatError::EpochRollback));
-        // The number of epoch 1 with the bytes in the other order.
-        let mut reversed = root_of_epoch(1);
-        reversed.reverse();
-        assert_eq!(named(reversed), Err(FormatError::EpochRollback));
+        for change in [0, 1] {
+            let (enc, mut e) = storage.entry(meta, 0, change);
+            assert_eq!(storage.open(&enc, &e), Ok(meta.clone()));
+            e.header.root = storage.device.changes[1 - change].hash;
+            storage.sign(&mut e);
+            assert_eq!(storage.open(&enc, &e), Err(FormatError::AuthFailed));
+        }
+        // An older root alone does not open what is newer.
+        let (enc, e) = storage.entry(meta, 0, 1);
+        storage.device.changes.pop();
+        assert_eq!(storage.open(&enc, &e), Err(FormatError::UnknownRoot));
+    }
+
+    #[test]
+    fn root_that_this_device_does_not_get_is_unknown() {
+        let mut storage = Storage::new();
+        storage.change(vec![], None, false);
+        let (enc, e) = storage.entry(&metas()[1], 0, 1);
+        assert_eq!(storage.open(&enc, &e), Err(FormatError::UnknownRoot));
+        // It is in the next change, which hands it on.
+        storage.change(vec![], None, true);
+        assert_eq!(storage.open(&enc, &e), Ok(metas()[1].clone()));
+    }
+
+    #[test]
+    fn stored_entry_counts_or_not() {
+        let mut storage = Storage::new();
+        let (enc, listed) = storage.entry(&metas()[1], 0, 0);
+        let (_, other) = storage.entry(&metas()[2], 0, 0);
+        for role in [VIEWER, NOBODY] {
+            storage.guest_becomes(role, vec![listed.header.hash()]);
+            assert_eq!(storage.open(&enc, &listed), Ok(metas()[1].clone()));
+            assert_eq!(storage.open(&enc, &other), Err(FormatError::NotAMember));
+        }
+        storage.device.changes.remove(0);
+        assert_eq!(storage.open(&enc, &listed), Err(FormatError::UnknownSigner));
     }
 
     #[test]
     fn stored_entry_with_wrong_size_is_rejected() {
-        let (cfg, me, enc, e) = stored(&metas()[0], 11);
-        assert_eq!(
-            open_entry(&cfg, &me.root, &cfg.vault_id, &enc, &e.encode()),
-            Err(FormatError::Malformed)
-        );
+        let storage = Storage::new();
+        let (enc, e) = storage.entry(&metas()[0], 11, 0);
+        assert_eq!(storage.open(&enc, &e), Err(FormatError::Malformed));
     }
 }
