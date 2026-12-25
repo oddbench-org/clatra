@@ -216,8 +216,8 @@ enum Command {
         command: access::Members,
     },
     /// Changes your password. A recovery key stays as it is. The old
-    /// password still opens the storage for whoever has an older copy of the
-    /// folder.
+    /// password still opens the storage for whoever has the folder and takes
+    /// the newer file out of it.
     Password(access::Password),
     /// Encrypts again what former members can still read: everything, or
     /// only a path and what is below it. It can be interrupted and repeated.

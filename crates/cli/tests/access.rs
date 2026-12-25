@@ -191,7 +191,7 @@ fn password_is_changed_and_the_recovery_key_still_works() {
 /// password stays true: this program does not use it any more, but it opens the
 /// storage in a folder in which the new one is missing.
 #[test]
-fn flaw_old_password_opens_the_storage_with_an_older_copy_of_the_folder() {
+fn flaw_old_password_opens_the_storage_once_the_newer_file_is_taken_away() {
     let place = Place::new();
     place.create();
     let config = place.path("storage").join("config");
@@ -201,16 +201,12 @@ fn flaw_old_password_opens_the_storage_with_an_older_copy_of_the_folder() {
     ok(place.run(&["password", "--new-password-file", new.to_str().unwrap()]));
     place.put("state", "new", "after", "written after the change");
     let cat = ["cat", "after"];
-    // Also if the old file is put back beside the new one.
     let ways_of_now = files_in(&config);
-    for put_back in [false, true] {
-        for (file, bytes) in ways_of_before.iter().filter(|_| put_back) {
-            fs::write(file, bytes).unwrap();
-        }
-        let state = format!("never opened it {put_back}");
-        assert_eq!(refused(place.run_as(&state, "password", &cat)).0, 3);
-        ok(place.run_as(&state, "new", &cat));
-    }
+    // What the old one opens stays in the folder, and this program does not use it.
+    let mut before = ways_of_before.iter();
+    assert!(before.all(|(file, bytes)| ways_of_now.get(file) == Some(bytes)));
+    assert_eq!(refused(place.run_as("new device", "password", &cat)).0, 3);
+    ok(place.run_as("new device", "new", &cat));
     for new in ways_of_now.keys() {
         if !ways_of_before.contains_key(new) {
             fs::remove_file(new).unwrap();

@@ -632,6 +632,33 @@ fn lost_local_state_is_not_made_anew_without_consent() {
     assert_eq!(code(&place.run("alice", &["ls"])), 1);
 }
 
+/// What is left of the state says that the storage was open here, also where the
+/// program looks for the first time.
+#[test]
+fn lost_local_state_is_noticed_in_another_folder_too() {
+    let place = Place::new();
+    place.put("alice", "a.txt", b"content");
+    copy_dir(&place.path("storage"), &place.path("moved"));
+    let dir = data_encoding::HEXLOWER.encode(&storage_in(&place.path("alice")));
+    let dir = place.path("alice").join(dir);
+    let is_refused = |folder: &str| {
+        let (rc, why) = refused(place.run_in(folder, "alice", "alice", &["ls"]));
+        assert!(rc == 1 && why.contains("clatra state reset"), "{why}");
+        assert!(!dir.join("state.log").exists());
+    };
+    fs::remove_file(dir.join("state.log")).unwrap();
+    is_refused("moved");
+    // By the copies alone, and by the other folder alone.
+    let folders = place.path("alice").join("folders");
+    fs::rename(&folders, place.path("folders")).unwrap();
+    is_refused("moved");
+    is_refused("storage");
+    fs::rename(place.path("folders"), &folders).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    fs::create_dir(&dir).unwrap();
+    is_refused("moved");
+}
+
 /// One rule for whatever cannot be undone: with the password from a file
 /// nobody is asked, and nothing is done without `--yes`.
 #[test]

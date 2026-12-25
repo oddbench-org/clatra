@@ -118,7 +118,7 @@ A device that only ever runs `check` does not learn which files there are: only 
 - Names that begin with `.clatra-part-` are kept for uploads in parts and refused for files and directories.
 - A name longer than 1024 bytes is refused. So is a new name with a character that this version of the program does not know yet, such as an emoji newer than it. A file that a newer version has given a name with such a character can be read, changed and renamed, but moved to another folder only under another name.
 
-- A changed password does not shut out the old one for good. This program does not use the old one any more, but it still opens the storage for whoever has an older copy of the folder, or gets one from the history of the sync service. They read everything, also what is written from then on, and can change files as you if they can write to the folder. If somebody may know it, export your files, import them into a new storage, and stop using this one.
+- A changed password does not shut out the old one for good. This program does not use the old one any more, but what it opens stays in the folder. So whoever knows it and has the folder, or an older copy of it, can still open the storage by taking the newer file away. They read everything, also what is written from then on, and can change files as you if they can write to the folder. If somebody may know it, export your files, import them into a new storage, and stop using this one.
 - On Unix a password file must not be readable or writable by other users (`chmod 600`). On Windows this is not checked.
 
 ## Building

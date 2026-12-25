@@ -404,11 +404,11 @@ pub fn password(storage: &mut Open, args: &Password) -> Result<(), Failure> {
     );
     eprintln!(
         "The old password is not shut out for good. From now on this program does not use it, \
-         but it still opens the storage for whoever has an older copy of the folder, or gets \
-         one from the history of your sync service: they read everything, also what is written \
-         from now on, and can change files as you if they can write to the folder. If somebody \
-         else may know it, a new password is no help. Export your files, import them into a new \
-         storage, and stop using this one."
+         but what it opens stays in the folder. So whoever knows it and has the folder, or an \
+         older copy of it, can still open the storage by taking the newer file away: they read \
+         everything, also what is written from now on, and can change files as you if they can \
+         write to the folder. If somebody else may know it, a new password is no help. Export \
+         your files, import them into a new storage, and stop using this one."
     );
     Ok(())
 }
