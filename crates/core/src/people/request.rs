@@ -54,6 +54,20 @@ impl Request {
     /// - `AuthFailed`: it is for another storage, or not under its own name.
     /// - `BadSignature`: whoever left it does not have the private keys.
     pub fn read(bytes: &[u8], storage_id: &[u8; 16], stem: &str) -> Result<Request, FormatError> {
+        Request::read_if(bytes, storage_id, |who| Request::stem_of(who) == stem)
+    }
+
+    /// The same for one that came another way than through the folder. There its
+    /// file can have any name.
+    pub fn read_unnamed(bytes: &[u8], storage_id: &[u8; 16]) -> Result<Request, FormatError> {
+        Request::read_if(bytes, storage_id, |_| true)
+    }
+
+    fn read_if(
+        bytes: &[u8],
+        storage_id: &[u8; 16],
+        is_in_place: impl Fn(&Id) -> bool,
+    ) -> Result<Request, FormatError> {
         if bytes.len() > MAX_REQUEST_LEN {
             return Err(FormatError::TooLarge);
         }
@@ -74,7 +88,7 @@ impl Request {
         // Before the signatures, which cost much more than a stray file is
         // worth. Under another name it could hide a request, or stand in the
         // place of one.
-        if for_storage != storage_id || stem_of(keys.id()) != stem {
+        if for_storage != storage_id || !is_in_place(keys.id()) {
             return Err(FormatError::AuthFailed);
         }
         let ways = ways.map(|bytes| ways_of(&keys, storage_id, bytes));
@@ -112,24 +126,25 @@ impl Request {
             .finish();
         let mut bytes = sign_array(me, LABEL_SIGN_REQUEST, buffer);
         bytes.drain(..LABEL_SIGN_REQUEST.len());
-        let request = Request::read(&bytes, storage_id, &stem_of(keys.id()))?;
+        let request = Request::read_unnamed(&bytes, storage_id)?;
         Ok((bytes, request))
     }
 
     /// The name of the file without its extension.
     pub fn stem(&self) -> String {
-        stem_of(self.keys.id())
+        Request::stem_of(self.keys.id())
+    }
+
+    /// Of a request by the one who will have this id as a member: the first half of
+    /// it.
+    pub fn stem_of(who: &Id) -> String {
+        HEXLOWER.encode(&who[..16])
     }
 
     /// What is compared before anybody approves.
     pub fn fingerprint(&self) -> [u8; FINGERPRINT_LEN] {
         self.keys.fingerprint()
     }
-}
-
-/// The first half of the id the one who asks will have as a member.
-fn stem_of(id: &Id) -> String {
-    HEXLOWER.encode(&id[..16])
 }
 
 /// A file with ways of exactly this person for this storage.
@@ -198,6 +213,31 @@ mod tests {
         for name in ["", &"a".repeat(65), &"\u{44f}".repeat(33)] {
             assert_eq!(make(name), Err(FormatError::Malformed));
         }
+    }
+
+    #[test]
+    fn request_that_came_in_a_file_needs_no_name() {
+        let me = identity(1);
+        let own = ways(&me, &STORAGE);
+        let (bytes, request) =
+            Request::make(&me, &STORAGE, 5, Some("Anna"), Some(&own.bytes)).unwrap();
+        assert_eq!(Request::read_unnamed(&bytes, &STORAGE), Ok(request));
+        // Everything else is checked all the same.
+        assert_eq!(
+            Request::read_unnamed(&bytes, &[8; 16]),
+            Err(FormatError::AuthFailed)
+        );
+        for at in (0..bytes.len()).step_by(97) {
+            let mut changed = bytes.clone();
+            changed[at] ^= 1;
+            assert!(Request::read_unnamed(&changed, &STORAGE).is_err(), "{at}");
+        }
+        assert!(Request::read_unnamed(&[&bytes[..], &[0]].concat(), &STORAGE).is_err());
+        let long = [&bytes[..], &[0; MAX_REQUEST_LEN]].concat();
+        assert_eq!(
+            Request::read_unnamed(&long, &STORAGE),
+            Err(FormatError::TooLarge)
+        );
     }
 
     /// Checking a signature costs much more than looking at the name.
