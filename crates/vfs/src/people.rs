@@ -40,7 +40,7 @@ use clatra_storage::{
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Error, Key,
+    Error, Key, USUAL_ATTEMPTS,
     book::{
         self, Book, Compared, Looked, Missing, Shelf, Traces, Unused, Wait, change_file, ways_file,
     },
@@ -602,6 +602,26 @@ fn sign_in_again(
         Err(e) if matches!(why, Error::WrongKey) => Err(e),
         Err(_) => Err(why),
     }
+}
+
+/// Whether this new way of somebody would open a member who is here, as far as that
+/// can be found out with no more memory than the new way needs itself.
+pub(crate) fn opens_somebody(book: &Book, way: &NewWay<'_>) -> bool {
+    let key = match *way {
+        NewWay::Password {
+            text,
+            key_file,
+            cost,
+        } => Key::Password {
+            password: text,
+            keyfile: key_file,
+            max_memory_kib: cost.m_kib,
+            max_attempts: USUAL_ATTEMPTS,
+        },
+        NewWay::KeyFile(file) => Key::Keyfile(file),
+        NewWay::Recovery(key) => Key::Recovery(key.secret()),
+    };
+    sign_in(book, &key, Whose::Everybody, 1).is_ok()
 }
 
 /// Whose key it is. A recovery key belongs to one person, who signs in as the

@@ -14,7 +14,8 @@ use clatra_core::{
     identity::Identity,
     names::{encrypt_existing_name, shorten},
     people::{
-        Id, NewEntry, NewWay, PublicKeys, RecoveryKey, Role, WayKey, replace_ways, ways_in_use,
+        Id, NewEntry, NewWay, PublicKeys, RecoveryKey, Request, Role, WayKey, replace_ways,
+        ways_in_use,
     },
     types::Secret,
 };
@@ -22,8 +23,8 @@ use clatra_storage::{disk::Disk, testing::TestDisk};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    By, Dir, Error, Fingerprint, Founding, Key, NotMade, Plan, Problem, Storage, Stored, ToTell,
-    Why, book::change_file, read::on_disk,
+    Asker, By, Dir, Error, Fingerprint, Founding, Key, NotMade, Plan, Problem, Storage, Stored,
+    ToTell, Why, book::change_file, leave_request, read::on_disk,
 };
 
 pub type Test<'a> = Storage<&'a TestDisk, &'a TestDisk>;
@@ -96,6 +97,11 @@ impl World {
     /// Of [`World::identity`].
     pub fn fingerprint(&self) -> Fingerprint {
         PublicKeys::of(&self.identity()).fingerprint()
+    }
+
+    /// What whoever invites somebody gives them.
+    pub fn owners_fingerprint(&self) -> Fingerprint {
+        crate::owners(&self.disk).unwrap()[&self.id()]
     }
 
     pub fn open(&self) -> Test<'_> {
@@ -393,6 +399,26 @@ impl Person {
 
     pub fn fingerprint(&self) -> Fingerprint {
         PublicKeys::of(&self.identity).fingerprint()
+    }
+
+    /// Leaves a request with a key file of their own, which has their id in it.
+    pub fn ask(&self, world: &World) -> Request {
+        self.try_ask(world, &world.owners_fingerprint(), None)
+            .unwrap()
+    }
+
+    pub fn try_ask(
+        &self,
+        world: &World,
+        owner: &Fingerprint,
+        name: Option<&str>,
+    ) -> Result<Request, Error> {
+        let asker = Asker {
+            identity: &self.identity,
+            name,
+            ways: &[NewWay::KeyFile(&self.id())],
+        };
+        leave_request(&world.disk, &asker, owner)
     }
 
     pub fn join<'a>(&'a self, world: &'a World, by: &mut Test<'_>) -> Test<'a> {

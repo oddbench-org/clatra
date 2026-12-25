@@ -438,6 +438,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.is_away = !has_changes && self.changes.is_unfinished().unwrap_or(true);
         if !self.is_away {
             self.with_people(|people, desk| people.settle(desk));
+            self.put_ways_from_requests();
         }
     }
 
@@ -764,7 +765,7 @@ fn notices(news: Vec<News>, book: Option<&Book>) -> Vec<Notice> {
 }
 
 /// Only to be shown: nothing depends on the clock of the device.
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     since.map_or(0, |since| {
         i64::try_from(since.as_millis()).unwrap_or(i64::MAX)

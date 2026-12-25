@@ -27,6 +27,14 @@ pub enum Error {
     /// The storage here was made by an earlier test version, in a form that this
     /// program cannot open any more.
     OldStorage,
+    /// The storage of the Owner who was named is not here, only those of these. Whoever
+    /// asks to be added has to have the fingerprint from the one who invites them.
+    AnotherOwner {
+        owners: Vec<Fingerprint>,
+    },
+    /// This password or key file opens somebody in this storage already. If it opened
+    /// a second one, nobody could tell who signs in with it.
+    OpensSomebody,
     /// There is a storage here already.
     StorageExists,
     /// There are ways to sign in to a storage, and nothing else of it: making it
@@ -164,6 +172,14 @@ impl fmt::Display for Error {
                  any more."
             }
             Error::Refused(e) => return e.fmt(f),
+            Error::AnotherOwner { .. } => {
+                "the storage here belongs to somebody else than the owner whose fingerprint was \
+                 given"
+            }
+            Error::OpensSomebody => {
+                "this password or key file opens somebody in this storage already, so take \
+                 another one"
+            }
             Error::StorageExists => "there is a storage here already",
             Error::OnlyWays(_) => {
                 "There are ways to sign in to a storage here, but not the storage itself. Either \
