@@ -27,13 +27,15 @@ use zeroize::Zeroize;
 
 use crate::{
     Dir, Error, Item, Notice, Problem, Storage, Wait, Why,
-    book::{Unused, is_in_the_way},
+    book::is_in_the_way,
     copies::{Beside, Signer, Version, files_in_name},
     headers::is_signed,
     requests::Asks,
     state::{Ignorable, State},
     write::{sealed_len, stored_len},
 };
+
+mod access;
 
 /// The start of the hidden name under which a client stores a large file in
 /// parts. One is left only if that was interrupted.
@@ -121,6 +123,18 @@ pub enum Kind {
     FormerMember,
     /// An entry by somebody, or under a root, that no change here gives.
     NewerConfig,
+    /// A change to who has access that does not count: it was not made in office,
+    /// or its maker is no Admin as far as this device knows.
+    ChangeVoid,
+    /// A change of a later version, there or gone. This device only reads, or asks
+    /// before it writes; by whoever has no say about that it is a note.
+    NewerChange,
+    /// A change that is not here and that something names which counts. Until it
+    /// arrives or the person decides, this device does not write.
+    ChangeMissing,
+    /// A key in a change that is there for this member and does not open, or is
+    /// another one than it says.
+    RootLocked,
     /// A directory whose folder is not here yet.
     NotHere,
     /// Something the disk did not give.
@@ -168,7 +182,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 31] = [
+    pub const ALL: [Kind; 35] = [
         Kind::Tmp,
         Kind::Foreign,
         Kind::ConflictCopy,
@@ -182,6 +196,10 @@ impl Kind {
         Kind::Invalid,
         Kind::FormerMember,
         Kind::NewerConfig,
+        Kind::ChangeVoid,
+        Kind::NewerChange,
+        Kind::ChangeMissing,
+        Kind::RootLocked,
         Kind::NotHere,
         Kind::Unreadable,
         Kind::Unfinished,
@@ -218,6 +236,10 @@ impl Kind {
             Kind::Invalid => "invalid",
             Kind::FormerMember => "former-member",
             Kind::NewerConfig => "newer-config",
+            Kind::ChangeVoid => "change-void",
+            Kind::NewerChange => "newer-change",
+            Kind::ChangeMissing => "change-missing",
+            Kind::RootLocked => "root-locked",
             Kind::NotHere => "not-here",
             Kind::Unreadable => "unreadable",
             Kind::Unfinished => "unfinished",
@@ -257,6 +279,7 @@ impl Kind {
         let kinds = [
             Kind::Foreign,
             Kind::ConflictCopy,
+            Kind::ChangeVoid,
             Kind::Detached,
             Kind::Unreached,
             Kind::LeftoverFolder,
@@ -277,6 +300,7 @@ impl Kind {
             Kind::Unreadable,
             Kind::Unfinished,
             // What a human may want to know.
+            Kind::ChangeVoid,
             Kind::Missing,
             Kind::Ignored,
             Kind::Kept,
@@ -764,48 +788,6 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             is_complete: !has_failed && scan.blind == scan.ignored,
             findings: scan.findings,
         })
-    }
-
-    /// The files with who has access that do not have the content which their names
-    /// say, cannot be read, or are gone while others are there.
-    fn check_access(&mut self, scan: &mut Scan) {
-        let compared = self.people.compare_whole(self.changes.store());
-        let mut tell = |file: &AccessFile, kind, why| {
-            let what = match file.kind {
-                AccessKind::Change => "a change to who has access",
-                AccessKind::Ways => "a file with ways to sign in",
-            };
-            let finding = scan.add(kind, None, file.path(), format!("{what}, {why}"));
-            // No device deletes one.
-            finding.is_note &= kind != Kind::Missing;
-        };
-        let unread = "which the disk did not give";
-        let damaged = "damaged or not whole. This device has a copy and puts it back the next \
-                       time that it writes something";
-        for file in &compared.damaged {
-            tell(file, Kind::Foreign, damaged);
-        }
-        for file in &compared.unread {
-            tell(file, Kind::Unreadable, unread);
-        }
-        let gone = "not here: it is still on its way, or somebody has taken it away. This \
-                    device has a copy and puts it back when the storage is opened for \
-                    anything but a look";
-        if self.changes.store().has_changes() {
-            for file in self.people.book().gone() {
-                tell(&file, Kind::Missing, gone);
-            }
-        }
-        for (file, why) in self.people.book().unused() {
-            match why {
-                Unused::Partial => {
-                    let why = "damaged or not whole yet; it is not used";
-                    tell(file, Kind::Foreign, why);
-                }
-                Unused::Unread { .. } => tell(file, Kind::Unreadable, unread),
-                _ => {}
-            }
-        }
     }
 
     /// Entries that this device knows and has not deleted, and that no listing
@@ -2492,8 +2474,9 @@ mod tests {
             assert!(more.is_none());
             b.repair(found).unwrap();
         }
-        // Now they wait like any other.
-        let report = b.check(true).unwrap();
+        // Now they wait like any other, and what they wait for is told by itself.
+        let mut report = b.check(true).unwrap();
+        report.findings.retain(|f| f.kind != Kind::ChangeMissing);
         assert!(report.findings.iter().all(|f| f.is_note), "{report:?}");
         world.bring(&late);
         b.refresh().unwrap();

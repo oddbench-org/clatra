@@ -946,6 +946,13 @@ impl<L: Disk> People<L> {
         self.book.compare_whole(store)
     }
 
+    /// What does not open of all that is there for this member, also what they have
+    /// got from other changes. It reads all these files, for a check.
+    pub fn locked<D: Disk>(&self, store: &Store<D>) -> Vec<Locked> {
+        let roots = self.book.roots_of_all(store, &self.copies, &[&self.me]);
+        roots.locked().to_vec()
+    }
+
     /// See [`Book::saw`].
     pub fn saw<D: Disk>(
         &mut self,

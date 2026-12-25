@@ -21,7 +21,7 @@ use clatra_core::{
     people::{
         Change, ChangeFile, Checked, Facts, FileRef, Headers, Id, KeyRing, Known,
         Newer as LaterVersions, NewerChange, PublicKeys, Role, Roots, Start, Unheard, View,
-        WaysFile, Wish, is_owner, open_roots, ways_in_use,
+        WaysFile, Wish, is_owner, open_roots, open_roots_of_all, ways_in_use,
     },
     types::{FormatError, Secret},
 };
@@ -509,6 +509,25 @@ impl Book {
         };
         let read = |change: &Id| self.file_of(store, copies, change);
         open_roots(view, &self.changes, me, read)
+    }
+
+    /// The same, for a person who wants to know of every fault in them.
+    pub fn roots_of_all<D: Disk, L: Disk>(
+        &self,
+        store: &Store<D>,
+        copies: &Copies<L>,
+        me: &[&Identity],
+    ) -> Roots {
+        let read = |change: &Id| self.file_of(store, copies, change);
+        let view = self.view.iter();
+        let mut roots = view.map(|view| open_roots_of_all(view, &self.changes, me, read));
+        roots.next().unwrap_or_default()
+    }
+
+    /// Whether a later version by this person means that this device only reads.
+    pub fn announces(&self, who: &Id) -> bool {
+        let mut view = self.view.iter();
+        view.any(|view| announces(view, &self.storage_id, who))
     }
 
     /// What a new change is worked out from. Whoever makes one asks
