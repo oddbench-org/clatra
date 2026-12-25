@@ -511,12 +511,7 @@ impl Opening {
             );
             *id == offer.storage_id || !is_plain
         };
-        let why = offers.closed.iter().find(is_unclear).map(|(_, why)| why);
-        // Of another storage that is not the one which was named nothing matters.
-        let can_be_other = self.owner.is_none() && self.storage_id.is_none();
-        let can_be_other = can_be_other && offers.can_be_more;
-        let why = why.or(can_be_other.then_some(&Error::NotComplete));
-        let Some(why) = why else {
+        let Some((_, why)) = offers.closed.iter().find(is_unclear) else {
             return Ok(0);
         };
         let members = vec![(offer.me.fingerprint(), offer.role)];

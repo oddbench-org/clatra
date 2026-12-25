@@ -504,15 +504,24 @@ fn known_device_puts_back_who_has_access() {
     place.put("state", "password", "x", "still here");
     let config = place.path("storage").join("config");
     let files = files_in(&config);
+    let (owner, stranger) = (place.prints().0, Identity::generate());
     for is_folder_gone in [false, true] {
-        fs::remove_dir_all(&config).unwrap();
-        if !is_folder_gone {
-            fs::create_dir(&config).unwrap();
-        }
+        let empty = || {
+            fs::remove_dir_all(&config).unwrap();
+            if !is_folder_gone {
+                fs::create_dir(&config).unwrap();
+            }
+        };
+        empty();
         let (code, why) = refused(place.run_as("new", "password", &["ls"]));
         assert_eq!(code, 1);
         assert!(why.contains("not complete yet"), "{why}");
-        let out = place.run(&["cat", "x"]);
+        // Whose it is only the copies say, and whoever names somebody else gets nothing.
+        let me = fingerprint_words(&common::fingerprint(&stranger));
+        let (_, why) = refused(place.run(&["cat", "x", "--owner", &me]));
+        assert!(why.contains("not to the owner given"), "{why}");
+        empty();
+        let out = place.run(&["cat", "x", "--owner", &fingerprint_link(&owner)]);
         let told = text(&out.stderr);
         assert_eq!(ok(out), "still here");
         assert!(
@@ -654,10 +663,17 @@ fn only_one_whom_a_password_opens_is_not_taken_while_others_are_missing() {
         !before.contains_key(file) && file.extension().is_some_and(|ext| ext == "clw")
     });
     assert_eq!(ways.len(), 1);
+    let one = format!("This opens {bob} (editor). Files of other members have not arrived");
+    #[cfg(unix)]
+    for file in ways.keys() {
+        set_mode(file, 0);
+        let (code, why) = refused(run("later", &["ls"]));
+        assert_eq!((code, why.contains(&one)), (1, true), "{why}");
+        set_mode(file, 0o600);
+    }
     ways.keys().for_each(|file| fs::remove_file(file).unwrap());
     let (code, why) = refused(run("later", &["ls"]));
     assert_eq!(code, 1, "{why}");
-    let one = format!("This opens {bob} (editor). Files of other members have not arrived");
     assert!(why.contains(&one) && why.contains("--member"), "{why}");
     ok(run("later", &["ls", "--member", &bob]));
     ok(run("later", &["ls"]));
