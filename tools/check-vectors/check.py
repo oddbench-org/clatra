@@ -707,16 +707,18 @@ def entry_refused(device, directory, disk_name, entry):
         return "BadSignature"
     if not state.files:
         return "NotAMember"
+    roots = device.roots(state)
+    if entry.root not in roots:
+        return "UnknownRoot"
     long_name = entry.long_name and entry.long_name.decode()
     encrypted = long_name or disk_name
     if entry.parent != directory or sha256(encrypted.encode()) != entry.name_hash:
         return "AuthFailed"
     if forms.name_on_disk(encrypted) != disk_name or bool(long_name) != (disk_name != encrypted):
         return "AuthFailed"
-    roots = device.roots(state)
     # For now names have the key of the first change, whatever `root` says.
     first = min(c.hash for c in here if any(i[:16] == device.vault_id for i in c.entries))
-    if entry.root not in roots or first not in roots:
+    if first not in roots:
         return "UnknownRoot"
     file_key = entry.open_key(root_key("file_wrap", device.vault_id, roots[entry.root]))
     name = forms.decrypt_name(root_key("name_key", device.vault_id, roots[first]), directory, encrypted)

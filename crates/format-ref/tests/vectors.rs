@@ -367,6 +367,10 @@ fn entries_are_refused_for_the_right_reason() {
         ("open-entry-by-a-viewer", "NotAMember"),
         ("open-entry-by-a-former-member", "NotAMember"),
         ("open-entry-root-not-here", "UnknownRoot"),
+        (
+            "open-entry-root-not-here-and-other-directory",
+            "UnknownRoot",
+        ),
         ("open-entry-root-not-for-this-device", "UnknownRoot"),
         ("open-entry-key-under-another-root", "AuthFailed"),
         ("open-entry-other-directory", "AuthFailed"),

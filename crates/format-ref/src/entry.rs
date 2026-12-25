@@ -257,9 +257,11 @@ pub fn open_entry(
     if !view.files.contains(&h.hash()) {
         return Err(FormatError::NotAMember);
     }
-    let enc = entry.check_place(dir_id, disk_name)?;
+    // Before the place: an entry whose root has not arrived is only newer than
+    // what is here, wherever it is.
     let roots = device.roots(&view);
     let root = roots.get(&h.root).ok_or(FormatError::UnknownRoot)?;
+    let enc = entry.check_place(dir_id, disk_name)?;
     // For now the names are encrypted under the root of the first change,
     // whatever root the header names.
     let first = (device.first_change(&view)).and_then(|first| roots.get(&first));
@@ -686,10 +688,15 @@ mod tests {
         let mut storage = Storage::new();
         storage.change(vec![], None, false);
         let (enc, e) = storage.entry(&metas()[1], 0, 1);
+        let elsewhere =
+            |storage: &Storage| open_entry(&storage.device, &DIR, &enc, &e.encode()).map(drop);
         assert_eq!(storage.open(&enc, &e), Err(FormatError::UnknownRoot));
+        // That comes before the place, which is wrong too.
+        assert_eq!(elsewhere(&storage), Err(FormatError::UnknownRoot));
         // It is in the next change, which hands it on.
         storage.change(vec![], None, true);
         assert_eq!(storage.open(&enc, &e), Ok(metas()[1].clone()));
+        assert_eq!(elsewhere(&storage), Err(FormatError::AuthFailed));
     }
 
     #[test]

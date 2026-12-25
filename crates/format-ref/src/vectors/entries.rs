@@ -322,14 +322,11 @@ fn not_in_place(story: &Story) -> Vec<Value> {
         .collect();
 
     // What counts, and which roots this device has.
-    out.push(refusal(
-        p,
-        "root-not-here",
-        &both[..1],
-        &here,
-        &short,
-        &good,
-    ));
+    let first = &both[..1];
+    out.push(refusal(p, "root-not-here", first, &here, &short, &good));
+    // The place is wrong as well, but that comes later.
+    let name = "root-not-here-and-other-directory";
+    out.push(refusal(p, name, first, &[0; 16], &short, &good));
     let told = [
         &story.first,
         &story.adding,
