@@ -1298,6 +1298,68 @@ fn change_of_whoever_was_removed_is_kept_and_not_finished() {
     assert!(intact > 0);
 }
 
+/// The program ends while it changes a file. When it runs again the storage is still
+/// arriving, and `config/` has not.
+#[test]
+fn interrupted_change_waits_for_the_storage() {
+    let place = Place::new();
+    place.put("alice", "plan", b"the old plan");
+    let id = storage_in(&place.path("alice"));
+    let all = ["storage", "alice"];
+    let copy = |from: &Path, to: &Path| {
+        for dir in all {
+            let _ = fs::remove_dir_all(to.join(dir));
+            copy_dir(&from.join(dir), &to.join(dir));
+        }
+    };
+    let (here, before) = (place.path(""), place.path("before"));
+    copy(&here, &before);
+    let mut told = 0;
+    for step in 1.. {
+        copy(&before, &here);
+        let changes_left = Rc::new(Cell::new(usize::MAX));
+        let on = |dir: &str| Dying::new(&place.path(dir), &changes_left);
+        let mut storage = common::open_on(on("storage"), on("alice"), &id, PASSWORD);
+        let root = storage.root();
+        let item = storage.get(&root, "plan").unwrap();
+        let mut edit = storage.edit_file(&root, &item).unwrap();
+        storage.write(&mut edit, 0, b"the new plan").unwrap();
+        changes_left.set(step);
+        let stored = storage.commit(&mut edit, 1, u64::MAX);
+        drop(storage);
+        if stored.is_ok() {
+            break;
+        }
+        fs::remove_dir_all(place.path("storage/config")).unwrap();
+        fs::write(place.path("content"), "x").unwrap();
+        let content = place.path("content");
+        let put = || place.run("alice", &["put", "x", content.to_str().unwrap()]);
+        let first = put();
+        // Before anything was begun, or after all was done.
+        if first.status.success() {
+            continue;
+        }
+        let why = text(&first.stderr);
+        assert_eq!(code(&first), 6, "{step}: {why}");
+        assert!(why.contains("they are not lost"), "{step}: {why}");
+        assert!(
+            why.contains("The folder `config/` was not here"),
+            "{step}: {why}"
+        );
+        // Nothing was stored, and the next command brings the change to its end.
+        let (code, why) = refused(place.run("alice", &["cat", "x"]));
+        assert_eq!(code, 5, "{step}: {why}");
+        assert!(
+            why.contains("an interrupted change: finished (plan)"),
+            "{step}: {why}"
+        );
+        said(put());
+        assert_eq!(place.cat("alice", "plan"), b"the new plan");
+        told += 1;
+    }
+    assert!(told > 0);
+}
+
 /// Alice's device knows that Carol was removed. Its memory is damaged, and Carol
 /// turns the folder back to before. After `state reset` the removal comes back from
 /// the copies on the device; an older version of a file does not stand out any more,

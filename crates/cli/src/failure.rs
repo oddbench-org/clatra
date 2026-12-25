@@ -117,6 +117,10 @@ fn code_of(waiting: &Waiting) -> u8 {
     }
 }
 
+const WAS_AWAY: &str = "The folder `config/` was not here, so the storage may still be arriving, and \
+                        a change of this device that was interrupted waits for that. When syncing is \
+                        over, run the command again";
+
 /// The way out for somebody with a storage of an earlier test version.
 const ANOTHER_ONE: &str = "Only the program it was made with can read it. `clatra create` makes a \
                            new storage in another folder";
@@ -157,7 +161,7 @@ impl From<Error> for Failure {
             Error::Alarm(_) => ALARM,
             Error::NotFound => NOT_FOUND,
             Error::Waits(waiting) => code_of(waiting),
-            Error::DirectoryMissing => WAITS,
+            Error::DirectoryMissing | Error::WasAway => WAITS,
             _ => GENERAL,
         };
         let message = match &error {
@@ -208,12 +212,17 @@ impl From<Error> for Failure {
                                         nobody knows what is in it. Nothing was written. Wait \
                                         until syncing is over"
                 .into(),
+            Error::WasAway => format!("{WAS_AWAY}. Nothing was written"),
             _ => error.to_string(),
         };
         let no_more_writing = match &error {
             Error::Waits(waiting) => Some(NoMore {
                 why: waiting_text(waiting),
                 can_end: !matches!(waiting.why, Wait::NotAWriter(_)),
+            }),
+            Error::WasAway => Some(NoMore {
+                why: WAS_AWAY.into(),
+                can_end: true,
             }),
             Error::Revoked => Some(NoMore {
                 why: error.to_string(),

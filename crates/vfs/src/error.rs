@@ -106,6 +106,10 @@ pub enum Error {
     /// The folder of the directory is not here yet, so nobody knows what is in
     /// it.
     DirectoryMissing,
+    /// There was no `config/`, so perhaps nothing of the storage was here. What was
+    /// interrupted waits, and nothing is written before that. Open the storage again
+    /// when syncing is over.
+    WasAway,
     /// The change needs to store this many bytes, more than allowed.
     TooLarge {
         needed: u64,
@@ -181,6 +185,9 @@ impl fmt::Display for Error {
             Error::NotEmpty => "the directory is not empty",
             Error::ConsentNeeded => "this can be a rollback, and that was not agreed to",
             Error::DirectoryMissing => "the directory is not here yet",
+            Error::WasAway => {
+                "the folder `config/` was not here, so the storage may still be arriving"
+            }
             Error::Alarm(Alarm::Rollback) => "an older version was put back",
             Error::Alarm(Alarm::Conflict) => "two versions contradict each other",
             Error::Alarm(Alarm::Leftover) => "the file was moved",
