@@ -117,6 +117,8 @@ struct Published {
     bytes: Vec<u8>,
     /// All that had reached the device.
     had: BTreeSet<Id>,
+    /// What all of that says together with this change.
+    view: View,
 }
 
 struct Device {
@@ -184,6 +186,7 @@ impl World {
         let published = Published {
             bytes: [&[0; ChangeFile::ROOM_IN_FRONT], made.file.bytes()].concat(),
             had: self.device(by).changes.keys().copied().collect(),
+            view: made.view,
             change: made.change,
         };
         self.changes.insert(hash, published);
@@ -444,20 +447,24 @@ impl World {
         open
     }
 
-    /// A root goes to who is a member for its maker, and later to whom somebody
-    /// adds who has seen everything that its maker had seen: they know of the
-    /// removal, and have decided otherwise.
+    /// A root goes to who is a member for its maker. Others get it only by
+    /// somebody who has seen everything that its maker had seen. So if its maker
+    /// had removed them, this one knows, and has decided otherwise, or the removal
+    /// does not count.
+    ///
+    /// Whatever counts is named again, so whoever hands the root on later knows it
+    /// too. What does not count need not be named, and so they may not have got it:
+    /// whoever it removed is a member as before.
     fn check_who_can_open_what(&self) {
-        for who in 0..PEOPLE {
-            for (change, by_way_of) in self.everything_open_to(who) {
-                let change = &self.changes[&change].change;
-                for start in by_way_of
-                    .iter()
-                    .filter(|_| !change.to.contains(&PERSONS[who].id))
-                {
-                    let had = &self.changes[start].had;
-                    let mut names = change.known.iter().chain(change.older.iter());
-                    assert!(names.all(|name| had.contains(name)), "{who} was removed");
+        for newer in self.changes.values() {
+            let members = newer.view.members().map(|(who, _)| who);
+            assert!(newer.change.to.iter().copied().eq(members));
+            for older in newer.change.older.iter() {
+                let older = &self.changes[older].change;
+                for name in older.known.iter().chain(older.older.iter()) {
+                    assert!(newer.had.contains(name), "handed on by who knew less");
+                    let is_named = newer.change.knows(name);
+                    assert!(is_named || !newer.view.counts(name), "not named again");
                 }
             }
         }
@@ -532,4 +539,94 @@ proptest! {
         world.check_who_can_open_what();
         world.check_rest();
     }
+}
+
+/// 3 is no Admin any more, does not know it yet, removes two people and writes
+/// something. For whoever knows it the two are members as before, and get the root
+/// of this file as well. Whoever hands it on after that need not have seen both
+/// removals. An Admin can still remove the two, and that counts.
+#[test]
+fn removal_without_effect_keeps_no_root_from_anybody() {
+    let mut world = World::new(None);
+    world.take(&Step::Decide {
+        who: 3,
+        role: Editor,
+        take_back: 0,
+        keeps_out: false,
+    });
+    let removed = [4, 5];
+    let remove = |by| {
+        removed.map(|who| Step::Say {
+            by,
+            who,
+            role: Nobody,
+        })
+    };
+    remove(3).iter().for_each(|step| world.take(step));
+    world.take(&Step::Write { by: 3 });
+    let [_, lowering, first_removal, second_removal] = world.order[..] else {
+        panic!("one change for each of them");
+    };
+    let file = world.files[0];
+    assert_eq!(file.root, second_removal);
+
+    // An Admin who has all of this makes a new root for all.
+    world.arrive(2, &[lowering, first_removal, second_removal], &[file]);
+    world.settle(2);
+    let for_all = world.order[4];
+    // The Owner has not got the first removal. Nothing that counts names it.
+    world.arrive(DAILY, &[second_removal, for_all], &[file]);
+    assert!(!world.is_waiting(DAILY));
+    let wish = Wish {
+        people: vec![entry(2, Admin)],
+        ..Wish::default()
+    };
+    let last = world.make(DAILY, OWNER, wish).unwrap();
+    let last = &world.changes[&last].change;
+    assert_eq!(last.known[..], [second_removal]);
+    assert!(last.older.contains(&for_all));
+    for who in removed {
+        assert!(last.to.contains(&PERSONS[who].id));
+        // They had it before.
+        assert!(world.everything_open_to(who)[&file.root].contains(&for_all));
+    }
+    assert_eq!(world.come_to_rest(), 0);
+    world.check_who_can_open_what();
+    world.check_rest();
+
+    remove(2).iter().for_each(|step| world.take(step));
+    world.come_to_rest();
+    world.take(&Step::Write { by: 3 });
+    let new = world.files[1].root;
+    for who in removed {
+        assert_eq!(world.device(3).view.role(&PERSONS[who].id), Nobody);
+        assert!(!world.everything_open_to(who).contains_key(&new));
+    }
+    world.check_who_can_open_what();
+    world.check_rest();
+}
+
+/// Only a person can hand on a root whose maker knew more, and none does so in
+/// these histories. Here one does, and gives it to somebody who was removed.
+#[test]
+#[should_panic(expected = "handed on by who knew less")]
+fn root_handed_on_without_the_removal_is_noticed() {
+    let mut world = World::new(None);
+    for (who, role) in [(4, Nobody), (7, Editor)] {
+        world.take(&Step::Say { by: 2, who, role });
+    }
+    let names_removal = world.order[2];
+    world.arrive(3, &[names_removal], &[]);
+    world.take(&Step::GoOn { by: 3 });
+    world.make(3, 3, Wish::default()).unwrap();
+    world.check_who_can_open_what();
+    assert!(!world.everything_open_to(4).contains_key(&names_removal));
+
+    let wish = Wish {
+        hand_on: BTreeSet::from([names_removal]),
+        ..Wish::default()
+    };
+    world.make(3, 3, wish).unwrap();
+    assert!(world.everything_open_to(4).contains_key(&names_removal));
+    world.check_who_can_open_what();
 }
