@@ -122,6 +122,10 @@ pub struct Unheard {
     /// The former Admin cannot make more of them, as they can of `changes`: who
     /// remembers what a person has seen does it by these.
     pub ended_by: Vec<Id>,
+    /// One of `changes` names a change that is not here. That can be the one that
+    /// made this person an Admin again: once it arrives, what they said can count
+    /// after all.
+    pub names_missing: bool,
     /// If they had taken something away: what the lists in these changes have in
     /// common. See [`View::files_that_stay_by`] for what counts of that.
     let_stay: Option<HashList>,
@@ -806,6 +810,7 @@ impl Links {
                 now,
                 changes: last.iter().map(|said| here[said.change].hash).collect(),
                 ended_by: ended_by.iter().map(|change| here[*change].hash).collect(),
+                names_missing: last.iter().any(|said| self.knew_more[said.change]),
                 let_stay,
             });
         }

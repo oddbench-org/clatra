@@ -266,6 +266,21 @@ fn removal_that_the_lowering_does_not_know_is_unheard() {
     no.add(C, &[], &[0, 2]);
     assert_eq!(no.unheard(), [(B, W, Nobody, Editor)]);
 
+    // B was made an Admin again, and this device does not know it yet.
+    let mut again = set.clone();
+    again.add(OWNER, &[(B, Admin)], &[0, 2]);
+    again.add(B, &[(W, Nobody)], &[0, 2, 3]);
+    let names_missing = |set: &Made| -> Vec<bool> {
+        let view = set.view();
+        view.unheard().iter().map(|one| one.names_missing).collect()
+    };
+    assert_eq!(names_missing(&again), []);
+    let arrived = again.0.remove(3);
+    assert_eq!(names_missing(&again), [true]);
+    assert_eq!(names_missing(&set), [false]);
+    again.0.push(arrived);
+    assert_eq!(again.view().role(&person(W)), Nobody);
+
     // A lowering that knows it leaves nothing to ask.
     set.0.pop();
     set.add(OWNER, &[(B, Editor)], &[0, 1]);

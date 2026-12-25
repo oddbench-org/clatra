@@ -62,7 +62,30 @@ pub fn open_roots(
     view: &View,
     changes: &BTreeMap<Id, Change>,
     me: &[&Identity],
+    read: impl FnMut(&Id) -> Option<Vec<u8>>,
+) -> Roots {
+    open(view, changes, me, read, false)
+}
+
+/// The same, but it looks at every kept change that has a wrapping for one of
+/// `me` or whose root another one has brought them, also if nobody needs it any
+/// more: so [`Roots::locked`] has every fault that they can see, and no root less
+/// is open. It reads all these files, for a person who asks for it.
+pub fn open_roots_of_all(
+    view: &View,
+    changes: &BTreeMap<Id, Change>,
+    me: &[&Identity],
+    read: impl FnMut(&Id) -> Option<Vec<u8>>,
+) -> Roots {
+    open(view, changes, me, read, true)
+}
+
+fn open(
+    view: &View,
+    changes: &BTreeMap<Id, Change>,
+    me: &[&Identity],
     mut read: impl FnMut(&Id) -> Option<Vec<u8>>,
+    is_for_all: bool,
 ) -> Roots {
     let mut roots = Roots::default();
     let me: Vec<(Id, &Identity)> = me.iter().map(|one| (one.id(), *one)).collect();
@@ -80,11 +103,16 @@ pub fn open_roots(
         };
         let change = &changes[hash];
         let mine = me.iter().filter(|(id, _)| change.to.contains(id));
-        let is_needed = if handed_on.contains(at) {
+        let has_mine = mine.clone().count() > 0;
+        let is_needed = if !handed_on.contains(at) {
+            has_mine
+        } else if is_for_all {
+            // Its root is open, so what is wrong in it shows, also if every
+            // older root has come from elsewhere.
+            has_mine || !change.older.is_empty()
+        } else {
             let mut older = places(&here, &change.older).into_iter();
             older.any(|older| !handed_on.contains(older as usize))
-        } else {
-            mine.clone().count() > 0
         };
         if !is_needed {
             continue;
@@ -220,6 +248,9 @@ mod tests {
                 read.push(*change);
                 Some(set.bytes[change].clone())
             });
+            let all = open_roots_of_all(&view, &set.changes, &[me], |change| {
+                Some(set.bytes[change].clone())
+            });
             let opens: Vec<u64> = numbers(&expected["opens"]).collect();
             assert_eq!(set.numbers_of(roots.changes()), opens, "{name} {expected}");
             for change in roots.changes() {
@@ -244,6 +275,25 @@ mod tests {
                 let is_broken = is_open && set.sealed_broken.contains(&change.hash);
                 let wrong_older = if is_broken { change.older.len() } else { 0 };
                 assert_eq!(locked.wrong_older, wrong_older, "{name}");
+            }
+            // Who looks at all of them opens the same, and is told of every fault
+            // in what opens or should.
+            assert!(all.changes().eq(roots.changes()), "{name} {expected}");
+            let faults = view.kept().filter_map(|hash| {
+                let change = &set.changes[hash];
+                let is_closed = set.broken_for.contains(&(*hash, me));
+                let is_broken = all.is_open(hash) && set.sealed_broken.contains(hash);
+                let one = Locked {
+                    change: *hash,
+                    by: change.signer,
+                    closed_to: if is_closed { vec![me] } else { vec![] },
+                    wrong_older: if is_broken { change.older.len() } else { 0 },
+                };
+                (is_closed || one.wrong_older > 0).then_some(one)
+            });
+            assert!(faults.eq(all.locked().iter().cloned()), "{name} {expected}");
+            for one in roots.locked() {
+                assert!(all.locked().contains(one), "{name} {expected}");
             }
             // Whatever is closed and has a wrapping for me is told.
             let closed = view.kept().filter(|one| !roots.is_open(one));
@@ -328,13 +378,23 @@ mod tests {
         /// The roots, and the files that were read for them, both as numbers in
         /// the order in which the changes were made.
         fn open(&self, me: &[u8]) -> (Roots, Vec<usize>, Vec<usize>) {
+            self.open_from(false, me)
+        }
+
+        /// With `all` by [`open_roots_of_all`].
+        fn open_from(&self, all: bool, me: &[u8]) -> (Roots, Vec<usize>, Vec<usize>) {
             let me: Vec<Identity> = me.iter().map(|who| identity(*who)).collect();
             let me: Vec<&Identity> = me.iter().collect();
             let mut read = Vec::new();
-            let roots = open_roots(&self.view(), &self.changes, &me, |change| {
+            let view = self.view();
+            let mut read_one = |change: &Id| {
                 read.push(self.number(change));
                 Some(self.bytes[change].clone())
-            });
+            };
+            let roots = match all {
+                false => open_roots(&view, &self.changes, &me, &mut read_one),
+                true => open_roots_of_all(&view, &self.changes, &me, &mut read_one),
+            };
             for change in roots.changes() {
                 let root = roots.root(change).unwrap();
                 assert_eq!(root.expose(), self.roots[change].expose());
@@ -410,6 +470,17 @@ mod tests {
             let (roots, open, read) = storage.open(&[5]);
             assert_eq!((open, read), (vec![0, 1, 2, 3], vec![3]));
             assert!(roots.locked().is_empty());
+            // Whoever asks for it is told all the same.
+            let is_told = |me| {
+                let roots = storage.open_from(true, &[me]).0;
+                let told = roots.locked().iter().map(|one| {
+                    let closed = one.closed_to == [identity(5).id()];
+                    (storage.number(&one.change), closed, one.wrong_older)
+                });
+                told.collect::<Vec<_>>()
+            };
+            assert_eq!(is_told(5), [(2, true, 0)]);
+            assert_eq!(is_told(4), []);
         }
 
         // Older roots that do not open. Each can still come from its own change.
@@ -440,6 +511,52 @@ mod tests {
             };
             storage.take(made);
             assert_eq!(open_but(&storage, &[], exchanged.len()), expected);
+            // The next one hands on the right ones.
+            let all = storage.made.clone();
+            storage.add(4, &[], &all, &ALL);
+            assert!(storage.open(&[5]).0.locked().is_empty());
+            let (roots, _, read) = storage.open_from(true, &[5]);
+            let told = roots.locked().iter();
+            let told: Vec<_> = told.map(|one| (one.change, one.wrong_older)).collect();
+            assert_eq!(told, [(all[2], exchanged.len())]);
+            // The second one has no wrapping for them.
+            assert_eq!(read, [3, 2, 0]);
+        }
+    }
+
+    /// The root of a change can come from a newer one alone, and only the change
+    /// itself has the older ones.
+    #[test]
+    fn who_looks_at_all_sees_what_has_no_wrapping_for_them() {
+        for older_roots_open in [true, false] {
+            let mut storage = Storage::new();
+            let first = storage.made[0];
+            // None of these has a wrapping for 5 but the last one, which hands on
+            // the root of the third alone.
+            let second = storage.add(2, &[first], &[], &[2, 3]);
+            storage.add(3, &[first], &[second], &[2, 3]);
+            let third = storage.spoil(3, BTreeMap::new(), older_roots_open);
+            storage.add(4, &[first, second], &[third], &ALL);
+            let expected = match older_roots_open {
+                true => (vec![0, 1, 2, 3], vec![]),
+                false => (vec![0, 2, 3], vec![(2, 1)]),
+            };
+            for all in [false, true] {
+                let (roots, open, read) = storage.open_from(all, &[5]);
+                let told = roots.locked().iter();
+                let told = told.map(|one| (storage.number(&one.change), one.wrong_older));
+                assert_eq!((open, told.collect()), expected, "{all}");
+                assert_eq!(read, [3, 2, 0]);
+            }
+
+            // Now nobody needs the third, but its fault is still there.
+            let made = storage.made.clone();
+            storage.add(4, &[], &made, &ALL);
+            assert_eq!(storage.open(&[5]).2, [4]);
+            let (roots, open, read) = storage.open_from(true, &[5]);
+            assert_eq!((open, read), (vec![0, 1, 2, 3, 4], vec![4, 3, 2, 0]));
+            let told = roots.locked().iter().map(|one| storage.number(&one.change));
+            assert!(told.eq(expected.1.iter().map(|(change, _)| *change)));
         }
     }
 
