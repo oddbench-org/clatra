@@ -134,6 +134,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         max_bytes: u64,
     ) -> Result<Item, Error> {
         self.finish_changes()?;
+        if let Some(header) = &edit.header {
+            self.keep_root(header, &edit.dir, &edit.disk_name);
+        }
         self.check_way(&edit.dir)?;
         let file_id = edit.content.blocks.file_id;
         if edit.content.file.version() == 0 {
@@ -281,6 +284,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     ) -> Result<Item, Error> {
         check_parent(from, item)?;
         self.finish_changes()?;
+        self.keep_root(&item.entry.header, from, &item.disk_name);
         self.check_way(from)?;
         self.check_way(to)?;
         let mut spot = self.spot(to, name)?;
@@ -433,6 +437,15 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             return Err(Error::FormerMember);
         }
         Ok(())
+    }
+
+    /// The look at who has access can have ended the change that brought the root
+    /// of an entry read before it. The entry itself keeps that change, once its
+    /// header has been noted.
+    fn keep_root(&mut self, header: &FileHeader, dir: &Dir, disk_name: &str) {
+        if self.people.root(&header.root).is_none() {
+            self.see(dir.id(), disk_name);
+        }
     }
 
     /// Whether the entries that lead to this directory still count. The look before a
@@ -2157,5 +2170,75 @@ mod tests {
             assert_eq!(load(&mut s, &root, "a").unwrap(), b"12");
         }
         assert!(was_stored);
+    }
+
+    /// A file is opened under a root that is taken back before it is changed.
+    #[test]
+    fn open_file_can_be_changed_though_its_root_does_not_count_any_more() {
+        for how in 0..3 {
+            let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+            let owner = crate::testing::owners_key();
+            let by_owner = || crate::By::Owner(owner.secret());
+            let mut a = world.create();
+            let root = a.root();
+            let mut b = bob.join(&world, &mut a);
+            let role = clatra_core::people::Role::Admin;
+            a.set_role(by_owner(), &[bob.id()], role).unwrap();
+            b.refresh().unwrap();
+            let mut other = world.second(&local);
+            let before = world.access_files();
+            b.revoke(&[]).unwrap();
+            let his = b.root_in_use();
+            // The Owner ends his office without having seen this.
+            let of_b = world.hold_back(&before);
+            let role = clatra_core::people::Role::Editor;
+            other.set_role(by_owner(), &[bob.id()], role).unwrap();
+            let of_owner = world.hold_back(&before);
+            world.bring(&of_b);
+            a.refresh().unwrap();
+            let item = save(&mut a, &root, "file", b"old").unwrap();
+            assert_eq!(item.entry.header.root, his);
+            let mut edit = a.edit_file(&root, &item).unwrap();
+            a.write(&mut edit, 0, b"new").unwrap();
+            world.bring(&of_owner);
+            let result = match how {
+                0 => a.commit(&mut edit, 1, MAX).map(drop),
+                1 => a.rename(&root, &item, &root, "new", 1).map(drop),
+                _ => a.remove(&root, &item),
+            };
+            assert!(result.is_ok(), "{how}: {result:?}");
+        }
+    }
+
+    /// A file is begun under a root that is taken back before the first commit.
+    #[test]
+    fn new_file_is_stored_though_its_first_root_is_not_kept() {
+        let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+        let owner = crate::testing::owners_key();
+        let by_owner = || crate::By::Owner(owner.secret());
+        let mut a = world.create();
+        let root = a.root();
+        let mut b = bob.join(&world, &mut a);
+        let role = clatra_core::people::Role::Admin;
+        a.set_role(by_owner(), &[bob.id()], role).unwrap();
+        b.refresh().unwrap();
+        let mut other = world.second(&local);
+        let before = world.access_files();
+        b.revoke(&[]).unwrap();
+        let his = b.root_in_use();
+        a.refresh().unwrap();
+        assert_eq!(a.root_in_use(), his);
+        let mut new = a.create_file(&root, "new").unwrap();
+        a.write(&mut new, 0, b"new").unwrap();
+        // The Owner ends his office without having seen this.
+        let of_b = world.hold_back(&before);
+        let role = clatra_core::people::Role::Editor;
+        other.set_role(by_owner(), &[bob.id()], role).unwrap();
+        world.bring(&of_b);
+        a.refresh().unwrap();
+        assert_ne!(a.root_in_use(), his);
+        assert!(a.people.root(&his).is_none(), "nothing keeps it");
+        a.commit(&mut new, 1, MAX).unwrap();
+        assert_eq!(load(&mut a, &root, "new").unwrap(), b"new");
     }
 }

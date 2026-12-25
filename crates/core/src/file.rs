@@ -342,8 +342,8 @@ impl File {
     ) -> Result<Prepared<'_>, E> {
         let Target { access, writer, .. } = target;
         // Whoever gives no answer about the root this file has by now is older
-        // than the file.
-        if access.root(&self.root).is_none() {
+        // than the file. One that was never signed has none yet.
+        if self.root_key.is_some() && access.root(&self.root).is_none() {
             return Err(FormatError::OlderConfig.into());
         }
         check_root(*access, writer)?;
