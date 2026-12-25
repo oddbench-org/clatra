@@ -157,8 +157,16 @@ fn interrupted_creation_has_made_a_storage_or_leaves_room_for_one() {
         }
         before = Some(count);
 
+        // Whoever mistypes the password first is told nothing else than later.
+        place.secret("wrong", "not the password");
+        let ls = &mut place.command("wrong", &["ls"]);
+        let wrong = text(&common::output(ls, b"").stderr);
         let out = place.run(&["ls"]);
         let told = text(&out.stderr);
+        // Nobody has changed anything that this person knew.
+        for told in [&wrong, &told] {
+            assert!(!told.contains("ACCESS CHANGED"), "{step}: {told}");
+        }
         // Whoever throws the key away after any other error does not need it.
         let is_there = out.status.success();
         let can_be_there = matches!(made, Err(Error::Unfinished(_)));

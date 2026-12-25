@@ -155,8 +155,12 @@ pub fn bound(state: &Path, storage: &Path) -> Result<(Option<[u8; 16]>, PathBuf)
     Ok((id, path))
 }
 
-/// Remembers that this folder holds storage `id`.
+/// Remembers that this folder holds storage `id`. Nothing is written if that is known,
+/// so that a full disk does not stop who only reads.
 pub fn bind(state: &Path, storage: &Path, id: &[u8; 16]) -> Result<(), Failure> {
+    if bound(state, storage).is_ok_and(|(known, _)| known.as_ref() == Some(id)) {
+        return Ok(());
+    }
     let path = binding(state, storage)?;
     fs::create_dir_all(path.parent().expect("in folders"))?;
     let temporary = path.with_extension("tmp");
@@ -182,6 +186,10 @@ pub fn is_bound_elsewhere(state: &Path, storage: &Path, id: &[u8; 16]) -> Result
     let text = HEXLOWER.encode(id);
     for entry in entries {
         let path = entry?.path();
+        // One that is left of an interrupted [`bind`] says nothing.
+        if path.extension().is_some() {
+            continue;
+        }
         if path != here && fs::read_to_string(&path).is_ok_and(|t| t.trim() == text) {
             return Ok(true);
         }
@@ -192,6 +200,28 @@ pub fn is_bound_elsewhere(state: &Path, storage: &Path, id: &[u8; 16]) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_remembered_of_a_folder_is_written_if_it_is_not_there() {
+        let name = format!("clatra-place-{}", std::process::id());
+        let root = env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&root);
+        let (state, storage) = (root.join("state"), root.join("storage"));
+        let read = || bound(&state, &storage).map(|(id, _)| id).ok();
+        let file = bound(&state, &storage).unwrap().1;
+        for before in [
+            None,
+            Some("damaged"),
+            Some("00000000000000000000000000000000"),
+        ] {
+            if let Some(before) = before {
+                fs::write(&file, before).unwrap();
+            }
+            bind(&state, &storage, &[7; 16]).unwrap();
+            assert_eq!(read(), Some(Some([7; 16])), "{before:?}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn synced_folders_are_known_by_their_names() {

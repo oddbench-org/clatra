@@ -2,9 +2,11 @@
 //! runs them.
 
 use std::{
+    cell::Cell,
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
+    rc::Rc,
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -13,10 +15,11 @@ use clatra_core::{
     identity::Identity,
     people::Role,
 };
+use clatra_vfs::Storage;
 
 mod common;
 
-use crate::common::files_in;
+use crate::common::{Dying, files_in};
 
 const PASSWORD: &str = "correct horse";
 
@@ -994,4 +997,48 @@ fn whoever_chooses_between_two_is_told_that_they_can_be_somebody_else() {
     owner.remove(&carol);
     let why = ls();
     assert!(why.contains(removed) && why.contains("--member"), "{why}");
+}
+
+/// A device that is stopped while it opens a storage for the first time has not seen
+/// anything before. So what was changed until then is no news, and the folder is no
+/// other one than before.
+#[test]
+fn interrupted_first_opening_makes_no_news_of_what_is_old() {
+    let place = Place::new();
+    place.create();
+    place.add_bob(Role::Viewer);
+    let mut stopped = 0;
+    for step in (1..).step_by(3) {
+        let state = format!("new {step}");
+        fs::create_dir_all(place.path(&state)).unwrap();
+        let left = Rc::new(Cell::new(usize::MAX));
+        let on = |dir: &str| Dying::new(&place.path(dir), &left);
+        let key = common::password_key(PASSWORD);
+        let offers = Storage::<Dying, Dying>::offers(on("storage"), &key, None, None).unwrap();
+        left.set(step);
+        let opened = Storage::accept_offer(on("storage"), on(&state), &offers.open[0]);
+        let is_done = opened.map(drop).is_ok();
+        // And also after that, when it remembers which storage is in the folder.
+        let id = data_encoding::HEXLOWER.encode(&common::storage_in(&place.path("state")));
+        fs::create_dir_all(place.path(&state).join("folders")).unwrap();
+        fs::write(place.path(&state).join("folders/ab.tmp"), format!("{id}\n")).unwrap();
+        let out = place.run_as(&state, "password", &["ls"]);
+        let told = text(&out.stderr);
+        ok(out);
+        assert!(!told.contains("ACCESS CHANGED"), "{step}: {told}");
+        assert!(!told.contains("another folder"), "{step}: {told}");
+        if is_done {
+            break;
+        }
+        assert!(told.contains("You are "), "{step}: {told}");
+        stopped += 1;
+    }
+    assert!(stopped > 2);
+    // From then on it is, also in a folder that the device does not remember.
+    fs::remove_dir_all(place.path("new 1/folders")).unwrap();
+    place
+        .owner()
+        .add(&place.path("carol"), "carol's", Role::Editor);
+    let out = place.run_as("new 1", "password", &["ls"]);
+    assert!(text(&out.stderr).contains("ACCESS CHANGED"));
 }

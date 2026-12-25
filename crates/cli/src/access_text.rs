@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use clatra_core::{
     fingerprint::fingerprint_groups,
-    people::{Id, Locked, Role},
+    people::{Id, Locked, Role, Unheard},
 };
 use clatra_storage::{Outcome, layout::AccessKind};
 use clatra_vfs::{BookNews, Fingerprint, News, NotMade, Notice, Trace, Wait, Waiting};
@@ -94,25 +94,11 @@ pub fn waiting_text(waiting: &Waiting) -> String {
             )
         }
         Wait::NotAWriter(_) => "You may read this storage, but not change it.".into(),
-        Wait::Unseen(unseen) => {
-            let one = |unheard: &clatra_core::people::Unheard| {
-                let name = |id| {
-                    let name = waiting.name(id).map(fingerprint_groups);
-                    name.unwrap_or_else(|| "somebody unknown here".into())
-                };
-                let (admin, who) = (name(&unheard.admin), name(&unheard.who));
-                let wanted = match unheard.wanted {
-                    Role::Nobody => format!("had removed {who}"),
-                    role => format!("had made {who} {}", a_role(role)),
-                };
-                format!(
-                    "{admin} {wanted}, but the owner had ended their time as an Admin and did \
-                     not know of it. So it does not count: {who} is {} as before.",
-                    a_role(unheard.now)
-                )
-            };
-            few(unseen.iter().map(one), " ")
-        }
+        Wait::Unseen(unseen) => format!(
+            "{} A command that writes tells this once and goes on, if it is run at a terminal \
+             without --password-file and --password-fd.",
+            few(unseen.iter().map(|one| unheard_text(waiting, one)), " ")
+        ),
         Wait::NotStored => {
             "A change to who has access is not in the folder yet: this device may not write \
              there, or the disk is full."
@@ -139,6 +125,24 @@ pub fn waiting_text(waiting: &Waiting) -> String {
                 .into()
         }
     }
+}
+
+/// What an Admin has done that does not count.
+pub fn unheard_text(waiting: &Waiting, unheard: &Unheard) -> String {
+    let name = |id| {
+        let name = waiting.name(id).map(fingerprint_groups);
+        name.unwrap_or_else(|| "somebody unknown here".into())
+    };
+    let (admin, who) = (name(&unheard.admin), name(&unheard.who));
+    let wanted = match unheard.wanted {
+        Role::Nobody => format!("had removed {who}"),
+        role => format!("had made {who} {}", a_role(role)),
+    };
+    format!(
+        "{admin} {wanted}, but the owner had ended their time as an Admin and did not know of \
+         it. So it does not count: {who} is {} as before.",
+        a_role(unheard.now)
+    )
 }
 
 /// How this device knows that something is missing.

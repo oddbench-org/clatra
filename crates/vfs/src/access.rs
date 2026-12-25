@@ -331,7 +331,9 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             tell: &mut |one| news.push(one),
         };
         let opened = People::open(&mut desk, local.clone(), start.id, start.key, start.member);
-        if start.is_first {
+        // Also if an earlier first opening was interrupted, or the key opened nobody:
+        // then nobody here has seen anything that could have changed since.
+        if start.is_first || !is_remembered {
             news.retain(|one| !matches!(one, News::Arrived(_)));
         }
         let people = match opened {
@@ -1233,6 +1235,33 @@ mod tests {
         };
         assert_eq!(signed_in(), [me]);
         assert_eq!(signed_in(), []);
+    }
+
+    /// The state can be there before anybody has signed in: the program was stopped, or
+    /// the password was wrong.
+    #[test]
+    fn nothing_is_news_on_a_device_where_nobody_has_signed_in() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        bob.add(&mut a).unwrap();
+        let local = TestDisk::new();
+        drop(State::create(&local, &world.id(), Default::default()).unwrap());
+        let news = |notices: Vec<Notice>| {
+            let is_news = |notice: &Notice| matches!(notice, Notice::Members { .. });
+            notices.into_iter().filter(is_news).count()
+        };
+        let mut told = Vec::new();
+        let (disk, id) = (&world.disk, world.id());
+        let nobody = Identity::generate();
+        let key = Key::Identity(&nobody);
+        let refused = Storage::open(disk, &local, &id, &key, None, &mut told).map(drop);
+        assert!(refused.is_err());
+        assert_eq!(news(told), 0);
+        let key = world.identity();
+        let open = || open_on(&world, &local, &Key::Identity(&key)).unwrap();
+        assert_eq!(news(open().take_notices()), 0);
+        a.revoke(&[bob.id()]).unwrap();
+        assert_eq!(news(open().take_notices()), 1);
     }
 
     /// Who is named in the message.

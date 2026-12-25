@@ -687,6 +687,39 @@ fn what_fails_at_every_look_is_told_once() {
     ok(place.run("bob", &["mkdir", "new"]));
 }
 
+/// Bob's device cannot write down which folder holds the storage. Where it knows that
+/// already, it reads; where not, whoever was removed is named all the same: that is
+/// told only once.
+#[cfg(unix)]
+#[test]
+fn who_was_removed_is_told_also_if_the_folder_cannot_be_remembered() {
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::new();
+    place.put("alice", "x", b"1");
+    place.add("bob");
+    let gone = ["carol", "dan"].map(|who| place.add(who));
+    ok(place.run("bob", &["ls"]));
+    let folders = place.path("bob/folders");
+    let mode = |mode| fs::set_permissions(&folders, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o555);
+    // Whoever may do anything finds nothing to test here.
+    if fs::write(folders.join("probe"), "").is_ok() {
+        return;
+    }
+    place.owner().remove(&gone[0]);
+    let out = place.run("bob", &["cat", "x"]);
+    let told = text(&out.stderr);
+    assert!(told.contains(&groups(&gone[0])), "{told}");
+    assert_eq!(ok(out), "1");
+
+    place.owner().remove(&gone[1]);
+    copy_dir(&place.path("storage"), &place.path("moved"));
+    let (code, why) = refused(place.run_in("moved", "bob", "bob", &["cat", "x"]));
+    assert!(code == 1 && why.contains(&groups(&gone[1])), "{why}");
+    mode(0o755);
+    assert_eq!(ok(place.run_in("moved", "bob", "bob", &["cat", "x"])), "1");
+}
+
 /// What is left of the state says that the storage was open here, also where the
 /// program looks for the first time.
 #[test]

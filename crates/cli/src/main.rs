@@ -257,9 +257,13 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
     let state = place::state_dir(cli.state_dir)?;
     secret::trust_owner_of(&state);
     let open = |open: &Opening| open.storage(&state, keys);
-    // At a terminal it is enough to show some things, see `prepare_to_write`.
+    // To a person it is enough to show some things, see `prepare_to_write`.
     let is_terminal = std::io::stderr().is_terminal();
-    let ready = |storage: &mut Open| prepare_to_write(storage, is_terminal);
+    let ready = |how: &Opening, storage: &mut Open| {
+        let mut show = |text: String| eprintln!("{text}");
+        let is_read = how.source.is_read_by_a_person(is_terminal);
+        prepare_to_write(storage, if is_read { Some(&mut show) } else { None })
+    };
     match cli.command {
         Command::Licenses => unreachable!("handled above"),
         Command::Create(args) => create::create(&state, &args),
@@ -281,15 +285,15 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             path,
             file,
         } => open(&how)?.run(|storage| {
-            ready(storage)?;
+            ready(&how, storage)?;
             commands::put(storage, &path, file.as_deref())
         }),
         Command::Mkdir { open: how, path } => open(&how)?.run(|storage| {
-            ready(storage)?;
+            ready(&how, storage)?;
             commands::mkdir(storage, &path)
         }),
         Command::Rm { open: how, path } => open(&how)?.run(|storage| {
-            ready(storage)?;
+            ready(&how, storage)?;
             commands::rm(storage, &path)
         }),
         Command::Mv {
@@ -300,7 +304,7 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
         } => {
             let consent = Consent::of(&how.source, yes);
             open(&how)?.run(|storage| {
-                ready(storage)?;
+                ready(&how, storage)?;
                 commands::mv(storage, &from, &to, consent)
             })
         }
@@ -385,11 +389,11 @@ fn run(cli: Cli, keys: &dyn KeyStore) -> Result<(), Failure> {
             session.run(|storage| access::password(storage, &args))
         }
         Command::Reencrypt { open: how, path } => how.storage_by_secret(&state)?.run(|storage| {
-            ready(storage)?;
+            ready(&how, storage)?;
             reencrypt::reencrypt(storage, path.as_deref())
         }),
         Command::Import(args) => open(&args.open)?.run(|storage| {
-            ready(storage)?;
+            ready(&args.open, storage)?;
             tree::import(storage, &args)
         }),
         Command::Export(args) => open(&args.open)?.run(|storage| tree::export(storage, &args)),

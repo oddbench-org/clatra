@@ -40,6 +40,12 @@ impl Source {
         self.password_file.is_none() && self.password_fd.is_none()
     }
 
+    /// Whether somebody reads what is told, if that goes to a terminal. A script can
+    /// have one too.
+    pub fn is_read_by_a_person(&self, is_terminal: bool) -> bool {
+        is_terminal && self.is_interactive()
+    }
+
     /// The password. At the terminal it is asked twice if `confirm`.
     pub fn password(&self, prompt: &str, confirm: bool) -> Result<Zeroizing<String>, Failure> {
         let flags = "--password-file or --password-fd";
@@ -496,6 +502,20 @@ mod tests {
         let (password, told) = typing(&["one", "two", "one", "one"], true);
         assert_eq!(password.as_deref(), Some("one"));
         assert_eq!(told, ["They differ; try again."]);
+    }
+
+    #[test]
+    fn script_at_a_terminal_is_no_person() {
+        let is_read = |file: Option<&str>, fd, is_terminal| {
+            let source = Source {
+                password_file: file.map(PathBuf::from),
+                password_fd: fd,
+            };
+            source.is_read_by_a_person(is_terminal)
+        };
+        assert!(is_read(None, None, true));
+        assert!(!is_read(None, None, false));
+        assert!(!is_read(Some("file"), None, true) && !is_read(None, Some(3), true));
     }
 
     /// Gives what a person types piece by piece.

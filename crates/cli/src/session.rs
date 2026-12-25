@@ -22,7 +22,7 @@ use clatra_vfs::{
 use data_encoding::HEXLOWER;
 
 use crate::{
-    access_text::{few, notice_text, role_word, signed_in_text},
+    access_text::{few, notice_text, role_word, signed_in_text, unheard_text},
     failure::{Failure, WRONG_KEY, opened_text},
     keys::{self, KeyStore, Remembered},
     names::escape,
@@ -128,15 +128,19 @@ fn report_without(told: Vec<Notice>) {
 /// Before a command that writes, once: whoever may not write is told so before they
 /// are asked anything, and nothing is read for it.
 ///
-/// Removals that have no effect stop everybody until they were shown. At a terminal
-/// that is done here.
-pub fn prepare_to_write(storage: &mut Open, is_terminal: bool) -> Result<(), Failure> {
+/// Removals that have no effect stop everybody until they were shown. `show` does that,
+/// where a person reads it: all of them, for they are not told again.
+pub fn prepare_to_write(
+    storage: &mut Open,
+    show: Option<&mut dyn FnMut(String)>,
+) -> Result<(), Failure> {
     let why = match storage.prepare_to_write() {
         Err(Error::Waits(waiting)) => waiting,
         ready => return Ok(ready?),
     };
-    if let (true, clatra_vfs::Wait::Unseen(unseen)) = (is_terminal, &why.why) {
-        eprintln!("{}", crate::access_text::waiting_text(&why));
+    if let (Some(show), clatra_vfs::Wait::Unseen(unseen)) = (show, &why.why) {
+        let texts = unseen.iter().map(|one| unheard_text(&why, one));
+        texts.for_each(show);
         storage.saw_removals(unseen)?;
         return Ok(storage.prepare_to_write()?);
     }
@@ -233,12 +237,15 @@ impl Opening {
         let (known, moved) = self.known(state, &folder)?;
         let is_new = folder.bound.is_none() && !moved;
         let done = |storage: Open| {
-            check_owner(&storage, &meant)?;
+            // First: what is new about who has access is told only once.
+            let session = Session::new(storage, is_new);
+            let storage = &session.storage;
+            check_owner(storage, &meant)?;
             place::bind(state, &self.storage, storage.id())?;
             // Left by a run that was interrupted after the state was made: the
             // consent was for that one loss.
             clear_reset_mark(state, storage.id())?;
-            Ok(Session::new(storage, is_new))
+            Ok(session)
         };
         // In a folder that is new here each of them can have been put beside the one
         // that is meant, also the only one that this device knows.
@@ -1089,8 +1096,8 @@ mod tests {
     fn removal_without_effect_is_shown_at_a_terminal_and_the_command_goes_on() {
         let place = Place::new();
         let owner = place.owner();
-        let [dan, carol] =
-            ["dan", "carol"].map(|who| owner.add(&place.path(who), who, Role::Editor));
+        let [dan, others @ ..] = ["dan", "a", "b", "c", "d", "e"]
+            .map(|who| owner.add(&place.path(who), who, Role::Editor));
         owner.set_role(&dan, Role::Admin);
         let dans = || {
             let state = place.path("dan");
@@ -1108,7 +1115,7 @@ mod tests {
         change(
             &mut dans(),
             clatra_vfs::By::Me,
-            vec![entry(&carol, Role::Nobody)],
+            others.iter().map(|who| entry(who, Role::Nobody)).collect(),
         );
         for (file, bytes) in &lowered {
             fs::write(file, bytes).unwrap();
@@ -1116,15 +1123,23 @@ mod tests {
 
         let mut storage = owner.open();
         for _ in 0..2 {
-            let why = prepare_to_write(&mut storage, false).unwrap_err();
+            let why = prepare_to_write(&mut storage, None).unwrap_err();
             assert_eq!(why.code(), crate::failure::WAITS, "{why}");
         }
-        prepare_to_write(&mut storage, true).unwrap();
+        let mut shown = Vec::new();
+        let mut show = |text| shown.push(text);
+        prepare_to_write(&mut storage, Some(&mut show)).unwrap();
+        // Each of them: nobody can ask for it afterwards.
+        let is_named = |who| {
+            let name = fingerprint_groups(&fingerprint(who));
+            shown.iter().any(|text| text.contains(&name))
+        };
+        assert_eq!(others.iter().filter(|who| is_named(who)).count(), 5);
         // Once, also for scripts.
-        prepare_to_write(&mut storage, false).unwrap();
+        prepare_to_write(&mut storage, None).unwrap();
         drop(storage);
-        prepare_to_write(&mut owner.open(), false).unwrap();
+        prepare_to_write(&mut owner.open(), None).unwrap();
         // Each device has to show it.
-        assert!(prepare_to_write(&mut dans(), false).is_err());
+        assert!(prepare_to_write(&mut dans(), None).is_err());
     }
 }
