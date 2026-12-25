@@ -107,7 +107,7 @@ impl fmt::Display for Failure {
 /// failure like any other.
 fn code_of(waiting: &Waiting) -> u8 {
     match waiting.why {
-        Wait::NotAWriter(_) | Wait::NotSaved => GENERAL,
+        Wait::NotAWriter(_) | Wait::NotSaved | Wait::NotRead => GENERAL,
         Wait::NotComplete
         | Wait::Newer(_)
         | Wait::Missing(_)

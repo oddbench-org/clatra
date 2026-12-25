@@ -271,6 +271,7 @@ impl fmt::Display for Waiting {
             Wait::Newer(_) => "the owner of this storage uses a newer version of Clatra",
             Wait::Missing(_) => "a change to who has access has not arrived",
             Wait::Unseen(_) => "somebody was removed without effect",
+            Wait::NotRead => "a file about who has access could not be read just now",
             Wait::NotStored => "a change to who has access is not in the folder yet",
             Wait::NoRoot { .. } => "a new key for all members is needed first",
         })?;

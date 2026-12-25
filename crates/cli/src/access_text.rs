@@ -207,6 +207,11 @@ pub fn waiting_text(waiting: &Waiting) -> String {
             }
         }
         Wait::NotComplete => "The storage is not complete yet.".into(),
+        Wait::NotRead => {
+            "A file about who has access could not be read just now, neither the copy on this \
+             device nor the one in the folder. Try again."
+                .into()
+        }
         Wait::NotSaved => {
             "What this device has just seen of who has access could not be saved on it. Is \
              there room on the disk of its state directory?"

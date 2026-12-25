@@ -1023,9 +1023,12 @@ impl<L: Disk> People<L> {
         self.has_seen_removals(notes)?;
         let root = view.root_to_write(|change| self.roots.is_open(change));
         let Some(root) = root.and_then(|change| self.roots.keys(&change)) else {
+            if !self.has_read_roots() {
+                return Err(Wait::NotRead);
+            }
             let admins = view.members().filter(|(_, role)| *role == Role::Admin);
             let admins = admins.map(|(who, _)| who).collect();
-            let closed_by = self.closed_by(view);
+            let closed_by = self.closed().map(|change| change.signer);
             return Err(Wait::NoRoot { admins, closed_by });
         };
         let mut making = notes.making();
@@ -1036,14 +1039,23 @@ impl<L: Disk> People<L> {
         Ok(Writer::new(&self.me, root))
     }
 
-    /// See [`Wait::NoRoot`].
-    fn closed_by(&self, view: &View) -> Option<Id> {
-        if view.needs_new_root(|_| true) {
+    /// Whether every file was read that can have a root for this device. If not, that
+    /// it lacks one says nothing about whoever has made the change. The next look tries
+    /// again.
+    pub fn has_read_roots(&self) -> bool {
+        self.roots.unread().is_empty()
+    }
+
+    /// The change under whose root everybody else writes, if this device has not got
+    /// that one, see [`Wait::NoRoot`].
+    pub fn closed(&self) -> Option<&Change> {
+        let view = self.book.view()?;
+        let is_open = |change: &Id| self.roots.is_open(change);
+        let can_write = view.root_to_write(is_open).is_some();
+        if can_write || !self.has_read_roots() || view.needs_new_root(|_| true) {
             return None;
         }
-        let in_use = view.root_to_write(|_| true)?;
-        let change = self.book.changes().get(&in_use);
-        change.map(|change| change.signer)
+        self.book.changes().get(&view.root_to_write(|_| true)?)
     }
 
     /// The members who have not got the root that this device writes under now. It is
@@ -1069,6 +1081,12 @@ impl<L: Disk> People<L> {
         let root = root.or_else(|| self.roots.changes().next().copied());
         let root = root.and_then(|change| self.roots.keys(&change));
         Writer::new(&self.me, root.expect("one is open"))
+    }
+
+    /// As when other changes are kept than before.
+    #[cfg(test)]
+    pub fn open_roots_again<D: Disk>(&mut self, desk: &mut Desk<'_, D>) {
+        self.take(desk, true);
     }
 
     /// Whether the person has seen every removal that has no effect, and of those that

@@ -505,9 +505,11 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             Wait::Newer(newer) => newer.iter().map(|one| one.signer).collect(),
             Wait::Unseen(unseen) => unseen.iter().flat_map(|one| [one.admin, one.who]).collect(),
             Wait::NoRoot { admins, closed_by } => admins.iter().chain(closed_by).copied().collect(),
-            Wait::NotComplete | Wait::NotSaved | Wait::NotAWriter(_) | Wait::NotStored => {
-                Vec::new()
-            }
+            Wait::NotComplete
+            | Wait::NotSaved
+            | Wait::NotRead
+            | Wait::NotAWriter(_)
+            | Wait::NotStored => Vec::new(),
         };
         let book = self.people.book();
         let who = |id: &Id| book.changes().get(id).map_or(*id, |change| change.signer);

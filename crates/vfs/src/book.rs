@@ -253,6 +253,9 @@ pub enum Wait {
     /// A change by this device, or the one whose root would be used, is not in
     /// the folder. A file under its root would name what nobody else has.
     NotStored,
+    /// A file with the root to write under was read before and cannot be read now,
+    /// neither the copy nor the one in the folder. The next look tries again.
+    NotRead,
     /// There is no root that all members have and nobody else. One of these can
     /// make it. If nobody is an Admin, the Owner has to, with the recovery key.
     NoRoot {

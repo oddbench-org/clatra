@@ -111,6 +111,7 @@ fn wait_word(waiting: &Waiting) -> &'static str {
     match waiting.why {
         Wait::NotComplete => "not-complete",
         Wait::NotSaved => "not-saved",
+        Wait::NotRead => "not-read",
         Wait::Newer(_) => "newer-version",
         Wait::Missing(_) => "change-missing",
         Wait::NotAWriter(_) => "may-not-write",

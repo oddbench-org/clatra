@@ -1,6 +1,6 @@
 //! Directories and the content of files.
 
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 
 use clatra_core::{
     access::Access,
@@ -520,6 +520,10 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         let book = self.people.book();
         let entry = EntryFile::decode(bytes).ok();
         let change = entry.and_then(|entry| book.changes().get(&entry.header.root));
+        if change.is_some() && !self.people.has_read_roots() {
+            let why = "the key for it is in a file that could not be read just now";
+            return Error::Io(io::Error::other(why));
+        }
         change.map_or(Error::NewerConfig, |change| Error::NoKey {
             by: name_in(book, &change.signer),
         })

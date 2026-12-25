@@ -6,9 +6,11 @@ use clatra_core::{
     people::{Id, NewEntry, PublicKeys, Role, any_change, change_closed_to},
 };
 use clatra_storage::{disk::Disk, layout};
+use data_encoding::HEXLOWER;
 
 use crate::{
     By, Dir, Error, Item, Kind, Wait, Why,
+    book::change_file,
     check::MOST_LETTERS,
     testing::{Person, Test, World, owner_of, owners_key},
 };
@@ -168,6 +170,51 @@ fn whoever_is_left_out_is_told_whom_to_ask() {
     assert!(b.prepare_to_write().is_err());
     a.revoke(&[]).unwrap();
     b.prepare_to_write().unwrap();
+}
+
+/// That a disk does not give a file says nothing about whoever has made the change.
+#[test]
+fn nobody_is_named_because_a_file_could_not_be_read() {
+    let (world, bob, dan) = (World::new(), Person::new(), Person::new());
+    let mut a = world.create();
+    let root = a.root();
+    dan.add(&mut a).unwrap();
+    let mut b = bob.join(&world, &mut a);
+    // So that the key before it is of no use any more.
+    a.revoke(&[dan.id()]).unwrap();
+    save(&mut a, &root, "f");
+    b.refresh().unwrap();
+    b.get(&root, "f").unwrap();
+
+    let file = change_file(&a.root_in_use()).path();
+    let copy = format!("{}/{file}", HEXLOWER.encode(&world.id()));
+    assert!(bob.local.files().iter().any(|(path, _)| *path == copy));
+    let set_readable = |is_readable| {
+        world.disk.set_readable(&file, is_readable);
+        bob.local.set_readable(&copy, is_readable);
+    };
+    let open_again = |b: &mut Test<'_>| b.with_people(|people, desk| people.open_roots_again(desk));
+    set_readable(false);
+    open_again(&mut b);
+    assert!(b.people.closed().is_none());
+    let waits = b.may_write().map(drop);
+    assert!(
+        matches!(&waits, Err(Error::Waits(waiting)) if waiting.why == Wait::NotRead),
+        "{waits:?}"
+    );
+    let why = &b.list(&root).unwrap().problems[0].why;
+    assert!(matches!(why, Why::Io(_)), "{why:?}");
+    let got = b.get(&root, "f").unwrap_err();
+    assert!(matches!(got, Error::Io(_)), "{got:?}");
+    // One of them is enough.
+    bob.local.set_readable(&copy, true);
+    open_again(&mut b);
+    assert!(b.may_write().is_ok());
+    set_readable(false);
+    open_again(&mut b);
+    set_readable(true);
+    b.prepare_to_write().unwrap();
+    b.get(&root, "f").unwrap();
 }
 
 /// Whoever comes in with the same change lacks the keys before it, which everybody can
