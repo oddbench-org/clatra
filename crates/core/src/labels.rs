@@ -1,10 +1,14 @@
 //! The labels of the format, which keep one use of a hash, a key, a signature
-//! or a sealed value apart from every other. All of them are here, so that
-//! they can be told apart from each other.
+//! or a sealed value apart from every other. All of them are here, and none
+//! may begin another: what follows a label could else be read as the rest of
+//! the longer one.
 
 macro_rules! labels {
     ($($(#[$doc:meta])* $name:ident = $label:literal;)*) => {
         $($(#[$doc])* pub(crate) const $name: &str = $label;)*
+
+        #[cfg(test)]
+        const ALL: &[&str] = &[$($name),*];
     };
 }
 
@@ -26,5 +30,23 @@ labels! {
     LABEL_RECOVERY = "clatra/v1/slot-recovery";
     LABEL_KEY_FILE = "clatra/v1/slot-keyfile";
     LABEL_FINGERPRINT = "clatra/v1/fingerprint";
-    LABEL_WORDS = "clatra/v1/fingerprint-words";
+    LABEL_WORDS = "clatra/v1/print-words";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ALL;
+
+    /// Which also says that no two are the same.
+    #[test]
+    fn no_label_begins_another() {
+        for (i, label) in ALL.iter().enumerate() {
+            for (j, other) in ALL.iter().enumerate() {
+                assert!(
+                    i == j || !other.starts_with(label),
+                    "{label} begins {other}"
+                );
+            }
+        }
+    }
 }
