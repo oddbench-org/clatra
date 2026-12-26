@@ -1468,10 +1468,18 @@ mod tests {
         // Also for somebody who has only looked so far.
         for (act, only_looks) in acts.iter().flat_map(|act| [(act, false), (act, true)]) {
             let mut a = if only_looks { look() } else { world.open() };
+            drop(a.take_notices());
             let refused = act(&mut a);
             let is_waiting = matches!(refused, Err(crate::NotMade::Failed(Error::WasAway)));
             assert!(is_waiting, "{refused:?}");
             assert!(world.access_files().is_empty());
+            // It is said once.
+            let told = a.take_notices();
+            assert!(
+                !told
+                    .iter()
+                    .any(|one| matches!(one, Notice::NotRecovered(_)))
+            );
         }
         // Nor is there a new root at the end.
         look().as_owner(owner.secret(), |_| ()).unwrap();
@@ -1742,6 +1750,34 @@ mod tests {
         }
     }
 
+    /// Whoever changes who has access can have been removed since the last look.
+    #[test]
+    fn nothing_of_somebody_who_was_removed_is_finished_before_a_change() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        save(&mut a, &root, "a", b"content").unwrap();
+        let mut b = bob.join(&world, &mut a);
+        let change = |s: &mut Test<'_>| {
+            let (plan, told) = (crate::Plan::default(), crate::ToTell::default());
+            drop(s.take_notices());
+            s.change(By::Me, &plan, &told).unwrap_err();
+            let told = s.take_notices();
+            let is_told = |one: &Notice| matches!(one, Notice::NotRecovered(_));
+            told.iter().any(is_told)
+        };
+        world.disk.fail_after(0, Fault::ReadOnly);
+        save(&mut b, &root, "a", b"CONTENT").unwrap_err();
+        // That it cannot be finished is told.
+        assert!(change(&mut b));
+        world.disk.resume();
+        a.revoke(&[bob.id()]).unwrap();
+        let files = world.disk.files();
+        assert!(!change(&mut b));
+        assert!(world.disk.files() == files && b.changes.is_unfinished().unwrap());
+        assert_eq!(load(&mut a, &root, "a"), b"content");
+    }
+
     /// What is missing can have removed whoever has written it, or have given a key
     /// that somebody else must not get. Once the person goes on without it, or it is
     /// here and says nothing of the kind, the change is finished as if nothing had been.
@@ -1786,6 +1822,8 @@ mod tests {
                 let is_missing = matches!(&result, Err(Error::Waits(waiting))
                         if matches!(waiting.why, Wait::Missing(_)));
                 assert!(is_missing, "{result:?}");
+                let (plan, told) = (crate::Plan::default(), crate::ToTell::default());
+                b.change(By::Me, &plan, &told).unwrap_err();
             }
             assert!(world.disk.files() == files);
             assert!(b.changes.is_unfinished().unwrap() && b.kept().unwrap().is_empty());
