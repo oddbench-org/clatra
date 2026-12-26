@@ -19,12 +19,13 @@ use clatra_core::{
     },
     types::Secret,
 };
-use clatra_storage::{disk::Disk, testing::TestDisk};
+use clatra_storage::{Store, disk::Disk, testing::TestDisk};
 use sha2::{Digest, Sha256};
 
 use crate::{
     Asker, By, Dir, Effort, Error, Fingerprint, Founding, Key, NotMade, Notice, Plan, Problem,
-    Storage, Stored, ToTell, USUAL_ATTEMPTS, Why, book::change_file, leave_request, read::on_disk,
+    Storage, Stored, ToTell, USUAL_ATTEMPTS, Why, book::change_file, read::on_disk,
+    requests::make_request,
 };
 
 pub type Test<'a> = Storage<&'a TestDisk, &'a TestDisk>;
@@ -482,7 +483,8 @@ impl Person {
         PublicKeys::of(&self.identity).fingerprint()
     }
 
-    /// Leaves a request with a key file of their own, which has their id in it.
+    /// Leaves a request with a key file of their own, which has their id in it. As no
+    /// program does it, by an identity that is there already.
     pub fn ask(&self, world: &World) -> Request {
         self.try_ask(world, &world.owners_fingerprint(), None)
             .unwrap()
@@ -495,12 +497,14 @@ impl Person {
         name: Option<&str>,
     ) -> Result<Request, Error> {
         let asker = Asker {
-            identity: &self.identity,
             name,
             ways: &[NewWay::KeyFile(&self.id())],
             effort: EFFORT,
         };
-        leave_request(&world.disk, &asker, owner).map(|asked| asked.request)
+        let store = Store::new(&world.disk);
+        let asked = make_request(&store, &self.identity, &asker, owner)?;
+        store.put_request(&asked.request.stem(), &asked.bytes)?;
+        Ok(asked.request)
     }
 
     /// Opens the storage on their device for the first time, after [`Person::ask`].

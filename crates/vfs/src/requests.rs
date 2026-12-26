@@ -38,11 +38,8 @@ pub const MOST_SHOWN: usize = 64;
 /// number of files that only look like requests.
 pub const MOST_READ: usize = 4 * MOST_SHOWN;
 
-/// Whoever wants to be added, and what the request says of them.
+/// What a new request says of whoever wants to be added.
 pub struct Asker<'a> {
-    /// Nothing else has to be kept on the device: `ways` open it once they are
-    /// added.
-    pub identity: &'a Identity,
     /// At most [`clatra_core::people::MAX_REQUEST_NAME_LEN`] bytes. The provider
     /// sees it, and nothing vouches for it.
     pub name: Option<&'a str>,
@@ -53,9 +50,20 @@ pub struct Asker<'a> {
 }
 
 /// A request that was made.
+///
+/// Its identity was made for it and is in no other one. The fingerprint that is
+/// compared says nothing about the ways to sign in, and anybody who can write to the
+/// folder can put an earlier request back. If that were by the same identity, its
+/// password would open whoever is added, also one that was given up because somebody
+/// knows it.
+///
+/// Nothing secret has to be kept on the device: once they are added, their ways open
+/// the storage. What it needs is the id, to find the request again.
 #[derive(Debug)]
 pub struct Asked {
     pub request: Request,
+    /// The content of its file, for [`leave_again`].
+    pub bytes: Vec<u8>,
     /// Why it is not known whether one of the ways opens somebody in the storage
     /// already, see [`Error::CanOpenSomebody`]. Tell it to the person, who can take
     /// another password and ask again. The request is made all the same: any member can
@@ -143,31 +151,46 @@ pub fn request_to_bytes<D: Disk>(
     disk: D,
     asker: &Asker<'_>,
     owner: &Fingerprint,
-) -> Result<(Vec<u8>, Asked), Error> {
-    make_request(&Store::new(disk), asker, owner)
+) -> Result<Asked, Error> {
+    make_request(&Store::new(disk), &Identity::generate(), asker, owner)
 }
 
-/// The same, and leaves it in the folder in place of an earlier one of the same
-/// identity.
+/// The same, and leaves it in the folder. After an error nobody has the keys any more,
+/// so whoever does not want to ask anew after a power loss calls [`request_to_bytes`],
+/// keeps what it gives, and then calls [`leave_again`].
 ///
 /// Show its fingerprint to the person, who sends it to the one who invites them
-/// over a channel other than the folder.
+/// over a channel other than the folder. An earlier one of theirs stays there, with
+/// another fingerprint: see [`withdraw_request`].
 pub fn leave_request<D: Disk>(
     disk: D,
     asker: &Asker<'_>,
     owner: &Fingerprint,
 ) -> Result<Asked, Error> {
     let store = Store::new(disk);
-    let (bytes, asked) = make_request(&store, asker, owner)?;
-    store.put_request(&asked.request.stem(), &bytes)?;
+    let asked = make_request(&store, &Identity::generate(), asker, owner)?;
+    store.put_request(&asked.request.stem(), &asked.bytes)?;
     Ok(asked)
 }
 
-fn make_request<D: Disk>(
+/// Leaves a request once more that was made before, exactly as it was: it did not get
+/// into the folder, or somebody has taken it out. `bytes` are [`Asked::bytes`]. The
+/// errors are those of [`request_to_bytes`] and of [`Request::read`].
+pub fn leave_again<D: Disk>(disk: D, bytes: &[u8], owner: &Fingerprint) -> Result<Request, Error> {
+    let store = Store::new(disk);
+    let id = storage_of(&store, owner)?;
+    let request = Request::read_unnamed(bytes, &id).map_err(Error::Format)?;
+    store.put_request(&request.stem(), bytes)?;
+    Ok(request)
+}
+
+/// Only a test gives an identity that is in another request too.
+pub(crate) fn make_request<D: Disk>(
     store: &Store<D>,
+    identity: &Identity,
     asker: &Asker<'_>,
     owner: &Fingerprint,
-) -> Result<(Vec<u8>, Asked), Error> {
+) -> Result<Asked, Error> {
     let id = storage_of(store, owner)?;
     let book = Book::look_only(store, &id)?;
     let can_open_others =
@@ -176,15 +199,15 @@ fn make_request<D: Disk>(
             Opens::Somebody => return Err(Error::OpensSomebody),
             Opens::NotCertain(why) => Some(why),
         };
-    let ways = replace_ways(asker.identity, &id, &[], |_| false, asker.ways)?;
+    let ways = replace_ways(identity, &id, &[], |_| false, asker.ways)?;
     let now = u64::try_from(now_ms()).unwrap_or(0);
-    let made = Request::make(asker.identity, &id, now, asker.name, Some(&ways.bytes));
+    let made = Request::make(identity, &id, now, asker.name, Some(&ways.bytes));
     let (bytes, request) = made?;
-    let asked = Asked {
+    Ok(Asked {
         request,
+        bytes,
         can_open_others,
-    };
-    Ok((bytes, asked))
+    })
 }
 
 /// The request of whoever has this id, if it is in the folder and one to the
@@ -371,7 +394,10 @@ mod tests {
     use super::*;
     use crate::{
         Fix, Key, Kind,
-        testing::{COST, DEAR, EFFORT, Person, Test, World, open_on, password},
+        testing::{
+            COST, DEAR, EFFORT, Person, Test, World, agreeing, all_made, first_opening, open_on,
+            password,
+        },
     };
 
     /// A request as a program that can ask would leave it.
@@ -396,19 +422,19 @@ mod tests {
         assert_eq!(a.requests().unwrap(), Requests::default());
 
         let owner = world.owners_fingerprint();
-        bob.try_ask(&world, &owner, Some("Bob")).unwrap();
-        // Asking again takes the place of the first request.
-        let left = bob.try_ask(&world, &owner, Some("Robert")).unwrap();
+        let left = ask(&world, Some("Robert"), &[7; 32]).unwrap().request;
         assert_eq!(left.storage_id, world.id());
-        assert_eq!(left.keys.id(), &bob.id());
-        let own = own_request(&world.disk, &bob.id(), &owner).unwrap();
+        let own = own_request(&world.disk, left.keys.id(), &owner).unwrap();
         assert_eq!(own, Some(left.clone()));
         // It gives no access.
-        assert!(matches!(bob.open(&world), Err(Error::WrongKey)));
+        assert!(matches!(
+            first_opening(&world, &bob.local, &Key::Keyfile(&[7; 32])),
+            Err(Error::WrongKey)
+        ));
 
         let found = a.requests().unwrap();
         let asking = Asking {
-            request: left,
+            request: left.clone(),
             asks: Asks::Pending,
         };
         let expected = Requests {
@@ -416,8 +442,92 @@ mod tests {
             ..Requests::default()
         };
         assert_eq!(found, expected);
-        assert_eq!(a.request_with(&bob.fingerprint()).unwrap(), Some(asking));
+        assert_eq!(
+            a.request_with(&left.fingerprint()).unwrap(),
+            Some(asking.clone())
+        );
         assert_eq!(a.request_with(&[0; 20]).unwrap(), None);
+    }
+
+    /// Leaves a request with this key file.
+    fn ask(world: &World, name: Option<&str>, file: &[u8; 32]) -> Result<Asked, Error> {
+        let asker = Asker {
+            name,
+            ways: &[NewWay::KeyFile(file)],
+            effort: EFFORT,
+        };
+        leave_request(&world.disk, &asker, &world.owners_fingerprint())
+    }
+
+    /// Whoever can write to the folder puts an earlier request back, with a password that
+    /// somebody else knows by now. The fingerprint of the later one does not fit it, and
+    /// its ways open nobody.
+    #[test]
+    fn earlier_request_opens_nobody_who_asks_again() {
+        let (known, own) = ([61; 32], [62; 32]);
+        for puts_only_ways in [false, true] {
+            let world = World::new();
+            let mut a = world.create();
+            let [first, second] = [known, own].map(|file| ask(&world, None, &file).unwrap());
+            assert_ne!(first.request.fingerprint(), second.request.fingerprint());
+            let [first_path, second_path] =
+                [&first, &second].map(|one| layout::request_path(&one.request.stem()));
+            if !puts_only_ways {
+                // Also in place of the later one.
+                world.disk.remove_file(&second_path).unwrap();
+                world.disk.create(&second_path, &first.bytes).unwrap();
+            }
+            world.disk.remove_file(&first_path).unwrap();
+            world.disk.create(&first_path, &first.bytes).unwrap();
+            let print = second.request.fingerprint();
+            let found = a.request_with(&print).unwrap();
+            assert_eq!(found.is_some(), puts_only_ways);
+            // The person still has what they have made.
+            let owner = world.owners_fingerprint();
+            let left = leave_again(&world.disk, &second.bytes, &owner).unwrap();
+            assert_eq!(left, second.request);
+            let shown = a.request_with(&print).unwrap().unwrap().request;
+            assert_eq!(shown, second.request);
+            all_made(agreeing(|told| a.add(&shown, Role::Editor, None, told)).unwrap());
+            let ways = first.request.ways.unwrap();
+            let path = ways_file(&ways.hash).path();
+            world.disk.create(&path, &ways.bytes).unwrap();
+            let opens = |file: &[u8; 32]| {
+                let local = TestDisk::new();
+                first_opening(&world, &local, &Key::Keyfile(file)).is_ok()
+            };
+            assert_eq!([known, own].map(|file| opens(&file)), [false, true]);
+        }
+    }
+
+    #[test]
+    fn only_a_request_to_this_owner_is_left_again() {
+        let (world, other) = (World::new(), World::new());
+        let (a, _o) = (world.create(), other.create());
+        let made = ask(&world, None, &[7; 32]).unwrap();
+        withdraw_request(&world.disk, made.request.keys.id()).unwrap();
+        let before = world.disk.files();
+        let again = |owner, bytes: &[u8]| {
+            leave_again(&world.disk, bytes, &owner).map_err(|e| match e {
+                Error::Format(e) => Some(e),
+                Error::AnotherOwner { .. } => None,
+                e => panic!("{e:?}"),
+            })
+        };
+        let owner = world.owners_fingerprint();
+        let elsewhere = ask(&other, None, &[7; 32]).unwrap();
+        for (owner, bytes, why) in [
+            (other.owners_fingerprint(), &made.bytes[..], None),
+            (owner, &elsewhere.bytes, Some(FormatError::AuthFailed)),
+            (owner, &made.bytes[1..], Some(FormatError::Malformed)),
+        ] {
+            assert_eq!(again(owner, bytes), Err(why));
+        }
+        assert_eq!(world.disk.files(), before);
+        assert_eq!(again(owner, &made.bytes), Ok(made.request.clone()));
+        assert_eq!(a.requests().unwrap().shown[0].request, made.request);
+        let own = own_request(&world.disk, made.request.keys.id(), &owner);
+        assert_eq!(own.unwrap(), Some(made.request));
     }
 
     /// Somebody can put a storage of their own into the folder, or in the place of the
@@ -445,12 +555,12 @@ mod tests {
 
     #[test]
     fn request_that_would_be_skipped_is_not_left() {
-        let (world, bob) = (World::new(), Person::new());
+        let world = World::new();
         let a = world.create();
         let before = world.disk.files();
         let owner = world.owners_fingerprint();
         for name in ["", &"a".repeat(65)] {
-            let refused = bob.try_ask(&world, &owner, Some(name));
+            let refused = ask(&world, Some(name), &[7; 32]);
             assert!(
                 matches!(refused, Err(Error::Format(FormatError::Malformed))),
                 "{refused:?}"
@@ -458,7 +568,6 @@ mod tests {
         }
         // Without a way to sign in nobody could.
         let asker = Asker {
-            identity: &bob.identity,
             name: None,
             ways: &[],
             effort: EFFORT,
@@ -474,28 +583,22 @@ mod tests {
 
     #[test]
     fn nobody_takes_what_opens_somebody_else() {
-        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let (world, bob) = (World::new(), Person::new());
         let mut a = world.create();
         // This is the key file with which Bob signs in.
         bob.add(&mut a).unwrap();
         let before = world.disk.files();
-        let asker = Asker {
-            identity: &carol.identity,
-            name: None,
-            ways: &[NewWay::KeyFile(&[7; 32])],
-            effort: EFFORT,
-        };
-        let refused = leave_request(&world.disk, &asker, &world.owners_fingerprint());
+        let refused = ask(&world, None, &[7; 32]);
         assert!(matches!(refused, Err(Error::OpensSomebody)), "{refused:?}");
         assert_eq!(world.disk.files(), before);
-        carol.ask(&world);
+        ask(&world, None, &[8; 32]).unwrap();
     }
 
     /// Any member can have a password that takes long, and anybody can leave a file that
     /// is never whole. That may keep nobody from asking.
     #[test]
     fn whoever_asks_is_told_what_is_not_certain() {
-        let (world, carol) = (World::new(), Person::new());
+        let world = World::new();
         let slow = Argon2Cost {
             t: 2 * DEAR.t,
             ..DEAR
@@ -503,7 +606,6 @@ mod tests {
         drop(world.create_with_password("shared", slow));
         let ask = |text, max_memory_kib, max_attempts| {
             let asker = Asker {
-                identity: &carol.identity,
                 name: None,
                 ways: &[password(text, COST)],
                 effort: Effort {
@@ -512,13 +614,13 @@ mod tests {
                 },
             };
             let owner = world.owners_fingerprint();
-            let (_, made) = request_to_bytes(&world.disk, &asker, &owner)?;
+            let made = request_to_bytes(&world.disk, &asker, &owner)?;
             let left = leave_request(&world.disk, &asker, &owner)?;
             let doubts = [&made, &left].map(|asked| format!("{:?}", asked.can_open_others));
             assert_eq!(doubts[0], doubts[1]);
-            let own = own_request(&world.disk, &carol.id(), &owner)?;
-            assert_eq!(own, Some(left.request));
-            withdraw_request(&world.disk, &carol.id())?;
+            let who = *left.request.keys.id();
+            assert_eq!(own_request(&world.disk, &who, &owner)?, Some(left.request));
+            withdraw_request(&world.disk, &who)?;
             Ok(left.can_open_others)
         };
         let why = ask("shared", COST.m_kib, 2).unwrap();
@@ -677,58 +779,69 @@ mod tests {
 
     #[test]
     fn request_goes_another_way_where_the_folder_may_only_be_read() {
-        let (world, bob) = (World::new(), Person::new());
+        let world = World::new();
         let mut a = world.create();
         let owner = world.owners_fingerprint();
         let before = world.disk.files();
         world.disk.fail_after(0, Fault::ReadOnly);
-        assert!(bob.try_ask(&world, &owner, None).is_err());
-        let way = NewWay::KeyFile(&bob.id());
+        assert!(ask(&world, None, &[7; 32]).is_err());
         let asker = Asker {
-            identity: &bob.identity,
             name: Some("Bob"),
-            ways: &[way],
+            ways: &[NewWay::KeyFile(&[7; 32])],
             effort: EFFORT,
         };
         let made = request_to_bytes(&world.disk, &asker, &owner);
         world.disk.resume();
-        let (bytes, Asked { request, .. }) = made.unwrap();
+        let Asked { request, bytes, .. } = made.unwrap();
         assert_eq!(world.disk.files(), before);
 
         let asking = a.request_from_bytes(&bytes).unwrap();
         assert_eq!(asking.request, request);
         assert_eq!(asking.asks, Asks::Pending);
         assert!(a.request_from_bytes(&bytes[1..]).is_err());
-        bob.add(&mut a).unwrap();
+        all_made(agreeing(|told| a.add(&request, Role::Viewer, None, told)).unwrap());
         let asking = a.request_from_bytes(&bytes).unwrap();
         assert_eq!(asking.asks, Asks::Answered);
+        let local = TestDisk::new();
+        first_opening(&world, &local, &Key::Keyfile(&[7; 32])).unwrap();
     }
 
+    /// Whoever has kept what was made leaves the same again, and there is one request.
     #[test]
     fn asking_can_be_interrupted_at_every_step() {
-        let bob = Person::new();
         for seed in 0..3 {
             for n in 0.. {
                 let world = World::new();
                 let a = world.create();
+                let owner = world.owners_fingerprint();
+                let asker = Asker {
+                    name: None,
+                    ways: &[NewWay::KeyFile(&[7; 32])],
+                    effort: EFFORT,
+                };
+                let made = request_to_bytes(&world.disk, &asker, &owner).unwrap();
                 world.disk.settle();
                 let access = world.access_files();
                 world.disk.fail_after(n, Fault::PowerLoss);
-                let asked = bob.try_ask(&world, &world.owners_fingerprint(), None);
+                let left = leave_again(&world.disk, &made.bytes, &owner);
                 let is_over = world.disk.resume();
                 world.disk.restart(seed + 3 * n as u64);
                 let at = format!("step {n}, seed {seed}");
-                let found = a.requests().unwrap();
-                assert!(asked.is_err() || found.shown.len() == 1, "{at}");
-                // Whatever is there of it changes nothing about who has access, and
-                // asking once more goes well.
+                let shown = |a: &Test<'_>| -> Vec<Request> {
+                    let shown = a.requests().unwrap().shown.into_iter();
+                    shown.map(|asking| asking.request).collect()
+                };
+                let only = std::slice::from_ref(&made.request);
+                assert!(left.is_err() || shown(&a) == only, "{at}");
+                // Whatever is there of it changes nothing about who has access.
                 assert_eq!(world.access_files(), access, "{at}");
-                let left = bob.ask(&world);
-                let found = a.requests().unwrap();
-                assert_eq!(found.shown.len(), 1, "{at}");
-                assert_eq!(found.shown[0].request, left, "{at}");
+                leave_again(&world.disk, &made.bytes, &owner).unwrap();
+                assert_eq!(shown(&a), only, "{at}");
+                // Nor does it keep anybody from asking anew.
+                ask(&world, None, &[7; 32]).unwrap();
+                assert_eq!(shown(&a).len(), 2, "{at}");
                 if is_over {
-                    asked.unwrap();
+                    left.unwrap();
                     break;
                 }
             }
