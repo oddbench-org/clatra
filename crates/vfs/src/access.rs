@@ -625,6 +625,23 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         Ok(())
     }
 
+    /// To be called before a change to who has access. Whoever has begun to write
+    /// something here can be the one who is removed by it, and nothing of theirs is
+    /// finished after that: a file that was written over in part would be lost. What
+    /// cannot be finished now does not keep anybody from being removed.
+    pub(crate) fn finish_before_change(&mut self) {
+        self.see_if_away();
+        if !self.is_unfinished || self.people.is_away {
+            return;
+        }
+        if self.look().is_ok()
+            && self.may_finish()
+            && let Err(e) = self.finish_interrupted()
+        {
+            self.notices.push(Notice::NotRecovered(e));
+        }
+    }
+
     /// The inner error is of the groups.
     fn finish_and_note(&mut self, finished: &mut Finished) -> Result<Result<(), Error>, Error> {
         let Storage {

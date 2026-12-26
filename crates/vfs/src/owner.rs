@@ -735,6 +735,46 @@ mod tests {
         }
     }
 
+    /// A part of the file is written over in its place already, so nobody could read it if
+    /// the rest did not follow.
+    #[test]
+    fn write_that_was_interrupted_is_finished_before_the_shared_password_ends() {
+        let content = |n: u32| (0..200_000).map(move |i| (i % n) as u8);
+        let (old, new): (Vec<u8>, Vec<u8>) = (content(251).collect(), content(241).collect());
+        let store = |s: &mut Test<'_>, content: &[u8]| -> Result<(), Error> {
+            let root = s.root();
+            let item = s.get(&root, "a")?;
+            let mut edit = s.edit_file(&root, &item)?;
+            s.write(&mut edit, 0, content)?;
+            s.commit(&mut edit, 5, u64::MAX).map(drop)
+        };
+        let mut finished = 0;
+        for step in 0.. {
+            let (world, bob) = (World::new(), Person::new());
+            let mut a = world.create_shared();
+            write(&mut a, "a").unwrap();
+            store(&mut a, &old).unwrap();
+            let request = bob.ask(&world);
+            world.disk.fail_after(step, Fault::ReadOnly);
+            let result = store(&mut a, &new);
+            world.disk.resume();
+            if result.is_ok() {
+                break;
+            }
+            let was_unfinished = a.changes.is_unfinished().unwrap();
+            all_made(invite(&mut a, &OWN, &request, SharedPassword::Ends).unwrap());
+            a.prepare_to_write().unwrap();
+            let item = a.get(&a.root(), "a").unwrap();
+            let file = a.open_file(&item).unwrap();
+            let read = a.read(&file, 0, 1 << 20).unwrap();
+            let expected = if was_unfinished { &new } else { &old };
+            assert!(read == *expected, "step {step}");
+            assert!(a.kept().unwrap().is_empty(), "step {step}");
+            finished += u32::from(was_unfinished);
+        }
+        assert!(finished > 0);
+    }
+
     /// Nothing was done or everything, and then the first invitation can be made, or was.
     #[test]
     fn first_invitation_can_be_interrupted_at_every_step() {

@@ -99,7 +99,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// `Failed(WasAway)` as long as something that was interrupted waits for the storage
     /// to arrive: this change would look like the beginning of it.
     pub fn change(&mut self, by: By<'_>, plan: &Plan, told: &ToTell) -> Result<Stored, NotMade> {
-        self.see_if_away();
+        self.finish_before_change();
         self.with_people(|people, desk| {
             let store = desk.store;
             let headers = |people: &_| all_headers(store, people);
