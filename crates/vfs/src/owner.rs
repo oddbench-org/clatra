@@ -174,10 +174,14 @@ mod tests {
     use std::{cell::Cell, panic::AssertUnwindSafe};
 
     use clatra_core::{
+        header::sign_header,
         identity::Argon2Cost,
         people::{PublicKeys, Refusal, any_change},
     };
-    use clatra_storage::testing::{Fault, TestDisk};
+    use clatra_storage::{
+        layout,
+        testing::{Fault, TestDisk},
+    };
 
     use super::*;
     use crate::{
@@ -186,7 +190,7 @@ mod tests {
         people::opened_owners,
         testing::{
             COST, DEAR, EFFORT, Person, SHARED, Test, World, agreeing, all_made, first_opening,
-            open_on, owner_of, owners_key, password,
+            open_on, owner_of, owners_key, password, put_file,
         },
     };
 
@@ -420,6 +424,27 @@ mod tests {
         // Half of a file can be the way of anybody.
         let half = ways_file(&[9; 32]).path();
         world.disk.create(&half, b"half of something").unwrap();
+        // So can one that is not downloaded.
+        for is_readable in [true, false] {
+            world.disk.set_readable(&half, is_readable);
+            let why = doubt(daily(&mut a, "own", EFFORT));
+            assert!(matches!(why, Error::NotComplete), "{why:?}");
+        }
+    }
+
+    /// Only a file says that it is missing.
+    #[test]
+    fn change_that_a_file_names_makes_a_password_doubtful() {
+        let world = World::new();
+        let mut a = world.create_shared();
+        let root = a.root();
+        let mut file = put_file(&a, &root, "a", b"text", 0);
+        file.header.root = [9; 32];
+        file.signature = sign_header(&file.header, a.id(), &a.people.writer_anyway());
+        let path = layout::entry_path(root.id(), "other");
+        world.disk.create(&path, &file.encode()).unwrap();
+        daily(&mut a, "own", EFFORT).unwrap();
+        a.read_all_headers().unwrap();
         let why = doubt(daily(&mut a, "own", EFFORT));
         assert!(matches!(why, Error::NotComplete), "{why:?}");
     }
