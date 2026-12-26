@@ -18,7 +18,8 @@ use clatra_storage::{BlockFile, Store, disk::Disk};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Error, Fingerprint, Notice, Storage, access::name_in, state::Ignorable, write::sealed_len,
+    Error, Fingerprint, Notice, Place, Storage, access::name_in, state::Ignorable,
+    write::sealed_len,
 };
 
 /// A directory and the way to it.
@@ -472,6 +473,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// `agreed` is what the human agreed to. `ConsentNeeded` if the entry
     /// takes more, see [`Refused::acceptance`]: a possible rollback is not
     /// taken on a consent that was given for a conflict.
+    ///
+    /// It holds for everybody who uses this device. The others are told of a possible
+    /// rollback when they sign in, see [`Notice::Accepted`].
     pub fn accept(
         &mut self,
         dir: &Dir,
@@ -485,13 +489,21 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         if let Err(bar) = self.state.memory().can_accept(&found.0, &found.2) {
             return Err(Error::Alarm(bar.alarm()));
         }
-        if self.state.memory().acceptance(&found.0, &found.2) > agreed {
+        let takes = self.state.memory().acceptance(&found.0, &found.2);
+        if takes > agreed {
             return Err(Error::ConsentNeeded);
         }
         if !self.does_count(&found.0) {
             return Err(Error::FormerMember);
         }
         self.state.accept(&found.0, &found.2);
+        if takes >= Acceptance::PossibleRollback {
+            self.state.notes.accepts(&Place {
+                dir_id: *dir.id(),
+                name: problem.disk_name.clone(),
+            });
+        }
+        // In one record: nobody has to hear of it if it was not accepted.
         Ok(self.state.save()?)
     }
 
@@ -672,8 +684,12 @@ mod tests {
     use clatra_storage::testing::TestDisk;
 
     use super::*;
-    use crate::testing::{
-        Person, World, put_dir, put_dir_at, put_dir_entry, put_dir_with_id, put_file,
+    use crate::{
+        Key,
+        testing::{
+            Person, World, open_on, owner_of, put_dir, put_dir_at, put_dir_entry, put_dir_with_id,
+            put_file,
+        },
     };
 
     fn names(listing: &Listing) -> Vec<&str> {
@@ -1138,6 +1154,95 @@ mod tests {
         drop(s);
         let mut s = world.open();
         assert_eq!(s.list(&root).unwrap().items[0].version(), 1);
+    }
+
+    /// What is told of entries that others have accepted here.
+    fn accepted_told(world: &World, key: &Key<'_>) -> Vec<(Option<Fingerprint>, Option<String>)> {
+        let notices = open_on(world, &world.local, key).unwrap().take_notices();
+        let told = notices.into_iter().filter_map(|notice| match notice {
+            Notice::Accepted { by, path } => Some((by, path)),
+            _ => None,
+        });
+        told.collect()
+    }
+
+    /// Nobody else at this device would find out that an old file is used.
+    #[test]
+    fn accepted_rollback_is_told_once_to_everybody_else_at_the_device() {
+        let (world, bob, carol, dave) = (World::new(), Person::new(), Person::new(), Person::new());
+        let mut s = world.create();
+        for one in [&bob, &carol, &dave] {
+            one.add(&mut s).unwrap();
+        }
+        let root = s.root();
+        let docs = put_dir(&s, &root, "docs", 1);
+        put_file(&s, &docs, "a", b"old", 0);
+        let old = s.get(&docs, "a").unwrap();
+        put_file(&s, &docs, "a", b"new", 4);
+        put_dir_at(&s, &root, "b", [1; 16], 3);
+        s.list(&docs).unwrap();
+        s.list(&root).unwrap();
+        drop(s);
+        let me = world.identity();
+        let [mine, bobs, carols, daves] =
+            [&me, &bob.identity, &carol.identity, &dave.identity].map(Key::Identity);
+        for key in [&bobs, &carols, &mine] {
+            assert_eq!(accepted_told(&world, key), []);
+        }
+
+        let mut s = open_on(&world, &world.local, &bobs).unwrap();
+        // Two have written at once. That is no rollback.
+        put_dir_at(&s, &root, "b", [1; 16], 3);
+        let problem = s.list(&root).unwrap().problems.remove(0);
+        s.accept(&root, &problem, Acceptance::PossibleRollback)
+            .unwrap();
+        let store = s.changes.store();
+        let bytes = old.entry.encode();
+        store.put_entry(docs.id(), old.disk_name(), &bytes).unwrap();
+        let problem = s.list(&docs).unwrap().problems.remove(0);
+        let refused = s.accept(&docs, &problem, Acceptance::Ordinary);
+        assert!(matches!(refused, Err(Error::ConsentNeeded)), "{refused:?}");
+        s.accept(&docs, &problem, Acceptance::PossibleRollback)
+            .unwrap();
+        drop(s);
+
+        let told = [(Some(bob.fingerprint()), Some("docs/a".into()))];
+        for key in [&mine, &carols] {
+            assert_eq!(accepted_told(&world, key), told);
+            assert_eq!(accepted_told(&world, key), []);
+        }
+        // Who has done it knows it, and whoever comes for the first time has seen
+        // nothing here that is older now.
+        for key in [&bobs, &daves] {
+            assert_eq!(accepted_told(&world, key), []);
+        }
+    }
+
+    /// The Owner is named too, and something is told also if the entry is gone.
+    #[test]
+    fn accepted_rollback_is_told_whoever_accepted_it_and_whatever_became_of_it() {
+        let world = World::new();
+        let mut s = world.create();
+        let root = s.root();
+        put_file(&s, &root, "a", b"old", 0);
+        let old = s.get(&root, "a").unwrap();
+        put_file(&s, &root, "a", b"new", 4);
+        s.list(&root).unwrap();
+        let me = world.identity();
+        let owner = owner_of(&s);
+        drop(s);
+        let mut s = open_on(&world, &world.local, &Key::Identity(&owner)).unwrap();
+        let store = s.changes.store();
+        let bytes = old.entry.encode();
+        store.put_entry(root.id(), old.disk_name(), &bytes).unwrap();
+        let problem = s.list(&root).unwrap().problems.remove(0);
+        s.accept(&root, &problem, Acceptance::PossibleRollback)
+            .unwrap();
+        drop(s);
+        let store = Store::new(&world.disk);
+        store.remove_entry(root.id(), old.disk_name()).unwrap();
+        let told = [(Some(world.owners_fingerprint()), None)];
+        assert_eq!(accepted_told(&world, &Key::Identity(&me)), told);
     }
 
     #[test]

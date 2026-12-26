@@ -165,7 +165,7 @@ impl Device {
             now_ms: 1,
             tell: &mut |one| news.push(one),
         };
-        let people = People::open(&mut desk, &self.local, storage_id, key, member)?;
+        let people = People::open(&mut desk, &self.local, storage_id, key, member, false)?;
         Ok(Session {
             store,
             state,
@@ -1789,7 +1789,14 @@ fn what_has_arrived_is_told_although_the_key_opens_nobody() {
         tell: &mut |one| news.push(one),
     };
     let key = Key::Keyfile(&[0; 32]);
-    let opened = People::open(&mut desk, &device.local, &BASE.storage_id, &key, None);
+    let opened = People::open(
+        &mut desk,
+        &device.local,
+        &BASE.storage_id,
+        &key,
+        None,
+        false,
+    );
     assert!(matches!(opened, Err(Error::WrongKey)));
     let [News::Arrived(arrived)] = &news[..] else {
         panic!("{news:?}");

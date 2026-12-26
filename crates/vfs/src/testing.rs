@@ -23,8 +23,8 @@ use clatra_storage::{disk::Disk, testing::TestDisk};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Asker, By, Dir, Effort, Error, Fingerprint, Founding, Key, NotMade, Plan, Problem, Storage,
-    Stored, ToTell, USUAL_ATTEMPTS, Why, book::change_file, leave_request, read::on_disk,
+    Asker, By, Dir, Effort, Error, Fingerprint, Founding, Key, NotMade, Notice, Plan, Problem,
+    Storage, Stored, ToTell, USUAL_ATTEMPTS, Why, book::change_file, leave_request, read::on_disk,
 };
 
 pub type Test<'a> = Storage<&'a TestDisk, &'a TestDisk>;
@@ -247,6 +247,15 @@ pub fn first_opening<'a>(
         Some(offer) => Storage::accept_offer(&world.disk, local, offer),
         None => Err(closed.next().unwrap_or(Error::WrongKey)),
     }
+}
+
+/// Whom each notice of a change is about, in the order of the notices.
+pub fn members_told(notices: &[Notice]) -> Vec<Vec<(Fingerprint, Role)>> {
+    let people = notices.iter().filter_map(|notice| match notice {
+        Notice::Members { people, .. } => Some(people.clone()),
+        _ => None,
+    });
+    people.collect()
 }
 
 /// The Owner, who is a member as well: a key that they do not get is not for all.

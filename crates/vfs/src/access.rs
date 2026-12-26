@@ -21,6 +21,7 @@ use crate::{
     Dir, Error,
     book::{self, Book, Trace, Traces, Wait},
     headers::see_finished,
+    notes::Accepted,
     people::{self, Desk, Founding, News, Offer, Offers, People},
     questions::question_about,
     state::State,
@@ -104,6 +105,15 @@ pub enum Notice {
     /// which is gone. Usually another device did not know about that one; it
     /// can also be an old entry put back, and this is the only trace of it.
     Reused { dir: Dir, name: String },
+    /// Somebody else has had an entry used at this device that can be an old one put back,
+    /// see [`Storage::accept`]. That holds for whoever is told this too, and nothing
+    /// else shows it any more.
+    Accepted {
+        /// `None` if no change that is here has their keys.
+        by: Option<Fingerprint>,
+        /// By names. `None` if the entry or the way to it cannot be read now.
+        path: Option<String>,
+    },
     /// Interrupted changes could not be finished now; they are not lost.
     NotRecovered(Error),
 }
@@ -350,6 +360,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         // and after a cut nobody knows what was told.
         let had_nothing = !is_remembered && state.notes.arrived().next().is_none();
         let is_new = start.is_first || (had_nothing && !state.was_cut());
+        let (id, key, member) = (start.id, start.key, start.member);
         let mut news = Vec::new();
         let mut desk = Desk {
             store: &store,
@@ -357,11 +368,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             now_ms: now_ms(),
             tell: &mut |one| news.push(one),
         };
-        let opened = People::open(&mut desk, local.clone(), start.id, start.key, start.member);
-        // Nobody here has seen anything that could have changed since.
-        if is_new {
-            news.retain(|one| !matches!(one, News::Arrived(_)));
-        }
+        let opened = People::open(&mut desk, local.clone(), id, key, member, is_new);
         let people = match opened {
             Ok(people) => people,
             Err(e) => {
@@ -398,6 +405,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             storage.notices.push(Notice::NotRecovered(e));
         }
         storage.notices.splice(0..0, told.drain(..));
+        storage.tell_accepted();
         Ok(storage)
     }
 }
@@ -717,6 +725,19 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.notices.extend(told.map(|(_, notice)| notice));
     }
 
+    fn tell_accepted(&mut self) {
+        let accepted = self.with_people(|_, desk| people::hear_of_accepted(desk));
+        for Accepted { by, at } in accepted {
+            let book = self.people.book();
+            let owner = || name_in(book, &people::owner_in(book.view()?)?);
+            let by = by.or_else(owner);
+            let entry = self.find(&Dir::of(vec![at.dir_id]), &at.name);
+            let name = entry.ok().flatten().map(|(_, name, ..)| name);
+            let path = name.and_then(|name| Some(self.path_to(&at.dir_id)? + &name));
+            self.notices.push(Notice::Accepted { by, path });
+        }
+    }
+
     /// The names from the root to this directory, each with a `/` after it. `None`
     /// if this device does not know the way, or an entry on it does not open.
     pub(crate) fn path_to(&self, dir_id: &[u8; 16]) -> Option<String> {
@@ -760,7 +781,7 @@ pub(crate) fn name_in(book: &Book, who: &Id) -> Option<Fingerprint> {
 }
 
 /// What is to be shown of the news. What a change says that has arrived is taken
-/// from `book`, and one that does not count says nothing.
+/// from `book`.
 fn notices(news: Vec<News>, book: Option<&Book>) -> Vec<Notice> {
     let mut notices = Vec::new();
     for one in news {
@@ -768,11 +789,10 @@ fn notices(news: Vec<News>, book: Option<&Book>) -> Vec<Notice> {
             notices.push(Notice::Access(one));
             continue;
         };
-        let Some((book, view)) = book.and_then(|book| Some((book, book.view()?))) else {
+        let Some(book) = book else {
             continue;
         };
-        let changes = changes.iter().filter(|change| view.counts(change));
-        for change in changes.filter_map(|change| book.changes().get(change)) {
+        for change in changes.iter().filter_map(|one| book.changes().get(one)) {
             let people = change.people.iter();
             let people: Vec<_> = people
                 .filter_map(|about| Some((name_in(book, &about.who)?, about.role)))
@@ -809,7 +829,7 @@ mod tests {
         BookNews, By, Item,
         members::entry,
         state,
-        testing::{Person, Test, World, open_on, owners_key},
+        testing::{Person, Test, World, first_opening, members_told, open_on, owners_key},
     };
 
     const COST: Argon2Cost = Argon2Cost {
@@ -2109,6 +2129,88 @@ mod tests {
         bob.add(&mut a).unwrap();
         let news = || has_news(&open_on(&world, &local, &key).unwrap().take_notices());
         assert_eq!([news(), news()], [true, false]);
+    }
+
+    /// Opens the storage on this device, and gives what is told of other changes.
+    fn told_on(world: &World, local: &TestDisk, key: &Key<'_>) -> Vec<Vec<(Fingerprint, Role)>> {
+        members_told(&open_on(world, local, key).unwrap().take_notices())
+    }
+
+    /// Three use the same device, the third as the Owner. Whoever comes first may keep
+    /// nothing from the others, and nobody hears it twice.
+    #[test]
+    fn each_who_signs_in_at_a_device_is_told_once() {
+        for turn in 0..3 {
+            let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+            let mut a = world.create();
+            bob.add(&mut a).unwrap();
+            let (me, local) = (world.identity(), TestDisk::new());
+            // Without this file the recovery key opens the Owner alone.
+            let mut files = a.people.book().ways().iter();
+            let hash = files.find(|file| file.member == me.id()).unwrap().hash;
+            let kind = AccessKind::Ways;
+            let my_ways = AccessFile { kind, hash }.path();
+            world.disk.remove_file(&my_ways).unwrap();
+            let owner = owners_key();
+            let mut keys = [
+                Key::Identity(&me),
+                Key::Identity(&bob.identity),
+                Key::Recovery(owner.secret()),
+            ];
+            drop(first_opening(&world, &local, &keys[1]).unwrap());
+            for key in &keys {
+                assert!(told_on(&world, &local, key).is_empty());
+            }
+            carol.add(&mut a).unwrap();
+            a.revoke(&[carol.id()]).unwrap();
+            drop(a);
+            keys.rotate_left(turn);
+            // In the order in which it has happened.
+            let both = [Role::Editor, Role::Nobody].map(|role| vec![(carol.fingerprint(), role)]);
+            for key in &keys {
+                assert_eq!(told_on(&world, &local, key), both);
+            }
+            for key in &keys {
+                assert!(told_on(&world, &local, key).is_empty());
+            }
+        }
+    }
+
+    /// Whoever has made a change knows of it. The others at the same device do not.
+    #[test]
+    fn what_was_done_at_a_device_is_told_to_the_others_there() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        bob.add(&mut a).unwrap();
+        drop(a);
+        let me = world.identity();
+        let [mine, bobs] = [&me, &bob.identity].map(Key::Identity);
+        drop(open_on(&world, &world.local, &bobs).unwrap());
+        let mut a = open_on(&world, &world.local, &mine).unwrap();
+        a.take_notices();
+        carol.add(&mut a).unwrap();
+        a.refresh().unwrap();
+        assert!(members_told(&a.take_notices()).is_empty());
+        drop(a);
+        assert!(told_on(&world, &world.local, &mine).is_empty());
+        let added = [vec![(carol.fingerprint(), Role::Editor)]];
+        assert_eq!(told_on(&world, &world.local, &bobs), added);
+        assert!(told_on(&world, &world.local, &bobs).is_empty());
+    }
+
+    /// Somebody who does not get in, for example with a wrong password, uses nothing up.
+    #[test]
+    fn who_does_not_get_in_takes_no_notice_from_the_others() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let (me, local) = (world.identity(), TestDisk::new());
+        let key = Key::Identity(&me);
+        drop(first_opening(&world, &local, &key).unwrap());
+        bob.add(&mut a).unwrap();
+        let wrong = Key::Keyfile(&[99; 32]);
+        assert!(open_on(&world, &local, &wrong).is_err());
+        let added = [vec![(bob.fingerprint(), Role::Editor)]];
+        assert_eq!(told_on(&world, &local, &key), added);
     }
 
     #[test]

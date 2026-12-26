@@ -60,7 +60,7 @@ fn opens_as(
         now_ms: 1,
         tell: &mut |_| {},
     };
-    let people = People::open(&mut desk, &local, id, key, member)?;
+    let people = People::open(&mut desk, &local, id, key, member, false)?;
     Ok(people.me())
 }
 

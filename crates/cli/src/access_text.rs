@@ -384,6 +384,17 @@ pub fn notice_text(storage: Option<&Open>, notice: Notice, is_new: bool) -> Opti
              device did not know about that one; it can also be an old file put back.",
             escape(&name)
         ),
+        Notice::Accepted { by, path } => {
+            let by = by.as_ref().map(fingerprint_groups);
+            let what = path.map(|path| format!("'{}'", escape(&path)));
+            format!(
+                "warning: {} has accepted {} on this device, which can be an old file put back. It \
+                 is used for you too. If you do not know why, ask them",
+                by.as_deref().unwrap_or("somebody else"),
+                what.as_deref()
+                    .unwrap_or("an entry that cannot be read now"),
+            )
+        }
         Notice::NotRecovered(error) => {
             format!("interrupted changes could not be finished now ({error}); they are not lost")
         }

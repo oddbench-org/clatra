@@ -55,6 +55,15 @@ pub(crate) struct Naming {
     pub and_more: bool,
 }
 
+/// Somebody has had an entry used here that can be an old one put back. That holds for
+/// everybody at this device.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Accepted {
+    /// `None` is the Owner.
+    pub by: Option<Member>,
+    pub at: Place,
+}
+
 /// What one person has decided here and what they have seen. It holds for nobody else:
 /// whoever was removed by what is missing can still have a password that opens, and
 /// could answer at any device that is left alone.
@@ -71,6 +80,13 @@ struct Decided {
     /// The former Admins of whose removals without effect they want to hear no more,
     /// each with a change that had ended their office.
     hidden: BTreeSet<[Id; 2]>,
+    /// The changes that have arrived since they first signed in here, and of which they
+    /// were not told yet.
+    untold: BTreeSet<Id>,
+    /// Those of which they know and that have not arrived: they are making them.
+    known: BTreeSet<Id>,
+    /// What others have accepted since then, and they were not told of it yet.
+    accepted_by_others: BTreeSet<Accepted>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -154,6 +170,15 @@ impl Notes {
             for hidden in &decided.hidden {
                 write(Event::Hides(*hidden));
             }
+            for change in &decided.untold {
+                write(Event::HasToHear(*change));
+            }
+            for change in &decided.known {
+                write(Event::Hears(*change));
+            }
+            for accepted in &decided.accepted_by_others {
+                write(Event::HasToHearOfAccepted(accepted.clone()));
+            }
         }
         for (root, by_signer) in &self.naming {
             for (signer, naming) in by_signer {
@@ -202,7 +227,15 @@ impl Notes {
     fn apply(&mut self, event: Event) {
         match event {
             Event::Arrived(change, at_ms) => {
+                let is_first = !self.arrived.contains_key(&change);
                 self.arrived.entry(change).or_insert(at_ms);
+                if is_first {
+                    for decided in self.decided.values_mut() {
+                        if !decided.known.remove(&change) {
+                            decided.untold.insert(change);
+                        }
+                    }
+                }
                 // If it is lost once more, that is something new to decide.
                 self.missing.remove(&What::Change(change));
                 self.nobody_goes_on_without(&change);
@@ -279,6 +312,29 @@ impl Notes {
             Event::HidesNoMore(admin) => {
                 self.mine_mut().hidden.retain(|[one, _]| *one != admin);
             }
+            Event::HasToHear(change) => {
+                self.mine_mut().untold.insert(change);
+            }
+            Event::Hears(change) => {
+                let has_arrived = self.arrived.contains_key(&change);
+                let mine = self.mine_mut();
+                mine.untold.remove(&change);
+                if !has_arrived {
+                    mine.known.insert(change);
+                }
+            }
+            Event::Accepts(at) => {
+                let by = self.person;
+                let accepted = Accepted { by, at };
+                let others = self.decided.iter_mut().filter(|(who, _)| **who != by);
+                for (_, decided) in others {
+                    decided.accepted_by_others.insert(accepted.clone());
+                }
+            }
+            Event::HasToHearOfAccepted(accepted) => {
+                self.mine_mut().accepted_by_others.insert(accepted);
+            }
+            Event::HearsOfAccepted => self.mine_mut().accepted_by_others.clear(),
         }
     }
 
@@ -290,6 +346,9 @@ impl Notes {
             unheard_seen: BTreeSet::new(),
             open_seen: BTreeSet::new(),
             hidden: BTreeSet::new(),
+            untold: BTreeSet::new(),
+            known: BTreeSet::new(),
+            accepted_by_others: BTreeSet::new(),
         };
         self.decided.get(&self.person).unwrap_or(&NOTHING)
     }
@@ -339,6 +398,54 @@ impl Notes {
     /// Whoever decides now. `None` is the Owner.
     pub fn person(&self) -> Option<&Member> {
         self.person.as_ref()
+    }
+
+    /// Whether this person has ever signed in here. `None` is the Owner.
+    pub fn has_signed_in(&self, person: Option<&Member>) -> bool {
+        self.decided.contains_key(&person.copied())
+    }
+
+    // What everybody is told, each once.
+
+    /// The changes of which the person was not told yet. That a change is in here says
+    /// nothing about whether it counts.
+    pub fn untold(&self) -> &BTreeSet<Id> {
+        &self.mine().untold
+    }
+
+    /// The person has to be told of this change, though it arrived before they first
+    /// signed in here.
+    pub fn has_to_hear(&mut self, change: &Id) {
+        if !self.untold().contains(change) {
+            self.record(Event::HasToHear(*change));
+        }
+    }
+
+    /// The person is told of this change now, or makes it.
+    pub fn hears(&mut self, change: &Id) {
+        let mine = self.mine();
+        let is_known = match self.arrived.contains_key(change) {
+            true => !mine.untold.contains(change),
+            false => mine.known.contains(change),
+        };
+        if !is_known {
+            self.record(Event::Hears(*change));
+        }
+    }
+
+    /// The person has had the entry at this place used, which can be an old one put back.
+    /// Everybody else who has ever signed in here has to be told.
+    pub fn accepts(&mut self, at: &Place) {
+        self.record(Event::Accepts(at.clone()));
+    }
+
+    /// What others have accepted, and the person was not told yet. They are told now.
+    pub fn hears_of_accepted(&mut self) -> BTreeSet<Accepted> {
+        let accepted = self.mine().accepted_by_others.clone();
+        if !accepted.is_empty() {
+            self.record(Event::HearsOfAccepted);
+        }
+        accepted
     }
 
     // Changes.
@@ -621,6 +728,17 @@ enum Event {
     /// What is decided and seen after this is so by the Owner, as before the first
     /// [`Event::SignedIn`].
     OwnerSignedIn,
+    /// The person was not told of this change yet. For whoever has signed in before it
+    /// arrives, [`Event::Arrived`] says so too.
+    HasToHear(Id),
+    /// They are told of it, or make it.
+    Hears(Id),
+    /// The person has had the entry there used, which can be an old one put back.
+    Accepts(Place),
+    /// They were not told yet that somebody else has.
+    HasToHearOfAccepted(Accepted),
+    /// They are told of all of these.
+    HearsOfAccepted,
 }
 
 impl Event {
@@ -670,6 +788,17 @@ impl Event {
             Event::HidesNoMore(admin) => put(&[&[17], admin]),
             Event::SawOpen([admin, who, by]) => put(&[&[18], admin, who, by]),
             Event::OwnerSignedIn => put(&[&[19]]),
+            Event::HasToHear(change) => put(&[&[20], change]),
+            Event::Hears(change) => put(&[&[21], change]),
+            Event::Accepts(at) => put(&[&[22], &at.dir_id, &len(&at.name), at.name.as_bytes()]),
+            Event::HasToHearOfAccepted(Accepted { by, at }) => {
+                match by {
+                    None => put(&[&[23, 0]]),
+                    Some(member) => put(&[&[23, 1], member]),
+                }
+                put(&[&at.dir_id, &len(&at.name), at.name.as_bytes()]);
+            }
+            Event::HearsOfAccepted => put(&[&[24]]),
         }
     }
 
@@ -707,6 +836,19 @@ impl Event {
             17 => Event::HidesNoMore(fields.take()?),
             18 => Event::SawOpen([fields.take()?, fields.take()?, fields.take()?]),
             19 => Event::OwnerSignedIn,
+            20 => Event::HasToHear(fields.take()?),
+            21 => Event::Hears(fields.take()?),
+            22 => Event::Accepts(fields.place()?),
+            23 => {
+                let by = match fields.take()? {
+                    [0] => None,
+                    [1] => Some(fields.take()?),
+                    _ => return None,
+                };
+                let at = fields.place()?;
+                Event::HasToHearOfAccepted(Accepted { by, at })
+            }
+            24 => Event::HearsOfAccepted,
             _ => return None,
         })
     }
@@ -852,6 +994,18 @@ mod tests {
             |notes| notes.hide(&id(8), &[id(1)]),
             |notes| notes.signs_in(&[2; 20]),
             |notes| notes.owner_signs_in(),
+            |notes| notes.hears(&id(20)),
+            |notes| notes.hears(&id(21)),
+            |notes| notes.arrive(&id(20), 600),
+            |notes| notes.arrive(&id(22), 700),
+            |notes| notes.hears(&id(22)),
+            |notes| notes.has_to_hear(&id(1)),
+            |notes| notes.accepts(&at(3)),
+            |notes| notes.signs_in(&[1; 20]),
+            |notes| notes.accepts(&at(4)),
+            |notes| drop(notes.hears_of_accepted()),
+            |notes| notes.hears(&id(20)),
+            |notes| notes.owner_signs_in(),
         ]
     }
 
@@ -915,6 +1069,9 @@ mod tests {
             notes.saw_open(&id(7), &id(8), &[id(1), id(2)]);
             notes.hide(&id(9), &[id(1), id(2)]);
             notes.hide_no_more(&id(8));
+            notes.hears(&id(1));
+            notes.hears(&id(5));
+            notes.hears_of_accepted();
         };
         look(&mut notes, 1);
         notes.mark_saved();
@@ -947,6 +1104,55 @@ mod tests {
         assert_eq!(notes.naming().count(), 0);
         notes.file_names_missing(&at(1), &file(1, 7, 2));
         assert_eq!(notes.changes(), None);
+    }
+
+    /// Each of those who have ever signed in, once, whoever comes first.
+    #[test]
+    fn everybody_is_told_of_what_has_arrived_and_was_accepted() {
+        let [alice, bob, carol] = [1, 2, 3].map(|n| [n; 20]);
+        let mut notes = Notes::default();
+        notes.arrive(&id(1), 1);
+        notes.signs_in(&alice);
+        notes.signs_in(&bob);
+        notes.owner_signs_in();
+        assert!([Some(&alice), Some(&bob), None].map(|who| notes.has_signed_in(who)) == [true; 3]);
+        assert!(!notes.has_signed_in(Some(&carol)));
+        notes.signs_in(&alice);
+        // Alice makes the first, and the second comes from elsewhere.
+        notes.hears(&id(2));
+        notes.arrive(&id(2), 2);
+        notes.arrive(&id(3), 3);
+        notes.accepts(&at(1));
+        let theirs = Accepted {
+            by: Some(alice),
+            at: at(1),
+        };
+        let all = |ids: &[u8]| ids.iter().map(|n| id(*n)).collect::<BTreeSet<Id>>();
+        for mut notes in [Notes::restore([&*notes.encode()]).unwrap(), notes] {
+            assert_eq!(*notes.untold(), all(&[3]));
+            assert_eq!(notes.hears_of_accepted(), [].into());
+            let others: [fn(&mut Notes); 2] =
+                [|notes| notes.signs_in(&[2; 20]), Notes::owner_signs_in];
+            for signs_in in others {
+                let mut notes = notes.clone();
+                signs_in(&mut notes);
+                assert_eq!(*notes.untold(), all(&[2, 3]));
+                notes.hears(&id(2));
+                assert_eq!(notes.hears_of_accepted(), [theirs.clone()].into());
+                // Lost and found again is nothing new to them.
+                notes.arrive(&id(4), 4);
+                notes.hears(&id(4));
+                notes.set_missing(&[What::Change(id(4))].into(), 5);
+                notes.arrive(&id(4), 6);
+                let mut notes = Notes::restore([&*notes.encode()]).unwrap();
+                assert_eq!(*notes.untold(), all(&[3]));
+                assert_eq!(notes.hears_of_accepted(), [].into());
+            }
+            // Who was never here was told by nobody, and has another device.
+            notes.signs_in(&carol);
+            assert_eq!(*notes.untold(), all(&[]));
+            assert_eq!(notes.hears_of_accepted(), [].into());
+        }
     }
 
     /// Whoever was removed can sit down at the device of somebody else.

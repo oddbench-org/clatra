@@ -136,7 +136,8 @@ fn storage_of<D: Disk>(store: &Store<D>, owner: &Fingerprint) -> Result<[u8; 16]
 /// - `NoStorage`, `NotComplete`: there is none, or not enough of it yet.
 ///
 /// `OpensSomebody` if one of the ways does so already, see also
-/// [`Asked::can_open_others`]. `Format(Malformed)` for a name that is empty or too long, and the other errors of [`replace_ways`].
+/// [`Asked::can_open_others`]. `Format(Malformed)` for a name that is empty or too
+/// long, and the other errors of [`replace_ways`].
 pub fn request_to_bytes<D: Disk>(
     disk: D,
     asker: &Asker<'_>,

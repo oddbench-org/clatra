@@ -44,7 +44,7 @@ use crate::{
     book::{
         self, Book, Compared, Looked, Missing, Shelf, Traces, Unused, Wait, change_file, ways_file,
     },
-    notes::{Notes, Place, What},
+    notes::{Accepted, Notes, Place, What},
 };
 
 /// Of so many storages in one folder ways are tried if nobody says which one is
@@ -222,8 +222,9 @@ pub struct Stored {
 #[derive(Debug)]
 pub enum News {
     Book(book::News),
-    /// Copies of these changes were made. Those that this device has made are not
-    /// among them.
+    /// These changes have arrived here and count, in the order in which they were made.
+    /// Each member who signs in at this device is told once, and whoever has made one
+    /// here not at all.
     Arrived(Vec<Id>),
     /// Somebody has made a change that gives this person not all roots that it
     /// should.
@@ -559,7 +560,7 @@ pub(crate) fn offers<D: Disk>(
     Ok(offers)
 }
 
-fn owner_in(view: &View) -> Option<Id> {
+pub(crate) fn owner_in(view: &View) -> Option<Id> {
     let mut owner = view.members().filter(|(_, role)| *role == Role::Owner);
     owner.next().map(|(owner, _)| owner)
 }
@@ -821,14 +822,43 @@ fn reading<D, L, T>(
     result
 }
 
-/// Tells what the book has found, and gives [`Looked::are_others_kept`].
+/// Notes something and saves it. If that fails it is told, unless it was told already
+/// that the notes cannot be saved.
+fn note<D>(desk: &mut Desk<'_, D>, act: impl FnOnce(&mut Notes)) {
+    let notes = desk.state.notes();
+    let was_saved = notes.changes().is_none();
+    act(notes);
+    if let Err(e) = desk.state.save()
+        && was_saved
+    {
+        (desk.tell)(News::Book(book::News::NotSaved(e)));
+    }
+}
+
+/// What others have accepted at this device, for whoever has signed in and is told of it
+/// now.
+pub(crate) fn hear_of_accepted<D>(desk: &mut Desk<'_, D>) -> BTreeSet<Accepted> {
+    let mut accepted = BTreeSet::new();
+    note(desk, |notes| accepted = notes.hears_of_accepted());
+    accepted
+}
+
+/// Tells what the book has found, and gives [`Looked::are_others_kept`]. What has arrived
+/// is told by [`People::tell_arrived`].
 fn tell<D>(desk: &mut Desk<'_, D>, looked: Looked) -> bool {
     let news = looked.news.into_iter().map(News::Book);
     news.for_each(&mut *desk.tell);
-    if !looked.arrived.is_empty() {
-        (desk.tell)(News::Arrived(looked.arrived));
-    }
     looked.are_others_kept
+}
+
+/// Those of these changes that count, in the order in which they were made.
+fn in_order(book: &Book, changes: &BTreeSet<Id>) -> Vec<Id> {
+    let view = book.view().into_iter();
+    // Each comes before those that it names.
+    let kept = view.flat_map(|view| view.kept().filter(|change| view.counts(change)));
+    let mut found: Vec<Id> = kept.filter(|one| changes.contains(*one)).copied().collect();
+    found.reverse();
+    found
 }
 
 /// Brings these files that this device has begun to make to their end. One holds
@@ -913,18 +943,41 @@ impl<L: Disk> People<L> {
     ///
     /// Nothing is written into the folder: whoever does not only want to look
     /// calls [`People::settle`] next.
+    ///
+    /// `is_new` if this device had nothing of the storage before: then no change is news.
     pub fn open<D: Disk>(
         desk: &mut Desk<'_, D>,
         local: L,
         storage_id: &[u8; 16],
         key: &Key<'_>,
         member: Option<&[u8; FINGERPRINT_LEN]>,
+        is_new: bool,
     ) -> Result<People<L>, Error> {
         let copies = Copies::new(local, storage_id);
         let opened = reading(desk, &copies, |shelf| Book::open(shelf, storage_id));
-        let (book, looked) = opened?;
-        // Also if the key opens nobody: next time it is not new any more.
+        let (book, mut looked) = opened?;
+        let arrived = std::mem::take(&mut looked.arrived);
+        let arrived: BTreeSet<Id> = arrived.into_iter().filter(|_| !is_new).collect();
         tell(desk, looked);
+        let news = in_order(&book, &arrived);
+        let people = People::sign_in(desk, copies, book, storage_id, key, member);
+        match &people {
+            Ok(people) => people.signs_in(desk, &arrived),
+            // Whoever was removed sees it here, and nobody else has been told by that.
+            Err(_) if !news.is_empty() => (desk.tell)(News::Arrived(news)),
+            Err(_) => {}
+        }
+        people
+    }
+
+    fn sign_in<D: Disk>(
+        desk: &mut Desk<'_, D>,
+        copies: Copies<L>,
+        book: Book,
+        storage_id: &[u8; 16],
+        key: &Key<'_>,
+        member: Option<&[u8; FINGERPRINT_LEN]>,
+    ) -> Result<People<L>, Error> {
         let known = desk.state.notes().member().copied();
         let found = match (member, key, &known) {
             (Some(member), ..) => sign_in(&book, key, Whose::Only(member), 1),
@@ -948,22 +1001,36 @@ impl<L: Disk> People<L> {
             is_away: false,
         };
         people.take(desk, false);
-        people.signs_in(desk);
         Ok(people)
     }
 
-    fn signs_in<D>(&self, desk: &mut Desk<'_, D>) {
-        let notes = desk.state.notes();
-        // Otherwise it was told already that they cannot be saved.
-        let was_saved = notes.changes().is_none();
-        match is_owner(&self.me(), &self.storage_id) {
-            true => notes.owner_signs_in(),
-            false => notes.signs_in(&PublicKeys::of(&self.me).fingerprint()),
-        }
-        if let Err(e) = desk.state.save()
-            && was_saved
-        {
-            (desk.tell)(News::Book(book::News::NotSaved(e)));
+    /// `arrived` has come with this opening. Whoever was here before is told of it like of
+    /// everything that has come since they were. Somebody who was not is told of that
+    /// alone: the rest was here before them.
+    fn signs_in<D>(&self, desk: &mut Desk<'_, D>, arrived: &BTreeSet<Id>) {
+        let me = PublicKeys::of(&self.me).fingerprint();
+        let me = (!is_owner(&self.me(), &self.storage_id)).then_some(&me);
+        note(desk, |notes| {
+            let was_here = notes.has_signed_in(me);
+            match me {
+                None => notes.owner_signs_in(),
+                Some(me) => notes.signs_in(me),
+            }
+            if !was_here {
+                arrived.iter().for_each(|change| notes.has_to_hear(change));
+            }
+        });
+        self.tell_arrived(desk);
+    }
+
+    /// Tells whoever has signed in of the changes that count and of which they have not
+    /// heard yet. One that does not count can do so later, when what is missing arrives,
+    /// and is told then.
+    fn tell_arrived<D>(&self, desk: &mut Desk<'_, D>) {
+        let news = in_order(&self.book, desk.state.notes().untold());
+        if !news.is_empty() {
+            note(desk, |notes| news.iter().for_each(|one| notes.hears(one)));
+            (desk.tell)(News::Arrived(news));
         }
     }
 
@@ -972,7 +1039,7 @@ impl<L: Disk> People<L> {
     pub fn go_on_as<D: Disk>(&mut self, desk: &mut Desk<'_, D>, me: &Identity) {
         self.me = Arc::new(Identity::from_seed(&me.seed()));
         self.take(desk, true);
-        self.signs_in(desk);
+        self.signs_in(desk, &BTreeSet::new());
     }
 
     pub fn book(&self) -> &Book {
@@ -1037,8 +1104,7 @@ impl<L: Disk> People<L> {
         seen: impl IntoIterator<Item = (Place, Option<FileRef>)>,
     ) {
         let looked = reading(desk, &self.copies, |shelf| self.book.saw(shelf, seen));
-        let are_others_kept = tell(desk, looked);
-        self.take(desk, are_others_kept);
+        self.found(desk, looked);
     }
 
     /// See [`Book::saw_all`].
@@ -1046,15 +1112,19 @@ impl<L: Disk> People<L> {
         let looked = reading(desk, &self.copies, |shelf| {
             self.book.saw_all(shelf, all.files, all.unread)
         });
-        let are_others_kept = tell(desk, looked);
-        self.take(desk, are_others_kept);
+        self.found(desk, looked);
     }
 
     fn refresh<D: Disk>(&mut self, desk: &mut Desk<'_, D>) -> Result<(), Error> {
         let looked = reading(desk, &self.copies, |shelf| self.book.refresh(shelf));
-        let are_others_kept = tell(desk, looked?);
-        self.take(desk, are_others_kept);
+        self.found(desk, looked?);
         Ok(())
+    }
+
+    fn found<D: Disk>(&mut self, desk: &mut Desk<'_, D>, looked: Looked) {
+        let are_others_kept = tell(desk, looked);
+        self.take(desk, are_others_kept);
+        self.tell_arrived(desk);
     }
 
     /// Opens the roots again if other changes are kept than before, or if a file
@@ -1645,7 +1715,12 @@ impl<L: Disk> People<L> {
         files: &[(AccessFile, &[u8])],
     ) -> Result<Stored, NotMade> {
         for (file, _) in files {
-            desk.state.notes().makes(file);
+            let notes = desk.state.notes();
+            notes.makes(file);
+            // Nobody has to tell them what they do themselves.
+            if file.kind == AccessKind::Change {
+                notes.hears(&file.hash);
+            }
         }
         if let Err(e) = desk.state.save() {
             for (file, _) in files {
