@@ -136,6 +136,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// a question of its own: the request can be an old one that somebody has put back.
     ///
     /// - `NotNew`: they are a member already.
+    /// - `ReplacesNobody`: whoever was to be replaced is a member no more.
     /// - `Failed(NotFound)`: nobody here has ever been the one to be replaced.
     pub fn add(
         &mut self,
@@ -165,7 +166,14 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             let keys = keys.ok_or(Error::NotFound)?;
             plan.people.push(entry(Arc::clone(keys), Role::Nobody));
         }
-        self.change(by, &plan, told)
+        self.change_if(by, &plan, told, |book, _| {
+            let is_nobody = |who: &Id| book.view().is_some_and(|v| v.role(who) == Role::Nobody);
+            // Whoever is a member already is told that instead: it may be done.
+            match replaces.is_some_and(is_nobody) && is_nobody(request.keys.id()) {
+                true => Err(NotMade::ReplacesNobody),
+                false => Ok(()),
+            }
+        })
     }
 
     /// Changes how this person signs in. Their other ways stay.
@@ -722,6 +730,37 @@ mod tests {
             assert_eq!(read(s, &root, "x").unwrap(), b"1");
         }
         write(&mut after, &root, "x", b"2");
+        // The same once more, by somebody who does not know that it is done.
+        let again = add(&mut a, &request, Role::Editor, Some(&old.id()));
+        assert!(
+            matches!(again, Err(NotMade::NotNew(Role::Editor))),
+            "{again:?}"
+        );
+    }
+
+    /// Or the person would think that this change has taken the access from somebody.
+    #[test]
+    fn whoever_is_nobody_already_is_not_replaced() {
+        let (world, local) = (World::new(), TestDisk::new());
+        let (old, new) = (Person::new(), Person::new());
+        let mut a = world.create();
+        old.add(&mut a).unwrap();
+        let request = new.ask(&world);
+        let mut other = world.second(&local);
+        // The other device has not looked since.
+        a.revoke(&[old.id()]).unwrap();
+        assert_eq!(other.role_of(&old.id()), Role::Editor);
+        let before = world.access_files();
+        for s in [&mut other, &mut a] {
+            let refused = add(s, &request, Role::Editor, Some(&old.id()));
+            assert!(
+                matches!(refused, Err(NotMade::ReplacesNobody)),
+                "{refused:?}"
+            );
+            assert_eq!(world.access_files(), before);
+        }
+        add(&mut other, &request, Role::Editor, None).unwrap();
+        assert_eq!(other.role_of(&new.id()), Role::Editor);
     }
 
     /// Two Admins can add somebody at the same time. Reading and writing go on then, and

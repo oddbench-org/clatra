@@ -162,6 +162,9 @@ pub enum NotMade {
     /// gives them none. Whoever has a role sets their ways themselves, and nobody
     /// else puts any in, see also [`crate::Storage::bring_ways`].
     NotNew(Role),
+    /// Whoever was to be replaced by somebody new is nobody already, perhaps because
+    /// somebody else has just removed them. Nobody was added: do it without replacing.
+    ReplacesNobody,
     /// One recovery key opens the Owner and their everyday identity. So for this
     /// person it takes [`NewWays::OfTheOwner`].
     OneKeyForBoth,
