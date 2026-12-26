@@ -1338,10 +1338,13 @@ impl<L: Disk> People<L> {
         }
         self.refresh(desk)?;
         self.has_seen_removals(desk.state.notes())?;
-        let by = self.identity(by)?;
+        // A wrong key is refused before everything is read. That can take long, so the
+        // Owner's keys are not kept meanwhile.
+        self.identity(by)?;
         let all = all_headers(self)?;
         self.saw_all(desk, all);
         self.are_of_new_ones(plan)?;
+        let by = self.identity(by)?;
         let made = self.sign(desk, &by, plan, Some(told))?;
         // Whoever is added can sign in as soon as the change is there. Ways of
         // somebody who is no member do nothing.

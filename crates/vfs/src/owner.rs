@@ -665,6 +665,28 @@ mod tests {
         assert_eq!(opened_owners::count(), (0, 0));
     }
 
+    /// A large storage has many.
+    #[test]
+    fn owners_keys_are_not_in_memory_while_all_headers_are_read() {
+        let world = World::new();
+        let mut a = world.create_shared();
+        assert_eq!(opened_owners::count(), (0, 0));
+        let key = owners_key();
+        let (seen, plan) = (Cell::new(None), Plan::default());
+        let change = |s: &mut Test<'_>, told: &ToTell| {
+            s.with_people(|people, desk| {
+                people.change(desk, By::Owner(key.secret()), &plan, told, |_| {
+                    seen.set(Some(opened_owners::count()));
+                    Ok(Default::default())
+                })
+            })
+        };
+        all_made(agreeing(|told| change(&mut a, told)).unwrap());
+        let (_, still_there) = seen.get().unwrap();
+        assert_eq!(still_there, 0);
+        assert_eq!(opened_owners::count().1, 0);
+    }
+
     /// What was done before stays, and the same can be done again.
     #[test]
     fn act_that_fails_half_way() {
