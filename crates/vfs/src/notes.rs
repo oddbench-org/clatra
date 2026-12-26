@@ -290,6 +290,12 @@ impl Notes {
             }
             Event::MakesNoMore(file) => {
                 self.making.retain(|one| *one != file);
+                // Without a copy it was never made, and can never arrive.
+                if file.kind == AccessKind::Change && !self.copied.contains(&file) {
+                    for decided in self.decided.values_mut() {
+                        decided.known.remove(&file.hash);
+                    }
+                }
             }
             Event::SawUnheard(seen) => {
                 self.mine_mut().unheard_seen.insert(seen);
@@ -1153,6 +1159,32 @@ mod tests {
             assert_eq!(*notes.untold(), all(&[]));
             assert_eq!(notes.hears_of_accepted(), [].into());
         }
+    }
+
+    /// Or every attempt would leave something for good, as long as the disk is full.
+    #[test]
+    fn nobody_knows_of_a_change_that_was_never_made() {
+        let mut notes = Notes::default();
+        notes.signs_in(&[1; 20]);
+        let before = notes.clone();
+        let change = |n| AccessFile {
+            kind: AccessKind::Change,
+            hash: id(n),
+        };
+        for n in 1..4 {
+            notes.makes(&change(n));
+            notes.hears(&id(n));
+            notes.makes_no_more(&change(n));
+        }
+        assert!(notes.encode() == before.encode());
+        // One that has a copy is in the folder now, and arrives.
+        notes.makes(&change(4));
+        notes.hears(&id(4));
+        notes.copy_is_made(&change(4));
+        notes.makes_no_more(&change(4));
+        let mut notes = Notes::restore([&*notes.encode()]).unwrap();
+        notes.arrive(&id(4), 1);
+        assert!(notes.untold().is_empty());
     }
 
     /// Whoever was removed can sit down at the device of somebody else.
