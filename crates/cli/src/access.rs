@@ -430,7 +430,7 @@ pub fn password(storage: &mut Open, args: &Password) -> Result<(), Failure> {
     }
     if let Some(needed) = stored.own_not_tried {
         eprintln!(
-            "warning: it was not tried whether you had this password here before, since that takes \\
+            "warning: it was not tried whether you had this password here before, since that takes \
              {} MiB of memory. Whoever knows it from then opens the storage as you",
             needed.max_memory_kib.div_ceil(1024)
         );
