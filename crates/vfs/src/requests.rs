@@ -687,8 +687,10 @@ mod tests {
         };
         for (max_memory_kib, max_attempts) in [(COST.m_kib, 2), (DEAR.m_kib, 1)] {
             let doubts = ask("shared", max_memory_kib, max_attempts).unwrap();
+            assert_eq!(doubts.not_tried.len(), 1);
             let expected = Doubts {
                 passwords: Some(needed),
+                not_tried: doubts.not_tried.clone(),
                 ..Doubts::default()
             };
             assert_eq!(doubts, expected);

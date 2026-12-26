@@ -15,7 +15,7 @@ use clatra_storage::layout::AccessFile;
 
 use crate::{
     Effort, Error,
-    book::Book,
+    book::{Book, ways_file},
     notes::{Notes, What},
 };
 
@@ -43,6 +43,9 @@ pub struct Doubts {
     pub passwords: Option<Effort>,
     /// The same of passwords that were replaced, or were those of former members.
     pub old_passwords: Option<Effort>,
+    /// The files with those that were not tried. The effort alone would not show that
+    /// another one has come.
+    pub not_tried: BTreeSet<AccessFile>,
 }
 
 impl Doubts {
@@ -65,6 +68,7 @@ impl Doubts {
             && self.changes.is_subset(&agreed.changes)
             && is_as_much(self.passwords, agreed.passwords)
             && is_as_much(self.old_passwords, agreed.old_passwords)
+            && self.not_tried.is_subset(&agreed.not_tried)
     }
 }
 
@@ -109,6 +113,8 @@ pub(crate) struct Tried<T> {
     pub opened: Vec<(T, Identity)>,
     /// Why others were not tried whom it can open too.
     pub not_tried: Option<Error>,
+    /// In which files their ways are.
+    pub not_tried_in: BTreeSet<Id>,
     /// With so much all are, whatever was given now.
     pub needed: Effort,
 }
@@ -147,24 +153,25 @@ pub(crate) fn try_ways<'a, T: Copy + Ord>(
     let mut spent = 0;
     let mut opened: Vec<(T, Identity)> = Vec::new();
     // With the memory that it needs if that is too much.
-    let mut not_tried: Vec<(Id, Option<u32>)> = Vec::new();
+    let mut not_tried: Vec<(&WaysFile, Option<u32>)> = Vec::new();
     for (cost, turn, m_kib, way) in attempts {
-        let who = way.file().member;
+        let (file, who) = (way.file(), way.file().member);
         if opened.iter().any(|(_, me)| me.id() == who) {
             continue;
         }
         if m_kib > effort.max_memory_kib {
-            not_tried.push((who, Some(m_kib)));
+            not_tried.push((file, Some(m_kib)));
             continue;
         }
         spent += cost;
         if spent > limit {
-            not_tried.push((who, None));
+            not_tried.push((file, None));
         } else if let Ok(me) = way.open(key, effort.max_memory_kib) {
             opened.push((turn, me));
         }
     }
-    not_tried.retain(|(who, _)| !opened.iter().any(|(_, me)| me.id() == *who));
+    not_tried.retain(|(file, _)| !opened.iter().any(|(_, me)| me.id() == file.member));
+    let not_tried_in = not_tried.iter().map(|(file, _)| file.hash).collect();
     let needed_kib = not_tried.iter().filter_map(|(_, needed)| *needed).max();
     let not_tried = match not_tried.iter().any(|(_, needed)| needed.is_none()) {
         true => Some(Error::TooManyPasswords),
@@ -173,6 +180,7 @@ pub(crate) fn try_ways<'a, T: Copy + Ord>(
     Tried {
         opened,
         not_tried,
+        not_tried_in,
         needed,
     }
 }
@@ -217,12 +225,14 @@ pub(crate) fn compare(
     });
 
     let mut found = Matches::default();
+    let mut not_tried = BTreeSet::new();
     for way in new {
-        let opens = |ways: &[((), WayOf<'_>)], in_doubt: Option<&mut Option<Effort>>| {
+        let mut opens = |ways: &[((), WayOf<'_>)], in_doubt: Option<&mut Option<Effort>>| {
             let tried = try_ways(&way.key(), effort, ways.iter().copied());
             if let (Some(_), Some(in_doubt)) = (&tried.not_tried, in_doubt) {
                 // It is the same for every password that is new.
                 *in_doubt = Some(tried.needed);
+                not_tried.extend(tried.not_tried_in.iter().map(ways_file));
             }
             !tried.opened.is_empty()
         };
@@ -240,6 +250,7 @@ pub(crate) fn compare(
         found.doubts = Doubts {
             passwords: found.doubts.passwords,
             old_passwords: found.doubts.old_passwords,
+            not_tried,
             ..book.doubts(notes, me)
         };
     }
@@ -258,7 +269,6 @@ mod tests {
     use super::*;
     use crate::{
         By, Key, NewWays, NobodyElseKnowsIt,
-        book::ways_file,
         testing::{
             COST, DEAR, EFFORT, Person, SHARED, Test, World, first_opening, owners_key, password,
         },
@@ -564,6 +574,7 @@ mod tests {
             changes: [What::Change([1; 32])].into(),
             passwords: effort(10, 5),
             old_passwords: effort(20, 5),
+            not_tried: [ways_file(&[4; 32])].into(),
         };
         assert!(agreed.are_among(&agreed));
         assert!(Doubts::default().are_among(&agreed) && !agreed.is_empty());
@@ -574,7 +585,8 @@ mod tests {
             ..Doubts::default()
         };
         assert!(less.are_among(&agreed));
-        let more: [fn(&mut Doubts); 7] = [
+        let more: [fn(&mut Doubts); 8] = [
+            |one| one.not_tried.extend([ways_file(&[3; 32])]),
             |one| one.files.extend([ways_file(&[3; 32])]),
             |one| one.people.extend([[2; 32]]),
             |one| one.changes.extend([What::AllNamedBy([1; 32])]),

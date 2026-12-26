@@ -289,6 +289,7 @@ mod tests {
         changes: BTreeSet::new(),
         passwords: None,
         old_passwords: None,
+        not_tried: BTreeSet::new(),
     };
 
     #[test]
@@ -408,6 +409,14 @@ mod tests {
         }
     }
 
+    /// Without which files those are in.
+    fn without_files(doubts: Doubts) -> Doubts {
+        Doubts {
+            not_tried: BTreeSet::new(),
+            ..doubts
+        }
+    }
+
     /// Nothing but this change is missing.
     fn only_change(change: Id) -> Doubts {
         Doubts {
@@ -431,7 +440,7 @@ mod tests {
         let mut a = world.create_with_password("shared", DEAR);
         for text in ["shared", "own"] {
             let why = doubt(daily(&mut a, text, EFFORT));
-            assert_eq!(why, only_passwords(DEAR.m_kib, 1));
+            assert_eq!(without_files(why), only_passwords(DEAR.m_kib, 1));
         }
         // With as much as that says it is known.
         let enough = Effort {
@@ -456,7 +465,7 @@ mod tests {
             ..EFFORT
         };
         let why = doubt(daily(&mut a, "shared", tries(1)));
-        assert_eq!(why, only_passwords(COST.m_kib, 2));
+        assert_eq!(without_files(why), only_passwords(COST.m_kib, 2));
         let refused = daily(&mut a, "shared", tries(2));
         assert!(matches!(refused, Err(Error::OpensSomebody)), "{refused:?}");
         daily(&mut a, "own", tries(2)).unwrap();
@@ -535,10 +544,11 @@ mod tests {
             files: [halves[0]].into(),
             ..only_passwords(DEAR.m_kib, 1)
         };
-        assert_eq!(first, expected);
+        assert_eq!(first.not_tried.len(), 1);
+        assert_eq!(without_files(first.clone()), expected);
         // One without the other was not all.
         for part in [only_files([halves[0]]), only_passwords(DEAR.m_kib, 1)] {
-            assert_eq!(doubt(new(&mut a, "own", &part)), expected);
+            assert_eq!(doubt(new(&mut a, "own", &part)), first);
         }
         new(&mut a, "own", &first).unwrap();
         world.disk.create(&halves[1].path(), b"half").unwrap();
@@ -557,6 +567,34 @@ mod tests {
         world.disk.create(&halves[0].path(), b"half").unwrap();
         let refused = new(&mut a, "shared", &second);
         assert!(matches!(refused, Err(Error::OpensSomebody)), "{refused:?}");
+    }
+
+    /// What it takes to try all can be the same as before.
+    #[test]
+    fn nobody_agrees_to_a_password_that_has_come_since() {
+        let world = World::new();
+        let slow = Argon2Cost {
+            m_kib: 2 * COST.m_kib,
+            t: COST.t + 1,
+            p: 1,
+        };
+        let mut a = world.create_with_password("shared", slow);
+        let new = |s: &mut Test<'_>, agreed: &Doubts| {
+            s.as_owner(owners_key().secret(), |owner| {
+                let made = owner.new_daily(&[password("own", COST)], EFFORT, agreed);
+                made.map(drop)
+            })?
+        };
+        let first = doubt(new(&mut a, &NOTHING));
+        // Another device, which has not seen the first, makes it the same.
+        let (me, id) = (world.identity(), world.id());
+        let late = any_ways(&me, &id, &[], &password("own", DEAR));
+        let path = ways_file(&late.hash).path();
+        world.disk.create(&path, &late.bytes).unwrap();
+        let second = doubt(new(&mut a, &first));
+        assert_eq!(without_files(second.clone()), without_files(first));
+        assert_eq!(second.not_tried.len(), 2);
+        new(&mut a, &second).unwrap();
     }
 
     /// Whoever knows it can hold the file back in which it is.

@@ -809,17 +809,15 @@ fn password_of_somebody_else_is_not_made_ones_own() {
         (nothing.clone(), false)
     );
     assert_eq!(change("mine", DEAR.m_kib, 2).unwrap(), (nothing, true));
-    let in_use = Doubts {
-        passwords: Some(Effort {
-            max_memory_kib: DEAR.m_kib,
-            max_attempts: 2,
-        }),
-        ..Doubts::default()
-    };
+    let needed = Some(Effort {
+        max_memory_kib: DEAR.m_kib,
+        max_attempts: 2,
+    });
     // The second time they have it themselves.
     for (max_memory_kib, max_attempts, was_own) in [(COST.m_kib, 2, false), (DEAR.m_kib, 1, true)] {
-        let made = change("theirs", max_memory_kib, max_attempts).unwrap();
-        assert_eq!(made, (in_use.clone(), was_own));
+        let (doubts, is_own) = change("theirs", max_memory_kib, max_attempts).unwrap();
+        assert!(!doubts.not_tried.is_empty());
+        assert_eq!((doubts.passwords, is_own), (needed, was_own));
     }
     let half = ways_file(&[9; 32]);
     let bytes = b"half of something";
