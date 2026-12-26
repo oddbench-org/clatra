@@ -27,6 +27,7 @@ use crate::{
     Effort, Error, Storage,
     access::{Fingerprint, now_ms},
     book::{self, Book, Traces, Unused, ways_file},
+    notes::Notes,
     people::{Opens, whom_they_open},
 };
 
@@ -169,11 +170,12 @@ fn make_request<D: Disk>(
 ) -> Result<(Vec<u8>, Asked), Error> {
     let id = storage_of(store, owner)?;
     let book = Book::look_only(store, &id)?;
-    let can_open_others = match whom_they_open(&book, asker.ways, None, asker.effort) {
-        Opens::Nobody => None,
-        Opens::Somebody => return Err(Error::OpensSomebody),
-        Opens::NotCertain(why) => Some(why),
-    };
+    let can_open_others =
+        match whom_they_open(&book, &Notes::default(), asker.ways, None, asker.effort) {
+            Opens::Nobody => None,
+            Opens::Somebody => return Err(Error::OpensSomebody),
+            Opens::NotCertain(why) => Some(why),
+        };
     let ways = replace_ways(asker.identity, &id, &[], |_| false, asker.ways)?;
     let now = u64::try_from(now_ms()).unwrap_or(0);
     let made = Request::make(asker.identity, &id, now, asker.name, Some(&ways.bytes));

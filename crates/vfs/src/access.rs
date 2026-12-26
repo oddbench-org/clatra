@@ -1454,8 +1454,11 @@ mod tests {
             assert!(is_waiting, "{refused:?}");
             assert!(world.access_files().is_empty());
         }
+        // Nor is there a new root at the end.
+        look().as_owner(owner.secret(), |_| ()).unwrap();
+        assert!(world.access_files().is_empty());
         // A new password looks like nothing of the kind, and brings nothing else along.
-        let mut a = world.open();
+        let mut a = look();
         let new = crate::NewWays::OfTheOwner {
             now: owner.secret(),
             new: &clatra_core::people::RecoveryKey::fixed([6; 32]),

@@ -495,29 +495,46 @@ impl Book {
     /// member of somebody or be their way to sign in. Anybody can leave something
     /// that looks like it.
     pub fn is_in_part(&self) -> bool {
-        let mut unused = self.unused();
-        self.can_lack_ways() || unused.any(|(_, why)| matches!(why, Unused::NoKeys { .. }))
-    }
-
-    /// The same, as far as it can be about the ways of a member. Ways of somebody of whom
-    /// no change here has the keys are not: an interrupted change leaves them for good,
-    /// and if a change is on its way nobody knows of it without them either.
-    pub fn can_lack_ways(&self) -> bool {
         let is_waiting = |(_, why): (_, &Unused)| match why {
-            Unused::Partial | Unused::NotYet { .. } | Unused::Unread { .. } => true,
+            Unused::Partial | Unused::NotYet { .. } => true,
+            Unused::NoKeys { .. } | Unused::Unread { .. } => true,
             // The change that makes its signer an Admin can be missing.
             Unused::NoSay(starts) => starts.iter().any(|one| one.storage_id == self.storage_id),
-            Unused::NoKeys { .. } => false,
             Unused::NotAMember(_) | Unused::TooMany | Unused::Never(_) => false,
         };
+        let names_missing = |view: &View| view.changes_naming_missing().next().is_some();
+        self.unused().any(is_waiting)
+            || self.view.as_ref().is_some_and(names_missing)
+            || self.is_somebody_without_ways()
+    }
+
+    /// Whether a member can have ways to sign in that are not here or cannot be read.
+    /// The same as [`Book::is_in_part`] but for what would say so for good:
+    ///
+    /// - Ways of somebody of whom no change here has the keys. An interrupted change
+    ///   leaves them.
+    /// - A change by somebody who has no say. Any Editor can leave one.
+    /// - A missing change that the person has decided to go on without.
+    pub fn can_lack_ways(&self, notes: &Notes) -> bool {
+        let is_waiting = |(file, why): (&AccessFile, &Unused)| match why {
+            Unused::Partial => true,
+            // About a change that cannot be read the person is asked as about others.
+            Unused::Unread { .. } => file.kind == AccessKind::Ways,
+            _ => false,
+        };
+        self.view.is_none()
+            || self.unused().any(is_waiting)
+            || self.missing(notes).iter().any(|one| !one.is_answered)
+            || self.is_somebody_without_ways()
+    }
+
+    fn is_somebody_without_ways(&self) -> bool {
         // The Owner can have none for good.
-        let has_no_ways = |(who, role): (Id, Role)| {
+        let has_none = |(who, role): (Id, Role)| {
             role < Role::Owner && !self.ways.iter().any(|file| file.member == who)
         };
-        let is_incomplete = |view: &View| {
-            view.changes_naming_missing().next().is_some() || view.members().any(has_no_ways)
-        };
-        self.unused().any(is_waiting) || self.view.as_ref().is_none_or(is_incomplete)
+        let mut members = self.view.iter().flat_map(|view| view.members());
+        members.any(has_none)
     }
 
     /// Opens the roots that these identities can get.

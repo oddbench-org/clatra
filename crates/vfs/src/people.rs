@@ -636,9 +636,11 @@ pub(crate) enum Opens {
     NotCertain(Error),
 }
 
-/// Whether one of these new ways opens a member already, without `but`.
+/// Whether one of these new ways opens a member already, without `but`. Which missing
+/// changes the person has decided to go on without, `notes` say.
 pub(crate) fn whom_they_open(
     book: &Book,
+    notes: &Notes,
     ways: &[NewWay<'_>],
     but: Option<&[u8; FINGERPRINT_LEN]>,
     effort: Effort,
@@ -658,8 +660,10 @@ pub(crate) fn whom_they_open(
         };
         match sign_in(book, &key, whose, 1) {
             Ok(_) => return Opens::Somebody,
-            Err(Error::WrongKey) => {}
-            Err(Error::NotComplete) if !book.can_lack_ways() => {}
+            Err(Error::WrongKey | Error::NotComplete) if !book.can_lack_ways(notes) => {}
+            Err(Error::WrongKey) => {
+                not_certain.get_or_insert(Error::NotComplete);
+            }
             Err(why) => {
                 not_certain.get_or_insert(why);
             }
@@ -1363,6 +1367,7 @@ impl<L: Disk> People<L> {
             if role > Role::Nobody || !plan.people.iter().any(is_added) {
                 return Err(NotMade::NotNew(role));
             }
+            // Of nobody else ways can be read with this.
             let added = plan.people.iter().filter(|new| is_added(new));
             let ring = KeyRing::of_new(added);
             // It was checked when it was read, but anybody can have changed it since.
@@ -1371,8 +1376,7 @@ impl<L: Disk> People<L> {
             }
             if let Some(ways) = &request.ways {
                 let read = WaysFile::read(&ways.bytes, &ways.hash, &self.storage_id, &ring);
-                let is_theirs = read.is_ok_and(|ways| ways.member == *who);
-                if !is_theirs {
+                if read.is_err() {
                     return Err(Error::Format(FormatError::Malformed).into());
                 }
             }
@@ -1439,7 +1443,8 @@ impl<L: Disk> People<L> {
         let mut can_open_others = None;
         if let NewWays::Password { effort, .. } = ways {
             let mine = PublicKeys::of(&me).fingerprint();
-            match whom_they_open(&self.book, new.as_slice(), Some(&mine), effort) {
+            let notes = desk.state.notes();
+            match whom_they_open(&self.book, notes, new.as_slice(), Some(&mine), effort) {
                 Opens::Nobody => {}
                 Opens::Somebody => return Err(Error::OpensSomebody.into()),
                 Opens::NotCertain(why) => can_open_others = Some(why),

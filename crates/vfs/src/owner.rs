@@ -97,7 +97,7 @@ impl<D: Disk, L: Disk> Owner<'_, D, L> {
         // Another device can have changed the shared password.
         self.storage.look()?;
         let (id, book) = (self.storage.id(), self.storage.people.book());
-        match whom_they_open(book, ways, None, effort) {
+        match whom_they_open(book, &self.storage.state.notes, ways, None, effort) {
             Opens::Nobody => {}
             Opens::Somebody => return Err(Error::OpensSomebody),
             Opens::NotCertain(why) => return Err(Error::CanOpenSomebody(Box::new(why))),
@@ -173,7 +173,10 @@ impl<D: Disk, L: Disk> Owner<'_, D, L> {
 mod tests {
     use std::{cell::Cell, panic::AssertUnwindSafe};
 
-    use clatra_core::{identity::Argon2Cost, people::Refusal};
+    use clatra_core::{
+        identity::Argon2Cost,
+        people::{PublicKeys, Refusal, any_change},
+    };
     use clatra_storage::testing::{Fault, TestDisk};
 
     use super::*;
@@ -403,6 +406,24 @@ mod tests {
         daily(&mut other, "own", EFFORT).unwrap();
     }
 
+    /// Or an Editor could keep the Owner from ever having an identity of their own.
+    #[test]
+    fn change_by_somebody_without_a_say_does_not_make_a_password_doubtful() {
+        let (world, eve) = (World::new(), Person::new());
+        let mut a = world.create_shared();
+        let everybody = [&world.identity(), &eve.identity];
+        let known: Vec<Id> = a.people.book().changes().keys().copied().collect();
+        let adds = vec![entry(PublicKeys::of(&eve.identity).into(), Role::Editor)];
+        let (bytes, _) = any_change(&world.identity(), &world.id(), adds, &known, &everybody);
+        world.leave(&bytes);
+        daily(&mut a, "own", EFFORT).unwrap();
+        // Half of a file can be the way of anybody.
+        let half = ways_file(&[9; 32]).path();
+        world.disk.create(&half, b"half of something").unwrap();
+        let why = doubt(daily(&mut a, "own", EFFORT));
+        assert!(matches!(why, Error::NotComplete), "{why:?}");
+    }
+
     #[test]
     fn there_is_only_one_first_invitation() {
         let (world, bob, carol) = (World::new(), Person::new(), Person::new());
@@ -425,6 +446,87 @@ mod tests {
             );
         }
         assert_eq!(world.access_files(), files);
+    }
+
+    /// That of another device arrives while the person decides about this one.
+    #[test]
+    fn first_invitation_that_arrives_meanwhile_is_the_first() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let local = TestDisk::new();
+        let mut a = world.create_shared();
+        let mut other = first_opening(&world, &local, &Key::Keyfile(&SHARED)).unwrap();
+        let (bobs, carols) = (bob.ask(&world), carol.ask(&world));
+        let before = world.access_files();
+        all_made(invite(&mut a, &OWN, &bobs, SharedPassword::GoesOn).unwrap());
+        let theirs = world.hold_back(&before);
+        let refused = other.as_owner(owners_key().secret(), |owner| {
+            let daily = owner.new_daily(&[NewWay::KeyFile(&[22; 32])], EFFORT)?;
+            world.bring(&theirs);
+            let (role, shared) = (Role::Editor, SharedPassword::GoesOn);
+            agreeing(|told| owner.invite_first(&daily, &carols, role, shared, told))
+        });
+        assert!(
+            matches!(refused, Ok(Err(NotMade::NotTheFirst(_)))),
+            "{refused:?}"
+        );
+    }
+
+    /// Whom this device has never seen can be a former member as long as something is
+    /// missing. The identity that is made here cannot.
+    #[test]
+    fn only_whoever_is_invited_may_have_been_a_member() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create_shared();
+        let local = TestDisk::new();
+        let mut other = first_opening(&world, &local, &Key::Keyfile(&SHARED)).unwrap();
+        let request = bob.ask(&world);
+        let before = world.access_files();
+        let root = |s: &mut Test<'_>| {
+            let made = s.as_owner(owners_key().secret(), |owner| {
+                let by = By::Owner(owner.key);
+                agreeing(|told| owner.storage.change(by, &Plan::default(), told))
+            });
+            all_made(made.unwrap().unwrap());
+        };
+        root(&mut a);
+        world.hold_back(&before);
+        root(&mut a);
+        // As long as nobody has decided about it, it can say something about a password.
+        let why = doubt(daily(&mut other, "own", EFFORT));
+        assert!(matches!(why, Error::NotComplete), "{why:?}");
+        let question = other.open_questions().remove(0);
+        other.answer(&question.id, true).unwrap();
+        let made = invite(&mut other, &OWN, &request, SharedPassword::GoesOn);
+        assert_eq!(all_made(made.unwrap()).unknown, [bob.id()].into());
+    }
+
+    /// If the disk does not say whether the change was made, this device stays with whom
+    /// it knows.
+    #[test]
+    fn device_goes_on_only_as_somebody_who_is_a_member() {
+        // The copy cannot be written, and then not be looked for either.
+        let is_unclear = |writes, reads| {
+            let (world, bob) = (World::new(), Person::new());
+            let mut a = world.create_shared();
+            let old = a.own_id();
+            let request = bob.ask(&world);
+            let before = world.local.failed_reads();
+            world.local.fail_after(writes, Fault::ReadOnly);
+            world.local.fail_read_after(reads);
+            let made = invite(&mut a, &OWN, &request, SharedPassword::Ends);
+            world.local.resume();
+            let has_failed = world.local.failed_reads() > before;
+            let is_unclear = made.is_ok_and(|(stored, _)| stored.made.is_empty());
+            if is_unclear {
+                a.refresh().unwrap();
+                assert_eq!(a.own_id(), old);
+                assert_eq!(a.role_of(&old), Role::Editor);
+                write(&mut a, "x").unwrap();
+            }
+            has_failed.then_some(is_unclear)
+        };
+        let mut all = (0..9).flat_map(|n| (0..).map_while(move |m| is_unclear(n, m)));
+        assert!(all.any(|is_unclear| is_unclear));
     }
 
     #[test]

@@ -453,12 +453,15 @@ mod tests {
         let elsewhere = bob.ask(&other);
         let mut renamed = elsewhere.clone();
         renamed.storage_id = world.id();
+        let mut without_ways = elsewhere.clone();
+        without_ways.ways = None;
         for request in [
             with_other_ways,
             with_other_keys,
             with_other_name,
             elsewhere,
             renamed,
+            without_ways,
         ] {
             let refused = add(&mut a, &request, Role::Editor, None);
             assert!(
@@ -523,6 +526,15 @@ mod tests {
         a.revoke(&[bob.id()]).unwrap();
         // It can have been made after that.
         put_file(&b, &root, "late", b"2", 0);
+        // Copies that a sync client has made stand for the same file, wherever they are
+        // among the others.
+        let late = a.disk_name(&root, "late").unwrap().1;
+        let late = layout::entry_path(root.id(), &late);
+        let bytes = world.disk.read(&late, 1 << 20).unwrap();
+        for end in [" (1).clh", ".sync-conflict-1.clh"] {
+            let copy = late.replace(".clh", end);
+            world.disk.create(&copy, &bytes).unwrap();
+        }
         let headers = a.read_all_headers().unwrap();
         let counts = [&bob.id(), &a.own_id()].map(|who| headers.by[who].len());
         assert_eq!((counts, headers.unreadable), ([3, 1], 0));

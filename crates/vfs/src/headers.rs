@@ -379,8 +379,8 @@ mod tests {
             let (world, local) = (World::new(), TestDisk::new());
             let mut a = world.create();
             let mut other = world.second(&local);
-            let local = TestDisk::new();
-            let mut third = world.second(&local);
+            let locals = [(); 2].map(|()| TestDisk::new());
+            let [mut third, mut fourth] = locals.each_ref().map(|local| world.second(local));
             let root = a.root();
             put_other_root(&a, &world, signs);
             other.list(&root).unwrap();
@@ -396,6 +396,8 @@ mod tests {
             });
             assert_eq!(third.prepare_to_write().is_err(), signs);
             // And where every header is read.
+            fourth.read_all_headers().unwrap();
+            assert_eq!(fourth.prepare_to_write().is_err(), signs);
             let made = a.change(By::Me, &Plan::default(), &Default::default());
             let is_waiting = matches!(made, Err(NotMade::Waits(Wait::Missing(_))));
             assert_eq!(is_waiting, signs, "{made:?}");
