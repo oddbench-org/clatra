@@ -568,6 +568,9 @@ mod tests {
             matches!(stranger, Err(NotBrought::NotAMember)),
             "{stranger:?}"
         );
+        let owners = Request::make(&owner_of(&other), &world.id(), 1, None, None);
+        let owners = other.bring_ways(&owners.unwrap().1);
+        assert!(matches!(owners, Err(NotBrought::NotAMember)), "{owners:?}");
         let mut without = first.clone();
         without.ways = None;
         let none = other.bring_ways(&without);
@@ -585,11 +588,14 @@ mod tests {
         // A file that has not arrived can be theirs.
         let half = ways_file(&[9; 32]);
         world.disk.create(&half.path(), b"half").unwrap();
-        let unread = other.bring_ways(&first);
-        assert!(
-            matches!(&unread, Err(NotBrought::Unread(files)) if *files == [half]),
-            "{unread:?}"
-        );
+        for is_readable in [true, false] {
+            world.disk.set_readable(&half.path(), is_readable);
+            let unread = other.bring_ways(&first);
+            assert!(
+                matches!(&unread, Err(NotBrought::Unread(files)) if *files == [half]),
+                "{unread:?}"
+            );
+        }
         world.disk.remove_file(&half.path()).unwrap();
         other.bring_ways(&first).unwrap();
         assert!(matches!(other.bring_ways(&first), Err(NotBrought::HasWays)));

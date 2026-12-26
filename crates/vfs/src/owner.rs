@@ -963,7 +963,7 @@ mod tests {
         assert_eq!(opened_owners::count(), (0, 0));
         let key = owners_key();
         let (seen, plan) = (Cell::new(None), Plan::default());
-        let change = |s: &mut Test<'_>, told: &ToTell| {
+        let change = |s: &mut Test<'_>, key: &RecoveryKey, told: &ToTell| {
             s.with_people(|people, desk| {
                 people.change(desk, By::Owner(key.secret()), &plan, told, |_, _| {
                     seen.set(Some(opened_owners::count()));
@@ -971,7 +971,10 @@ mod tests {
                 })
             })
         };
-        all_made(agreeing(|told| change(&mut a, told)).unwrap());
+        // Nor are they read for a wrong key.
+        let wrong = change(&mut a, &RecoveryKey::fixed([9; 32]), &ToTell::default());
+        assert!(wrong.is_err() && seen.take().is_none(), "{wrong:?}");
+        all_made(agreeing(|told| change(&mut a, &key, told)).unwrap());
         let (_, still_there) = seen.get().unwrap();
         assert_eq!(still_there, 0);
         assert_eq!(opened_owners::count().1, 0);

@@ -1373,6 +1373,12 @@ mod tests {
                     let result = save(&mut a, &root, "new", b"new");
                     assert!(matches!(result, Err(Error::WasAway)), "{result:?}");
                 }
+                let (plan, told) = (crate::Plan::default(), crate::ToTell::default());
+                let refused = a.change(By::Me, &plan, &told);
+                let is_waiting = matches!(refused, Err(crate::NotMade::Failed(Error::WasAway)));
+                assert!(is_waiting, "{refused:?}");
+                // That says it already.
+                assert!(!a.take_notices().iter().any(waits));
                 assert!(a.kept().unwrap().is_empty() && a.changes.is_unfinished().unwrap());
             }
 
@@ -1468,18 +1474,10 @@ mod tests {
         // Also for somebody who has only looked so far.
         for (act, only_looks) in acts.iter().flat_map(|act| [(act, false), (act, true)]) {
             let mut a = if only_looks { look() } else { world.open() };
-            drop(a.take_notices());
             let refused = act(&mut a);
             let is_waiting = matches!(refused, Err(crate::NotMade::Failed(Error::WasAway)));
             assert!(is_waiting, "{refused:?}");
             assert!(world.access_files().is_empty());
-            // It is said once.
-            let told = a.take_notices();
-            assert!(
-                !told
-                    .iter()
-                    .any(|one| matches!(one, Notice::NotRecovered(_)))
-            );
         }
         // Nor is there a new root at the end.
         look().as_owner(owner.secret(), |_| ()).unwrap();
