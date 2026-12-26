@@ -1,8 +1,11 @@
 use std::sync::{LazyLock, OnceLock};
 
-use clatra_core::people::{
-    ChangeFile, HashList, KeyRing, NewRecoveryKey, OlderRoot, any_change, any_ways,
-    change_closed_to, next_version_change,
+use clatra_core::{
+    identity::Argon2Params,
+    people::{
+        ChangeFile, HashList, KeyRing, NewRecoveryKey, OlderRoot, any_change, any_ways,
+        change_closed_to, next_version_change,
+    },
 };
 use clatra_storage::{
     BlockFile,
@@ -11,6 +14,7 @@ use clatra_storage::{
 use data_encoding::HEXLOWER;
 
 use super::*;
+use crate::testing::EFFORT;
 
 mod crashes;
 mod histories;
@@ -69,11 +73,17 @@ fn set(who: &Identity, role: Role) -> Plan {
 fn adds(n: u8, role: Role, storage_id: &[u8; 16]) -> Plan {
     let key_file = [n; 32];
     let ways = [NewWay::KeyFile(&key_file)];
-    let ways = replace_ways(who(n), storage_id, &[], |_| false, &ways).unwrap();
     Plan {
-        ways: vec![ways],
+        requests: vec![asks(who(n), storage_id, &ways)],
         ..set(who(n), role)
     }
+}
+
+/// The request of somebody who will sign in like this.
+fn asks(who: &Identity, storage_id: &[u8; 16], ways: &[NewWay<'_>]) -> Request {
+    let ways = replace_ways(who, storage_id, &[], |_| false, ways).unwrap();
+    let request = Request::make(who, storage_id, 1, None, Some(&ways.bytes));
+    request.unwrap().1
 }
 
 type State<'a> = crate::state::State<&'a TestDisk>;
@@ -158,7 +168,7 @@ impl Device {
             now_ms: 1,
             tell: &mut |one| news.push(one),
         };
-        let people = People::open(&mut desk, &self.local, storage_id, key, member)?;
+        let people = People::open(&mut desk, &self.local, storage_id, key, member, false)?;
         Ok(Session {
             store,
             state,
@@ -213,8 +223,9 @@ impl<'a> Session<'a> {
         let all = AllHeaders {
             files: self.headers.clone(),
             unread: self.unread.clone(),
+            ..AllHeaders::default()
         };
-        self.act(|people, desk| people.change(desk, by, plan, told, |_| Ok(all)))
+        self.act(|people, desk| people.change(desk, by, plan, told, |_, _| Ok(all)))
     }
 
     /// By a person who agrees to whatever they are told. Gives that back too.
@@ -857,28 +868,27 @@ fn ways_of_nobody_who_is_added_are_not_stored() {
     let mut session = device.open(id, &Key::Identity(&BASE.daily)).unwrap();
     let plan = |entry: NewEntry, ways_of: &Identity| {
         let key = recovery_key(7);
-        let ways = replace_ways(ways_of, id, &[], |_| false, &[NewWay::Recovery(&key)]);
         Plan {
             people: vec![entry],
-            ways: vec![ways.unwrap()],
+            requests: vec![asks(ways_of, id, &[NewWay::Recovery(&key)])],
             ..Plan::default()
         }
     };
     let [admin, viewer, other, stranger] = [ADMIN, VIEWER, OTHER, STRANGER].map(who);
     let before = (device.folder.files(), device.local.files());
-    for plan in [
-        plan(says(other, Role::Viewer), stranger),
-        plan(says(other, Role::Viewer), admin),
-        plan(says(other, Role::Viewer), &BASE.owner),
-        plan(says(viewer, Role::Editor), viewer),
-        plan(says(viewer, Role::Nobody), viewer),
-        plan(says(other, Role::Nobody), other),
+    for (plan, role) in [
+        (plan(says(other, Role::Viewer), stranger), Role::Nobody),
+        (plan(says(other, Role::Viewer), admin), Role::Admin),
+        (plan(says(other, Role::Viewer), &BASE.owner), Role::Owner),
+        (plan(says(viewer, Role::Editor), viewer), Role::Viewer),
+        (plan(says(viewer, Role::Nobody), viewer), Role::Viewer),
+        (plan(says(other, Role::Nobody), other), Role::Nobody),
     ] {
         let refused = session.agree(By::Me, &plan);
-        let Err(NotMade::NotNew(file)) = refused else {
-            panic!("{refused:?}");
-        };
-        assert_eq!(file, ways_file(&plan.ways[0].hash));
+        assert!(
+            matches!(refused, Err(NotMade::NotNew(has)) if has == role),
+            "{refused:?}"
+        );
         assert_eq!((device.folder.files(), device.local.files()), before);
     }
 
@@ -890,7 +900,7 @@ fn ways_of_nobody_who_is_added_are_not_stored() {
     let mut plan = adds(OTHER, Role::Editor, id);
     let refused = session.agree(By::Me, &plan);
     assert!(matches!(refused, Err(NotMade::NotNew(_))), "{refused:?}");
-    plan.ways.clear();
+    plan.requests.clear();
     session.change(By::Me, &plan);
     assert_eq!(session.role(other), Role::Editor);
     // Whoever has gone and comes back brings new ones.
@@ -1360,6 +1370,7 @@ fn new_ways_replace_those_of_their_kind_alone() {
         key_file: None,
         cost: COST,
         old: NobodyElseKnowsIt,
+        effort: EFFORT,
     };
 
     // The Owner's person.
@@ -1479,6 +1490,7 @@ fn new_recovery_key_takes_the_place_of_the_old_one_everywhere() {
         key_file: None,
         cost: COST,
         old: NobodyElseKnowsIt,
+        effort: EFFORT,
     };
     let mut refused = |ways| {
         session
@@ -1781,7 +1793,14 @@ fn what_has_arrived_is_told_although_the_key_opens_nobody() {
         tell: &mut |one| news.push(one),
     };
     let key = Key::Keyfile(&[0; 32]);
-    let opened = People::open(&mut desk, &device.local, &BASE.storage_id, &key, None);
+    let opened = People::open(
+        &mut desk,
+        &device.local,
+        &BASE.storage_id,
+        &key,
+        None,
+        false,
+    );
     assert!(matches!(opened, Err(Error::WrongKey)));
     let [News::Arrived(arrived)] = &news[..] else {
         panic!("{news:?}");

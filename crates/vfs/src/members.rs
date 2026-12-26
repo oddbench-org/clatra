@@ -4,12 +4,17 @@
 //! with all that they were shown. Everybody has to receive it: until then a device
 //! goes on writing for somebody who was removed too.
 
+use std::sync::Arc;
+
 use clatra_core::{
     access::Access,
     change::sign_again,
+    entry::EntryFile,
     identity::Identity,
     memory::Alarm,
-    people::{Id, Role, Unheard, View, WayKind, WaysFile, ways_in_use},
+    people::{
+        Id, NewEntry, PublicKeys, Request, Role, Unheard, View, WayKind, WaysFile, ways_in_use,
+    },
     types::FormatError,
 };
 use clatra_storage::{Place, disk::Disk};
@@ -17,8 +22,10 @@ use clatra_storage::{Place, disk::Disk};
 use crate::{
     Dir, Error, Problem, Storage,
     access::{Fingerprint, name_in},
+    book::Book,
     headers::all_headers,
-    people::{By, NewWays, NotMade, Plan, Stored, ToTell},
+    notes::Notes,
+    people::{AllHeaders, By, NewWays, NotMade, Plan, Stored, ToTell},
     read::Found,
 };
 
@@ -91,11 +98,93 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// Changes who is a member and with which role, and makes a new root if one is
     /// due after it. With nothing in `plan` it is a new root for all. `told` is what
     /// the person has seen of it and agreed to, at first nothing.
+    ///
+    /// `Failed(WasAway)` as long as something that was interrupted waits for the storage
+    /// to arrive: this change would look like the beginning of it.
     pub fn change(&mut self, by: By<'_>, plan: &Plan, told: &ToTell) -> Result<Stored, NotMade> {
+        self.change_if(by, plan, told, |_, _| Ok(()))
+    }
+
+    /// The same, but only if `is_right` has nothing against what the change is made from.
+    /// Whatever a look before it says can be another state.
+    pub(crate) fn change_if(
+        &mut self,
+        by: By<'_>,
+        plan: &Plan,
+        told: &ToTell,
+        is_right: impl FnOnce(&Book, &Notes) -> Result<(), NotMade>,
+    ) -> Result<Stored, NotMade> {
+        self.finish_before_change();
+        let unfinished = self.changes.unfinished().map_err(Error::from)?;
+        let unfinished = unfinished.into_iter().filter_map(|one| {
+            let by = EntryFile::decode(&one.entry).ok()?.header.signer;
+            let (dir_id, name) = (one.dir_id, one.name);
+            Some((crate::Place { dir_id, name }, by))
+        });
+        let unfinished = unfinished.collect();
         self.with_people(|people, desk| {
             let store = desk.store;
-            let headers = |people: &_| all_headers(store, people);
-            people.change(desk, by, plan, told, headers)
+            people.change(desk, by, plan, told, |people, notes| {
+                is_right(people.book(), notes)?;
+                Ok(AllHeaders {
+                    unfinished,
+                    ..all_headers(store, people)?
+                })
+            })
+        })
+    }
+
+    /// Makes a member of whoever has left this request, or handed it over. They can read
+    /// everything from then on, also what was written before.
+    ///
+    /// `request` is the one whose fingerprint was compared. It is not read again: what
+    /// lies under its name by now can be another one. With `replaces` somebody else who
+    /// is this person too goes in the same change, for whom others may know the
+    /// password.
+    ///
+    /// `told` as in [`Storage::change`]. It has whoever comes back, with the files that
+    /// count again, see [`Storage::files_that_return`], and whoever may do so. Show it as
+    /// a question of its own: the request can be an old one that somebody has put back.
+    /// It also has whoever could not sign in then, see [`ToTell::without_ways`].
+    ///
+    /// - `NotNew`: they are a member already.
+    /// - `ReplacesNobody`: whoever was to be replaced is a member no more.
+    /// - `Failed(NotFound)`: nobody here has ever been the one to be replaced.
+    pub fn add(
+        &mut self,
+        request: &Request,
+        role: Role,
+        replaces: Option<&Id>,
+        told: &ToTell,
+    ) -> Result<Stored, NotMade> {
+        self.add_by(By::Me, request, role, replaces, told)
+    }
+
+    pub(crate) fn add_by(
+        &mut self,
+        by: By<'_>,
+        request: &Request,
+        role: Role,
+        replaces: Option<&Id>,
+        told: &ToTell,
+    ) -> Result<Stored, NotMade> {
+        let mut plan = Plan {
+            people: vec![entry(Arc::clone(&request.keys), role)],
+            requests: vec![request.clone()],
+            ..Plan::default()
+        };
+        if let Some(old) = replaces {
+            let keys = self.people.book().shared_keys_of(old);
+            let keys = keys.ok_or(Error::NotFound)?;
+            plan.people.push(entry(Arc::clone(keys), Role::Nobody));
+        }
+        self.change_if(by, &plan, told, |book, _| {
+            let is_nobody = |who: &Id| book.view().is_some_and(|v| v.role(who) == Role::Nobody);
+            // Whoever is a member already is told that instead: it may be done.
+            match replaces.is_some_and(is_nobody) && is_nobody(request.keys.id()) {
+                true => Err(NotMade::ReplacesNobody),
+                false => Ok(()),
+            }
         })
     }
 
@@ -104,6 +193,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// The old way is not shut out: whoever has the file with it, from the folder
     /// or from a copy of it, still gets the keys.
     pub fn set_ways(&mut self, ways: NewWays<'_>) -> Result<Stored, NotMade> {
+        self.see_if_away();
         self.with_people(|people, desk| people.set_ways(desk, ways))
     }
 
@@ -155,18 +245,36 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 }
 
+/// Somebody with this role, without mark 1. If they may not write any more, all their
+/// files stay valid that count now.
+pub(crate) fn entry(keys: Arc<PublicKeys>, role: Role) -> NewEntry {
+    NewEntry {
+        keys,
+        role,
+        files: None,
+        mark: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use clatra_core::{
-        entry::EntryFile,
         identity::{Argon2Cost, Argon2Params},
+        people::{MAX_MEMBERS, NewWay, Refusal, replace_ways},
     };
-    use clatra_storage::testing::TestDisk;
+    use clatra_storage::{
+        layout,
+        testing::{Fault, TestDisk},
+    };
 
     use super::*;
     use crate::{
-        Group, Key, NobodyElseKnowsIt, Notice, Why,
-        testing::{Person, Test, World, open_on, owners_key, put_file},
+        Group, Key, NobodyElseKnowsIt, NotBrought, Notice, Wait, Why,
+        book::ways_file,
+        testing::{
+            EFFORT, Person, Test, World, agreeing, all_made, first_opening, open_on, owner_of,
+            owners_key, put_file,
+        },
     };
 
     fn write(s: &mut Test<'_>, dir: &Dir, name: &str, content: &[u8]) {
@@ -291,6 +399,593 @@ mod tests {
         write(&mut a, &root, "new", b"secret");
         assert!(matches!(b.get(&root, "new"), Err(Error::NewerConfig)));
         assert!(matches!(b.refresh(), Err(Error::Revoked)));
+    }
+
+    /// By a person who agrees to everything. Gives what they were told.
+    fn add(
+        s: &mut Test<'_>,
+        request: &Request,
+        role: Role,
+        replaces: Option<&Id>,
+    ) -> Result<ToTell, NotMade> {
+        agreeing(|told| s.add(request, role, replaces, told)).map(all_made)
+    }
+
+    #[test]
+    fn whoever_has_asked_is_added_and_has_nothing_left_to_do() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        write(&mut a, &root, "old", b"old");
+        let request = bob.ask(&world);
+        // There is nothing to say but what was wanted.
+        let stored = a.add(&request, Role::Editor, None, &ToTell::default());
+        let told = all_made((stored.unwrap(), ToTell::default()));
+        assert!(a.files_that_return(&told).unwrap().is_empty());
+        let mut b = bob.open(&world).unwrap();
+        assert_eq!(read(&mut b, &root, "old").unwrap(), b"old");
+        write(&mut b, &root, "by bob", b"new");
+        assert_eq!(read(&mut a, &root, "by bob").unwrap(), b"new");
+
+        // He is no Admin, and only the Owner makes one.
+        let request = carol.ask(&world);
+        for (s, role, needs) in [
+            (&mut b, Role::Viewer, Role::Admin),
+            (&mut a, Role::Admin, Role::Owner),
+        ] {
+            let refused = add(s, &request, role, None);
+            let expected = Refusal::NotAllowed { needs };
+            assert!(
+                matches!(&refused, Err(NotMade::Refused(why)) if *why == expected),
+                "{refused:?}"
+            );
+        }
+        for role in [Role::Nobody, Role::Owner] {
+            assert!(add(&mut a, &request, role, None).is_err());
+        }
+        assert_eq!(a.role_of(&carol.id()), Role::Nobody);
+    }
+
+    /// The provider sees every request, and what it leaves under the same name between
+    /// showing and adding is somebody else.
+    #[test]
+    fn request_exchanged_after_it_was_shown_is_not_added() {
+        let (world, bob, eve) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let left = bob.ask(&world);
+        let shown = a.request_with(&bob.fingerprint()).unwrap().unwrap().request;
+        assert_eq!(shown, left);
+        let theirs = eve.ask(&world);
+        let paths = [&left, &theirs].map(|one| layout::request_path(&one.stem()));
+        let bytes = world.disk.read(&paths[1], 1 << 20).unwrap();
+        for path in &paths {
+            world.disk.remove_file(path).unwrap();
+        }
+        world.disk.create(&paths[0], &bytes).unwrap();
+        assert_eq!(a.requests().unwrap().shown, []);
+        add(&mut a, &shown, Role::Editor, None).unwrap();
+        assert_eq!(a.role_of(&eve.id()), Role::Nobody);
+        assert!(eve.open(&world).is_err());
+        bob.open(&world).unwrap();
+    }
+
+    /// Nobody else can put their own way to sign in into it, and it is for one storage.
+    #[test]
+    fn request_that_was_changed_adds_nobody() {
+        let (world, other) = (World::new(), World::new());
+        let (bob, eve) = (Person::new(), Person::new());
+        let mut a = world.create();
+        drop(other.create());
+        let request = bob.ask(&world);
+        let theirs = eve.ask(&world);
+        let before = world.access_files();
+        let mut with_other_ways = request.clone();
+        with_other_ways.ways = theirs.ways.clone();
+        let mut with_other_keys = theirs.clone();
+        with_other_keys.keys = request.keys.clone();
+        let mut with_other_name = request.clone();
+        with_other_name.ways.as_mut().unwrap().hash = [1; 32];
+        let elsewhere = bob.ask(&other);
+        let mut renamed = elsewhere.clone();
+        renamed.storage_id = world.id();
+        let mut without_ways = elsewhere.clone();
+        without_ways.ways = None;
+        for request in [
+            with_other_ways,
+            with_other_keys,
+            with_other_name,
+            elsewhere,
+            renamed,
+            without_ways,
+        ] {
+            let refused = add(&mut a, &request, Role::Editor, None);
+            assert!(
+                matches!(refused, Err(NotMade::Failed(Error::Format(_)))),
+                "{refused:?}"
+            );
+            assert_eq!(world.access_files(), before);
+        }
+    }
+
+    /// Whoever adds them would wonder why they cannot open the storage.
+    #[test]
+    fn whoever_could_not_sign_in_is_named_before_they_are_added() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let without = |person: &Person| {
+            let made = Request::make(&person.identity, &world.id(), 1, None, None);
+            made.unwrap()
+        };
+        let (bytes, request) = without(&bob);
+        let asking = a.request_from_bytes(&bytes).unwrap();
+        assert_eq!((asking.ways, &asking.request), (vec![], &request));
+        let before = world.access_files();
+        let refused = a.add(&request, Role::Editor, None, &ToTell::default());
+        let Err(NotMade::NotTold(told)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(told.without_ways, [bob.id()].into());
+        assert_eq!(world.access_files(), before);
+        // Carol is somebody else.
+        let other = a.add(&without(&carol).1, Role::Editor, None, &told);
+        assert!(matches!(other, Err(NotMade::NotTold(_))), "{other:?}");
+        all_made((a.add(&request, Role::Editor, None, &told).unwrap(), *told));
+        assert_eq!(a.role_of(&bob.id()), Role::Editor);
+
+        // Whoever comes back has some from before, and theirs open the storage again.
+        let carols = carol.ask(&world);
+        let told = add(&mut a, &carols, Role::Editor, None).unwrap();
+        assert_eq!(told.without_ways, [].into());
+        a.revoke(&[carol.id()]).unwrap();
+        let told = add(&mut a, &without(&carol).1, Role::Editor, None).unwrap();
+        assert_eq!(told.without_ways, [].into());
+        carol.open(&world).unwrap();
+    }
+
+    /// This device has seen the file with their ways and has no copy of it.
+    #[test]
+    fn whoever_comes_back_needs_ways_that_are_still_there() {
+        let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+        let mut a = world.create();
+        let request = bob.ask(&world);
+        add(&mut a, &request, Role::Editor, None).unwrap();
+        crate::withdraw_request(&world.disk, &bob.id()).unwrap();
+        a.revoke(&[bob.id()]).unwrap();
+        drop(a);
+        let mut a = world.second(&local);
+        let ways = ways_file(&request.ways.as_ref().unwrap().hash);
+        world.disk.remove_file(&ways.path()).unwrap();
+        let mut without = request;
+        without.ways = None;
+        let told = add(&mut a, &without, Role::Editor, None).unwrap();
+        assert_eq!(told.without_ways, [bob.id()].into());
+    }
+
+    #[test]
+    fn whoever_is_a_member_already_is_not_added_again() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let first = bob.ask(&world);
+        // He has asked again meanwhile, with another way to sign in.
+        let ways = [NewWay::KeyFile(&[8; 32])];
+        let ways = replace_ways(&bob.identity, &world.id(), &[], |_| false, &ways).unwrap();
+        let again = Request::make(&bob.identity, &world.id(), 2, None, Some(&ways.bytes));
+        let again = again.unwrap().1;
+        add(&mut a, &first, Role::Viewer, None).unwrap();
+        let before = world.access_files();
+        for role in [Role::Viewer, Role::Editor, Role::Nobody] {
+            let refused = add(&mut a, &again, role, None);
+            assert!(
+                matches!(refused, Err(NotMade::NotNew(Role::Viewer))),
+                "{refused:?}"
+            );
+            assert!(matches!(a.bring_ways(&again), Err(NotBrought::HasWays)));
+        }
+        assert_eq!(world.access_files(), before);
+        bob.open(&world).unwrap();
+
+        // The first ones were lost, and the request came another way than through the
+        // folder.
+        drop(a);
+        let path = ways_file(&first.ways.as_ref().unwrap().hash).path();
+        world.disk.remove_file(&path).unwrap();
+        crate::withdraw_request(&world.disk, &bob.id()).unwrap();
+        let (local, bobs) = (TestDisk::new(), TestDisk::new());
+        let mut other = world.second(&local);
+        let stranger = other.bring_ways(&Person::new().ask(&world));
+        assert!(
+            matches!(stranger, Err(NotBrought::NotAMember)),
+            "{stranger:?}"
+        );
+        let owners = Request::make(&owner_of(&other), &world.id(), 1, None, None);
+        let owners = other.bring_ways(&owners.unwrap().1);
+        assert!(matches!(owners, Err(NotBrought::NotAMember)), "{owners:?}");
+        let mut without = first.clone();
+        without.ways = None;
+        let none = other.bring_ways(&without);
+        assert!(matches!(none, Err(NotBrought::NoneInRequest)), "{none:?}");
+        // It is checked again, whoever has read it.
+        let mut changed = first.clone();
+        changed.ways = Person::new().ask(&world).ways;
+        let before = world.access_files();
+        let refused = other.bring_ways(&changed);
+        assert!(
+            matches!(refused, Err(NotBrought::Failed(Error::Format(_)))),
+            "{refused:?}"
+        );
+        assert_eq!(world.access_files(), before);
+        // A file that has not arrived can be theirs.
+        let half = ways_file(&[9; 32]);
+        world.disk.create(&half.path(), b"half").unwrap();
+        for is_readable in [true, false] {
+            world.disk.set_readable(&half.path(), is_readable);
+            let unread = other.bring_ways(&first);
+            assert!(
+                matches!(&unread, Err(NotBrought::Unread(files)) if *files == [half]),
+                "{unread:?}"
+            );
+        }
+        world.disk.remove_file(&half.path()).unwrap();
+        other.bring_ways(&first).unwrap();
+        assert!(matches!(other.bring_ways(&first), Err(NotBrought::HasWays)));
+        first_opening(&world, &bobs, &Key::Keyfile(&bob.id())).unwrap();
+    }
+
+    #[test]
+    fn former_member_who_asks_again_is_told_with_the_files_that_return() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let request = bob.ask(&world);
+        add(&mut a, &request, Role::Editor, None).unwrap();
+        let mut b = bob.open(&world).unwrap();
+        b.create_dir(&root, "d", 7).unwrap();
+        let d = b.find_dir("d").unwrap();
+        write(&mut b, &d, "seen", b"1");
+        write(&mut a, &root, "by me", b"");
+        a.find_dir("d").unwrap();
+        read(&mut a, &d, "seen").unwrap();
+        a.revoke(&[bob.id()]).unwrap();
+        // It can have been made after that.
+        put_file(&b, &root, "late", b"2", 0);
+        // Copies that a sync client has made stand for the same file, wherever they are
+        // among the others.
+        let late_name = a.disk_name(&root, "late").unwrap().1;
+        let late = layout::entry_path(root.id(), &late_name);
+        let bytes = world.disk.read(&late, 1 << 20).unwrap();
+        for end in [" (1).clh", ".sync-conflict-1.clh"] {
+            let copy = late.replace(".clh", end);
+            world.disk.create(&copy, &bytes).unwrap();
+        }
+        // In another directory it has no name, whether that is read before or after.
+        for dir_id in [[0; 16], [0xff; 16]] {
+            a.changes.store().create_directory(&dir_id).unwrap();
+            let copy = layout::entry_path(&dir_id, &late_name);
+            world.disk.create(&copy, &bytes).unwrap();
+        }
+        let headers = a.read_all_headers().unwrap();
+        let counts = [&bob.id(), &a.own_id()].map(|who| headers.by[who].len());
+        assert_eq!((counts, headers.unreadable), ([3, 1], 0));
+
+        assert_eq!(
+            a.request_with(&bob.fingerprint()).unwrap().unwrap().asks,
+            crate::Asks::FormerMember
+        );
+        let asked = a.add(&request, Role::Editor, None, &ToTell::default());
+        let Err(NotMade::NotTold(told)) = asked else {
+            panic!("{asked:?}");
+        };
+        let effect = &told.effects.people[&bob.id()];
+        assert_eq!((effect.before, effect.after), (Role::Nobody, Role::Editor));
+        let mut returning = headers.by[&bob.id()].clone();
+        returning.sort_unstable();
+        assert!(effect.come_in.iter().eq(&returning));
+        let files = a.files_that_return(&told).unwrap();
+        let shown = files.iter().map(|late| {
+            assert_eq!(late.signer, bob.id());
+            let (dir, name) = (late.dir.as_deref(), late.name.as_deref());
+            (dir.unwrap(), name.unwrap(), late.is_known, late.mtime_ms)
+        });
+        let expected = [
+            ("", "d", true, Some(7)),
+            ("", "late", false, Some(1)),
+            ("d/", "seen", true, Some(1)),
+        ];
+        assert_eq!(shown.collect::<Vec<_>>(), expected);
+
+        // One more is not what the person has agreed to.
+        put_file(&b, &root, "later", b"3", 0);
+        let asked = a.add(&request, Role::Editor, None, &told);
+        let Err(NotMade::NotTold(more)) = asked else {
+            panic!("{asked:?}");
+        };
+        assert_eq!(a.files_that_return(&more).unwrap().len(), 4);
+        // One less is.
+        let late = a.disk_name(&root, "later").unwrap().1;
+        let late = layout::entry_path(root.id(), &late);
+        world.disk.remove_file(&late).unwrap();
+        assert_eq!(a.files_that_return(&more).unwrap().len(), 3);
+        let stored = a.add(&request, Role::Editor, None, &more).unwrap();
+        all_made((stored, *more));
+        assert_eq!(read(&mut a, &root, "late").unwrap(), b"2");
+        assert_eq!(read(&mut a, &d, "seen").unwrap(), b"1");
+        b.refresh().unwrap();
+        write(&mut b, &root, "again", b"");
+    }
+
+    /// Otherwise something could arrive between the look and the change.
+    #[test]
+    fn what_a_change_is_made_from_is_what_was_checked() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let request = bob.ask(&world);
+        let ways = request.ways.as_ref().unwrap();
+        add(&mut a, &request, Role::Editor, None).unwrap();
+        let path = ways_file(&[9; 32]).path();
+        world.disk.create(&path, &ways.bytes).unwrap();
+        let before = world.access_files();
+        let mut doubts = Default::default();
+        let refused = a.change_if(
+            By::Me,
+            &Plan::default(),
+            &ToTell::default(),
+            |book, notes| {
+                doubts = book.doubts(notes, None);
+                Err(NotMade::NotCompared)
+            },
+        );
+        assert!(matches!(refused, Err(NotMade::NotCompared)), "{refused:?}");
+        assert_eq!(doubts.files, [ways_file(&[9; 32])].into());
+        assert_eq!(world.access_files(), before);
+    }
+
+    /// Whom this device has never seen can be a former member as long as a change is
+    /// missing, also after the person has decided to go on without it.
+    #[test]
+    fn whoever_may_have_been_a_member_is_told_as_such() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let local = TestDisk::new();
+        let mut a = world.create();
+        let mut other = world.second(&local);
+        let request = bob.ask(&world);
+        let before = world.access_files();
+        add(&mut a, &request, Role::Editor, None).unwrap();
+        a.revoke(&[bob.id()]).unwrap();
+        world.hold_back(&before);
+        a.revoke(&[]).unwrap();
+        drop(a);
+
+        let waits = add(&mut other, &request, Role::Editor, None);
+        assert!(
+            matches!(waits, Err(NotMade::Waits(Wait::Missing(_)))),
+            "{waits:?}"
+        );
+        let question = other.open_questions().remove(0);
+        other.answer(&question.id, true).unwrap();
+        let shown = other.request_with(&bob.fingerprint()).unwrap().unwrap();
+        assert_eq!(shown.asks, crate::Asks::Unknown);
+        let asked = other.add(&request, Role::Editor, None, &ToTell::default());
+        let Err(NotMade::NotTold(told)) = asked else {
+            panic!("{asked:?}");
+        };
+        assert_eq!(told.unknown, [bob.id()].into());
+        // It says nothing about somebody else.
+        let carols = carol.ask(&world);
+        let asked = other.add(&carols, Role::Editor, None, &told);
+        assert!(matches!(asked, Err(NotMade::NotTold(_))), "{asked:?}");
+        let stored = other.add(&request, Role::Editor, None, &told).unwrap();
+        all_made((stored, *told));
+        bob.open(&world).unwrap();
+        // Of him there is nothing to say any more.
+        let told = agreeing(|told| {
+            let gone = entry(Arc::new(PublicKeys::of(&bob.identity)), Role::Viewer);
+            let people = vec![gone];
+            other.change(
+                By::Me,
+                &Plan {
+                    people,
+                    ..Plan::default()
+                },
+                told,
+            )
+        });
+        assert_eq!(all_made(told.unwrap()).unknown, [].into());
+    }
+
+    /// Somebody else can know the password: new keys take the place of the old ones, and
+    /// everything that was written stays.
+    #[test]
+    fn new_identity_takes_the_place_of_another() {
+        let (world, old, new) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        let request = old.ask(&world);
+        add(&mut a, &request, Role::Editor, None).unwrap();
+        let mut before = old.open(&world).unwrap();
+        write(&mut before, &root, "x", b"1");
+        let request = new.ask(&world);
+        let unknown = add(&mut a, &request, Role::Editor, Some(&[9; 32]));
+        assert!(
+            matches!(unknown, Err(NotMade::Failed(Error::NotFound))),
+            "{unknown:?}"
+        );
+        // Nobody replaces themselves, the Owner or who is the Owner's.
+        let owner = owner_of(&a).id();
+        let me = a.own_id();
+        for wrong in [new.id(), owner, me] {
+            assert!(add(&mut a, &request, Role::Editor, Some(&wrong)).is_err());
+        }
+        let count = world.access_files().len();
+        let told = add(&mut a, &request, Role::Editor, Some(&old.id())).unwrap();
+        // One change, and the ways.
+        assert_eq!(world.access_files().len(), count + 2);
+        assert_eq!(told, ToTell::default());
+        let roles = [&old, &new].map(|one| a.role_of(&one.id()));
+        assert_eq!(roles, [Role::Nobody, Role::Editor]);
+        assert!(matches!(before.refresh(), Err(Error::Revoked)));
+        let mut after = new.open(&world).unwrap();
+        for s in [&mut after, &mut a] {
+            assert_eq!(read(s, &root, "x").unwrap(), b"1");
+        }
+        write(&mut after, &root, "x", b"2");
+        // The same once more, by somebody who does not know that it is done.
+        let again = add(&mut a, &request, Role::Editor, Some(&old.id()));
+        assert!(
+            matches!(again, Err(NotMade::NotNew(Role::Editor))),
+            "{again:?}"
+        );
+    }
+
+    /// Or the person would think that this change has taken the access from somebody.
+    #[test]
+    fn whoever_is_nobody_already_is_not_replaced() {
+        let (world, local) = (World::new(), TestDisk::new());
+        let (old, new) = (Person::new(), Person::new());
+        let mut a = world.create();
+        old.add(&mut a).unwrap();
+        let request = new.ask(&world);
+        let mut other = world.second(&local);
+        // The other device has not looked since.
+        a.revoke(&[old.id()]).unwrap();
+        assert_eq!(other.role_of(&old.id()), Role::Editor);
+        let before = world.access_files();
+        for s in [&mut other, &mut a] {
+            let refused = add(s, &request, Role::Editor, Some(&old.id()));
+            assert!(
+                matches!(refused, Err(NotMade::ReplacesNobody)),
+                "{refused:?}"
+            );
+            assert_eq!(world.access_files(), before);
+        }
+        add(&mut other, &request, Role::Editor, None).unwrap();
+        assert_eq!(other.role_of(&new.id()), Role::Editor);
+    }
+
+    /// Two Admins can add somebody at the same time. Reading and writing go on then, and
+    /// also somebody else can take the place of a member.
+    #[test]
+    fn one_member_too_many_stops_only_adding() {
+        let (world, local) = (World::new(), TestDisk::new());
+        let mut a = world.create();
+        let mut other = world.second(&local);
+        let root = a.root();
+        let many: Vec<Person> = (0..MAX_MEMBERS - 3).map(|_| Person::new()).collect();
+        let people = many.iter().map(|one| PublicKeys::of(&one.identity));
+        let plan = Plan {
+            people: people
+                .map(|keys| entry(keys.into(), Role::Viewer))
+                .collect(),
+            ..Plan::default()
+        };
+        assert!(a.agree(By::Me, &plan).unwrap().trouble.is_none());
+        other.refresh().unwrap();
+        assert_eq!(other.members().len(), MAX_MEMBERS - 1);
+
+        let [bob, carol, dave] = [(); 3].map(|()| Person::new());
+        let [bobs, carols, daves] = [&bob, &carol, &dave].map(|one| one.ask(&world));
+        let before = world.access_files();
+        add(&mut a, &bobs, Role::Editor, None).unwrap();
+        let first = world.hold_back(&before);
+        add(&mut other, &carols, Role::Editor, None).unwrap();
+        world.bring(&first);
+        for s in [&mut a, &mut other] {
+            s.refresh().unwrap();
+            assert_eq!(s.members().len(), MAX_MEMBERS + 1);
+            let refused = add(s, &daves, Role::Viewer, None);
+            let too_many = Refusal::TooManyMembers {
+                members: MAX_MEMBERS + 2,
+            };
+            assert!(
+                matches!(&refused, Err(NotMade::Refused(why)) if *why == too_many),
+                "{refused:?}"
+            );
+        }
+        for (person, name) in [(&bob, "b"), (&carol, "c")] {
+            let mut s = person.open(&world).unwrap();
+            write(&mut s, &root, name, b"text");
+            assert_eq!(read(&mut a, &root, name).unwrap(), b"text");
+        }
+        add(&mut a, &daves, Role::Editor, Some(&bob.id())).unwrap();
+        assert_eq!(a.members().len(), MAX_MEMBERS + 1);
+        dave.open(&world).unwrap();
+    }
+
+    /// Whatever is interrupted, whoever is added has their ways as soon as they are a
+    /// member, and otherwise the same is done again.
+    #[test]
+    fn adding_can_be_interrupted_at_every_step() {
+        let mut outcomes = [0; 2];
+        for (is_local, seed) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+            for n in 0.. {
+                let at = format!("step {n}, local {is_local}, seed {seed}");
+                let (world, old, bob) = (World::new(), Person::new(), Person::new());
+                let mut a = world.create();
+                let first = old.ask(&world);
+                add(&mut a, &first, Role::Editor, None).unwrap();
+                let request = bob.ask(&world);
+                world.disk.settle();
+                world.local.settle();
+                let disk = if is_local { &world.local } else { &world.disk };
+                disk.fail_after(n, Fault::PowerLoss);
+                let result = agreeing(|told| a.add(&request, Role::Editor, Some(&old.id()), told));
+                drop(a);
+                let is_over = disk.resume();
+                world.disk.restart(seed + 2 * n as u64);
+                world.local.restart(seed + 2 * n as u64 + 1);
+
+                let mut a = world.open();
+                let roles = [&old, &bob].map(|one| a.role_of(&one.id()));
+                let is_made = roles == [Role::Nobody, Role::Editor];
+                assert!(is_made || roles == [Role::Editor, Role::Nobody], "{at}");
+                outcomes[usize::from(is_made)] += 1;
+                match &result {
+                    Ok((stored, _)) => assert!(is_made || stored.made.is_empty(), "{at}"),
+                    Err(_) => assert!(!is_made, "{at}"),
+                }
+                if !is_made {
+                    assert!(bob.open(&world).is_err(), "{at}");
+                    old.open(&world).unwrap();
+                    add(&mut a, &request, Role::Editor, Some(&old.id())).unwrap();
+                }
+                let mut b = bob.open(&world).unwrap();
+                let root = b.root();
+                write(&mut b, &root, "x", b"1");
+                assert_eq!(read(&mut a, &root, "x").unwrap(), b"1", "{at}");
+                if is_over {
+                    all_made(result.unwrap());
+                    break;
+                }
+            }
+        }
+        assert!(outcomes.iter().all(|count| *count > 0), "{outcomes:?}");
+    }
+
+    #[test]
+    fn headers_that_cannot_be_read_are_counted() {
+        let world = World::new();
+        let mut a = world.create();
+        let root = a.root();
+        write(&mut a, &root, "x", b"1");
+        write(&mut a, &root, "y", b"1");
+        // One that is damaged, and a copy that a sync client has made.
+        let [x, y] = ["x", "y"].map(|name| {
+            let name = a.disk_name(&root, name).unwrap().1;
+            layout::entry_path(root.id(), &name)
+        });
+        let bytes = world.disk.read(&y, 1 << 20).unwrap();
+        let copy = y.replace(".clh", " (1).clh");
+        world.disk.create(&copy, &bytes).unwrap();
+        world.disk.remove_file(&x).unwrap();
+        world.disk.create(&x, b"junk").unwrap();
+        let headers = a.read_all_headers().unwrap();
+        assert_eq!(headers.by[&a.own_id()].len(), 1);
+        assert_eq!((headers.by.len(), headers.unreadable), (1, 1));
+        // The same is told before a change.
+        let made = a.change(By::Me, &Plan::default(), &ToTell::default());
+        assert!(
+            matches!(&made, Err(NotMade::NotTold(told)) if told.unread.len() == 1),
+            "{made:?}"
+        );
     }
 
     #[test]
@@ -472,6 +1167,7 @@ mod tests {
             key_file: None,
             cost: COST,
             old: NobodyElseKnowsIt,
+            effort: EFFORT,
         };
         let stored = s.set_ways(ways).unwrap();
         assert!(stored.trouble.is_none() && stored.unread_ways.is_empty());

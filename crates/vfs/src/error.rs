@@ -9,6 +9,7 @@ use clatra_core::{
 use clatra_storage::layout::AccessFile;
 
 use crate::{
+    Doubts,
     access::{Fingerprint, Waiting},
     book::Wait,
     state,
@@ -27,6 +28,22 @@ pub enum Error {
     /// The storage here was made by an earlier test version, in a form that this
     /// program cannot open any more.
     OldStorage,
+    /// The storage of the Owner who was named is not here, only those of these. Whoever
+    /// asks to be added has to have the fingerprint from the one who invites them.
+    AnotherOwner {
+        owners: Vec<Fingerprint>,
+    },
+    /// This password or key file opens somebody in this storage already. If it opened
+    /// a second one, nobody could tell who signs in with it.
+    OpensSomebody,
+    /// This password or key file opened somebody in this storage before: they have another
+    /// one now, or are no member any more. Others can know it, and that can be why.
+    OpenedSomebody,
+    /// It could not be found out whether this password or key file opens somebody
+    /// already, or did before, and here that has to be certain, unless the person agrees
+    /// to go on: see [`crate::Owner::new_daily`]. If nothing but passwords were not
+    /// tried, more effort helps.
+    CanOpenSomebody(Box<Doubts>),
     /// There is a storage here already.
     StorageExists,
     /// There are ways to sign in to a storage, and nothing else of it: making it
@@ -164,6 +181,25 @@ impl fmt::Display for Error {
                  any more."
             }
             Error::Refused(e) => return e.fmt(f),
+            Error::AnotherOwner { .. } => {
+                "the storage here belongs to somebody else than the owner whose fingerprint was \
+                 given"
+            }
+            Error::OpensSomebody => {
+                "this password or key file opens somebody in this storage already, so take \
+                 another one"
+            }
+            Error::OpenedSomebody => {
+                "this password or key file opened somebody in this storage before, so others can \
+                 know it: take another one"
+            }
+            Error::CanOpenSomebody(doubts) => {
+                return write!(
+                    f,
+                    "it could not be found out whether this password or key file opens somebody \
+                     in this storage already, or did before: {doubts}"
+                );
+            }
             Error::StorageExists => "there is a storage here already",
             Error::OnlyWays(_) => {
                 "There are ways to sign in to a storage here, but not the storage itself. Either \

@@ -20,7 +20,7 @@ use std::{
 
 use clatra_core::{
     identity::{Argon2Cost, Argon2Params, Identity},
-    people::{NewEntry, NewRecoveryKey, NewWay, PublicKeys, Role, replace_ways},
+    people::{NewEntry, NewRecoveryKey, NewWay, PublicKeys, Request, Role, replace_ways},
     types::Secret,
 };
 use clatra_storage::disk::{Disk, Lock, NodeKind, RealDisk};
@@ -144,9 +144,10 @@ impl Owner {
         let new = Identity::generate();
         let mut storage = self.open();
         let ways = replace_ways(&new, storage.id(), &[], |_| false, &[cheap(password)]);
+        let request = Request::make(&new, storage.id(), 1, None, Some(&ways.unwrap().bytes));
         let plan = Plan {
             people: vec![entry(&new, role)],
-            ways: vec![ways.unwrap()],
+            requests: vec![request.unwrap().1],
             ..Plan::default()
         };
         agree(&mut storage, By::Owner(&self.recovery_key), &plan);

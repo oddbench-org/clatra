@@ -203,7 +203,7 @@ fn change_while(
     let headers = session.headers.clone();
     session.act(|people, desk| {
         let folder = *desk.store.disk();
-        people.change(desk, By::Me, plan, &told, |_| {
+        people.change(desk, By::Me, plan, &told, |_, _| {
             meanwhile(folder);
             Ok(AllHeaders {
                 files: headers,
@@ -458,7 +458,7 @@ fn without_the_headers_nothing_happens() {
         let key = Key::Identity(&BASE.daily);
         let mut session = device.open(&BASE.storage_id, &key).unwrap();
         let before = device.folder.files();
-        let nothing = |_: &People<_>| Err(Error::Io(io::Error::other("no")));
+        let nothing = |_: &People<_>, _: &Notes| Err(io::Error::other("no").into());
         let told = ToTell::default();
         let made = session.act(|people, desk| people.change(desk, by, &plan, &told, nothing));
         assert!(matches!(made, Err(NotMade::Failed(Error::Io(_)))));

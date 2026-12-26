@@ -13,7 +13,7 @@ mod store;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub use change::{Changes, Outcome, Place, Signed, Update, Via};
+pub use change::{Changes, Outcome, Place, Signed, Unfinished, Update, Via};
 pub use copies::Copies;
 pub use group::{Group, Named};
 pub use journal::Error;

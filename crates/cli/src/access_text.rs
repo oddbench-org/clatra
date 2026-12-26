@@ -9,7 +9,8 @@ use clatra_core::{
 };
 use clatra_storage::{Outcome, layout::AccessKind};
 use clatra_vfs::{
-    BookNews, Fingerprint, Missing, News, NotMade, Notice, Trace, Wait, Waiting, What,
+    BookNews, Doubts, Effort, Error, Fingerprint, Missing, News, NotMade, Notice, Trace, Wait,
+    Waiting, What,
 };
 use data_encoding::HEXLOWER;
 
@@ -324,7 +325,7 @@ pub fn not_made(storage: Option<&Open>, why: NotMade) -> Failure {
     match (why, storage) {
         (NotMade::Waits(wait), Some(storage)) => storage.waits(wait).into(),
         (NotMade::Failed(e), _) => e.into(),
-        (NotMade::Refused(why), _) => clatra_vfs::Error::from(why).into(),
+        (NotMade::Refused(why), _) => Error::from(why).into(),
         (NotMade::NotForTheOwner, _) => Failure::new(
             "a password never opens the owner, only the identity that you use every day. Sign in \
              with the password that you have, and it can be changed",
@@ -384,6 +385,17 @@ pub fn notice_text(storage: Option<&Open>, notice: Notice, is_new: bool) -> Opti
              device did not know about that one; it can also be an old file put back.",
             escape(&name)
         ),
+        Notice::Accepted { by, path } => {
+            let by = by.as_ref().map(fingerprint_groups);
+            let what = path.map(|path| format!("'{}'", escape(&path)));
+            format!(
+                "warning: {} has accepted {} on this device, which can be an old file put back. It \
+                 is used for you too. If you do not know why, ask them",
+                by.as_deref().unwrap_or("somebody else"),
+                what.as_deref()
+                    .unwrap_or("an entry that cannot be read now"),
+            )
+        }
         Notice::NotRecovered(error) => {
             format!("interrupted changes could not be finished now ({error}); they are not lost")
         }
@@ -400,6 +412,20 @@ fn outcome_text(outcome: &Outcome, path: Option<&str>) -> String {
         ),
         Outcome::Damaged { path } => format!("a damaged journal is kept in {path}"),
     }
+}
+
+/// The password is changed, and nobody knows whether another member has or had the same.
+pub fn doubts_text(doubts: &Doubts, effort: Effort) -> String {
+    let mut needed = doubts.passwords.iter().chain(&doubts.old_passwords);
+    let hint = match needed.any(|needed| needed.max_memory_kib > effort.max_memory_kib) {
+        true => ", more than --max-memory allows",
+        false => "",
+    };
+    format!(
+        "warning: it could not be found out whether another member has this password too, or had \
+         it before: {doubts}{hint}. If you did not make it up just now, change it to one that \
+         nobody else can have"
+    )
 }
 
 /// Another device has changed who has access.

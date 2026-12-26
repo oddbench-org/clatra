@@ -119,6 +119,15 @@ impl Drop for Claim {
     }
 }
 
+/// See [`Changes::unfinished`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unfinished {
+    pub dir_id: [u8; 16],
+    pub name: String,
+    /// The content of the header.
+    pub entry: Vec<u8>,
+}
+
 impl<D: Disk, L: Disk> Changes<D, L> {
     /// The journal goes to the existing directory `dir` of `local`, which has
     /// to lie outside the synced folder. Call [`Changes::recover`] first.
@@ -170,6 +179,20 @@ impl<D: Disk, L: Disk> Changes<D, L> {
     /// to do. Only looks.
     pub fn is_unfinished(&self) -> Result<bool, Error> {
         Ok(self.journal.has_work()?)
+    }
+
+    /// The headers of the single changes that [`Changes::recover`] would finish, each with
+    /// its directory and its name there. Only looks, and leaves out what it cannot read.
+    pub fn unfinished(&self) -> Result<Vec<Unfinished>, Error> {
+        let sealed = self.journal.sealed()?.into_iter();
+        let loaded = sealed.map(|file_id| self.journal.load(&self.journal.sealed_path(&file_id)));
+        let records = loaded.flatten().map(|loaded| loaded.record);
+        let unfinished = records.map(|one| Unfinished {
+            dir_id: one.dir_id,
+            name: one.name,
+            entry: one.entry,
+        });
+        Ok(unfinished.collect())
     }
 
     /// Keeps every change away, until dropped.

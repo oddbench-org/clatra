@@ -16,9 +16,9 @@ use clatra_core::{
 use clatra_storage::{disk::Disk, layout, testing::TestDisk};
 
 use crate::{
-    By, Dir, Error, Group, Item, Key, Kind, NewWays, NobodyElseKnowsIt, NotMade, Plan, Problem,
-    Storage, ToTell, Wait, Why,
-    testing::{Person, Test, World, open_on, owners_key},
+    By, Dir, Error, Group, Item, Key, Kind, NewWays, NobodyElseKnowsIt, NotBrought, NotMade, Plan,
+    Problem, Storage, ToTell, Wait, Why,
+    testing::{EFFORT, Person, Test, World, open_on, owners_key},
 };
 
 fn write(s: &mut Test<'_>, dir: &Dir, name: &str, content: &[u8]) -> Item {
@@ -182,6 +182,9 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
         let grouped = a.add_file(&mut group, &root, "grouped", b"g", 1, ());
         assert!(grouped.unwrap());
 
+        let dave = Person::new();
+        let asks = dave.ask(&world);
+
         case.begin(&world, &a, &mut b);
         drop(b);
         let before = world.disk.files();
@@ -257,6 +260,22 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
         unchanged("role_of");
         a.waits(Wait::NotStored);
         unchanged("waits");
+        let headers = a.read_all_headers();
+        ends(headers.err());
+        unchanged("read_all_headers");
+        assert_eq!(a.files_that_return(&ToTell::default()).unwrap(), []);
+        unchanged("files_that_return");
+        assert_eq!(a.requests().unwrap().shown.len(), 1);
+        unchanged("requests");
+        assert!(a.request_with(&dave.fingerprint()).unwrap().is_some());
+        unchanged("request_with");
+        let path = layout::request_path(&asks.stem());
+        let bytes = world.disk.read(&path, 1 << 20).unwrap();
+        assert_eq!(a.request_from_bytes(&bytes).unwrap().request, asks);
+        unchanged("request_from_bytes");
+        // Nothing is due that only the Owner can do.
+        a.as_owner(owner.secret(), |_| ()).unwrap();
+        unchanged("as_owner");
         assert_eq!(*a.id(), world.id());
         unchanged("id");
         a.root();
@@ -351,14 +370,24 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
         assert_eq!(not_stored.len(), 1);
         refused("store_group", not_stored.pop().map(|n| n.error));
 
+        let brought = match a.bring_ways(&asks) {
+            Err(NotBrought::Failed(e)) => Some(e),
+            _ => None,
+        };
+        refused("bring_ways", brought);
+        refused("discard_request", a.discard_request(&dave.id()).err());
+
         // An Admin's word is worth nothing any more either, or it waits.
         let changed = a.change(By::Me, &Plan::default(), &ToTell::default());
-        let is_refused = match case {
-            Case::Missing => matches!(changed, Err(NotMade::Waits(Wait::Missing(_)))),
-            Case::Viewer | Case::Removed => matches!(changed, Err(NotMade::Refused(_))),
-        };
-        assert!(is_refused, "{case:?}: {changed:?}");
-        unchanged("change");
+        let added = a.add(&asks, Role::Editor, None, &ToTell::default());
+        for (name, changed) in [("change", changed), ("add", added)] {
+            let is_refused = match case {
+                Case::Missing => matches!(changed, Err(NotMade::Waits(Wait::Missing(_)))),
+                Case::Viewer | Case::Removed => matches!(changed, Err(NotMade::Refused(_))),
+            };
+            assert!(is_refused, "{name}, {case:?}: {changed:?}");
+            unchanged(name);
+        }
         let ways = || NewWays::Password {
             text: "new",
             key_file: None,
@@ -368,6 +397,7 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
                 p: 1,
             },
             old: NobodyElseKnowsIt,
+            effort: EFFORT,
         };
         // A Viewer has ways of their own, see below.
         if case != Case::Viewer {

@@ -201,13 +201,13 @@ mod tests {
             FileRef, NewEntry, NewerChange, PublicKeys, Role, any_change, next_version_change,
         },
     };
-    use clatra_storage::disk::Disk;
+    use clatra_storage::{disk::Disk, testing::TestDisk};
 
     use super::*;
     use crate::{
         By, NotMade, Place, Plan, ToTell,
         book::change_file,
-        testing::{Person, Test, World, open_on, owner_of, owners_key},
+        testing::{Person, Test, World, members_told, open_on, owner_of, owners_key},
     };
 
     /// A storage with an Editor and a second Admin.
@@ -308,6 +308,64 @@ mod tests {
             files: (role < Role::Editor).then(|| [].into_iter().collect()),
             mark: false,
         }
+    }
+
+    /// A stranger with a stolen password can add somebody, and whoever opens the
+    /// storage first at a device has the only notice of it.
+    #[test]
+    fn who_has_come_in_is_told_to_everybody_who_signs_in() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let [a, _b] = storage_of(&world, &bob, &carol);
+        let before = known(&a);
+        drop(a);
+        let (eve, me) = (Person::new(), world.identity());
+        let all = [&me, &bob.identity, &carol.identity, &eve.identity];
+        let adds = vec![says(&eve, Role::Editor)];
+        leaves_to(&world, &carol, adds, &before, &all);
+        for who in [&bob.identity, &me] {
+            let mut told = Vec::new();
+            let key = crate::Key::Identity(who);
+            let (disk, local, id) = (&world.disk, &world.local, world.id());
+            let s = Storage::open(disk, local, &id, &key, None, &mut told);
+            told.extend(s.unwrap().take_notices());
+            let is_it = |one: &crate::Notice| matches!(one, crate::Notice::Members { .. });
+            assert_eq!(told.iter().filter(|one| is_it(one)).count(), 1);
+        }
+    }
+
+    /// A change says nothing as long as the one is missing that gave its maker the
+    /// office. Whoever can write to the folder decides when that arrives.
+    #[test]
+    fn change_that_counts_only_later_is_told_then() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        carol.add(&mut a).unwrap();
+        let local = TestDisk::new();
+        let mut other = world.second(&local);
+        let before = world.access_files();
+        let owner = owners_key();
+        a.set_role(By::Owner(owner.secret()), &[carol.id()], Role::Admin)
+            .unwrap();
+        let office = world.hold_back(&before);
+        world.bring(&office);
+        let everybody = [&world.identity(), &carol.identity, &bob.identity];
+        let adds = vec![says(&bob, Role::Editor)];
+        leaves_to(&world, &carol, adds, &known(&a), &everybody);
+        office
+            .keys()
+            .for_each(|path| world.disk.remove_file(path).unwrap());
+        let mut told = || {
+            other.refresh().unwrap();
+            members_told(&other.take_notices())
+        };
+        assert!(told().is_empty());
+        world.bring(&office);
+        let first = (carol.fingerprint(), Role::Admin);
+        assert_eq!(
+            told(),
+            [vec![first], vec![(bob.fingerprint(), Role::Editor)]]
+        );
+        assert!(told().is_empty());
     }
 
     #[test]

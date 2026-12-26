@@ -15,7 +15,7 @@ use clatra_core::{
 };
 use clatra_storage::{Copies, disk::RealDisk, layout::AccessKind};
 use clatra_vfs::{
-    Error, Fingerprint, Key, Notice, Offers, Storage, Traces, USUAL_ATTEMPTS, Wait, owners,
+    Effort, Error, Fingerprint, Key, Notice, Offers, Storage, Traces, USUAL_ATTEMPTS, Wait, owners,
     state::{self, State},
     traces,
 };
@@ -262,6 +262,14 @@ impl Folder {
 }
 
 impl Opening {
+    /// How much a new password may take to be compared with those of others here.
+    pub fn effort(&self) -> Effort {
+        Effort {
+            max_memory_kib: self.max_memory.saturating_mul(1024),
+            max_attempts: USUAL_ATTEMPTS,
+        }
+    }
+
     /// For a command that says what is there: what was interrupted is not
     /// finished first, see [`Storage::open_to_look`].
     pub fn only_looking(self) -> Opening {
@@ -361,11 +369,12 @@ impl Opening {
             Key::Recovery(&recovery)
         } else {
             password = self.source.password("Password", false)?;
+            let effort = self.effort();
             Key::Password {
                 password: &password,
                 keyfile: None,
-                max_memory_kib: self.max_memory.saturating_mul(1024),
-                max_attempts: USUAL_ATTEMPTS,
+                max_memory_kib: effort.max_memory_kib,
+                max_attempts: effort.max_attempts,
             }
         };
         let id = match known.as_slice() {

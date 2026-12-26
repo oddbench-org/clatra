@@ -9,11 +9,11 @@ use std::{
 
 use clatra_core::{
     access::{Access, Writer},
-    entry::{EntryFile, EntryMeta, open_entry},
+    entry::{EntryFile, EntryMeta, open_entry, open_entry_of_former_member},
     fingerprint::FINGERPRINT_LEN,
     identity::Identity,
     people::{Id, PublicKeys, Role},
-    types::Secret,
+    types::{FormatError, Secret},
 };
 use clatra_storage::{Changes, Copies, Outcome, Store, disk::Disk, layout::AccessFile};
 
@@ -21,6 +21,7 @@ use crate::{
     Dir, Error,
     book::{self, Book, Trace, Traces, Wait},
     headers::see_finished,
+    notes::Accepted,
     people::{self, Desk, Founding, News, Offer, Offers, People},
     questions::question_about,
     state::State,
@@ -49,6 +50,14 @@ pub enum Key<'a> {
     Recovery(&'a Secret<32>),
     Keyfile(&'a [u8]),
     Identity(&'a Identity),
+}
+
+/// How much may be spent on finding out whom a new password opens already, as in
+/// [`Key::Password`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Effort {
+    pub max_memory_kib: u32,
+    pub max_attempts: u32,
 }
 
 /// Something to show to the user.
@@ -96,6 +105,15 @@ pub enum Notice {
     /// which is gone. Usually another device did not know about that one; it
     /// can also be an old entry put back, and this is the only trace of it.
     Reused { dir: Dir, name: String },
+    /// Somebody else has had an entry used at this device that can be an old one put back,
+    /// see [`Storage::accept`]. That holds for whoever is told this too, and nothing
+    /// else shows it any more.
+    Accepted {
+        /// `None` if no change that is here has their keys.
+        by: Option<Fingerprint>,
+        /// By names. `None` if the entry or the way to it cannot be read now.
+        path: Option<String>,
+    },
     /// Interrupted changes could not be finished now; they are not lost.
     NotRecovered(Error),
 }
@@ -132,10 +150,6 @@ pub struct Storage<D, L> {
     pub(crate) searched: crate::check::Searched,
     /// There can be changes that only [`Changes::recover`] can finish.
     pub(crate) is_unfinished: bool,
-    /// No change is in `config/`, and something was interrupted. So the storage can still
-    /// be on its way. Until there is one, that waits and nothing is put back: afterwards
-    /// nobody could tell any more that the rest may be missing too.
-    is_away: bool,
     /// Dropped last: it holds the lock.
     pub(crate) state: State<L>,
 }
@@ -346,6 +360,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
         // and after a cut nobody knows what was told.
         let had_nothing = !is_remembered && state.notes.arrived().next().is_none();
         let is_new = start.is_first || (had_nothing && !state.was_cut());
+        let (id, key, member) = (start.id, start.key, start.member);
         let mut news = Vec::new();
         let mut desk = Desk {
             store: &store,
@@ -353,11 +368,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             now_ms: now_ms(),
             tell: &mut |one| news.push(one),
         };
-        let opened = People::open(&mut desk, local.clone(), start.id, start.key, start.member);
-        // Nobody here has seen anything that could have changed since.
-        if is_new {
-            news.retain(|one| !matches!(one, News::Arrived(_)));
-        }
+        let opened = People::open(&mut desk, local.clone(), id, key, member, is_new);
         let people = match opened {
             Ok(people) => people,
             Err(e) => {
@@ -373,7 +384,6 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             notices: Vec::new(),
             searched: Default::default(),
             is_unfinished: true,
-            is_away: false,
             state,
         };
         if !start.is_first && !is_remembered {
@@ -395,6 +405,7 @@ impl<D: Disk, L: Disk + Clone> Storage<D, L> {
             storage.notices.push(Notice::NotRecovered(e));
         }
         storage.notices.splice(0..0, told.drain(..));
+        storage.tell_accepted();
         Ok(storage)
     }
 }
@@ -433,11 +444,18 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.with_people(|people, desk| people.look(desk))
     }
 
-    fn settle(&mut self) {
+    /// See [`People::is_away`]. To be called before anything about who has access is
+    /// written.
+    pub(crate) fn see_if_away(&mut self) {
         let has_changes = self.changes.store().has_changes();
-        self.is_away = !has_changes && self.changes.is_unfinished().unwrap_or(true);
-        if !self.is_away {
+        self.people.is_away = !has_changes && self.changes.is_unfinished().unwrap_or(true);
+    }
+
+    fn settle(&mut self) {
+        self.see_if_away();
+        if !self.people.is_away {
             self.with_people(|people, desk| people.settle(desk));
+            self.put_ways_from_requests();
         }
     }
 
@@ -550,9 +568,9 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.finish_files()
     }
 
-    /// See [`Storage::is_away`]. Who may not write anyway waits for something else.
+    /// See [`People::is_away`]. Who may not write anyway waits for something else.
     fn waits_for_the_rest(&self) -> bool {
-        self.is_away
+        self.people.is_away
             && match self.may_write() {
                 Ok(_) => true,
                 Err(Error::Waits(waiting)) => waiting.why == Wait::NotStored,
@@ -571,7 +589,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             Err(Error::Waits(waiting)) => matches!(waiting.why, Wait::NotAWriter(_)),
             Err(_) => false,
         };
-        (is_over && !self.is_away) || self.waits_for_the_rest()
+        (is_over && !self.people.is_away) || self.waits_for_the_rest()
     }
 
     fn finish_files(&mut self) -> Result<(), Error> {
@@ -605,6 +623,24 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.is_unfinished = false;
         self.state.save()?;
         Ok(())
+    }
+
+    /// To be called before a change to who has access. Whoever has begun to write
+    /// something here can be the one who is removed by it, and nothing of theirs is
+    /// finished after that: a file that was written over in part would be lost. What
+    /// cannot be finished now does not keep anybody from being removed, but whoever does
+    /// that is told before, see [`crate::ToTell::unfinished`].
+    pub(crate) fn finish_before_change(&mut self) {
+        self.see_if_away();
+        if !self.is_unfinished || self.people.is_away {
+            return;
+        }
+        if self.look().is_ok()
+            && self.may_finish()
+            && let Err(e) = self.finish_interrupted()
+        {
+            self.notices.push(Notice::NotRecovered(e));
+        }
     }
 
     /// The inner error is of the groups.
@@ -707,9 +743,31 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         self.notices.extend(told.map(|(_, notice)| notice));
     }
 
+    fn tell_accepted(&mut self) {
+        let accepted = self.with_people(|_, desk| people::hear_of_accepted(desk));
+        for Accepted { by, at } in accepted {
+            let book = self.people.book();
+            let owner = || name_in(book, &people::owner_in(book.view()?)?);
+            let by = by.or_else(owner);
+            let entry = self.find(&Dir::of(vec![at.dir_id]), &at.name);
+            let name = entry.ok().flatten().map(|(_, name, ..)| name);
+            let path = name.and_then(|name| Some(self.path_to(&at.dir_id)? + &name));
+            self.notices.push(Notice::Accepted { by, path });
+        }
+    }
+
     /// The names from the root to this directory, each with a `/` after it. `None`
     /// if this device does not know the way, or an entry on it does not open.
     pub(crate) fn path_to(&self, dir_id: &[u8; 16]) -> Option<String> {
+        self.path_by(dir_id, open_entry)
+    }
+
+    /// The same, also by directories of somebody who may not write any more.
+    pub(crate) fn path_with_former(&self, dir_id: &[u8; 16]) -> Option<String> {
+        self.path_by(dir_id, open_entry_of_former_member)
+    }
+
+    fn path_by(&self, dir_id: &[u8; 16], open: OpenEntry) -> Option<String> {
         let ids = self.ancestors(&Dir::of(vec![*dir_id]));
         if ids.last() != Some(self.id()) {
             return None;
@@ -721,8 +779,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
             let names = store.entries(&dir).ok()?.items;
             let name = names.iter().find_map(|disk_name| {
                 let bytes = store.read_entry(&dir, disk_name).ok()?;
-                let opened = open_entry(&self.people, &dir, disk_name, &bytes).ok();
-                let (_, name, meta) = opened?;
+                let (_, name, meta) = open(&self.people, &dir, disk_name, &bytes).ok()?;
                 let is_it = matches!(meta, EntryMeta::Directory { dir_id, .. } if dir_id == inner);
                 is_it.then_some(name)
             });
@@ -732,13 +789,17 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 }
 
+/// [`open_entry`] or one like it.
+type OpenEntry =
+    fn(&dyn Access, &[u8; 16], &str, &[u8]) -> Result<(EntryFile, String, EntryMeta), FormatError>;
+
 /// How this person is shown. `None` if no change that is here has their keys.
 pub(crate) fn name_in(book: &Book, who: &Id) -> Option<Fingerprint> {
     book.keys_of(who).map(PublicKeys::fingerprint)
 }
 
 /// What is to be shown of the news. What a change says that has arrived is taken
-/// from `book`, and one that does not count says nothing.
+/// from `book`.
 fn notices(news: Vec<News>, book: Option<&Book>) -> Vec<Notice> {
     let mut notices = Vec::new();
     for one in news {
@@ -746,11 +807,10 @@ fn notices(news: Vec<News>, book: Option<&Book>) -> Vec<Notice> {
             notices.push(Notice::Access(one));
             continue;
         };
-        let Some((book, view)) = book.and_then(|book| Some((book, book.view()?))) else {
+        let Some(book) = book else {
             continue;
         };
-        let changes = changes.iter().filter(|change| view.counts(change));
-        for change in changes.filter_map(|change| book.changes().get(change)) {
+        for change in changes.iter().filter_map(|one| book.changes().get(one)) {
             let people = change.people.iter();
             let people: Vec<_> = people
                 .filter_map(|about| Some((name_in(book, &about.who)?, about.role)))
@@ -764,7 +824,7 @@ fn notices(news: Vec<News>, book: Option<&Book>) -> Vec<Notice> {
 }
 
 /// Only to be shown: nothing depends on the clock of the device.
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     since.map_or(0, |since| {
         i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
@@ -775,7 +835,7 @@ fn now_ms() -> i64 {
 mod tests {
     use clatra_core::{
         identity::{Argon2Cost, Argon2Params},
-        people::NewWay,
+        people::{NewWay, Request},
     };
     use clatra_storage::{
         layout::{AccessFile, AccessKind, ConfigName},
@@ -784,8 +844,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        BookNews, By, Item, state,
-        testing::{Person, Test, World, open_on, owners_key},
+        BookNews, By, Item,
+        members::entry,
+        state,
+        testing::{
+            Person, Test, World, agreeing, first_opening, members_told, open_on, owners_key,
+        },
     };
 
     const COST: Argon2Cost = Argon2Cost {
@@ -1310,6 +1374,12 @@ mod tests {
                     let result = save(&mut a, &root, "new", b"new");
                     assert!(matches!(result, Err(Error::WasAway)), "{result:?}");
                 }
+                let (plan, told) = (crate::Plan::default(), crate::ToTell::default());
+                let refused = a.change(By::Me, &plan, &told);
+                let is_waiting = matches!(refused, Err(crate::NotMade::Failed(Error::WasAway)));
+                assert!(is_waiting, "{refused:?}");
+                // That says it already.
+                assert!(!a.take_notices().iter().any(waits));
                 assert!(a.kept().unwrap().is_empty() && a.changes.is_unfinished().unwrap());
             }
 
@@ -1341,6 +1411,103 @@ mod tests {
             assert_eq!(load(&mut a, &root, "a"), old);
             save(&mut a, &root, "new", b"new").unwrap();
         }
+    }
+
+    /// A change that this device puts into `config/` would look as if the storage had
+    /// arrived, and what was interrupted would be finished on what is not there yet.
+    #[test]
+    fn who_has_access_is_not_changed_while_nothing_is_in_config() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let local = TestDisk::new();
+        let mut a = world.create();
+        for person in [&bob, &carol] {
+            person.add(&mut a).unwrap();
+        }
+        let mut other = world.second(&local);
+        let root = a.root();
+        save(&mut a, &root, "a", b"the good old one").unwrap();
+        world.disk.fail_after(0, Fault::ReadOnly);
+        assert!(save(&mut a, &root, "a", b"THE").is_err());
+        world.disk.resume();
+        // Two are removed at the same time, so a new root is due, and this device has a
+        // change besides that it could not store.
+        let before = world.access_files();
+        other.revoke(&[bob.id()]).unwrap();
+        let removal = world.hold_back(&before);
+        world.disk.fail_after(0, Fault::ReadOnly);
+        let gone = entry(PublicKeys::of(&carol.identity).into(), Role::Nobody);
+        let removes = crate::Plan {
+            people: vec![gone],
+            ..Default::default()
+        };
+        assert!(a.agree(By::Me, &removes).unwrap().trouble.is_some());
+        world.disk.resume();
+        drop(a);
+        world.bring(&removal);
+        let (id, key) = (world.id(), world.identity());
+        let look = || {
+            let (key, told) = (Key::Identity(&key), &mut Vec::new());
+            Storage::open_to_look(&world.disk, &world.local, &id, &key, None, told).unwrap()
+        };
+        drop(look());
+        let all = world.access_files();
+        for path in all.keys() {
+            world.disk.remove_file(path).unwrap();
+        }
+
+        let dave = Person::new();
+        let ways = NewWay::KeyFile(&[5; 32]);
+        let ways = clatra_core::people::replace_ways(&dave.identity, &id, &[], |_| false, &[ways]);
+        let ways = ways.unwrap().bytes;
+        let request = Request::make(&dave.identity, &id, 1, None, Some(&ways));
+        let request = request.unwrap().1;
+        let (owner, told) = (owners_key(), crate::ToTell::default());
+        type Act<'a> = &'a dyn Fn(&mut Test<'_>) -> Result<crate::Stored, crate::NotMade>;
+        let acts: [Act<'_>; 3] = [
+            &|a| a.change(By::Me, &crate::Plan::default(), &told),
+            &|a| a.add(&request, Role::Editor, None, &told),
+            &|a| {
+                let add =
+                    |owner: &mut crate::Owner<_, _>| owner.add(&request, Role::Editor, None, &told);
+                a.as_owner(owner.secret(), add).unwrap()
+            },
+        ];
+        // Also for somebody who has only looked so far.
+        for (act, only_looks) in acts.iter().flat_map(|act| [(act, false), (act, true)]) {
+            let mut a = if only_looks { look() } else { world.open() };
+            let refused = act(&mut a);
+            let is_waiting = matches!(refused, Err(crate::NotMade::Failed(Error::WasAway)));
+            assert!(is_waiting, "{refused:?}");
+            assert!(world.access_files().is_empty());
+        }
+        // Nor is there a new root at the end.
+        look().as_owner(owner.secret(), |_| ()).unwrap();
+        assert!(world.access_files().is_empty());
+        // A new password looks like nothing of the kind, and brings nothing else along.
+        let mut a = look();
+        let new = crate::NewWays::OfTheOwner {
+            now: owner.secret(),
+            new: &clatra_core::people::RecoveryKey::fixed([6; 32]),
+        };
+        let stored = a.set_ways(new).unwrap();
+        assert!(stored.trouble.is_none(), "{stored:?}");
+        let files = world.access_files();
+        assert!(files.len() == 2 && files.keys().all(|path| path.ends_with(".clw")));
+        assert!(save(&mut a, &root, "b", b"").is_err());
+        assert!(a.changes.is_unfinished().unwrap() && world.access_files() == files);
+
+        // Everything goes on once the storage is here.
+        world.bring(&all);
+        save(&mut a, &root, "b", b"").unwrap();
+        assert_eq!(load(&mut a, &root, "a"), b"THE good old one");
+        let is_new_root = |one: &Notice| matches!(one, Notice::Access(News::NewRoot(_)));
+        assert!(a.take_notices().iter().any(is_new_root));
+        act_is_made(acts[1](&mut a), &request);
+    }
+
+    fn act_is_made(result: Result<crate::Stored, crate::NotMade>, request: &Request) {
+        let stored = result.unwrap();
+        assert!(stored.trouble.is_none(), "{stored:?} {request:?}");
     }
 
     /// The blocks are overwritten in their place, so after an interruption the journal can
@@ -1582,6 +1749,34 @@ mod tests {
         }
     }
 
+    /// Whoever changes who has access can have been removed since the last look.
+    #[test]
+    fn nothing_of_somebody_who_was_removed_is_finished_before_a_change() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let root = a.root();
+        save(&mut a, &root, "a", b"content").unwrap();
+        let mut b = bob.join(&world, &mut a);
+        let change = |s: &mut Test<'_>| {
+            let (plan, told) = (crate::Plan::default(), crate::ToTell::default());
+            drop(s.take_notices());
+            s.change(By::Me, &plan, &told).unwrap_err();
+            let told = s.take_notices();
+            let is_told = |one: &Notice| matches!(one, Notice::NotRecovered(_));
+            told.iter().any(is_told)
+        };
+        world.disk.fail_after(0, Fault::ReadOnly);
+        save(&mut b, &root, "a", b"CONTENT").unwrap_err();
+        // That it cannot be finished is told.
+        assert!(change(&mut b));
+        world.disk.resume();
+        a.revoke(&[bob.id()]).unwrap();
+        let files = world.disk.files();
+        assert!(!change(&mut b));
+        assert!(world.disk.files() == files && b.changes.is_unfinished().unwrap());
+        assert_eq!(load(&mut a, &root, "a"), b"content");
+    }
+
     /// What is missing can have removed whoever has written it, or have given a key
     /// that somebody else must not get. Once the person goes on without it, or it is
     /// here and says nothing of the kind, the change is finished as if nothing had been.
@@ -1626,6 +1821,8 @@ mod tests {
                 let is_missing = matches!(&result, Err(Error::Waits(waiting))
                         if matches!(waiting.why, Wait::Missing(_)));
                 assert!(is_missing, "{result:?}");
+                let (plan, told) = (crate::Plan::default(), crate::ToTell::default());
+                b.change(By::Me, &plan, &told).unwrap_err();
             }
             assert!(world.disk.files() == files);
             assert!(b.changes.is_unfinished().unwrap() && b.kept().unwrap().is_empty());
@@ -1991,6 +2188,112 @@ mod tests {
         bob.add(&mut a).unwrap();
         let news = || has_news(&open_on(&world, &local, &key).unwrap().take_notices());
         assert_eq!([news(), news()], [true, false]);
+    }
+
+    /// Opens the storage on this device, and gives what is told of other changes.
+    fn told_on(world: &World, local: &TestDisk, key: &Key<'_>) -> Vec<Vec<(Fingerprint, Role)>> {
+        members_told(&open_on(world, local, key).unwrap().take_notices())
+    }
+
+    /// Three use the same device, the third as the Owner. Whoever comes first may keep
+    /// nothing from the others, and nobody hears it twice.
+    #[test]
+    fn each_who_signs_in_at_a_device_is_told_once() {
+        for turn in 0..3 {
+            let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+            let mut a = world.create();
+            bob.add(&mut a).unwrap();
+            let (me, local) = (world.identity(), TestDisk::new());
+            // Without this file the recovery key opens the Owner alone.
+            let mut files = a.people.book().ways().iter();
+            let hash = files.find(|file| file.member == me.id()).unwrap().hash;
+            let kind = AccessKind::Ways;
+            let my_ways = AccessFile { kind, hash }.path();
+            world.disk.remove_file(&my_ways).unwrap();
+            let owner = owners_key();
+            let mut keys = [
+                Key::Identity(&me),
+                Key::Identity(&bob.identity),
+                Key::Recovery(owner.secret()),
+            ];
+            drop(first_opening(&world, &local, &keys[1]).unwrap());
+            for key in &keys {
+                assert!(told_on(&world, &local, key).is_empty());
+            }
+            carol.add(&mut a).unwrap();
+            a.revoke(&[carol.id()]).unwrap();
+            drop(a);
+            keys.rotate_left(turn);
+            // In the order in which it has happened.
+            let both = [Role::Editor, Role::Nobody].map(|role| vec![(carol.fingerprint(), role)]);
+            for key in &keys {
+                assert_eq!(told_on(&world, &local, key), both);
+            }
+            for key in &keys {
+                assert!(told_on(&world, &local, key).is_empty());
+            }
+        }
+    }
+
+    /// Whoever has made a change knows of it. The others at the same device do not.
+    #[test]
+    fn what_was_done_at_a_device_is_told_to_the_others_there() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        bob.add(&mut a).unwrap();
+        drop(a);
+        let me = world.identity();
+        let [mine, bobs] = [&me, &bob.identity].map(Key::Identity);
+        drop(open_on(&world, &world.local, &bobs).unwrap());
+        let mut a = open_on(&world, &world.local, &mine).unwrap();
+        a.take_notices();
+        carol.add(&mut a).unwrap();
+        a.refresh().unwrap();
+        assert!(members_told(&a.take_notices()).is_empty());
+        drop(a);
+        assert!(told_on(&world, &world.local, &mine).is_empty());
+        let added = [vec![(carol.fingerprint(), Role::Editor)]];
+        assert_eq!(told_on(&world, &world.local, &bobs), added);
+        assert!(told_on(&world, &world.local, &bobs).is_empty());
+    }
+
+    /// Also if this device only notes with the next opening that it has arrived.
+    #[test]
+    fn nobody_is_told_of_what_they_did_themselves() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let request = bob.ask(&world);
+        let mut finished = 0;
+        for writes in 0..30 {
+            world.local.fail_after(writes, Fault::ReadOnly);
+            let made = agreeing(|told| a.add(&request, Role::Editor, None, told));
+            world.local.resume();
+            let is_whole = made.is_ok_and(|(stored, _)| stored.trouble.is_none());
+            drop(a);
+            let key = Key::Identity(&world.identity());
+            a = open_on(&world, &world.local, &key).unwrap();
+            assert!(members_told(&a.take_notices()).is_empty(), "{writes}");
+            finished += u32::from(!is_whole && a.role_of(&bob.id()) == Role::Editor);
+            if a.role_of(&bob.id()) == Role::Editor {
+                break;
+            }
+        }
+        assert!(finished > 0);
+    }
+
+    /// Somebody who does not get in, for example with a wrong password, uses nothing up.
+    #[test]
+    fn who_does_not_get_in_takes_no_notice_from_the_others() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let (me, local) = (world.identity(), TestDisk::new());
+        let key = Key::Identity(&me);
+        drop(first_opening(&world, &local, &key).unwrap());
+        bob.add(&mut a).unwrap();
+        let wrong = Key::Keyfile(&[99; 32]);
+        assert!(open_on(&world, &local, &wrong).is_err());
+        let added = [vec![(bob.fingerprint(), Role::Editor)]];
+        assert_eq!(told_on(&world, &local, &key), added);
     }
 
     #[test]
