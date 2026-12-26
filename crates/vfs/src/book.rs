@@ -473,6 +473,13 @@ impl Book {
         self.ways.iter().chain(&self.former_ways)
     }
 
+    /// Whether there are ways of this person, who can be nobody any more, that would open
+    /// them as a member: earlier ways stay known when their file is gone.
+    pub fn has_ways(&self, who: &Id) -> bool {
+        let mut theirs = self.all_ways().filter(|file| file.member == *who);
+        theirs.any(|file| self.sources.contains_key(&ways_file(&file.hash)))
+    }
+
     /// The changes of a later version that are there. Those by people who have no
     /// say about versions stop nothing, but a check should name them.
     pub fn newer(&self) -> impl Iterator<Item = &NewerChange> {

@@ -542,6 +542,25 @@ mod tests {
         carol.open(&world).unwrap();
     }
 
+    /// This device has seen the file with their ways and has no copy of it.
+    #[test]
+    fn whoever_comes_back_needs_ways_that_are_still_there() {
+        let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+        let mut a = world.create();
+        let request = bob.ask(&world);
+        add(&mut a, &request, Role::Editor, None).unwrap();
+        crate::withdraw_request(&world.disk, &bob.id()).unwrap();
+        a.revoke(&[bob.id()]).unwrap();
+        drop(a);
+        let mut a = world.second(&local);
+        let ways = ways_file(&request.ways.as_ref().unwrap().hash);
+        world.disk.remove_file(&ways.path()).unwrap();
+        let mut without = request;
+        without.ways = None;
+        let told = add(&mut a, &without, Role::Editor, None).unwrap();
+        assert_eq!(told.without_ways, [bob.id()].into());
+    }
+
     #[test]
     fn whoever_is_a_member_already_is_not_added_again() {
         let (world, bob) = (World::new(), Person::new());

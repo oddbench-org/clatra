@@ -1642,7 +1642,7 @@ impl<L: Disk> People<L> {
         let requests = plan.requests.iter().filter(|one| one.ways.is_none());
         let mut without: BTreeSet<Id> = requests.map(|one| *one.keys.id()).collect();
         // Whoever comes back can have some from before.
-        without.retain(|who| self.book.all_ways().all(|file| file.member != *who));
+        without.retain(|who| !self.book.has_ways(who));
         without
     }
 
