@@ -552,6 +552,42 @@ mod tests {
         }
     }
 
+    /// Not what the most expensive one takes, but all of them together.
+    #[test]
+    fn what_is_said_to_be_needed_is_enough_for_several() {
+        let world = World::new();
+        let mut a = world.create_with_password("first", DEAR);
+        for text in ["second", "third"] {
+            let ways = NewWays::Password {
+                text,
+                key_file: None,
+                cost: DEAR,
+                old: NobodyElseKnowsIt,
+                effort: EFFORT,
+            };
+            let _ = a.set_ways(ways).unwrap();
+        }
+        let try_with = |effort| {
+            let new = [password("new", COST)];
+            compare(a.people.book(), &a.state.notes, &new, None, effort).unwrap()
+        };
+        let too_little = Effort {
+            max_memory_kib: COST.m_kib,
+            ..EFFORT
+        };
+        let needed = try_with(too_little).doubts.old_passwords.unwrap();
+        assert_eq!(
+            (needed.max_memory_kib, needed.max_attempts),
+            (DEAR.m_kib, 2)
+        );
+        assert_eq!(try_with(needed).doubts.old_passwords, None);
+        let one_less = Effort {
+            max_attempts: 1,
+            ..needed
+        };
+        assert_eq!(try_with(one_less).doubts.old_passwords, Some(needed));
+    }
+
     /// Nobody else can have a recovery key that was just made, whatever is missing.
     #[test]
     fn new_recovery_key_is_never_in_doubt() {
