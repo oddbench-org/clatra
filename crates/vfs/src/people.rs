@@ -141,6 +141,10 @@ pub struct ToTell {
     /// device has never seen their keys, but a change is missing. Whoever was removed
     /// can ask again under another name.
     pub unknown: BTreeSet<Id>,
+    /// These are added, and there is no way for them to sign in, neither in their request
+    /// nor here. So they cannot open the storage, and nobody else can help them with it: a
+    /// new request is what they need.
+    pub without_ways: BTreeSet<Id>,
 }
 
 /// Every header in the storage, as [`Book::saw_all`] takes them.
@@ -1545,6 +1549,7 @@ impl<L: Disk> People<L> {
             unread: unread.cloned().unwrap_or_default(),
             lowers: self.lowers(by, plan),
             unknown: self.unknown(notes, plan),
+            without_ways: self.without_ways(plan),
             ..ToTell::default()
         };
         // It is a part of what is told.
@@ -1620,6 +1625,15 @@ impl<L: Disk> People<L> {
             unknown.clear();
         }
         unknown
+    }
+
+    /// See [`ToTell::without_ways`].
+    fn without_ways(&self, plan: &Plan) -> BTreeSet<Id> {
+        let requests = plan.requests.iter().filter(|one| one.ways.is_none());
+        let mut without: BTreeSet<Id> = requests.map(|one| *one.keys.id()).collect();
+        // Whoever comes back can have some from before.
+        without.retain(|who| self.book.all_ways().all(|file| file.member != *who));
+        without
     }
 
     /// See [`ToTell::lowers`].
@@ -1821,6 +1835,7 @@ impl ToTell {
             && self.missing.is_subset(&told.missing)
             && self.unread.is_subset(&told.unread)
             && self.unknown.is_subset(&told.unknown)
+            && self.without_ways.is_subset(&told.without_ways)
             && lowers.all(|(who, theirs)| {
                 let told = told.lowers.get(who);
                 told.is_some_and(|told| theirs.is_subset(told))

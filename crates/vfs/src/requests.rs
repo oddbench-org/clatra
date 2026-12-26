@@ -16,7 +16,7 @@ use std::{
 
 use clatra_core::{
     identity::Identity,
-    people::{Id, KeyRing, NewFile, NewWay, Request, Role, WaysFile, replace_ways},
+    people::{Id, KeyRing, NewFile, NewWay, Request, Role, WayKind, WaysFile, replace_ways},
     types::FormatError,
 };
 use clatra_storage::{
@@ -103,6 +103,9 @@ pub struct Asking {
     /// control characters escaped.
     pub request: Request,
     pub asks: Asks,
+    /// How they would sign in. If there is none, whoever is new could not open the
+    /// storage: then it takes another request.
+    pub ways: Vec<WayKind>,
 }
 
 /// Why [`Storage::bring_ways`] has brought none.
@@ -284,8 +287,12 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     }
 
     fn asking(&self, request: Request) -> Asking {
+        // It was read just now, so there is nothing wrong with them.
+        let ways = ways_in(&request, self.id()).ok().flatten();
+        let ways = ways.iter().flat_map(WaysFile::ways);
         Asking {
             asks: self.asks(request.keys.id()),
+            ways: ways.map(|way| way.kind()).collect(),
             request,
         }
     }
@@ -487,6 +494,7 @@ mod tests {
         let asking = Asking {
             request: left.clone(),
             asks: Asks::Pending,
+            ways: vec![WayKind::KeyFile],
         };
         let expected = Requests {
             shown: vec![asking.clone()],

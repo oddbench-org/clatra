@@ -134,6 +134,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// `told` as in [`Storage::change`]. It has whoever comes back, with the files that
     /// count again, see [`Storage::files_that_return`], and whoever may do so. Show it as
     /// a question of its own: the request can be an old one that somebody has put back.
+    /// It also has whoever could not sign in then, see [`ToTell::without_ways`].
     ///
     /// - `NotNew`: they are a member already.
     /// - `ReplacesNobody`: whoever was to be replaced is a member no more.
@@ -494,6 +495,41 @@ mod tests {
             );
             assert_eq!(world.access_files(), before);
         }
+    }
+
+    /// Whoever adds them would wonder why they cannot open the storage.
+    #[test]
+    fn whoever_could_not_sign_in_is_named_before_they_are_added() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create();
+        let without = |person: &Person| {
+            let made = Request::make(&person.identity, &world.id(), 1, None, None);
+            made.unwrap()
+        };
+        let (bytes, request) = without(&bob);
+        let asking = a.request_from_bytes(&bytes).unwrap();
+        assert_eq!((asking.ways, &asking.request), (vec![], &request));
+        let before = world.access_files();
+        let refused = a.add(&request, Role::Editor, None, &ToTell::default());
+        let Err(NotMade::NotTold(told)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(told.without_ways, [bob.id()].into());
+        assert_eq!(world.access_files(), before);
+        // Carol is somebody else.
+        let other = a.add(&without(&carol).1, Role::Editor, None, &told);
+        assert!(matches!(other, Err(NotMade::NotTold(_))), "{other:?}");
+        all_made((a.add(&request, Role::Editor, None, &told).unwrap(), *told));
+        assert_eq!(a.role_of(&bob.id()), Role::Editor);
+
+        // Whoever comes back has some from before, and theirs open the storage again.
+        let carols = carol.ask(&world);
+        let told = add(&mut a, &carols, Role::Editor, None).unwrap();
+        assert_eq!(told.without_ways, [].into());
+        a.revoke(&[carol.id()]).unwrap();
+        let told = add(&mut a, &without(&carol).1, Role::Editor, None).unwrap();
+        assert_eq!(told.without_ways, [].into());
+        carol.open(&world).unwrap();
     }
 
     #[test]
