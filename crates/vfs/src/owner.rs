@@ -11,11 +11,11 @@ use clatra_core::{
 use clatra_storage::disk::Disk;
 
 use crate::{
-    Error, Fingerprint, Storage,
+    Effort, Error, Fingerprint, Storage,
     access::now_ms,
     book::Wait,
     members::entry,
-    people::{By, NotMade, Plan, Stored, ToTell, opens_somebody},
+    people::{By, NotMade, Opens, Plan, Stored, ToTell, whom_they_open},
 };
 
 /// The open storage in the hands of the Owner, see [`Storage::as_owner`].
@@ -91,11 +91,16 @@ impl<D: Disk, L: Disk> Owner<'_, D, L> {
     ///
     /// `ways` are those that only this person has. The recovery key that opens the Owner
     /// opens it too. `OpensSomebody` for the shared password, or whoever knows that
-    /// would be an Admin; and the errors of [`replace_ways`].
-    pub fn new_daily(&self, ways: &[NewWay<'_>]) -> Result<NewDaily, Error> {
+    /// would be an Admin. So `CanOpenSomebody` if that cannot be found out with `effort`;
+    /// its reason says whether more helps. And the errors of [`replace_ways`].
+    pub fn new_daily(&mut self, ways: &[NewWay<'_>], effort: Effort) -> Result<NewDaily, Error> {
+        // Another device can have changed the shared password.
+        self.storage.look()?;
         let (id, book) = (self.storage.id(), self.storage.people.book());
-        if ways.iter().any(|way| opens_somebody(book, way)) {
-            return Err(Error::OpensSomebody);
+        match whom_they_open(book, ways, None, effort) {
+            Opens::Nobody => {}
+            Opens::Somebody => return Err(Error::OpensSomebody),
+            Opens::NotCertain(why) => return Err(Error::CanOpenSomebody(Box::new(why))),
         }
         let key = Secret::from_bytes(*self.key.expose());
         let recovery = RecoveryKey::in_use(key, book.ways()).ok_or(Error::WrongKey)?;
@@ -168,16 +173,17 @@ impl<D: Disk, L: Disk> Owner<'_, D, L> {
 mod tests {
     use std::{cell::Cell, panic::AssertUnwindSafe};
 
-    use clatra_core::people::Refusal;
+    use clatra_core::{identity::Argon2Cost, people::Refusal};
     use clatra_storage::testing::{Fault, TestDisk};
 
     use super::*;
     use crate::{
         Key, News, Notice, Wait,
+        book::ways_file,
         people::opened_owners,
         testing::{
-            Person, SHARED, Test, World, agreeing, all_made, first_opening, open_on, owner_of,
-            owners_key,
+            COST, DEAR, EFFORT, Person, SHARED, Test, World, agreeing, all_made, first_opening,
+            open_on, owner_of, owners_key, password,
         },
     };
 
@@ -209,7 +215,7 @@ mod tests {
         shared: SharedPassword,
     ) -> Result<(Stored, ToTell), NotMade> {
         s.as_owner(owners_key().secret(), |owner| {
-            let daily = owner.new_daily(&[NewWay::KeyFile(own)])?;
+            let daily = owner.new_daily(&[NewWay::KeyFile(own)], EFFORT)?;
             agreeing(|told| owner.invite_first(&daily, request, Role::Editor, shared, told))
         })?
     }
@@ -294,12 +300,107 @@ mod tests {
         let world = World::new();
         let mut a = world.create_shared();
         let refused = a.as_owner(owners_key().secret(), |owner| {
-            owner.new_daily(&[NewWay::KeyFile(&SHARED)]).map(drop)
+            let new = owner.new_daily(&[NewWay::KeyFile(&SHARED)], EFFORT);
+            new.map(drop)
         });
         assert!(
             matches!(refused, Ok(Err(Error::OpensSomebody))),
             "{refused:?}"
         );
+    }
+
+    /// Makes an identity with this password at the least cost.
+    fn daily(s: &mut Test<'_>, text: &str, effort: Effort) -> Result<(), Error> {
+        s.as_owner(owners_key().secret(), |owner| {
+            owner.new_daily(&[password(text, COST)], effort).map(drop)
+        })?
+    }
+
+    /// Why it was not certain.
+    #[track_caller]
+    fn doubt(refused: Result<(), Error>) -> Error {
+        match refused {
+            Err(Error::CanOpenSomebody(why)) => *why,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The new one can be cheaper than the one that it is compared with.
+    #[test]
+    fn shared_password_that_takes_more_memory_is_found_or_named() {
+        let world = World::new();
+        let mut a = world.create_with_password("shared", DEAR);
+        for text in ["shared", "own"] {
+            let why = doubt(daily(&mut a, text, EFFORT));
+            assert!(
+                matches!(why, Error::TooMuchMemory { needed_kib } if needed_kib == DEAR.m_kib),
+                "{why:?}"
+            );
+        }
+        // With as much as that says it is known.
+        let enough = Effort {
+            max_memory_kib: DEAR.m_kib,
+            ..EFFORT
+        };
+        let refused = daily(&mut a, "shared", enough);
+        assert!(matches!(refused, Err(Error::OpensSomebody)), "{refused:?}");
+        daily(&mut a, "own", enough).unwrap();
+    }
+
+    #[test]
+    fn shared_password_that_was_not_tried_is_no_other_one() {
+        let world = World::new();
+        let slow = Argon2Cost {
+            t: 2 * COST.t,
+            ..COST
+        };
+        let mut a = world.create_with_password("shared", slow);
+        let tries = |max_attempts| Effort {
+            max_attempts,
+            ..EFFORT
+        };
+        let why = doubt(daily(&mut a, "shared", tries(1)));
+        assert!(matches!(why, Error::TooManyPasswords), "{why:?}");
+        let refused = daily(&mut a, "shared", tries(2));
+        assert!(matches!(refused, Err(Error::OpensSomebody)), "{refused:?}");
+        daily(&mut a, "own", tries(2)).unwrap();
+    }
+
+    /// Whoever knows it can hold the file back in which it is.
+    #[test]
+    fn shared_password_whose_file_is_not_here_is_no_other_one() {
+        let world = World::new();
+        let a = world.create_with_password("shared", COST);
+        let me = a.own_id();
+        let files = a.people.book().ways().iter();
+        let of_mine = files.filter(|file| file.member == me);
+        let paths: Vec<String> = of_mine.map(|file| ways_file(&file.hash).path()).collect();
+        let held_back = world.disk.files().into_iter();
+        let held_back: Vec<_> = held_back.filter(|(path, _)| paths.contains(path)).collect();
+        assert_eq!(held_back.len(), 1);
+        let (path, bytes) = &held_back[0];
+        world.disk.remove_file(path).unwrap();
+        let local = TestDisk::new();
+        // The recovery key opens the Owner without it.
+        let key = owners_key();
+        let mut other = first_opening(&world, &local, &Key::Recovery(key.secret())).unwrap();
+        let refused = other.as_owner(key.secret(), |owner| {
+            let mut new = || {
+                owner
+                    .new_daily(&[password("shared", COST)], EFFORT)
+                    .map(drop)
+            };
+            let why = doubt(new());
+            assert!(matches!(why, Error::NotComplete), "{why:?}");
+            // It arrives while the person is asked for another one.
+            world.disk.create(path, bytes).unwrap();
+            new()
+        });
+        assert!(
+            matches!(refused, Ok(Err(Error::OpensSomebody))),
+            "{refused:?}"
+        );
+        daily(&mut other, "own", EFFORT).unwrap();
     }
 
     #[test]
@@ -543,8 +644,8 @@ mod tests {
                     Err(_) => assert!(!is_made, "{at}: {result:?}"),
                 }
                 if !is_made {
-                    let own = [23; 32];
-                    let again = invite(&mut a, &own, &request, SharedPassword::Ends);
+                    // Also with the same: what is left of the first time is nobody's.
+                    let again = invite(&mut a, &OWN, &request, SharedPassword::Ends);
                     all_made(again.unwrap());
                     bob.open(&world).unwrap();
                 }

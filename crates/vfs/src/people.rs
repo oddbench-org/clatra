@@ -40,7 +40,7 @@ use clatra_storage::{
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Error, Key, USUAL_ATTEMPTS,
+    Effort, Error, Key,
     book::{
         self, Book, Compared, Looked, Missing, Shelf, Traces, Unused, Wait, change_file, ways_file,
     },
@@ -210,6 +210,11 @@ pub struct Stored {
     /// They have to do the same again once these can be read, the Owner's person
     /// with the new key in place of the old one.
     pub unread_ways: Vec<AccessFile>,
+    /// After a new password: why it is not known whether it opens somebody else here
+    /// too, see [`Error::CanOpenSomebody`]. The person has to be told. It is made all the
+    /// same, or anybody could keep others from changing theirs, with a password of their
+    /// own that takes too much to try.
+    pub can_open_others: Option<Error>,
 }
 
 /// Something that a person should know. What has happened is told once, and what
@@ -254,6 +259,8 @@ pub enum NewWays<'a> {
         key_file: Option<&'a [u8]>,
         cost: Argon2Cost,
         old: NobodyElseKnowsIt,
+        /// To find out whether it is the password of somebody else here.
+        effort: Effort,
     },
     /// In place of every recovery key. Not for the Owner's person.
     Recovery(&'a RecoveryKey),
@@ -618,24 +625,46 @@ fn sign_in_again(
     }
 }
 
-/// Whether this new way of somebody would open a member who is here, as far as that
-/// can be found out with no more memory than the new way needs itself.
-pub(crate) fn opens_somebody(book: &Book, way: &NewWay<'_>) -> bool {
-    let key = match *way {
-        NewWay::Password {
-            text,
-            key_file,
-            cost,
-        } => Key::Password {
-            password: text,
-            keyfile: key_file,
-            max_memory_kib: cost.m_kib,
-            max_attempts: USUAL_ATTEMPTS,
-        },
-        NewWay::KeyFile(file) => Key::Keyfile(file),
-        NewWay::Recovery(key) => Key::Recovery(key.secret()),
-    };
-    sign_in(book, &key, Whose::Everybody, 1).is_ok()
+/// Whom the new ways of somebody open that are not made yet.
+#[derive(Debug)]
+pub(crate) enum Opens {
+    Nobody,
+    Somebody,
+    /// It could not be found out, for this reason. Whoever asks has to decide what that
+    /// means: a password that was not tried can be the same.
+    NotCertain(Error),
+}
+
+/// Whether one of these new ways opens a member already, without `but`.
+pub(crate) fn whom_they_open(
+    book: &Book,
+    ways: &[NewWay<'_>],
+    but: Option<&[u8; FINGERPRINT_LEN]>,
+    effort: Effort,
+) -> Opens {
+    let whose = but.map_or(Whose::Everybody, Whose::AllBut);
+    let mut not_certain = None;
+    for way in ways {
+        let key = match *way {
+            NewWay::Password { text, key_file, .. } => Key::Password {
+                password: text,
+                keyfile: key_file,
+                max_memory_kib: effort.max_memory_kib,
+                max_attempts: effort.max_attempts,
+            },
+            NewWay::KeyFile(file) => Key::Keyfile(file),
+            NewWay::Recovery(key) => Key::Recovery(key.secret()),
+        };
+        match sign_in(book, &key, whose, 1) {
+            Ok(_) => return Opens::Somebody,
+            Err(Error::WrongKey) => {}
+            Err(Error::NotComplete) if !book.can_lack_ways() => {}
+            Err(why) => {
+                not_certain.get_or_insert(why);
+            }
+        }
+    }
+    not_certain.map_or(Opens::Nobody, Opens::NotCertain)
 }
 
 /// Whose key it is. A recovery key belongs to one person, who signs in as the
@@ -1290,6 +1319,10 @@ impl<L: Disk> People<L> {
     /// and the same again with it finds everybody whom it opens. The person has to
     /// keep both keys until all are made and the folder has synced: until then
     /// other devices know only the old one.
+    ///
+    /// `OpensSomebody` for a password that somebody else has here. Nobody could tell who
+    /// signs in with it, and whoever knows it as theirs would open this person too. See
+    /// also [`Stored::can_open_others`].
     pub fn set_ways<D: Disk>(
         &mut self,
         desk: &mut Desk<'_, D>,
@@ -1323,6 +1356,7 @@ impl<L: Disk> People<L> {
                 key_file,
                 cost,
                 old: NobodyElseKnowsIt,
+                ..
             } => Some(NewWay::Password {
                 text,
                 key_file,
@@ -1332,6 +1366,15 @@ impl<L: Disk> People<L> {
             NewWays::NoRecovery => None,
         };
         let is_password = matches!(ways, NewWays::Password { .. });
+        let mut can_open_others = None;
+        if let NewWays::Password { effort, .. } = ways {
+            let mine = PublicKeys::of(&me).fingerprint();
+            match whom_they_open(&self.book, new.as_slice(), Some(&mine), effort) {
+                Opens::Nobody => {}
+                Opens::Somebody => return Err(Error::OpensSomebody.into()),
+                Opens::NotCertain(why) => can_open_others = Some(why),
+            }
+        }
         let is_replaced = |way: &WayOf<'_>| match way.kind() {
             WayKind::Password(_) => is_password,
             WayKind::Recovery => !is_password,
@@ -1355,6 +1398,7 @@ impl<L: Disk> People<L> {
         let mut stored = self.store(desk, &files)?;
         stored.older_key = older_key;
         stored.unread_ways = unread_ways;
+        stored.can_open_others = can_open_others;
         self.after(desk, whose.last().unwrap_or(&me), &mut stored);
         Ok(stored)
     }

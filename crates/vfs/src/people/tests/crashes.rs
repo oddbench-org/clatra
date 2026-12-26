@@ -614,6 +614,7 @@ fn new_password_that_cannot_be_stored_holds_back_no_removal() {
         key_file: None,
         cost: COST,
         old: NobodyElseKnowsIt,
+        effort: EFFORT,
     };
     let password = sets(&mut session, new).unwrap().made[0];
     device.folder.resume();

@@ -18,7 +18,7 @@ use clatra_storage::{disk::Disk, layout, testing::TestDisk};
 use crate::{
     By, Dir, Error, Group, Item, Key, Kind, NewWays, NobodyElseKnowsIt, NotMade, Plan, Problem,
     Storage, ToTell, Wait, Why,
-    testing::{Person, Test, World, open_on, owners_key},
+    testing::{EFFORT, Person, Test, World, open_on, owners_key},
 };
 
 fn write(s: &mut Test<'_>, dir: &Dir, name: &str, content: &[u8]) -> Item {
@@ -393,6 +393,7 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
                 p: 1,
             },
             old: NobodyElseKnowsIt,
+            effort: EFFORT,
         };
         // A Viewer has ways of their own, see below.
         if case != Case::Viewer {

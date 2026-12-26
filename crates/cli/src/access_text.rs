@@ -9,7 +9,7 @@ use clatra_core::{
 };
 use clatra_storage::{Outcome, layout::AccessKind};
 use clatra_vfs::{
-    BookNews, Fingerprint, Missing, News, NotMade, Notice, Trace, Wait, Waiting, What,
+    BookNews, Error, Fingerprint, Missing, News, NotMade, Notice, Trace, Wait, Waiting, What,
 };
 use data_encoding::HEXLOWER;
 
@@ -324,7 +324,7 @@ pub fn not_made(storage: Option<&Open>, why: NotMade) -> Failure {
     match (why, storage) {
         (NotMade::Waits(wait), Some(storage)) => storage.waits(wait).into(),
         (NotMade::Failed(e), _) => e.into(),
-        (NotMade::Refused(why), _) => clatra_vfs::Error::from(why).into(),
+        (NotMade::Refused(why), _) => Error::from(why).into(),
         (NotMade::NotForTheOwner, _) => Failure::new(
             "a password never opens the owner, only the identity that you use every day. Sign in \
              with the password that you have, and it can be changed",
@@ -400,6 +400,23 @@ fn outcome_text(outcome: &Outcome, path: Option<&str>) -> String {
         ),
         Outcome::Damaged { path } => format!("a damaged journal is kept in {path}"),
     }
+}
+
+/// The password is changed, and nobody knows whether another member has the same.
+pub fn can_open_others_text(why: &Error) -> String {
+    let why = match why {
+        Error::TooMuchMemory { needed_kib } => format!(
+            "one of theirs needs {} MiB of memory, more than --max-memory allows",
+            needed_kib.div_ceil(1024)
+        ),
+        Error::TooManyPasswords => "there are too many to try them all".into(),
+        Error::NotComplete => "a part of the storage has not arrived yet".into(),
+        other => other.to_string(),
+    };
+    format!(
+        "warning: it could not be found out whether another member has this password too: {why}. \
+         If you did not make it up just now, change it to one that nobody else can have"
+    )
 }
 
 /// Another device has changed who has access.

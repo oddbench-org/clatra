@@ -28,7 +28,7 @@ mod testing;
 mod write;
 
 pub use access::{
-    Fingerprint, Key, Notice, Storage, USUAL_ATTEMPTS, Waiting, can_be_made, owners, traces,
+    Effort, Fingerprint, Key, Notice, Storage, USUAL_ATTEMPTS, Waiting, can_be_made, owners, traces,
 };
 pub use book::{Missing, News as BookNews, Trace, Traces, Wait};
 pub use check::{Finding, Fix, Kind, Report, UNFINISHED};
@@ -46,7 +46,7 @@ pub use questions::Question;
 pub use read::{Content, Dir, Item, Listing, Problem, Refused, Why};
 pub use reencrypt::OldEntries;
 pub use requests::{
-    Asker, Asking, Asks, MOST_READ, MOST_SHOWN, Requests, leave_request, own_request,
+    Asked, Asker, Asking, Asks, MOST_READ, MOST_SHOWN, Requests, leave_request, own_request,
     request_to_bytes, withdraw_request,
 };
 pub use write::Edit;

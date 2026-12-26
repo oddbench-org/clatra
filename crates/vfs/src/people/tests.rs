@@ -11,6 +11,7 @@ use clatra_storage::{
 use data_encoding::HEXLOWER;
 
 use super::*;
+use crate::testing::EFFORT;
 
 mod crashes;
 mod histories;
@@ -1365,6 +1366,7 @@ fn new_ways_replace_those_of_their_kind_alone() {
         key_file: None,
         cost: COST,
         old: NobodyElseKnowsIt,
+        effort: EFFORT,
     };
 
     // The Owner's person.
@@ -1484,6 +1486,7 @@ fn new_recovery_key_takes_the_place_of_the_old_one_everywhere() {
         key_file: None,
         cost: COST,
         old: NobodyElseKnowsIt,
+        effort: EFFORT,
     };
     let mut refused = |ways| {
         session

@@ -11,7 +11,7 @@ use clatra_core::{
     entry::{EntryFile, EntryMeta, seal_meta},
     file::{File, Target},
     header::{FileHeader, merkle_root, sign_header, wrap_file_key},
-    identity::Identity,
+    identity::{Argon2Cost, Argon2Params, Identity},
     names::{encrypt_existing_name, shorten},
     people::{
         Id, NewEntry, NewWay, PublicKeys, RecoveryKey, Request, Role, WayKey, replace_ways,
@@ -23,8 +23,8 @@ use clatra_storage::{disk::Disk, testing::TestDisk};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Asker, By, Dir, Error, Fingerprint, Founding, Key, NotMade, Plan, Problem, Storage, Stored,
-    ToTell, Why, book::change_file, leave_request, read::on_disk,
+    Asker, By, Dir, Effort, Error, Fingerprint, Founding, Key, NotMade, Plan, Problem, Storage,
+    Stored, ToTell, USUAL_ATTEMPTS, Why, book::change_file, leave_request, read::on_disk,
 };
 
 pub type Test<'a> = Storage<&'a TestDisk, &'a TestDisk>;
@@ -80,6 +80,11 @@ impl World {
     /// nobody is an Admin.
     pub fn create_shared(&self) -> Test<'_> {
         self.create_as(Role::Editor, &[NewWay::KeyFile(&SHARED)])
+    }
+
+    /// The same with a password.
+    pub fn create_with_password(&self, text: &str, cost: Argon2Cost) -> Test<'_> {
+        self.create_as(Role::Editor, &[password(text, cost)])
     }
 
     fn create_as(&self, role: Role, ways: &[NewWay<'_>]) -> Test<'_> {
@@ -168,6 +173,33 @@ impl World {
 
 /// In place of a password that several people know.
 pub const SHARED: [u8; 32] = [4; 32];
+
+pub fn password(text: &str, cost: Argon2Cost) -> NewWay<'_> {
+    NewWay::Password {
+        text,
+        key_file: None,
+        cost,
+    }
+}
+
+/// The least that a password can take.
+pub const COST: Argon2Cost = Argon2Cost {
+    m_kib: Argon2Params::MIN_M_KIB,
+    t: Argon2Params::MIN_T,
+    p: 1,
+};
+
+/// It takes more memory.
+pub const DEAR: Argon2Cost = Argon2Cost {
+    m_kib: COST.m_kib + 1024,
+    ..COST
+};
+
+/// As much as a password of a test takes.
+pub const EFFORT: Effort = Effort {
+    max_memory_kib: COST.m_kib,
+    max_attempts: USUAL_ATTEMPTS,
+};
 
 /// Does this as a person who agrees to whatever they are told. Gives that back too.
 pub fn agreeing(
@@ -457,8 +489,9 @@ impl Person {
             identity: &self.identity,
             name,
             ways: &[NewWay::KeyFile(&self.id())],
+            effort: EFFORT,
         };
-        leave_request(&world.disk, &asker, owner)
+        leave_request(&world.disk, &asker, owner).map(|asked| asked.request)
     }
 
     /// Opens the storage on their device for the first time, after [`Person::ask`].

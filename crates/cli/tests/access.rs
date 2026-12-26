@@ -182,6 +182,42 @@ fn password_is_changed_and_the_recovery_key_still_works() {
     assert_eq!(ok(place.run_as("state", "third", &["cat", "x"])), "kept");
 }
 
+/// If nobody can say whether somebody else has it, the password is changed and that is
+/// told: one member could keep the others from changing theirs otherwise.
+#[test]
+fn password_of_somebody_else_is_refused() {
+    let place = Place::new();
+    place.create();
+    place.add_bob(Role::Editor);
+    let change = |to: &str| {
+        let to = place.path(to);
+        place.run(&["password", "--new-password-file", to.to_str().unwrap()])
+    };
+    let config = place.path("storage/config");
+    let before = files_in(&config);
+    let (code, why) = refused(change("bob password"));
+    assert_eq!(code, 1, "{why}");
+    assert!(
+        why.contains("opens somebody in this storage already"),
+        "{why}"
+    );
+    assert!(files_in(&config) == before);
+
+    let warning = "could not be found out whether another member has this password too";
+    place.secret("new", "battery staple");
+    // One's own is nobody else's.
+    let out = change("password");
+    assert!(!text(&out.stderr).contains(warning));
+    ok(out);
+    let half = config.join(format!("{}.clw", "9".repeat(64)));
+    fs::write(half, "half of something").unwrap();
+    let out = change("new");
+    let said = text(&out.stderr);
+    ok(out);
+    assert!(said.contains(warning), "{said}");
+    ok(place.run_as("state", "new", &["ls"]));
+}
+
 /// The folder takes nothing while the password is changed. Only this device has the new
 /// one then, and nobody may take it for done.
 #[cfg(unix)]

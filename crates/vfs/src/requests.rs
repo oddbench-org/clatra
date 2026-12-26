@@ -24,10 +24,10 @@ use clatra_storage::{
 };
 
 use crate::{
-    Error, Storage,
+    Effort, Error, Storage,
     access::{Fingerprint, now_ms},
     book::{self, Book, Traces, Unused, ways_file},
-    people::opens_somebody,
+    people::{Opens, whom_they_open},
 };
 
 /// Somebody can leave any number of requests, and nobody looks at more.
@@ -47,6 +47,20 @@ pub struct Asker<'a> {
     pub name: Option<&'a str>,
     /// How they will sign in, at least one.
     pub ways: &'a [NewWay<'a>],
+    /// To find out whether one of the ways opens somebody in the storage already.
+    pub effort: Effort,
+}
+
+/// A request that was made.
+#[derive(Debug)]
+pub struct Asked {
+    pub request: Request,
+    /// Why it is not known whether one of the ways opens somebody in the storage
+    /// already, see [`Error::CanOpenSomebody`]. Tell it to the person, who can take
+    /// another password and ask again. The request is made all the same: any member can
+    /// have a password that takes too much to try, and anybody can leave a file that
+    /// looks like a part of the storage, and so keep others from asking.
+    pub can_open_others: Option<Error>,
 }
 
 /// What a request is to this storage.
@@ -121,13 +135,13 @@ fn storage_of<D: Disk>(store: &Store<D>, owner: &Fingerprint) -> Result<[u8; 16]
 /// - `AnotherOwner`: there are only storages of others.
 /// - `NoStorage`, `NotComplete`: there is none, or not enough of it yet.
 ///
-/// `OpensSomebody` if one of the ways does so already, `Format(Malformed)` for a
-/// name that is empty or too long, and the other errors of [`replace_ways`].
+/// `OpensSomebody` if one of the ways does so already, see also
+/// [`Asked::can_open_others`]. `Format(Malformed)` for a name that is empty or too long, and the other errors of [`replace_ways`].
 pub fn request_to_bytes<D: Disk>(
     disk: D,
     asker: &Asker<'_>,
     owner: &Fingerprint,
-) -> Result<(Vec<u8>, Request), Error> {
+) -> Result<(Vec<u8>, Asked), Error> {
     make_request(&Store::new(disk), asker, owner)
 }
 
@@ -140,27 +154,34 @@ pub fn leave_request<D: Disk>(
     disk: D,
     asker: &Asker<'_>,
     owner: &Fingerprint,
-) -> Result<Request, Error> {
+) -> Result<Asked, Error> {
     let store = Store::new(disk);
-    let (bytes, request) = make_request(&store, asker, owner)?;
-    store.put_request(&request.stem(), &bytes)?;
-    Ok(request)
+    let (bytes, asked) = make_request(&store, asker, owner)?;
+    store.put_request(&asked.request.stem(), &bytes)?;
+    Ok(asked)
 }
 
 fn make_request<D: Disk>(
     store: &Store<D>,
     asker: &Asker<'_>,
     owner: &Fingerprint,
-) -> Result<(Vec<u8>, Request), Error> {
+) -> Result<(Vec<u8>, Asked), Error> {
     let id = storage_of(store, owner)?;
     let book = Book::look_only(store, &id)?;
-    if asker.ways.iter().any(|way| opens_somebody(&book, way)) {
-        return Err(Error::OpensSomebody);
-    }
+    let can_open_others = match whom_they_open(&book, asker.ways, None, asker.effort) {
+        Opens::Nobody => None,
+        Opens::Somebody => return Err(Error::OpensSomebody),
+        Opens::NotCertain(why) => Some(why),
+    };
     let ways = replace_ways(asker.identity, &id, &[], |_| false, asker.ways)?;
     let now = u64::try_from(now_ms()).unwrap_or(0);
-    let request = Request::make(asker.identity, &id, now, asker.name, Some(&ways.bytes));
-    Ok(request?)
+    let made = Request::make(asker.identity, &id, now, asker.name, Some(&ways.bytes));
+    let (bytes, request) = made?;
+    let asked = Asked {
+        request,
+        can_open_others,
+    };
+    Ok((bytes, asked))
 }
 
 /// The request of whoever has this id, if it is in the folder and one to the
@@ -338,7 +359,7 @@ impl<D: Disk, L: Disk> Storage<D, L> {
 
 #[cfg(test)]
 mod tests {
-    use clatra_core::types::FormatError;
+    use clatra_core::{identity::Argon2Cost, types::FormatError};
     use clatra_storage::{
         layout,
         testing::{Fault, TestDisk},
@@ -347,7 +368,7 @@ mod tests {
     use super::*;
     use crate::{
         Fix, Key, Kind,
-        testing::{Person, Test, World, open_on},
+        testing::{COST, DEAR, EFFORT, Person, Test, World, open_on, password},
     };
 
     /// A request as a program that can ask would leave it.
@@ -437,6 +458,7 @@ mod tests {
             identity: &bob.identity,
             name: None,
             ways: &[],
+            effort: EFFORT,
         };
         let refused = leave_request(&world.disk, &asker, &owner);
         assert!(
@@ -458,11 +480,62 @@ mod tests {
             identity: &carol.identity,
             name: None,
             ways: &[NewWay::KeyFile(&[7; 32])],
+            effort: EFFORT,
         };
         let refused = leave_request(&world.disk, &asker, &world.owners_fingerprint());
         assert!(matches!(refused, Err(Error::OpensSomebody)), "{refused:?}");
         assert_eq!(world.disk.files(), before);
         carol.ask(&world);
+    }
+
+    /// Any member can have a password that takes long, and anybody can leave a file that
+    /// is never whole. That may keep nobody from asking.
+    #[test]
+    fn whoever_asks_is_told_what_is_not_certain() {
+        let (world, carol) = (World::new(), Person::new());
+        let slow = Argon2Cost {
+            t: 2 * DEAR.t,
+            ..DEAR
+        };
+        drop(world.create_with_password("shared", slow));
+        let ask = |text, max_memory_kib, max_attempts| {
+            let asker = Asker {
+                identity: &carol.identity,
+                name: None,
+                ways: &[password(text, COST)],
+                effort: Effort {
+                    max_memory_kib,
+                    max_attempts,
+                },
+            };
+            let owner = world.owners_fingerprint();
+            let (_, made) = request_to_bytes(&world.disk, &asker, &owner)?;
+            let left = leave_request(&world.disk, &asker, &owner)?;
+            let doubts = [&made, &left].map(|asked| format!("{:?}", asked.can_open_others));
+            assert_eq!(doubts[0], doubts[1]);
+            let own = own_request(&world.disk, &carol.id(), &owner)?;
+            assert_eq!(own, Some(left.request));
+            withdraw_request(&world.disk, &carol.id())?;
+            Ok(left.can_open_others)
+        };
+        let why = ask("shared", COST.m_kib, 2).unwrap();
+        assert!(
+            matches!(why, Some(Error::TooMuchMemory { needed_kib }) if needed_kib == DEAR.m_kib),
+            "{why:?}"
+        );
+        let why = ask("shared", DEAR.m_kib, 1).unwrap();
+        assert!(matches!(why, Some(Error::TooManyPasswords)), "{why:?}");
+        let refused = ask("shared", DEAR.m_kib, 2);
+        assert!(matches!(refused, Err(Error::OpensSomebody)), "{refused:?}");
+        assert!(ask("own", DEAR.m_kib, 2).unwrap().is_none());
+
+        let half = ways_file(&[9; 32]).path();
+        world.disk.create(&half, b"half of something").unwrap();
+        let why = ask("own", DEAR.m_kib, 2).unwrap();
+        assert!(matches!(why, Some(Error::NotComplete)), "{why:?}");
+        // What is certain all the same.
+        let refused = ask("shared", DEAR.m_kib, 2);
+        assert!(matches!(refused, Err(Error::OpensSomebody)), "{refused:?}");
     }
 
     #[test]
@@ -612,10 +685,11 @@ mod tests {
             identity: &bob.identity,
             name: Some("Bob"),
             ways: &[way],
+            effort: EFFORT,
         };
         let made = request_to_bytes(&world.disk, &asker, &owner);
         world.disk.resume();
-        let (bytes, request) = made.unwrap();
+        let (bytes, Asked { request, .. }) = made.unwrap();
         assert_eq!(world.disk.files(), before);
 
         let asking = a.request_from_bytes(&bytes).unwrap();

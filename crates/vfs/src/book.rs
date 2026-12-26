@@ -495,11 +495,19 @@ impl Book {
     /// member of somebody or be their way to sign in. Anybody can leave something
     /// that looks like it.
     pub fn is_in_part(&self) -> bool {
+        let mut unused = self.unused();
+        self.can_lack_ways() || unused.any(|(_, why)| matches!(why, Unused::NoKeys { .. }))
+    }
+
+    /// The same, as far as it can be about the ways of a member. Ways of somebody of whom
+    /// no change here has the keys are not: an interrupted change leaves them for good,
+    /// and if a change is on its way nobody knows of it without them either.
+    pub fn can_lack_ways(&self) -> bool {
         let is_waiting = |(_, why): (_, &Unused)| match why {
-            Unused::Partial | Unused::NotYet { .. } => true,
-            Unused::NoKeys { .. } | Unused::Unread { .. } => true,
+            Unused::Partial | Unused::NotYet { .. } | Unused::Unread { .. } => true,
             // The change that makes its signer an Admin can be missing.
             Unused::NoSay(starts) => starts.iter().any(|one| one.storage_id == self.storage_id),
+            Unused::NoKeys { .. } => false,
             Unused::NotAMember(_) | Unused::TooMany | Unused::Never(_) => false,
         };
         // The Owner can have none for good.
@@ -509,7 +517,7 @@ impl Book {
         let is_incomplete = |view: &View| {
             view.changes_naming_missing().next().is_some() || view.members().any(has_no_ways)
         };
-        self.unused().any(is_waiting) || self.view.as_ref().is_some_and(is_incomplete)
+        self.unused().any(is_waiting) || self.view.as_ref().is_none_or(is_incomplete)
     }
 
     /// Opens the roots that these identities can get.

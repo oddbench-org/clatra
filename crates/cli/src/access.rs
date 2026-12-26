@@ -14,7 +14,7 @@ use clatra_vfs::{Error, Fingerprint, Member, NewWays, NobodyElseKnowsIt};
 use data_encoding::HEXLOWER;
 
 use crate::{
-    access_text::{not_made, role_word},
+    access_text::{can_open_others_text, not_made, role_word},
     failure::Failure,
     keys::{self, KeyStore},
     place,
@@ -392,6 +392,7 @@ pub fn password(storage: &mut Open, args: &Password) -> Result<(), Failure> {
         cost,
         // That it is of no use otherwise is said below.
         old: NobodyElseKnowsIt,
+        effort: args.open.effort(),
     };
     let stored = storage.set_ways(ways);
     let stored = stored.map_err(|why| not_made(Some(storage), why))?;
@@ -420,6 +421,9 @@ pub fn password(storage: &mut Open, args: &Password) -> Result<(), Failure> {
             stored.unread_ways.len(),
             path.unwrap_or_default()
         );
+    }
+    if let Some(why) = &stored.can_open_others {
+        eprintln!("{}", can_open_others_text(why));
     }
     eprintln!(
         "Devices on which you ran `remember` open the storage as before, without any \

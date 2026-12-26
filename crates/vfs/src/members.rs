@@ -237,8 +237,8 @@ mod tests {
         Group, Key, NobodyElseKnowsIt, Notice, Wait, Why,
         book::ways_file,
         testing::{
-            Person, Test, World, agreeing, all_made, first_opening, open_on, owner_of, owners_key,
-            put_file,
+            EFFORT, Person, Test, World, agreeing, all_made, first_opening, open_on, owner_of,
+            owners_key, put_file,
         },
     };
 
@@ -970,6 +970,7 @@ mod tests {
             key_file: None,
             cost: COST,
             old: NobodyElseKnowsIt,
+            effort: EFFORT,
         };
         let stored = s.set_ways(ways).unwrap();
         assert!(stored.trouble.is_none() && stored.unread_ways.is_empty());
