@@ -466,7 +466,7 @@ impl Book {
         &self.ways
     }
 
-    /// The same, and those of whoever is nobody any more, as far as they are in the folder.
+    /// The same, and those of whoever is nobody any more, as far as they were in the folder.
     /// Those open nothing, but others can know the passwords in them. Of all former members
     /// together as many are read as of one member.
     pub fn all_ways(&self) -> impl Iterator<Item = &WaysFile> {
@@ -551,11 +551,9 @@ impl Book {
             files.extend(replaced.filter(|file| !self.sources.contains_key(file)));
         }
 
+        // Also of whom only the removal is here.
         let said = self.changes.values().flat_map(|change| &change.people);
-        let mut people: BTreeSet<Id> = said
-            .filter(|about| about.role > Role::Nobody)
-            .map(|about| about.who)
-            .collect();
+        let mut people: BTreeSet<Id> = said.map(|about| about.who).collect();
         // The Owner can have none for good, and no password in any case.
         people.retain(|who| Some(who) != me && !is_owner(who, &self.storage_id));
         for file in self.all_ways() {
@@ -1002,9 +1000,7 @@ impl Book {
         let view = self.view.as_ref();
         let is_member = |who: &Id| view.is_some_and(|view| view.role(who) > Role::Nobody);
         self.ways.retain(|file| is_member(&file.member));
-        self.former_ways.retain(|file| {
-            !is_member(&file.member) && self.sources.contains_key(&ways_file(&file.hash))
-        });
+        self.former_ways.retain(|file| !is_member(&file.member));
         let mut to_read = self.new_files(AccessKind::Ways);
         let can_be_used = self.unused.iter().filter(|(_, (_, why))| match why {
             Unused::NoKeys { additions } => *additions != self.additions,

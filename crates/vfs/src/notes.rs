@@ -291,7 +291,7 @@ impl Notes {
             Event::MakesNoMore(file) => {
                 self.making.retain(|one| *one != file);
                 // Without a copy it was never made, and can never arrive.
-                if file.kind == AccessKind::Change && !self.copied.contains(&file) {
+                if !self.copied.contains(&file) {
                     for decided in self.decided.values_mut() {
                         decided.known.remove(&file.hash);
                     }

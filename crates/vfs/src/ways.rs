@@ -373,7 +373,53 @@ mod tests {
                 }
             }
             assert_eq!(found, left.len() - unread.len());
+            // For another one there is no room, and their ways are in doubt, not whether
+            // they had some.
+            let carol = Person::new();
+            carol.add(&mut a).unwrap();
+            let files = a.people.book().ways().iter();
+            let hers = files.filter(|file| file.member == carol.id());
+            let hers = hers.map(|file| ways_file(&file.hash));
+            let expected = match is_former {
+                true => only_files(unread.iter().copied().chain(hers)),
+                false => only_files(unread.iter().copied()),
+            };
+            a.revoke(&[carol.id()]).unwrap();
+            assert_eq!(doubts(&mut a), expected);
         }
+    }
+
+    /// However often a file comes and goes, and whoever is a member in between.
+    #[test]
+    fn earlier_ways_are_known_once() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        bob.add(&mut a).unwrap();
+        let count = |s: &mut Test<'_>| {
+            s.refresh().unwrap();
+            let theirs = s
+                .people
+                .book()
+                .all_ways()
+                .filter(|file| file.member == bob.id());
+            theirs.count()
+        };
+        assert_eq!(count(&mut a), 1);
+        let files = a.people.book().ways().iter();
+        let mut theirs = files.filter(|file| file.member == bob.id());
+        let path = ways_file(&theirs.next().unwrap().hash).path();
+        let bytes = world.disk.read(&path, 1 << 20).unwrap();
+        a.revoke(&[bob.id()]).unwrap();
+        assert_eq!(count(&mut a), 1);
+        for _ in 0..2 {
+            // Whoever knows the password can take it away.
+            world.disk.remove_file(&path).unwrap();
+            assert_eq!(count(&mut a), 1);
+            world.disk.create(&path, &bytes).unwrap();
+            assert_eq!(count(&mut a), 1);
+        }
+        a.set_role(By::Me, &[bob.id()], Role::Viewer).unwrap();
+        assert_eq!(count(&mut a), 1);
     }
 
     /// Of whoever was removed nobody needs the ways, so it does not show if they are gone.
@@ -414,6 +460,20 @@ mod tests {
         let local = TestDisk::new();
         let mut s = world.second(&local);
         assert_eq!(doubts(&mut s), expected);
+        drop(s);
+
+        // The Owner needs none and has no password, and one's own are in no doubt.
+        for path in world.access_files().into_keys() {
+            if path.ends_with(".clw") {
+                world.disk.remove_file(&path).unwrap();
+            }
+        }
+        let local = TestDisk::new();
+        let mut s = world.second(&local);
+        let me = s.own_id();
+        assert_eq!(doubts(&mut s).people, [bob.id(), me].into());
+        let stored = s.set_ways(to_password("own")).unwrap();
+        assert_eq!(stored.doubts, expected);
     }
 
     /// The owner of a password that takes too much is told what it takes, by itself if it
