@@ -628,7 +628,8 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// To be called before a change to who has access. Whoever has begun to write
     /// something here can be the one who is removed by it, and nothing of theirs is
     /// finished after that: a file that was written over in part would be lost. What
-    /// cannot be finished now does not keep anybody from being removed.
+    /// cannot be finished now does not keep anybody from being removed, but whoever does
+    /// that is told before, see [`crate::ToTell::unfinished`].
     pub(crate) fn finish_before_change(&mut self) {
         self.see_if_away();
         if !self.is_unfinished || self.people.is_away {

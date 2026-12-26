@@ -145,6 +145,11 @@ pub struct ToTell {
     /// nor here. So they cannot open the storage, and nobody else can help them with it: a
     /// new request is what they need.
     pub without_ways: BTreeSet<Id>,
+    /// These files were being written on this device when that was interrupted, by somebody
+    /// who may write no more after this change. It could not be finished before, and then
+    /// it never is: a file that was written over in part can be read by nobody any more,
+    /// and what was to be in it is only on this device.
+    pub unfinished: BTreeSet<Place>,
 }
 
 /// Every header in the storage, as [`Book::saw_all`] takes them.
@@ -152,6 +157,8 @@ pub struct ToTell {
 pub(crate) struct AllHeaders {
     pub files: Vec<(Place, FileRef)>,
     pub unread: BTreeSet<Place>,
+    /// What was begun on this device and is not in the storage, and who has signed it.
+    pub unfinished: Vec<(Place, Id)>,
 }
 
 /// Why nothing was made. Then nothing has happened.
@@ -1277,11 +1284,12 @@ impl<L: Disk> People<L> {
         // A wrong key is refused before everything is read. That can take long, so the
         // Owner's keys are not kept meanwhile.
         self.identity(by)?;
-        let all = all_headers(self, desk.state.notes())?;
+        let mut all = all_headers(self, desk.state.notes())?;
+        let unfinished = std::mem::take(&mut all.unfinished);
         self.saw_all(desk, all);
         self.are_of_new_ones(plan)?;
         let by = self.identity(by)?;
-        let made = self.sign(desk, &by, plan, Some(told))?;
+        let made = self.sign(desk, &by, plan, &unfinished, Some(told))?;
         // Whoever is added can sign in as soon as the change is there. Ways of
         // somebody who is no member do nothing.
         for ways in plan.requests.iter().filter_map(|one| one.ways.as_ref()) {
@@ -1537,6 +1545,7 @@ impl<L: Disk> People<L> {
         desk: &mut Desk<'_, D>,
         by: &Identity,
         plan: &Plan,
+        unfinished: &[(Place, Id)],
         told: Option<&ToTell>,
     ) -> Result<Made, NotMade> {
         let notes = desk.state.notes();
@@ -1550,6 +1559,7 @@ impl<L: Disk> People<L> {
             lowers: self.lowers(by, plan),
             unknown: self.unknown(notes, plan),
             without_ways: self.without_ways(plan),
+            unfinished: never_finished(plan, unfinished),
             ..ToTell::default()
         };
         // It is a part of what is told.
@@ -1770,7 +1780,7 @@ impl<L: Disk> People<L> {
         if !view.needs_new_root(is_open) {
             return;
         }
-        let made = self.sign(desk, by, &Plan::default(), None);
+        let made = self.sign(desk, by, &Plan::default(), &[], None);
         let stored = made.and_then(|made| {
             let file = change_file(&made.change.hash);
             self.store(desk, &[(file, made.file.bytes())])
@@ -1789,6 +1799,16 @@ impl<L: Disk> People<L> {
         // If this fails, the next look does too.
         let _ = self.refresh(desk);
     }
+}
+
+/// See [`ToTell::unfinished`].
+fn never_finished(plan: &Plan, unfinished: &[(Place, Id)]) -> BTreeSet<Place> {
+    let is_over = |who: &Id| {
+        let mut people = plan.people.iter();
+        people.any(|one| one.keys.id() == who && one.role < Role::Editor)
+    };
+    let lost = unfinished.iter().filter(|(_, by)| is_over(by));
+    lost.map(|(at, _)| at.clone()).collect()
 }
 
 /// From the root of the first change. Every device takes the same one.
@@ -1836,6 +1856,7 @@ impl ToTell {
             && self.unread.is_subset(&told.unread)
             && self.unknown.is_subset(&told.unknown)
             && self.without_ways.is_subset(&told.without_ways)
+            && self.unfinished.is_subset(&told.unfinished)
             && lowers.all(|(who, theirs)| {
                 let told = told.lowers.get(who);
                 told.is_some_and(|told| theirs.is_subset(told))

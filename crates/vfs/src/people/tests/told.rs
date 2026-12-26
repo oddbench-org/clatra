@@ -224,6 +224,7 @@ fn new_root_that_is_due_does_not_wait_for_unread_headers() {
     let all = AllHeaders {
         files: Vec::new(),
         unread: [place(1)].into(),
+        ..AllHeaders::default()
     };
     session.act(|people, desk| people.saw_all(desk, all));
     session.take_news();

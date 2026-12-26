@@ -1090,6 +1090,62 @@ mod tests {
         assert!(finished > 0);
     }
 
+    /// If it cannot be finished, that is no news for afterwards: a part of the file can be
+    /// written over already.
+    #[test]
+    fn write_that_cannot_be_finished_is_told_before_the_shared_password_ends() {
+        let content = [1u8; 200_000];
+        let store = |s: &mut Test<'_>, content: &[u8]| -> Result<(), Error> {
+            let root = s.root();
+            let item = s.get(&root, "a")?;
+            let mut edit = s.edit_file(&root, &item)?;
+            s.write(&mut edit, 0, content)?;
+            s.commit(&mut edit, 5, u64::MAX).map(drop)
+        };
+        for (is_missing, shared) in [
+            (true, SharedPassword::Ends),
+            (false, SharedPassword::Ends),
+            (false, SharedPassword::GoesOn),
+        ] {
+            let (world, bob) = (World::new(), Person::new());
+            let mut a = world.create_shared();
+            let root = a.root();
+            write(&mut a, "a").unwrap();
+            let request = bob.ask(&world);
+            world.disk.fail_after(1, Fault::ReadOnly);
+            store(&mut a, &content).unwrap_err();
+            world.disk.resume();
+            assert!(a.changes.is_unfinished().unwrap());
+            let name = a.disk_name(&root, "a").unwrap().1;
+            let place = crate::Place {
+                dir_id: *root.id(),
+                name: name.clone(),
+            };
+            let path = layout::entry_path(root.id(), &name);
+            if is_missing {
+                // Nobody knows whether this person may write.
+                let mut file = put_file(&a, &root, "b", b"text", 0);
+                file.header.root = [9; 32];
+                file.signature = sign_header(&file.header, a.id(), &a.people.writer_anyway());
+                let other = layout::entry_path(root.id(), "other");
+                world.disk.create(&other, &file.encode()).unwrap();
+                a.read_all_headers().unwrap();
+            } else {
+                world.disk.set_replaceable(&path, false);
+            }
+            let made = a.as_owner(owners_key().secret(), |owner| {
+                let daily = owner.new_daily(&[], EFFORT, &NOTHING)?;
+                agreeing(|told| owner.invite_first(&daily, &request, Role::Editor, shared, told))
+            });
+            let told = all_made(made.unwrap().unwrap());
+            let expected = match shared {
+                SharedPassword::Ends => [place].into(),
+                SharedPassword::GoesOn => [].into(),
+            };
+            assert_eq!(told.unfinished, expected);
+        }
+    }
+
     /// Nothing was done or everything, and then the first invitation can be made, or was.
     #[test]
     fn first_invitation_can_be_interrupted_at_every_step() {

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use clatra_core::{
     access::Access,
     change::sign_again,
+    entry::EntryFile,
     identity::Identity,
     memory::Alarm,
     people::{
@@ -24,7 +25,7 @@ use crate::{
     book::Book,
     headers::all_headers,
     notes::Notes,
-    people::{By, NewWays, NotMade, Plan, Stored, ToTell},
+    people::{AllHeaders, By, NewWays, NotMade, Plan, Stored, ToTell},
     read::Found,
 };
 
@@ -114,11 +115,21 @@ impl<D: Disk, L: Disk> Storage<D, L> {
         is_right: impl FnOnce(&Book, &Notes) -> Result<(), NotMade>,
     ) -> Result<Stored, NotMade> {
         self.finish_before_change();
+        let unfinished = self.changes.unfinished().map_err(Error::from)?;
+        let unfinished = unfinished.into_iter().filter_map(|one| {
+            let by = EntryFile::decode(&one.entry).ok()?.header.signer;
+            let (dir_id, name) = (one.dir_id, one.name);
+            Some((crate::Place { dir_id, name }, by))
+        });
+        let unfinished = unfinished.collect();
         self.with_people(|people, desk| {
             let store = desk.store;
             people.change(desk, by, plan, told, |people, notes| {
                 is_right(people.book(), notes)?;
-                Ok(all_headers(store, people)?)
+                Ok(AllHeaders {
+                    unfinished,
+                    ..all_headers(store, people)?
+                })
             })
         })
     }
@@ -248,7 +259,6 @@ pub(crate) fn entry(keys: Arc<PublicKeys>, role: Role) -> NewEntry {
 #[cfg(test)]
 mod tests {
     use clatra_core::{
-        entry::EntryFile,
         identity::{Argon2Cost, Argon2Params},
         people::{MAX_MEMBERS, NewWay, Refusal, replace_ways},
     };

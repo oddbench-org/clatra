@@ -223,6 +223,7 @@ impl<'a> Session<'a> {
         let all = AllHeaders {
             files: self.headers.clone(),
             unread: self.unread.clone(),
+            ..AllHeaders::default()
         };
         self.act(|people, desk| people.change(desk, by, plan, told, |_, _| Ok(all)))
     }
