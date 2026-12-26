@@ -846,7 +846,9 @@ mod tests {
         BookNews, By, Item,
         members::entry,
         state,
-        testing::{Person, Test, World, first_opening, members_told, open_on, owners_key},
+        testing::{
+            Person, Test, World, agreeing, first_opening, members_told, open_on, owners_key,
+        },
     };
 
     const COST: Argon2Cost = Argon2Cost {
@@ -2216,6 +2218,30 @@ mod tests {
         let added = [vec![(carol.fingerprint(), Role::Editor)]];
         assert_eq!(told_on(&world, &world.local, &bobs), added);
         assert!(told_on(&world, &world.local, &bobs).is_empty());
+    }
+
+    /// Also if this device only notes with the next opening that it has arrived.
+    #[test]
+    fn nobody_is_told_of_what_they_did_themselves() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let request = bob.ask(&world);
+        let mut finished = 0;
+        for writes in 0..30 {
+            world.local.fail_after(writes, Fault::ReadOnly);
+            let made = agreeing(|told| a.add(&request, Role::Editor, None, told));
+            world.local.resume();
+            let is_whole = made.is_ok_and(|(stored, _)| stored.trouble.is_none());
+            drop(a);
+            let key = Key::Identity(&world.identity());
+            a = open_on(&world, &world.local, &key).unwrap();
+            assert!(members_told(&a.take_notices()).is_empty(), "{writes}");
+            finished += u32::from(!is_whole && a.role_of(&bob.id()) == Role::Editor);
+            if a.role_of(&bob.id()) == Role::Editor {
+                break;
+            }
+        }
+        assert!(finished > 0);
     }
 
     /// Somebody who does not get in, for example with a wrong password, uses nothing up.

@@ -802,6 +802,22 @@ mod tests {
         assert_eq!(ways_of(&s, &bob), ways);
     }
 
+    /// Or anybody could keep a member out with one file.
+    #[test]
+    fn change_that_cannot_be_read_keeps_no_ways_back() {
+        let (world, bob, local) = (World::new(), Person::new(), TestDisk::new());
+        let mut a = world.create();
+        bob.add(&mut a).unwrap();
+        let ways = ways_of(&a, &bob);
+        drop(a);
+        let half = book::change_file(&[9; 32]).path();
+        world.disk.create(&half, b"half of a change").unwrap();
+        let mut s = without_ways(&world, &local, &ways);
+        let left = bob.ask(&world);
+        s.refresh().unwrap();
+        assert_eq!(ways_of(&s, &bob), [left.ways.unwrap().hash]);
+    }
+
     #[test]
     fn ways_come_only_from_who_may_write_and_only_for_their_own_person() {
         let (world, bob, carol) = (World::new(), Person::new(), Person::new());

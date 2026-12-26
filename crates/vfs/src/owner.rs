@@ -496,6 +496,40 @@ mod tests {
         );
     }
 
+    /// About a change that cannot be read the person is asked. Once they have answered it
+    /// is no reason to refuse a password any more, or one file would be enough for that.
+    #[test]
+    fn unreadable_change_makes_a_password_doubtful_until_there_is_an_answer() {
+        let world = World::new();
+        let mut a = world.create_shared();
+        let path = crate::book::change_file(&[9; 32]).path();
+        world.disk.create(&path, b"something").unwrap();
+        world.disk.set_readable(&path, false);
+        let why = doubt(daily(&mut a, "own", EFFORT));
+        assert!(matches!(why, Error::NotComplete), "{why:?}");
+        let question = a.open_questions().remove(0);
+        a.answer(&question.id, true).unwrap();
+        daily(&mut a, "own", EFFORT).unwrap();
+    }
+
+    /// The person has it on paper, and this device may not have looked since.
+    #[test]
+    fn recovery_key_that_another_device_has_made_opens_the_owner() {
+        let world = World::new();
+        let mut a = world.create_shared();
+        let local = TestDisk::new();
+        let mut other = first_opening(&world, &local, &Key::Keyfile(&SHARED)).unwrap();
+        let (now, new) = (owners_key(), RecoveryKey::fixed([2; 32]));
+        let ways = crate::NewWays::OfTheOwner {
+            now: now.secret(),
+            new: &new,
+        };
+        assert!(!other.set_ways(ways).unwrap().made.is_empty());
+        let refused = a.as_owner(now.secret(), |_| ());
+        assert!(matches!(refused, Err(Error::WrongKey)), "{refused:?}");
+        a.as_owner(new.secret(), |_| ()).unwrap();
+    }
+
     /// Whom this device has never seen can be a former member as long as something is
     /// missing. The identity that is made here cannot.
     #[test]

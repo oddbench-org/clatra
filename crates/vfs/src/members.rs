@@ -528,11 +528,17 @@ mod tests {
         put_file(&b, &root, "late", b"2", 0);
         // Copies that a sync client has made stand for the same file, wherever they are
         // among the others.
-        let late = a.disk_name(&root, "late").unwrap().1;
-        let late = layout::entry_path(root.id(), &late);
+        let late_name = a.disk_name(&root, "late").unwrap().1;
+        let late = layout::entry_path(root.id(), &late_name);
         let bytes = world.disk.read(&late, 1 << 20).unwrap();
         for end in [" (1).clh", ".sync-conflict-1.clh"] {
             let copy = late.replace(".clh", end);
+            world.disk.create(&copy, &bytes).unwrap();
+        }
+        // In another directory it has no name, whether that is read before or after.
+        for dir_id in [[0; 16], [0xff; 16]] {
+            a.changes.store().create_directory(&dir_id).unwrap();
+            let copy = layout::entry_path(&dir_id, &late_name);
             world.disk.create(&copy, &bytes).unwrap();
         }
         let headers = a.read_all_headers().unwrap();
