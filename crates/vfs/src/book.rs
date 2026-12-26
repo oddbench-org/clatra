@@ -21,7 +21,7 @@ use clatra_core::{
     people::{
         Change, ChangeFile, Checked, Facts, FileRef, Headers, Id, KeyRing, Known,
         Newer as LaterVersions, NewerChange, PublicKeys, Role, Roots, Start, Unheard, View,
-        WaysFile, Wish, is_owner, open_roots, open_roots_of_all, ways_in_use,
+        WayKind, WayOf, WaysFile, Wish, is_owner, open_roots, open_roots_of_all, ways_in_use,
     },
     types::{FormatError, Secret},
 };
@@ -33,7 +33,7 @@ use clatra_storage::{
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Error,
+    Doubts, Error,
     notes::{MOST_ONE_BY_ONE, Notes, Place, What},
 };
 
@@ -85,6 +85,8 @@ pub(crate) struct Book {
     newer: BTreeMap<Id, NewerChange>,
     /// Of members only.
     ways: Vec<WaysFile>,
+    /// Of whoever was a member, see [`Book::former_ways`].
+    former_ways: Vec<WaysFile>,
     /// `None` until the first change is here.
     view: Option<View>,
     files: BTreeMap<Place, FileRef>,
@@ -325,6 +327,7 @@ impl Book {
             waiting: BTreeMap::new(),
             newer: BTreeMap::new(),
             ways: Vec::new(),
+            former_ways: Vec::new(),
             view: None,
             files: BTreeMap::new(),
             unread: None,
@@ -463,6 +466,13 @@ impl Book {
         &self.ways
     }
 
+    /// Those of whoever is nobody any more, as far as they are in the folder. They open
+    /// nothing, but others can know the passwords in them. All former members together
+    /// have as many as are read of one member.
+    pub fn former_ways(&self) -> &[WaysFile] {
+        &self.former_ways
+    }
+
     /// The changes of a later version that are there. Those by people who have no
     /// say about versions stop nothing, but a check should name them.
     pub fn newer(&self) -> impl Iterator<Item = &NewerChange> {
@@ -508,24 +518,63 @@ impl Book {
             || self.is_somebody_without_ways()
     }
 
-    /// Whether a member can have ways to sign in that are not here or cannot be read.
-    /// The same as [`Book::is_in_part`] but for what would say so for good:
+    /// Why others than `me` can have or have had ways to sign in with which nothing can be
+    /// compared; without what it costs to try those that are here.
+    ///
+    /// These are no reasons, or there would always be one:
     ///
     /// - Ways of somebody of whom no change here has the keys. An interrupted change
     ///   leaves them.
     /// - A change by somebody who has no say. Any Editor can leave one.
     /// - A missing change that the person has decided to go on without.
-    pub fn can_lack_ways(&self, notes: &Notes) -> bool {
-        let is_waiting = |(file, why): (&AccessFile, &Unused)| match why {
+    pub fn doubts(&self, notes: &Notes, me: Option<&Id>) -> Doubts {
+        let read = || self.ways.iter().chain(&self.former_ways);
+        let hashes: BTreeSet<&Id> = read().map(|file| &file.hash).collect();
+        let is_in_doubt = |(file, why): &(&AccessFile, &Unused)| match why {
             Unused::Partial => true,
+            Unused::NotAMember(_) => !hashes.contains(&file.hash),
             // About a change that cannot be read the person is asked as about others.
-            Unused::Unread { .. } => file.kind == AccessKind::Ways,
+            Unused::Unread { .. }
+            // Whoever knows a shared password can leave so many that the one in use is
+            // not read.
+            | Unused::TooMany
+            | Unused::Never(FormatError::UnknownVersion(_)) => file.kind == AccessKind::Ways,
             _ => false,
         };
-        self.view.is_none()
-            || self.unused().any(is_waiting)
-            || self.missing(notes).iter().any(|one| !one.is_answered)
-            || self.is_somebody_without_ways()
+        let unused = self.unused().filter(is_in_doubt).map(|(file, _)| *file);
+        let mut files: BTreeSet<AccessFile> = unused.collect();
+        let is_unknown = |way: WayOf<'_>| way.kind() == WayKind::Unknown;
+        for file in read().filter(|file| Some(&file.member) != me) {
+            if file.ways().any(is_unknown) {
+                files.insert(ways_file(&file.hash));
+            }
+            let replaced = file.replaces.iter().map(ways_file);
+            files.extend(replaced.filter(|file| !self.sources.contains_key(file)));
+        }
+
+        let said = self.changes.values().flat_map(|change| &change.people);
+        let mut people: BTreeSet<Id> = said
+            .filter(|about| about.role > Role::Nobody)
+            .map(|about| about.who)
+            .collect();
+        // The Owner can have none for good, and no password in any case.
+        people.retain(|who| Some(who) != me && !is_owner(who, &self.storage_id));
+        for file in read() {
+            people.remove(&file.member);
+        }
+        for (_, why) in self.unused() {
+            if let Unused::NotAMember(who) = why {
+                people.remove(who);
+            }
+        }
+        let missing = self.missing(notes).into_iter();
+        let missing = missing.filter(|missing| !missing.is_answered);
+        Doubts {
+            files,
+            people,
+            changes: missing.map(|missing| missing.what).collect(),
+            ..Doubts::default()
+        }
     }
 
     fn is_somebody_without_ways(&self) -> bool {
@@ -954,6 +1003,9 @@ impl Book {
         let view = self.view.as_ref();
         let is_member = |who: &Id| view.is_some_and(|view| view.role(who) > Role::Nobody);
         self.ways.retain(|file| is_member(&file.member));
+        self.former_ways.retain(|file| {
+            !is_member(&file.member) && self.sources.contains_key(&ways_file(&file.hash))
+        });
         let mut to_read = self.new_files(AccessKind::Ways);
         let can_be_used = self.unused.iter().filter(|(_, (_, why))| match why {
             Unused::NoKeys { additions } => *additions != self.additions,
@@ -989,6 +1041,10 @@ impl Book {
         let member = ways.member;
         let role = self.view.as_ref().map(|view| view.role(&member));
         if role.is_none_or(|role| role == Role::Nobody) {
+            let is_new = self.former_ways.iter().all(|one| one.hash != ways.hash);
+            if is_new && self.former_ways.len() < MOST_WAYS_FILES {
+                self.former_ways.push(ways);
+            }
             return Ok(Some(Unused::NotAMember(member)));
         }
         let theirs = self.ways.iter().filter(|file| file.member == member);

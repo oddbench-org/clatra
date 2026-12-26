@@ -9,6 +9,7 @@ use clatra_core::{
 use clatra_storage::layout::AccessFile;
 
 use crate::{
+    Doubts,
     access::{Fingerprint, Waiting},
     book::Wait,
     state,
@@ -35,11 +36,14 @@ pub enum Error {
     /// This password or key file opens somebody in this storage already. If it opened
     /// a second one, nobody could tell who signs in with it.
     OpensSomebody,
+    /// This password or key file opened somebody in this storage before: they have another
+    /// one now, or are no member any more. Others can know it, and that can be why.
+    OpenedSomebody,
     /// It could not be found out whether this password or key file opens somebody
-    /// already, and here that has to be certain. Why: `TooMuchMemory`, with what it
-    /// takes to find out, or `TooManyPasswords`, and more effort helps; or
-    /// `NotComplete`, for the ways of somebody are not here or cannot be read.
-    CanOpenSomebody(Box<Error>),
+    /// already, or did before, and here that has to be certain, unless the person agrees
+    /// to go on: see [`crate::Owner::new_daily`]. If nothing but passwords were not
+    /// tried, more effort helps.
+    CanOpenSomebody(Box<Doubts>),
     /// There is a storage here already.
     StorageExists,
     /// There are ways to sign in to a storage, and nothing else of it: making it
@@ -185,19 +189,16 @@ impl fmt::Display for Error {
                 "this password or key file opens somebody in this storage already, so take \
                  another one"
             }
-            Error::CanOpenSomebody(why) => {
-                f.write_str(
+            Error::OpenedSomebody => {
+                "this password or key file opened somebody in this storage before, so others can \
+                 know it: take another one"
+            }
+            Error::CanOpenSomebody(doubts) => {
+                return write!(
+                    f,
                     "it could not be found out whether this password or key file opens somebody \
-                     in this storage already: ",
-                )?;
-                return match &**why {
-                    Error::TooMuchMemory { needed_kib } => {
-                        let mib = needed_kib.div_ceil(1024);
-                        write!(f, "that takes {mib} MiB of memory")
-                    }
-                    Error::NotComplete => f.write_str("a part of the storage is not here yet"),
-                    why => why.fmt(f),
-                };
+                     in this storage already, or did before: {doubts}"
+                );
             }
             Error::StorageExists => "there is a storage here already",
             Error::OnlyWays(_) => {

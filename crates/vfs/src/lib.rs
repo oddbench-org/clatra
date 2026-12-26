@@ -25,6 +25,7 @@ mod requests;
 pub mod state;
 #[cfg(test)]
 mod testing;
+mod ways;
 mod write;
 
 pub use access::{
@@ -49,4 +50,5 @@ pub use requests::{
     Asked, Asker, Asking, Asks, MOST_READ, MOST_SHOWN, Requests, leave_again, leave_request,
     own_request, request_to_bytes, withdraw_request,
 };
+pub use ways::Doubts;
 pub use write::Edit;

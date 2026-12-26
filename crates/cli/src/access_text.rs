@@ -9,7 +9,8 @@ use clatra_core::{
 };
 use clatra_storage::{Outcome, layout::AccessKind};
 use clatra_vfs::{
-    BookNews, Error, Fingerprint, Missing, News, NotMade, Notice, Trace, Wait, Waiting, What,
+    BookNews, Doubts, Effort, Error, Fingerprint, Missing, News, NotMade, Notice, Trace, Wait,
+    Waiting, What,
 };
 use data_encoding::HEXLOWER;
 
@@ -413,20 +414,17 @@ fn outcome_text(outcome: &Outcome, path: Option<&str>) -> String {
     }
 }
 
-/// The password is changed, and nobody knows whether another member has the same.
-pub fn can_open_others_text(why: &Error) -> String {
-    let why = match why {
-        Error::TooMuchMemory { needed_kib } => format!(
-            "one of theirs needs {} MiB of memory, more than --max-memory allows",
-            needed_kib.div_ceil(1024)
-        ),
-        Error::TooManyPasswords => "there are too many to try them all".into(),
-        Error::NotComplete => "a part of the storage has not arrived yet".into(),
-        other => other.to_string(),
+/// The password is changed, and nobody knows whether another member has or had the same.
+pub fn doubts_text(doubts: &Doubts, effort: Effort) -> String {
+    let mut needed = doubts.passwords.iter().chain(&doubts.old_passwords);
+    let hint = match needed.any(|needed| needed.max_memory_kib > effort.max_memory_kib) {
+        true => ", more than --max-memory allows",
+        false => "",
     };
     format!(
-        "warning: it could not be found out whether another member has this password too: {why}. \
-         If you did not make it up just now, change it to one that nobody else can have"
+        "warning: it could not be found out whether another member has this password too, or had \
+         it before: {doubts}{hint}. If you did not make it up just now, change it to one that \
+         nobody else can have"
     )
 }
 

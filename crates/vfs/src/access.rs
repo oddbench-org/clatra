@@ -54,7 +54,7 @@ pub enum Key<'a> {
 
 /// How much may be spent on finding out whom a new password opens already, as in
 /// [`Key::Password`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Effort {
     pub max_memory_kib: u32,
     pub max_attempts: u32,

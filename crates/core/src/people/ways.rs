@@ -129,7 +129,8 @@ impl NewRecoveryKey {
 }
 
 impl<'a> NewWay<'a> {
-    fn key(&self) -> WayKey<'a> {
+    /// What is to open it.
+    pub fn key(&self) -> WayKey<'a> {
         match *self {
             NewWay::Password { text, key_file, .. } => WayKey::Password { text, key_file },
             NewWay::Recovery(key) => WayKey::Recovery(&key.0),
@@ -350,6 +351,12 @@ impl<'a> WayOf<'a> {
         self.file
     }
 
+    /// Whose it is and all that is in it. It is the same for a way that a later file has
+    /// kept.
+    pub fn content(&self) -> (&'a Id, u16, &'a [u8]) {
+        (&self.file.member, self.way.kind, &self.way.fields)
+    }
+
     pub fn kind(&self) -> WayKind {
         let is_owners = is_owner(&self.file.member, &self.file.storage_id);
         if is_owners && matches!(self.way.kind, PASSWORD | KEY_FILE) {
@@ -485,6 +492,17 @@ pub fn any_ways(
     let way = Way::seal(member, way).expect("a way that can be made");
     let replaces = replaces.iter().copied().collect();
     let Unread(file) = sign(member, storage_id, &replaces, &[way]);
+    file
+}
+
+/// A file with a way of a kind that only a later program knows, for tests of other crates.
+#[cfg(any(test, feature = "testing"))]
+pub fn unknown_ways(member: &Identity, storage_id: &[u8; 16]) -> NewFile {
+    let way = Way {
+        kind: KEY_FILE + 1,
+        fields: vec![7; 8],
+    };
+    let Unread(file) = sign(member, storage_id, &HashList::default(), &[way]);
     file
 }
 

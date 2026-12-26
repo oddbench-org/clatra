@@ -207,7 +207,8 @@ fn password_of_somebody_else_is_refused() {
     place.secret("new", "battery staple");
     // One's own is nobody else's.
     let out = change("password");
-    assert!(!text(&out.stderr).contains(warning));
+    let said = text(&out.stderr);
+    assert!(!said.contains(warning) && said.contains("that you have or had here already"));
     ok(out);
     let half = config.join(format!("{}.clw", "9".repeat(64)));
     fs::write(half, "half of something").unwrap();
@@ -215,6 +216,11 @@ fn password_of_somebody_else_is_refused() {
     let said = text(&out.stderr);
     ok(out);
     assert!(said.contains(warning), "{said}");
+    assert!(!said.contains("that you have or had"), "{said}");
+    assert!(
+        said.contains(&format!("config/{}.clw", "9".repeat(64))),
+        "{said}"
+    );
     ok(place.run_as("state", "new", &["ls"]));
 }
 

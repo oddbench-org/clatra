@@ -789,7 +789,7 @@ fn password_of_somebody_else_is_not_made_ones_own() {
         };
         let stored = sets(&mut session, ways)?;
         assert_eq!(stored.made.len(), 1);
-        Ok::<_, NotMade>(stored.can_open_others)
+        Ok::<_, NotMade>((stored.doubts, stored.was_own))
     };
     let before = device.folder.files();
     let refused = change("theirs", DEAR.m_kib, 2);
@@ -798,20 +798,37 @@ fn password_of_somebody_else_is_not_made_ones_own() {
         "{refused:?}"
     );
     assert!(device.folder.files() == before);
-    // One's own is no other one.
-    assert!(change("mine", DEAR.m_kib, 2).unwrap().is_none());
-    assert!(change("new", DEAR.m_kib, 2).unwrap().is_none());
-    let why = change("theirs", COST.m_kib, 2).unwrap();
-    assert!(
-        matches!(why, Some(Error::TooMuchMemory { needed_kib }) if needed_kib == DEAR.m_kib),
-        "{why:?}"
+    // One's own is no other one, but whoever knew it then gets in with it.
+    let nothing = Doubts::default();
+    assert_eq!(
+        change("mine", DEAR.m_kib, 2).unwrap(),
+        (nothing.clone(), true)
     );
-    let why = change("theirs", DEAR.m_kib, 1).unwrap();
-    assert!(matches!(why, Some(Error::TooManyPasswords)), "{why:?}");
-    let half = ways_file(&[9; 32]).path();
-    device.folder.create(&half, b"half of something").unwrap();
-    let why = change("new", DEAR.m_kib, 2).unwrap();
-    assert!(matches!(why, Some(Error::NotComplete)), "{why:?}");
+    assert_eq!(
+        change("new", DEAR.m_kib, 2).unwrap(),
+        (nothing.clone(), false)
+    );
+    assert_eq!(change("mine", DEAR.m_kib, 2).unwrap(), (nothing, true));
+    let in_use = Doubts {
+        passwords: Some(Effort {
+            max_memory_kib: DEAR.m_kib,
+            max_attempts: 2,
+        }),
+        ..Doubts::default()
+    };
+    // The second time they have it themselves.
+    for (max_memory_kib, max_attempts, was_own) in [(COST.m_kib, 2, false), (DEAR.m_kib, 1, true)] {
+        let made = change("theirs", max_memory_kib, max_attempts).unwrap();
+        assert_eq!(made, (in_use.clone(), was_own));
+    }
+    let half = ways_file(&[9; 32]);
+    let bytes = b"half of something";
+    device.folder.create(&half.path(), bytes).unwrap();
+    let doubts = Doubts {
+        files: [half].into(),
+        ..Doubts::default()
+    };
+    assert_eq!(change("newer", DEAR.m_kib, 2).unwrap(), (doubts, false));
 }
 
 /// Spec, "The ways of a member": the Owner's file is replaced last, in the folder
