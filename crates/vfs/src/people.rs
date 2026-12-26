@@ -26,11 +26,11 @@ use clatra_core::{
     identity::{Argon2Cost, Identity},
     keys::name_key_of,
     people::{
-        Change, Draft, Effects, FileRef, Id, KeyRing, Locked, Made, NewEntry, NewWay, PublicKeys,
+        Change, Draft, Effects, FileRef, Id, Locked, Made, NewEntry, NewWay, PublicKeys,
         RecoveryKey, Refusal, Request, Role, Roots, Unheard, View, WayKey, WayKind, WayOf,
         WaysFile, Wish, first_change, is_owner, replace_ways, ways_in_use,
     },
-    types::{FormatError, Secret},
+    types::Secret,
 };
 use clatra_storage::{
     Copies, Store,
@@ -45,6 +45,7 @@ use crate::{
         self, Book, Compared, Looked, Missing, Shelf, Traces, Unused, Wait, change_file, ways_file,
     },
     notes::{Accepted, Notes, Place, What},
+    requests::ways_in,
     ways::{Matches, compare, try_ways},
 };
 
@@ -1301,19 +1302,7 @@ impl<L: Disk> People<L> {
             if role > Role::Nobody || !plan.people.iter().any(is_added) {
                 return Err(NotMade::NotNew(role));
             }
-            // Of nobody else ways can be read with this.
-            let added = plan.people.iter().filter(|new| is_added(new));
-            let ring = KeyRing::of_new(added);
-            // It was checked when it was read, but anybody can have changed it since.
-            if request.storage_id != self.storage_id {
-                return Err(Error::Format(FormatError::AuthFailed).into());
-            }
-            if let Some(ways) = &request.ways {
-                let read = WaysFile::read(&ways.bytes, &ways.hash, &self.storage_id, &ring);
-                if read.is_err() {
-                    return Err(Error::Format(FormatError::Malformed).into());
-                }
-            }
+            ways_in(request, &self.storage_id).map_err(Error::Format)?;
         }
         Ok(())
     }

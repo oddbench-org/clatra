@@ -258,7 +258,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        Group, Key, NobodyElseKnowsIt, Notice, Wait, Why,
+        Group, Key, NobodyElseKnowsIt, NotBrought, Notice, Wait, Why,
         book::ways_file,
         testing::{
             EFFORT, Person, Test, World, agreeing, all_made, first_opening, open_on, owner_of,
@@ -514,7 +514,7 @@ mod tests {
                 matches!(refused, Err(NotMade::NotNew(Role::Viewer))),
                 "{refused:?}"
             );
-            assert!(!a.bring_ways(&again).unwrap());
+            assert!(matches!(a.bring_ways(&again), Err(NotBrought::HasWays)));
         }
         assert_eq!(world.access_files(), before);
         bob.open(&world).unwrap();
@@ -527,9 +527,36 @@ mod tests {
         crate::withdraw_request(&world.disk, &bob.id()).unwrap();
         let (local, bobs) = (TestDisk::new(), TestDisk::new());
         let mut other = world.second(&local);
-        assert!(!other.bring_ways(&Person::new().ask(&world)).unwrap());
-        assert!(other.bring_ways(&first).unwrap());
-        assert!(!other.bring_ways(&first).unwrap());
+        let stranger = other.bring_ways(&Person::new().ask(&world));
+        assert!(
+            matches!(stranger, Err(NotBrought::NotAMember)),
+            "{stranger:?}"
+        );
+        let mut without = first.clone();
+        without.ways = None;
+        let none = other.bring_ways(&without);
+        assert!(matches!(none, Err(NotBrought::NoneInRequest)), "{none:?}");
+        // It is checked again, whoever has read it.
+        let mut changed = first.clone();
+        changed.ways = Person::new().ask(&world).ways;
+        let before = world.access_files();
+        let refused = other.bring_ways(&changed);
+        assert!(
+            matches!(refused, Err(NotBrought::Failed(Error::Format(_)))),
+            "{refused:?}"
+        );
+        assert_eq!(world.access_files(), before);
+        // A file that has not arrived can be theirs.
+        let half = ways_file(&[9; 32]);
+        world.disk.create(&half.path(), b"half").unwrap();
+        let unread = other.bring_ways(&first);
+        assert!(
+            matches!(&unread, Err(NotBrought::Unread(files)) if *files == [half]),
+            "{unread:?}"
+        );
+        world.disk.remove_file(&half.path()).unwrap();
+        other.bring_ways(&first).unwrap();
+        assert!(matches!(other.bring_ways(&first), Err(NotBrought::HasWays)));
         first_opening(&world, &bobs, &Key::Keyfile(&bob.id())).unwrap();
     }
 

@@ -11,11 +11,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::ErrorKind,
+    sync::Arc,
 };
 
 use clatra_core::{
     identity::Identity,
-    people::{Id, NewWay, Request, Role, replace_ways},
+    people::{Id, KeyRing, NewFile, NewWay, Request, Role, WaysFile, replace_ways},
+    types::FormatError,
 };
 use clatra_storage::{
     Store,
@@ -27,6 +29,7 @@ use crate::{
     Doubts, Effort, Error, Storage,
     access::{Fingerprint, now_ms},
     book::{self, Book, Traces, Unused, ways_file},
+    members::entry,
     notes::Notes,
     ways::compare,
 };
@@ -100,6 +103,28 @@ pub struct Asking {
     /// control characters escaped.
     pub request: Request,
     pub asks: Asks,
+}
+
+/// Why [`Storage::bring_ways`] has brought none.
+#[derive(Debug)]
+pub enum NotBrought {
+    /// The request is not by a member. Whoever is added gets the ways from their request
+    /// with that, see [`Storage::add`]. The Owner gets none in this way either.
+    NotAMember,
+    /// There are some. A request can be an old one, with a password that they have
+    /// replaced since, so only they themselves change them.
+    HasWays,
+    /// The request has none.
+    NoneInRequest,
+    /// These files with ways cannot be read yet, and can be theirs.
+    Unread(Vec<AccessFile>),
+    Failed(Error),
+}
+
+impl From<Error> for NotBrought {
+    fn from(e: Error) -> NotBrought {
+        NotBrought::Failed(e)
+    }
 }
 
 /// See [`Storage::requests`].
@@ -333,62 +358,85 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// Puts the ways from this request into the folder if its keys belong to a member of
     /// whom there are no others, as when theirs were lost on their way. For a request that
     /// came another way than through the folder: from those that lie there every device
-    /// does it by itself. Gives whether it has.
-    pub fn bring_ways(&mut self, request: &Request) -> Result<bool, Error> {
+    /// does it by itself.
+    pub fn bring_ways(&mut self, request: &Request) -> Result<(), NotBrought> {
         self.finish_changes()?;
-        let is_without = self.without_ways().contains(request.keys.id());
-        Ok(is_without && self.put_ways(request))
+        self.needs_ways(request.keys.id())?;
+        self.put_ways(request)
     }
 
     /// The same for all members, from the requests in the folder. What fails is tried
     /// again with the next look.
     pub(crate) fn put_ways_from_requests(&mut self) {
-        for who in self.without_ways() {
+        let view = self.people.book().view().into_iter();
+        let members = view.flat_map(|view| view.members()).map(|(who, _)| who);
+        // Usually there is nobody, and this comes with every look.
+        let without = members.filter(|who| self.needs_ways(who).is_ok());
+        for who in without.collect::<Vec<Id>>() {
             let stem = Request::stem_of(&who);
             let request = read(self.changes.store(), self.id(), &stem);
             if let Ok(Some(request)) = request
                 && *request.keys.id() == who
             {
-                self.put_ways(&request);
+                drop(self.put_ways(&request));
             }
         }
     }
 
-    /// The members whose ways are lost: without them they cannot sign in. For whoever has
-    /// some nothing is ever taken from a request. It can be an old one, with a password
-    /// that they have replaced since. Nobody if this device may not write.
-    fn without_ways(&self) -> Vec<Id> {
-        let book = self.people.book();
-        let members = book.view().into_iter().flat_map(|view| view.members());
-        let has_ways = |who: &Id| book.ways().iter().any(|file| file.member == *who);
+    /// Whether this is a member whose ways are lost: without them they cannot sign in. For
+    /// whoever has some nothing is ever taken from a request. It can be an old one, with a
+    /// password that they have replaced since. An error too if this device may not write.
+    fn needs_ways(&self, who: &Id) -> Result<(), NotBrought> {
         // The Owner can have none for good, and nobody adds them.
-        let without = members.filter(|(who, role)| *role < Role::Owner && !has_ways(who));
-        let without: Vec<Id> = without.map(|(who, _)| who).collect();
+        if matches!(self.role_of(who), Role::Nobody | Role::Owner) {
+            return Err(NotBrought::NotAMember);
+        }
+        let book = self.people.book();
+        if book.ways().iter().any(|file| file.member == *who) {
+            return Err(NotBrought::HasWays);
+        }
         // They can be anybody's.
-        let is_unread = |(file, why): (&AccessFile, &Unused)| {
+        let unread = book.unused().filter(|(file, why)| {
             let is_unread = matches!(why, Unused::Unread { .. } | Unused::Partial);
             is_unread && file.kind == AccessKind::Ways
-        };
-        // Usually there is nobody, and this comes with every look.
-        match without.is_empty() || book.unused().any(is_unread) || self.may_write().is_err() {
-            true => Vec::new(),
-            false => without,
+        });
+        let unread: Vec<AccessFile> = unread.map(|(file, _)| *file).collect();
+        if !unread.is_empty() {
+            return Err(NotBrought::Unread(unread));
         }
+        self.may_write()?;
+        Ok(())
     }
 
-    fn put_ways(&mut self, request: &Request) -> bool {
-        let Some(ways) = &request.ways else {
-            return false;
-        };
-        let file = ways_file(&ways.hash);
-        let is_put = self.changes.store().put_access_file(&file, &ways.bytes);
-        is_put.is_ok() && self.look().is_ok()
+    fn put_ways(&mut self, request: &Request) -> Result<(), NotBrought> {
+        ways_in(request, self.id()).map_err(Error::Format)?;
+        let ways = request.ways.as_ref().ok_or(NotBrought::NoneInRequest)?;
+        let store = self.changes.store();
+        let is_put = store.put_access_file(&ways_file(&ways.hash), &ways.bytes);
+        is_put.map_err(Error::from)?;
+        Ok(self.look()?)
     }
+}
+
+/// The ways in a request to this storage. They were checked when it was read, but anybody
+/// can have changed it since.
+pub(crate) fn ways_in(
+    request: &Request,
+    storage_id: &[u8; 16],
+) -> Result<Option<WaysFile>, FormatError> {
+    if request.storage_id != *storage_id {
+        return Err(FormatError::AuthFailed);
+    }
+    // Of nobody else ways can be read with this.
+    let ring = KeyRing::of_new([&entry(Arc::clone(&request.keys), Role::Viewer)]);
+    let read = |file: &NewFile| WaysFile::read(&file.bytes, &file.hash, storage_id, &ring);
+    let ways = request.ways.as_ref().map(read);
+    ways.transpose().map_err(|_| FormatError::Malformed)
 }
 
 #[cfg(test)]
 mod tests {
-    use clatra_core::{identity::Argon2Cost, types::FormatError};
+    use clatra_core::identity::Argon2Cost;
     use clatra_storage::{
         layout,
         testing::{Fault, TestDisk},

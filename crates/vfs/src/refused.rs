@@ -16,8 +16,8 @@ use clatra_core::{
 use clatra_storage::{disk::Disk, layout, testing::TestDisk};
 
 use crate::{
-    By, Dir, Error, Group, Item, Key, Kind, NewWays, NobodyElseKnowsIt, NotMade, Plan, Problem,
-    Storage, ToTell, Wait, Why,
+    By, Dir, Error, Group, Item, Key, Kind, NewWays, NobodyElseKnowsIt, NotBrought, NotMade, Plan,
+    Problem, Storage, ToTell, Wait, Why,
     testing::{EFFORT, Person, Test, World, open_on, owners_key},
 };
 
@@ -370,7 +370,11 @@ fn every_writing_method_is_refused_and_nothing_in_the_storage_changes() {
         assert_eq!(not_stored.len(), 1);
         refused("store_group", not_stored.pop().map(|n| n.error));
 
-        refused("bring_ways", a.bring_ways(&asks).err());
+        let brought = match a.bring_ways(&asks) {
+            Err(NotBrought::Failed(e)) => Some(e),
+            _ => None,
+        };
+        refused("bring_ways", brought);
         refused("discard_request", a.discard_request(&dave.id()).err());
 
         // An Admin's word is worth nothing any more either, or it waits.
