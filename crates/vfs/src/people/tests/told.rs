@@ -246,7 +246,7 @@ fn change_without_effect_is_not_told_as_one() {
         owner.change(By::Owner(&owners), &set(who(ADMIN), Role::Editor));
         let plan = set(who(EDITOR), Role::Nobody);
         let made = admin.act(|people, desk| {
-            people.change(desk, By::Me, &plan, &ToTell::default(), |_| {
+            people.change(desk, By::Me, &plan, &ToTell::default(), |_, _| {
                 if is_late {
                     send(&elsewhere.folder, &device.folder);
                 }
@@ -331,7 +331,7 @@ fn file_whose_copy_vanishes_is_not_called_made() {
                 new_roots(&news) == 1
             }
             false => {
-                let all = |_: &People<_>| Ok(AllHeaders::default());
+                let all = |_: &People<_>, _: &Notes| Ok(AllHeaders::default());
                 let (plan, told) = (Plan::default(), ToTell::default());
                 let made = people.change(&mut desk, By::Me, &plan, &told, all);
                 assert!(matches!(made, Ok(_) | Err(NotMade::Failed(Error::Io(_)))));

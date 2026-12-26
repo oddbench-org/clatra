@@ -205,8 +205,7 @@ pub(crate) fn compare(
     let view = book.view().ok_or(Error::NotComplete)?;
     let members = view.members();
     let in_use = members.flat_map(|(who, _)| ways_in_use(book.ways(), &who));
-    let all = book.ways().iter().chain(book.former_ways());
-    let files: [Vec<&WaysFile>; 2] = [in_use.collect(), all.collect()];
+    let files: [Vec<&WaysFile>; 2] = [in_use.collect(), book.all_ways().collect()];
     // A later file keeps the ways that it does not replace, so what is left of the second
     // are those that are in use no more.
     let mut seen = BTreeSet::new();
@@ -354,8 +353,8 @@ mod tests {
             });
             let left: BTreeSet<AccessFile> = left.collect();
             a.refresh().unwrap();
-            let read = [a.people.book().ways(), a.people.book().former_ways()].concat();
-            let read: BTreeSet<_> = read.iter().map(|file| ways_file(&file.hash)).collect();
+            let read = a.people.book().all_ways();
+            let read: BTreeSet<_> = read.map(|file| ways_file(&file.hash)).collect();
             let unread: BTreeSet<AccessFile> = &left - &read;
             assert!(!unread.is_empty() && unread.len() < left.len());
             assert_eq!(doubts(&mut a), only_files(unread.iter().copied()));

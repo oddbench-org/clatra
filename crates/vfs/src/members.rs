@@ -21,7 +21,9 @@ use clatra_storage::{Place, disk::Disk};
 use crate::{
     Dir, Error, Problem, Storage,
     access::{Fingerprint, name_in},
+    book::Book,
     headers::all_headers,
+    notes::Notes,
     people::{By, NewWays, NotMade, Plan, Stored, ToTell},
     read::Found,
 };
@@ -99,11 +101,25 @@ impl<D: Disk, L: Disk> Storage<D, L> {
     /// `Failed(WasAway)` as long as something that was interrupted waits for the storage
     /// to arrive: this change would look like the beginning of it.
     pub fn change(&mut self, by: By<'_>, plan: &Plan, told: &ToTell) -> Result<Stored, NotMade> {
+        self.change_if(by, plan, told, |_, _| Ok(()))
+    }
+
+    /// The same, but only if `is_right` has nothing against what the change is made from.
+    /// Whatever a look before it says can be another state.
+    pub(crate) fn change_if(
+        &mut self,
+        by: By<'_>,
+        plan: &Plan,
+        told: &ToTell,
+        is_right: impl FnOnce(&Book, &Notes) -> Result<(), NotMade>,
+    ) -> Result<Stored, NotMade> {
         self.finish_before_change();
         self.with_people(|people, desk| {
             let store = desk.store;
-            let headers = |people: &_| all_headers(store, people);
-            people.change(desk, by, plan, told, headers)
+            people.change(desk, by, plan, told, |people, notes| {
+                is_right(people.book(), notes)?;
+                Ok(all_headers(store, people)?)
+            })
         })
     }
 
@@ -589,6 +605,32 @@ mod tests {
         assert_eq!(read(&mut a, &d, "seen").unwrap(), b"1");
         b.refresh().unwrap();
         write(&mut b, &root, "again", b"");
+    }
+
+    /// Otherwise something could arrive between the look and the change.
+    #[test]
+    fn what_a_change_is_made_from_is_what_was_checked() {
+        let (world, bob) = (World::new(), Person::new());
+        let mut a = world.create();
+        let request = bob.ask(&world);
+        let ways = request.ways.as_ref().unwrap();
+        add(&mut a, &request, Role::Editor, None).unwrap();
+        let path = ways_file(&[9; 32]).path();
+        world.disk.create(&path, &ways.bytes).unwrap();
+        let before = world.access_files();
+        let mut doubts = Default::default();
+        let refused = a.change_if(
+            By::Me,
+            &Plan::default(),
+            &ToTell::default(),
+            |book, notes| {
+                doubts = book.doubts(notes, None);
+                Err(NotMade::NotCompared)
+            },
+        );
+        assert!(matches!(refused, Err(NotMade::NotCompared)), "{refused:?}");
+        assert_eq!(doubts.files, [ways_file(&[9; 32])].into());
+        assert_eq!(world.access_files(), before);
     }
 
     /// Whom this device has never seen can be a former member as long as a change is

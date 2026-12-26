@@ -176,6 +176,11 @@ pub enum NotMade {
     /// The Owner's person has an everyday identity of their own already, which is an
     /// Admin: one of these. It adds people without the recovery key.
     NotTheFirst(Vec<Id>),
+    /// Since the everyday identity for the first invitation was made, other ways to sign
+    /// in have arrived, or something that can be some. The shared password can be among
+    /// them, changed on another device to the one that this person has chosen. So
+    /// [`crate::Owner::new_daily`] is due once more, which compares them.
+    NotCompared,
     Failed(Error),
 }
 
@@ -1246,14 +1251,15 @@ impl<L: Disk> People<L> {
     /// [`Wait::Unseen`]: this change can be the answer to them.
     ///
     /// `all_headers` reads every header in the storage, for each of them can name
-    /// a change that is missing.
+    /// a change that is missing. It is given what the change is made from, as far as
+    /// `config/` says it, and can refuse it.
     pub fn change<D: Disk>(
         &mut self,
         desk: &mut Desk<'_, D>,
         by: By<'_>,
         plan: &Plan,
         told: &ToTell,
-        all_headers: impl FnOnce(&People<L>) -> Result<AllHeaders, Error>,
+        all_headers: impl FnOnce(&People<L>, &Notes) -> Result<AllHeaders, NotMade>,
     ) -> Result<Stored, NotMade> {
         if self.is_away {
             return Err(Error::WasAway.into());
@@ -1263,7 +1269,7 @@ impl<L: Disk> People<L> {
         // A wrong key is refused before everything is read. That can take long, so the
         // Owner's keys are not kept meanwhile.
         self.identity(by)?;
-        let all = all_headers(self)?;
+        let all = all_headers(self, desk.state.notes())?;
         self.saw_all(desk, all);
         self.are_of_new_ones(plan)?;
         let by = self.identity(by)?;

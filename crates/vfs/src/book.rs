@@ -85,7 +85,7 @@ pub(crate) struct Book {
     newer: BTreeMap<Id, NewerChange>,
     /// Of members only.
     ways: Vec<WaysFile>,
-    /// Of whoever was a member, see [`Book::former_ways`].
+    /// Of whoever was a member, see [`Book::all_ways`].
     former_ways: Vec<WaysFile>,
     /// `None` until the first change is here.
     view: Option<View>,
@@ -466,11 +466,11 @@ impl Book {
         &self.ways
     }
 
-    /// Those of whoever is nobody any more, as far as they are in the folder. They open
-    /// nothing, but others can know the passwords in them. All former members together
-    /// have as many as are read of one member.
-    pub fn former_ways(&self) -> &[WaysFile] {
-        &self.former_ways
+    /// The same, and those of whoever is nobody any more, as far as they are in the folder.
+    /// Those open nothing, but others can know the passwords in them. Of all former members
+    /// together as many are read as of one member.
+    pub fn all_ways(&self) -> impl Iterator<Item = &WaysFile> {
+        self.ways.iter().chain(&self.former_ways)
     }
 
     /// The changes of a later version that are there. Those by people who have no
@@ -528,8 +528,7 @@ impl Book {
     /// - A change by somebody who has no say. Any Editor can leave one.
     /// - A missing change that the person has decided to go on without.
     pub fn doubts(&self, notes: &Notes, me: Option<&Id>) -> Doubts {
-        let read = || self.ways.iter().chain(&self.former_ways);
-        let hashes: BTreeSet<&Id> = read().map(|file| &file.hash).collect();
+        let hashes: BTreeSet<&Id> = self.all_ways().map(|file| &file.hash).collect();
         let is_in_doubt = |(file, why): &(&AccessFile, &Unused)| match why {
             Unused::Partial => true,
             Unused::NotAMember(_) => !hashes.contains(&file.hash),
@@ -544,7 +543,7 @@ impl Book {
         let unused = self.unused().filter(is_in_doubt).map(|(file, _)| *file);
         let mut files: BTreeSet<AccessFile> = unused.collect();
         let is_unknown = |way: WayOf<'_>| way.kind() == WayKind::Unknown;
-        for file in read().filter(|file| Some(&file.member) != me) {
+        for file in self.all_ways().filter(|file| Some(&file.member) != me) {
             if file.ways().any(is_unknown) {
                 files.insert(ways_file(&file.hash));
             }
@@ -559,7 +558,7 @@ impl Book {
             .collect();
         // The Owner can have none for good, and no password in any case.
         people.retain(|who| Some(who) != me && !is_owner(who, &self.storage_id));
-        for file in read() {
+        for file in self.all_ways() {
             people.remove(&file.member);
         }
         for (_, why) in self.unused() {

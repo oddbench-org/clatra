@@ -224,7 +224,7 @@ impl<'a> Session<'a> {
             files: self.headers.clone(),
             unread: self.unread.clone(),
         };
-        self.act(|people, desk| people.change(desk, by, plan, told, |_| Ok(all)))
+        self.act(|people, desk| people.change(desk, by, plan, told, |_, _| Ok(all)))
     }
 
     /// By a person who agrees to whatever they are told. Gives that back too.

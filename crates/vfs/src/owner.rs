@@ -1,7 +1,7 @@
 //! What only the Owner can do. Nothing but the recovery key opens the Owner, and
 //! their person signs in and writes files with another identity, the everyday one.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use clatra_core::{
     identity::Identity,
@@ -13,8 +13,9 @@ use clatra_storage::disk::Disk;
 use crate::{
     Doubts, Effort, Error, Fingerprint, Storage,
     access::now_ms,
-    book::Wait,
+    book::{Book, Wait},
     members::entry,
+    notes::Notes,
     people::{By, NotMade, Plan, Stored, ToTell},
     ways::compare,
 };
@@ -32,12 +33,23 @@ pub struct NewDaily {
     identity: Identity,
     /// As anybody would ask to be added.
     request: Request,
+    /// The files with ways that its own were compared with, and what the person has
+    /// agreed to about the rest. `None` if nobody else can know its own.
+    compared: Option<(BTreeSet<Id>, Doubts)>,
 }
 
 impl NewDaily {
     /// To be shown: it is by whom others are invited from now on.
     pub fn fingerprint(&self) -> Fingerprint {
         self.request.fingerprint()
+    }
+
+    /// Whether nothing is here that its ways were not compared with.
+    fn is_compared(&self, book: &Book, notes: &Notes) -> bool {
+        self.compared.as_ref().is_none_or(|(files, agreed)| {
+            book.all_ways().all(|file| files.contains(&file.hash))
+                && book.doubts(notes, None).are_among(agreed)
+        })
     }
 }
 
@@ -125,13 +137,22 @@ impl<D: Disk, L: Disk> Owner<'_, D, L> {
         }
         let key = Secret::from_bytes(*self.key.expose());
         let recovery = RecoveryKey::in_use(key, book.ways()).ok_or(Error::WrongKey)?;
+        let can_be_known = ways.iter().any(|way| !matches!(way, NewWay::Recovery(_)));
+        let compared = can_be_known.then(|| {
+            let files = book.all_ways().map(|file| file.hash);
+            (files.collect(), found.doubts)
+        });
         let mut all = ways.to_vec();
         all.push(NewWay::Recovery(&recovery));
         let identity = Identity::generate();
         let ways = replace_ways(&identity, id, &[], |_| false, &all)?;
         let now = u64::try_from(now_ms()).unwrap_or(0);
         let (_, request) = Request::make(&identity, id, now, None, Some(&ways.bytes))?;
-        Ok(NewDaily { identity, request })
+        Ok(NewDaily {
+            identity,
+            request,
+            compared,
+        })
     }
 
     /// The first invitation. Until then one password is shared by everybody, and there is
@@ -144,6 +165,8 @@ impl<D: Disk, L: Disk> Owner<'_, D, L> {
     /// `NotTheFirst` if they have an identity of their own already. If another device
     /// does the same and neither knows of the other, there are two afterwards, and both
     /// are shown as the Owner's.
+    ///
+    /// `NotCompared` if ways have arrived since `daily` was made.
     ///
     /// `request` and `told` as in [`Storage::add`].
     pub fn invite_first(
@@ -158,11 +181,6 @@ impl<D: Disk, L: Disk> Owner<'_, D, L> {
         storage.look()?;
         let book = storage.people.book();
         let view = book.view().ok_or(Wait::NotComplete)?;
-        let is_admin = |who: &Id| view.role(who) >= Role::Admin;
-        let own: Vec<Id> = view.marked().filter(is_admin).collect();
-        if !own.is_empty() {
-            return Err(NotMade::NotTheFirst(own));
-        }
         let mut plan = Plan {
             people: vec![
                 NewEntry {
@@ -182,7 +200,20 @@ impl<D: Disk, L: Disk> Owner<'_, D, L> {
             };
             plan.people.push(entry(Arc::clone(keys), role));
         }
-        let stored = storage.change(By::Owner(self.key), &plan, told)?;
+        // Each may arrive as long as the person decides, or all headers are read again.
+        let is_right = |book: &Book, notes: &Notes| {
+            let view = book.view().ok_or(Wait::NotComplete)?;
+            let is_admin = |who: &Id| view.role(who) >= Role::Admin;
+            let own: Vec<Id> = view.marked().filter(is_admin).collect();
+            if !own.is_empty() {
+                return Err(NotMade::NotTheFirst(own));
+            }
+            match daily.is_compared(book, notes) {
+                true => Ok(()),
+                false => Err(NotMade::NotCompared),
+            }
+        };
+        let stored = storage.change_if(By::Owner(self.key), &plan, told, is_right)?;
         if storage.role_of(daily.request.keys.id()) > Role::Nobody {
             storage.with_people(|people, desk| people.go_on_as(desk, &daily.identity));
         }
@@ -192,12 +223,12 @@ impl<D: Disk, L: Disk> Owner<'_, D, L> {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, collections::BTreeSet, panic::AssertUnwindSafe};
+    use std::{cell::Cell, panic::AssertUnwindSafe};
 
     use clatra_core::{
         header::sign_header,
         identity::Argon2Cost,
-        people::{PublicKeys, Refusal, any_change},
+        people::{PublicKeys, Refusal, any_change, any_ways},
     };
     use clatra_storage::{
         layout::{self, AccessFile},
@@ -630,6 +661,75 @@ mod tests {
         assert_eq!(world.access_files(), files);
     }
 
+    /// The person compares fingerprints on the telephone in between, and that takes long.
+    #[test]
+    fn shared_password_that_arrives_after_the_identity_was_made_is_no_other_one() {
+        // A half of it, all of it, and all of it after the person has agreed to go on
+        // when only a half was there.
+        for (first, then) in [(None, Some(100)), (None, None), (Some(100), None)] {
+            let (world, bob) = (World::new(), Person::new());
+            let mut a = world.create_shared();
+            // On another device it was changed to the same one.
+            let (me, id) = (world.identity(), world.id());
+            let new = [NewWay::KeyFile(&OWN)];
+            let ways = replace_ways(&me, &id, a.people.book().ways(), |_| true, &new).unwrap();
+            let file = ways_file(&ways.hash);
+            let agreed = first.map_or(NOTHING, |_| only_files([file]));
+            let leave = |len: Option<usize>| {
+                let len = len.unwrap_or(ways.bytes.len());
+                world.disk.create(&file.path(), &ways.bytes[..len]).unwrap();
+            };
+            let request = bob.ask(&world);
+            if first.is_some() {
+                leave(first);
+            }
+            let before = world.access_files();
+            let result = a.as_owner(owners_key().secret(), |owner| {
+                let daily = owner.new_daily(&new, EFFORT, &agreed).unwrap();
+                if first.is_some() {
+                    world.disk.remove_file(&file.path()).unwrap();
+                }
+                leave(then);
+                let (role, shared) = (Role::Editor, SharedPassword::GoesOn);
+                let made =
+                    agreeing(|told| owner.invite_first(&daily, &request, role, shared, told));
+                assert!(matches!(made, Err(NotMade::NotCompared)), "{made:?}");
+                // What is due once more says why.
+                owner.new_daily(&new, EFFORT, &agreed).map(drop)
+            });
+            // Nothing was made.
+            let count = before.len() + usize::from(first.is_none());
+            assert_eq!(world.access_files().len(), count);
+            let refused = result.unwrap();
+            if then.is_some() {
+                assert_eq!(doubt(refused), only_files([file]));
+            } else {
+                assert!(matches!(refused, Err(Error::OpensSomebody)), "{refused:?}");
+                let made = invite(&mut a, &[22; 32], &request, SharedPassword::GoesOn);
+                all_made(made.unwrap());
+            }
+        }
+    }
+
+    /// Nobody else can have its ways.
+    #[test]
+    fn identity_that_only_the_recovery_key_opens_needs_no_second_look() {
+        let (world, bob, carol) = (World::new(), Person::new(), Person::new());
+        let mut a = world.create_shared();
+        let half = ways_file(&[9; 32]).path();
+        world.disk.create(&half, b"half").unwrap();
+        let request = bob.ask(&world);
+        let made = a.as_owner(owners_key().secret(), |owner| {
+            let daily = owner.new_daily(&[], EFFORT, &NOTHING)?;
+            let ways = any_ways(&carol.identity, &world.id(), &[], &NewWay::KeyFile(&OWN));
+            let path = ways_file(&ways.hash).path();
+            world.disk.create(&path, &ways.bytes[..100]).unwrap();
+            let (role, shared) = (Role::Editor, SharedPassword::GoesOn);
+            agreeing(|told| owner.invite_first(&daily, &request, role, shared, told))
+        });
+        all_made(made.unwrap().unwrap());
+    }
+
     /// That of another device arrives while the person decides about this one.
     #[test]
     fn first_invitation_that_arrives_meanwhile_is_the_first() {
@@ -865,7 +965,7 @@ mod tests {
         let (seen, plan) = (Cell::new(None), Plan::default());
         let change = |s: &mut Test<'_>, told: &ToTell| {
             s.with_people(|people, desk| {
-                people.change(desk, By::Owner(key.secret()), &plan, told, |_| {
+                people.change(desk, By::Owner(key.secret()), &plan, told, |_, _| {
                     seen.set(Some(opened_owners::count()));
                     Ok(Default::default())
                 })
