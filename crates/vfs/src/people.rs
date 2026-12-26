@@ -239,6 +239,9 @@ pub struct Stored {
     /// After a new password: they had the same before, or have it now. Whoever knew it
     /// then opens this person as before, and they have to be told.
     pub was_own: bool,
+    /// It was not found out whether they had it before: that takes so much. It has to be
+    /// said as well.
+    pub own_not_tried: Option<Effort>,
 }
 
 /// Something that a person should know. What has happened is told once, and what
@@ -1412,6 +1415,7 @@ impl<L: Disk> People<L> {
         stored.unread_ways = unread_ways;
         stored.doubts = found.doubts;
         stored.was_own = found.is_own;
+        stored.own_not_tried = found.own_not_tried;
         self.after(desk, whose.last().unwrap_or(&me), &mut stored);
         Ok(stored)
     }

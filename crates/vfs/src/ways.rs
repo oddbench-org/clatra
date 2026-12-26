@@ -195,6 +195,8 @@ pub(crate) struct Matches {
     pub opened_others: bool,
     /// One is a way of the same person, now or before.
     pub is_own: bool,
+    /// Whether it is one was not found out: with so much effort all of theirs are tried.
+    pub own_not_tried: Option<Effort>,
     /// About others.
     pub doubts: Doubts,
 }
@@ -243,7 +245,16 @@ pub(crate) fn compare(
             });
         }
         found.opened_others |= opens(&their_old, Some(&mut found.doubts.old_passwords));
-        found.is_own |= opens(&mine, None) || opens(&my_old, None);
+        for ways in [&mine, &my_old] {
+            let tried = try_ways(&way.key(), effort, ways.iter().copied());
+            found.is_own |= !tried.opened.is_empty();
+            if tried.not_tried.is_some() {
+                found.own_not_tried = Some(tried.needed);
+            }
+        }
+        if found.is_own {
+            found.own_not_tried = None;
+        }
     }
     // A recovery key is made by the program, for one person.
     if new.iter().any(|way| !matches!(way, NewWay::Recovery(_))) {

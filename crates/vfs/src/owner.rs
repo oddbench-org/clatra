@@ -522,7 +522,18 @@ mod tests {
             let stored = a.set_ways(new(text)).unwrap();
             assert!(stored.doubts.is_empty(), "{stored:?}");
             assert_eq!(stored.was_own, was_own);
+            assert_eq!(stored.own_not_tried, None);
         }
+        // Or it is said that nobody knows.
+        let needed = Some(Effort {
+            max_memory_kib: DEAR.m_kib,
+            max_attempts: 1,
+        });
+        let world = World::new();
+        let mut a = world.create_with_password("first", DEAR);
+        assert_eq!(a.set_ways(new("second")).unwrap().own_not_tried, needed);
+        let stored = a.set_ways(new("first")).unwrap();
+        assert_eq!((stored.was_own, stored.own_not_tried), (false, needed));
     }
 
     /// Anybody can leave a file that is never whole. The person decides whether to go on,
